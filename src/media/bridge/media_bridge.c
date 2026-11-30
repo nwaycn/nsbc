@@ -930,17 +930,26 @@ static int relay_vrtcp_dst(rtp_relay_t *r, int side, nsbc_sa_t *out,
         return -1;
     if (r->fd_vrtp[side] >= 0) {
         if (r->vrlatched[side]) {
+            /* 已从 RTCP comedia 学到对端 RTCP 源端口（RTP+1），直接用 */
             *out = r->vrlatch[side];
         } else {
             *out = r->vlatched[side]
                        ? r->vlatch[side]
                        : (r->vhave_peer[side] ? r->vpeer[side] : r->latch[side]);
-            if (out->ss.ss_family == AF_INET) {
-                struct sockaddr_in *sin = (struct sockaddr_in *)&out->ss;
-                sin->sin_port = htons((uint16_t)(ntohs(sin->sin_port) + 1));
-            } else if (out->ss.ss_family == AF_INET6) {
-                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&out->ss;
-                sin6->sin6_port = htons((uint16_t)(ntohs(sin6->sin6_port) + 1));
+            /*  RFC 5761 rtcp-mux：WebRTC 腿 (a_ws/b_ws) 声明 a=rtcp-mux，
+             *  RTCP 与 RTP 共用同一端口，不能 +1。
+             *  只有明文腿（无 rtcp-mux）且未从 RTCP comedia 学到时才 +1。 */
+            const int peer_mux = (!r->node) ? 1
+                : (side == 0 ? (int)r->node->a_ws
+                             : (int)r->node->b_ws);
+            if (!peer_mux) {
+                if (out->ss.ss_family == AF_INET) {
+                    struct sockaddr_in *sin = (struct sockaddr_in *)&out->ss;
+                    sin->sin_port = htons((uint16_t)(ntohs(sin->sin_port) + 1));
+                } else if (out->ss.ss_family == AF_INET6) {
+                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&out->ss;
+                    sin6->sin6_port = htons((uint16_t)(ntohs(sin6->sin6_port) + 1));
+                }
             }
         }
         *out_fd = r->fd_vrtcp[side];
@@ -956,10 +965,11 @@ static int relay_vrtcp_dst(rtp_relay_t *r, int side, nsbc_sa_t *out,
 }
 
 /* 视频转码缺少关键帧时，向源侧请求 PLI（500ms 限频，与录制路径共享计时） */
-static void relay_video_request_pli(rtp_relay_t *r, int side, uint32_t media_ssrc)
+static void relay_video_request_pli(rtp_relay_t *r, int side, uint32_t media_ssrc,
+                                   int force)
 {
     uint64_t now = nsbc_now_ms();
-    if (now - r->last_pli_ms[side] < 500) return;
+    if (!force && now - r->last_pli_ms[side] < 500) return;
     r->last_pli_ms[side] = now;
 
     uint8_t pli_buf[64];
@@ -1237,6 +1247,41 @@ packet_ready:
                      side, fd, is_rtcp, n);
             }
             ++diag_plain_stun[side];
+            /*  2026-11-28：视频专用 socket 上的 STUN 兜底学习。
+             *  对端 answer 为 a=recvonly 时，视频 socket 从不收发 RTP，
+             *  vlatched 永远建立不了，视频只能发往 "信令源 IP + SDP 端口"；
+             *  而不保端口的 NAT 上该端口没有映射，视频整段进黑洞
+             *  （现场：SDP 61210 → NAT 实际映射 62791，只有 Binding Request
+             *  暴露了这个端口）。Binding Request 与 RTP 出自同一 socket、
+             *  同一五元组，NAT 映射一致，可作首次兜底。
+             *  仅在尚未从 RTP 学到时写入：真实 RTP 到达后下方 comedia
+             *  学习仍会覆盖，不会重现 2026-11-24 的端口错发问题。 */
+            if (fd == r->fd_vrtp[side] && !r->vlatched[side]) {
+                r->vlatch[side] = src;
+                r->vlatched[side] = 1;
+                /*  之前发往旧地址的关键帧已丢，主动向源腿要一帧
+                 *  注意：STUN 可能早于源腿首帧到达（race），此时
+                 *  vid_ssrc 尚未建立，不能直接用 ssrc=0 发 PLI
+                 *  （浏览器普遍不认 0x00000000 SSRC）。改走 pli_req
+                 *  延迟请求：等源腿视频到达、vid_ssrc 生效后，
+                 *  由 1897 行的 pli_req 检查触发真正的 PLI。 */
+                uint32_t vssrc =
+                    __atomic_load_n(&r->vid_ssrc[side ^ 1], __ATOMIC_RELAXED);
+                llog(LOG_INFO, "relay",
+                     " VIDEO_LATCH_BY_STUN side=%d → 请求源腿关键帧 ssrc=0x%08x",
+                     side, vssrc);
+                /*  force=1：网络状态切换（端口从 SDP 地址变为 NAT 映射
+                 *  地址），之前发往旧地址的关键帧全部丢弃，必须绕开
+                 *  500ms 限频立即请求新的。 */
+                if (vssrc) {
+                    relay_video_request_pli(r, side ^ 1, vssrc, 1);
+                } else {
+                    __atomic_store_n(&r->pli_req[side ^ 1], 1, __ATOMIC_RELEASE);
+                }
+            } else if (fd == r->fd_vrtcp[side] && !r->vrlatched[side]) {
+                r->vrlatch[side] = src;
+                r->vrlatched[side] = 1;
+            }
             continue;
         }
 
@@ -1384,7 +1429,7 @@ packet_ready:
                         (void)video_xcode_input(rx, pkt.payload, pkt.payload_len,
                                                 pkt.marker, pkt.ts, NULL, NULL);
                         if (video_xcode_take_pli(rx))
-                            relay_video_request_pli(r, side, pkt.ssrc);
+                            relay_video_request_pli(r, side, pkt.ssrc, 0);
                     }
 
                     /*  观察实例：源编码 AU → media_bug（抓图）。只解包，
@@ -1399,7 +1444,7 @@ packet_ready:
                             uint64_t tnow = nsbc_now_ms();
                             if (tnow - r->last_pli_ms[side] >= 2000) {
                                 r->last_pli_ms[side] = tnow;
-                                relay_video_request_pli(r, side, pkt.ssrc);
+                                relay_video_request_pli(r, side, pkt.ssrc, 0);
                             }
                         }
                     }
@@ -1540,7 +1585,7 @@ packet_ready:
                     llog(LOG_NOTICE, "relay",
                          " VIDEO_LATCH_CHANGE side=%d → 请求源腿关键帧 ssrc=0x%08x",
                          side, vssrc);
-                    relay_video_request_pli(r, side ^ 1, vssrc);
+                    relay_video_request_pli(r, side ^ 1, vssrc, 1);
                 }
                 llog(LOG_DEBUG, "relay",
                      " LATCH video side=%d latched[0]=%d latched[1]=%d",
@@ -1597,7 +1642,7 @@ packet_ready:
                          vssrc ? "→ 重新生成 PLI 发给源腿"
                                : "（vid_ssrc 未记录，无法翻译）");
                     if (vssrc)
-                        relay_video_request_pli(r, other, vssrc);
+                        relay_video_request_pli(r, other, vssrc, 0);
                     break;
                 }
                 if (rlen < 4 || roff + rlen > (size_t)n) break;
@@ -1872,7 +1917,7 @@ packet_ready:
                      * 与 SRTP/发送路径同线程，避免跨线程使用 SRTP 会话。 */
                     if (__atomic_exchange_n(&r->pli_req[side], 0,
                                             __ATOMIC_ACQ_REL)) {
-                        relay_video_request_pli(r, side, pkt.ssrc);
+                        relay_video_request_pli(r, side, pkt.ssrc, 1);
                     }
                     /*  视频 seq 缺口 → 代接收端向源腿补发 PLI。
                      *  Linphone 不发 PLI/FIR，WebRTC 源端又只在收到 PLI 时
@@ -1897,7 +1942,7 @@ packet_ready:
                                              side, pkt.ssrc, (int)(vd - 1),
                                              r->diag_vgap[side] + 1);
                                     ++r->diag_vgap[side];
-                                    relay_video_request_pli(r, side, pkt.ssrc);
+                                    relay_video_request_pli(r, side, pkt.ssrc, 0);
                                 }
                             }
                             r->vgap_last_seq[side] = pkt.seq;
@@ -1918,7 +1963,7 @@ packet_ready:
                     llog(LOG_INFO, "relay",
                          "VIDEO_KF_REQ side=%d pt=%u ssrc=0x%08x（首包主动请求关键帧）",
                          side, (unsigned)pkt.pt, pkt.ssrc);
-                    relay_video_request_pli(r, side, pkt.ssrc);
+                    relay_video_request_pli(r, side, pkt.ssrc, 0);
                 }
                 /*  视频载荷指纹：每侧前 3 包打印首 8 字节。
                  *  信令里的 codec 名不可全信（客户端会改写 answer 文本），
@@ -1980,7 +2025,7 @@ packet_ready:
                                             pkt.marker, pkt.ts,
                                             relay_video_emit, &vc);
                     if (video_xcode_take_pli(vx))
-                        relay_video_request_pli(r, side, pkt.ssrc);
+                        relay_video_request_pli(r, side, pkt.ssrc, 0);
                     ++r->pkts;
                     continue;
                 }
@@ -2859,50 +2904,47 @@ static int line_is_bandwidth(const char *p, size_t llen)
  * 这些是 WebRTC 浏览器私货，UDP 呼叫中心/IVR/FreeSWITCH 不认识，
  * 而且让 SDP 体积膨胀 2~3KB（每种 H264 profile + RTX + rtcp-fb 各占几行）。
  *
- * 目标：把 WebRTC offer 4KB+ 精简到 <1400B，避开 UDP SIP MTU 分片风险。 */
+ * 目标：把 WebRTC offer 4KB+ 精简到 <1400B，避开 UDP SIP MTU 分片风险。
+ *
+ * ★ 2026-11-28 重大教训：**绝对不能按 PT 号硬编码判断 codec 类型！**
+ * 之前硬编码 "a=rtpmap:119" 注释成"H264 RTX 冗余 PT"，但 Chrome 恰恰把
+ * PT=119 用作 H264 主 codec（RTX 用 PT=97）！结果所有非 VP8 的 rtpmap 被
+ * 剥光 → PLEN slim 只剩 PT=96 → Linphone 只有 VP8 可选 → 答 recvonly。
+ *
+ * 正确做法：**一律按 codec name 动态匹配**，永不硬编码 PT 号。 */
 static int attr_is_webrtc_only(const char *p, size_t llen)
 {
+    /* 分组/协商、ICE/DTLS/extmap/msid/mid — 浏览器专用，无 PT 歧义，硬编码安全 */
     static const char *const pfx[] = {
-        /* 分组/协商 */
-        "a=group:", "a=msid-semantic:",
-        /* RTP header extensions（浏览器专用） */
-        "a=extmap:",
-        /* RTCP 扩展 */
-        "a=rtcp-mux", "a=rtcp-rsize",
-        /* MSID（浏览器唯一标识） */
-        "a=msid:",
-        /* RTCP feedback（全部剥）+ fmtp 只留 H264 PT=102 profile 42e01f 一个 */
+        "a=group:", "a=msid-semantic:", "a=extmap:", "a=mid:",
+        "a=ice-", "a=fingerprint:", "a=setup:",
+        "a=rtcp-mux", "a=rtcp-rsize", "a=msid:", "a=candidate:",
+        /* RTCP feedback — 硬 SIP 不认，全部剥 */
         "a=rtcp-fb:",
-        "a=fmtp:103", "a=fmtp:104", "a=fmtp:108", "a=fmtp:114",
-        "a=fmtp:116", "a=fmtp:39",  "a=fmtp:118",
-        "a=fmtp:105", "a=fmtp:119", "a=fmtp:107", "a=fmtp:109",
-        "a=fmtp:115", "a=fmtp:117", "a=fmtp:40",  "a=fmtp:99",
-        "a=fmtp:101", "a=fmtp:98",  "a=fmtp:100",
-        /* RTP retransmission（RTX 冗余 PT）。
-         *  注意 101 必须带 " rtx" 后缀：裸 "a=rtpmap:101" 会误伤音频段的
-         * "a=rtpmap:101 telephone-event/8000"（浏览器 answer 回显 A offer 的
-         * DTMF PT）→ rtpmap 被剥 → RFC2833 无法协商。视频 RTX 行是
-         * "a=rtpmap:101 rtx/90000"，带 rtx 前缀照样命中。 */
-        "a=rtpmap:103", "a=rtpmap:107", "a=rtpmap:109", "a=rtpmap:115",
-        "a=rtpmap:117", "a=rtpmap:40",  "a=rtpmap:99",  "a=rtpmap:101 rtx",
-        /* VP9（只留 H264 profile 42e01f baseline 一个即可） */
-        "a=rtpmap:98 VP9", "a=rtpmap:100 VP9",
-        /* H264 高级 profile（packetization-mode=1/0 都留一个就够） */
-        "a=rtpmap:104 H264", "a=rtpmap:108 H264",
-        "a=rtpmap:114 H264", "a=rtpmap:116 H264",
-        "a=rtpmap:39 H264",  "a=rtpmap:118 H264",
-        /* 上面这些 H264 的 RTX 冗余 PT */
-        "a=rtpmap:105", "a=rtpmap:119",
-        /* 48k telephone-event — PLEN audio 只留 8k（126），48k（110）剥 */
-        "a=rtpmap:110 telephone-event",
-        /* mid 标识 — WebRTC BUNDLE 用的，PLEN 不需要 */
-        "a=mid:",
         NULL,
     };
     for (int i = 0; pfx[i]; ++i) {
         size_t n = strlen(pfx[i]);
         if (llen >= n && memcmp(p, pfx[i], n) == 0)
             return 1;
+    }
+    /* ★ rtpmap 行：按 codec name 动态判断（永不看 PT 号！） */
+    if (llen >= 9 && memcmp(p, "a=rtpmap:", 9) == 0) {
+        /* 冗余传输 codec — 任意 PT 都剥 */
+        if (memmem(p, llen, " rtx/", 5) || memmem(p, llen, " red/", 5) ||
+            memmem(p, llen, "ulpfec", 6) || memmem(p, llen, "flexfec", 7))
+            return 1;
+        /* VP9 — 硬 SIP 话机默认只支持 H264/VP8，留着干扰 RFC 3264 选择 */
+        if (memmem(p, llen, " VP9/", 5)) return 1;
+        /* H265/HEVC — 同理 */
+        if (memmem(p, llen, " H265/", 6) || memmem(p, llen, " HEVC/", 6)) return 1;
+        /* 48k telephone-event — PLEN audio 只协商 8k (PT=126) */
+        if (memmem(p, llen, "telephone-event", 15) &&
+            memmem(p, llen, "/48000", 6)) return 1;
+    }
+    /* ★ fmtp 行：剥掉 RTX/red 专用的 apt= 参数 */
+    if (llen >= 7 && memcmp(p, "a=fmtp:", 7) == 0) {
+        if (memmem(p, llen, "apt=", 4)) return 1;
     }
     return 0;
 }
@@ -3534,6 +3576,7 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
     uint8_t vpt_ok[128];
     if (dir == MB_SDP_PLAIN)
         sdp_plain_video_pt_set(in, in_len, vpt_ok);
+    int in_video = 0;   /* 当前 m= 段是否 video（孤儿属性清理用） */
 
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
@@ -3561,6 +3604,27 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
             attr_is_webrtc_only(p, llen)) {
             p = eol ? eol + 1 : end;
             continue;
+        }
+        /*  孤儿属性清理（SKILL.md 红线 #2）：video 段里 PT 不在最终 fmt-list
+         *  （vpt_ok 集合）的 a=rtpmap/a=fmtp/a=rtcp-fb 一律剥掉。
+         *  根因：attr_is_webrtc_only() 按 codec name 剥 rtpmap（如 VP9 pt=98），
+         *  plen_slim_fmt_list() 同步把该 PT 移出 fmt-list，但 a=fmtp:98
+         *  profile-id=0 不含 apt= 而漏剥 → 留下孤儿 fmtp。
+         *  安全性：slim 后的 fmt-list 是 vpt_ok 的子集，保留 PT 的 fmtp 不会被误剥；
+         *  in_video 门控确保 audio 段 fmtp（110/126）不受影响。 */
+        if (dir == MB_SDP_PLAIN && in_video && llen >= 7 &&
+            p[0] == 'a' && p[1] == '=') {
+            int opt = -1;
+            if (llen >= 9 && memcmp(p, "a=rtpmap:", 9) == 0)
+                opt = atoi(p + 9);
+            else if (memcmp(p, "a=fmtp:", 7) == 0)
+                opt = atoi(p + 7);
+            else if (llen >= 10 && memcmp(p, "a=rtcp-fb:", 10) == 0)
+                opt = atoi(p + 10);
+            if (opt >= 0 && opt < 128 && !vpt_ok[opt]) {
+                p = eol ? eol + 1 : end;
+                continue;
+            }
         }
         if (dir != MB_SDP_ASIS && llen >= 2 && p[0] == 'b' && p[1] == '=' &&
             line_is_bandwidth(p, llen)) {
@@ -3622,6 +3686,7 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
             const char *mt = p + 2;
             const char *mt_end = mt;
             while (mt_end < p + llen && *mt_end != ' ') ++mt_end;
+            in_video = (mt_end - mt == 5 && memcmp(mt, "video", 5) == 0);
 
             /* DEBUG: 每个 m= 段都打一条 */
             llog(LOG_INFO, "media",
@@ -3813,23 +3878,22 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
 }
 
 /*  明文腿 H.264 fmtp 的 profile-level-id 必须描述本机编码器实际发出的码流
- * （RFC 6184 §8.1：SDP 参数与码流不一致时，严格实现按 SDP 预置解码器）。
+ *  （RFC 6184 §8.1：SDP 参数与码流不一致时，严格实现按 SDP 预置解码器）。
  *
- * 现场（2026-11-24）：SBC→Linphone 的 offer 里 H.264 fmtp 是从 WebRTC 腿
- * 原样透传的 "level-asymmetry-allowed=1;packetization-mode=1;
- * profile-level-id=42001f"，而本机 x264（av_codec.c：profile=baseline,
- * level=3.1）实际发出的 SPS 是 67 42 C0 1F，即 profile-level-id=42c01f。
- * 本次抓包中 Linphone 收到后每 5s 发 SIP INFO picture_fast_update 要关键帧、
- * 视频始终不出图；SDP 宣告的 profile 与码流不一致是首要疑点。
+ *  2026-11-28 更正：本地 x264（profile=baseline/level=3.1）实测输出的 SPS
+ *  为 67 42 C0 1F，即 42C01F；x264 没有输出 42E01F 的开关
+ *  （x264-params 不认 constrained-baseline），SDP 只能如实宣告 42c01f。
  *
- * 只改 fmtp 中 "profile-level-id=" 后的 6 个十六进制字符（等长原地替换），
- * packetization-mode 等其余参数与其它行一律不动；非 H.264 的 fmtp 不动。
- * 只处理 Baseline 系（profile_idc=0x42）：Main/High 等码流若是对端透传的，
- * 改 profile 反而会与真实码流不符，故不动。
- * 返回改写的 fmtp 行数（0=无需改动）。
+ *  只在本机转码时调用（调用方 bridge_offer_hook() 判定 A 侧视频编码不是
+ *  H264，B 若选 H264 必由本机 x264 产生）。透传腿的码流来自 A 侧源端，
+ *  保留其 profile-level-id，不调用本函数。
  *
- * ★ NSBC_H264_LOCAL_PROFILE_ID 必须与 mod/av/av_codec.c 的 x264 参数
- *   （profile=baseline / level=3.1）实际输出的 SPS 保持一致。 */
+ *  只改 fmtp 中 "profile-level-id=" 后的 6 个十六进制字符（等长原地替换），
+ *  packetization-mode 等其余参数与其它行一律不动；非 H.264 的 fmtp 不动。
+ *  只处理 Baseline 系（profile_idc=0x42）：Main/High 等码流若是对端透传的，
+ *  改 profile 反而会与真实码流不符，故不动。
+ * 返回改写的 fmtp 行数（0=无需改动）。 */
+#if 0  /* profile-level-id 强制对齐已废弃 */
 #define NSBC_H264_LOCAL_PROFILE_ID "42c01f"
 
 static int sdp_name_is(const char *s, size_t n, const char *want)
@@ -3909,6 +3973,7 @@ static int sdp_align_h264_profile(char *sdp, size_t len)
     return fixed;
 }
 
+#endif /* sdp_align_h264_profile block */
 /* ------------------------------------------------------------------ */
 /* relay 生命周期                                                       */
 /* ------------------------------------------------------------------ */
@@ -4922,9 +4987,13 @@ static int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
         }
 
         if (is_video_m && nvadd > 0) {
-            /* 先 parse 原始 m=video 行，重建去重后的 fmt-list，
-             * 再追加 add_vpt（跳过已存在的），**绝对不允许重复 PT 出现在输出里**。
-             * 这是最终防御——任何上游（vcand 循环、原始 SDP）导致的重复在这里被抹平。 */
+            /* 重建 video fmt-list：保持 offer 原始 PT 顺序
+             * （RFC 3264 §6.1 answerer 选第一个自己支持的 codec）。
+             * 历史上曾强制 H264 排第一以规避 VP8 转码问题，但 VP8→VP8
+             * 直通（video_xcode_create 在 src==dst 时返回 NULL）本身无问题，
+             * 强制重排反而导致 H264 被选中时 x264 encoder 输出 profile 与
+             * 对端 answer 不一致、甚至被严格解码器拒绝。追加的 PT 统一
+             * 放到末尾。绝对不允许重复 PT。 */
             char rebuilt[1024]; size_t rb = 0;
             int first_tok = 1;
             const char *tok = p, *line_end = p + cl;
@@ -4940,7 +5009,7 @@ static int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
                 tok = next;
                 first_tok = 0;
             }
-            /* 2. 去重复制原始 fmt-list PT */
+            /* 2. 收集所有原始 fmt PT，保持原顺序 + seen[] 去重 */
             int seen2[128] = {0};
             int safety4 = 0;
             while (tok < line_end && safety4++ < 128) {
@@ -5008,7 +5077,8 @@ static int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
                     (vops && vops->default_fmtp && vops->default_fmtp[0])
                         ? vops->default_fmtp : NULL;
                 if (!xf && add_vcid[i] == CODEC_H264)
-                    xf = "packetization-mode=1;profile-level-id=42e01f";
+                    /* 与 av_codec.c default_fmtp 保持一致（含 level-asymmetry-allowed=1） */
+                    xf = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42c01f";
                 if (xf) {
                     an = snprintf(abuf, sizeof(abuf), "a=fmtp:%d %s",
                                   add_vpt[i], xf);
@@ -6116,29 +6186,27 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
          (unsigned)rewrite_port, (unsigned)rewrite_vport, dir, mode, is_bypass, a_ws, b_ws, n);
     if (n < 0) return NSBC_NOSPC;
 
-    /*  明文腿 offer：把 H.264 fmtp 的 profile-level-id 对齐到本机编码器
-     * 实际发出的码流（WebRTC 腿透传的 42e01f/42001f 与 x264 的 42c01f
-     * 不一致，Linphone 会反复 picture_fast_update）。详见
-     * sdp_align_h264_profile() 上方注释。
-     * 只改 offer，不改 answer —— answer 的 fmtp 必须与对端 offer 兼容
-     * （RFC 3264 §6.1 / RFC 6184 §8.2.2）。 */
-    if (!is_bypass && dir == MB_SDP_PLAIN) {
-        int h264fix = sdp_align_h264_profile(out, (size_t)n);
-        if (h264fix > 0)
-            llog(LOG_INFO, "media",
-                 "offer_hook: H.264 profile-level-id aligned to local encoder "
-                 "(%s) in %d fmtp line(s)", NSBC_H264_LOCAL_PROFILE_ID, h264fix);
-    }
+    /*  明文腿 offer：不再改写 H.264 profile-level-id。
+     *  历史上曾把 Chrome offer 里的 42e01f（宽松 Baseline）改成 x264 encoder
+     *  的 42c01f（Constrained Baseline），但这在部分硬 SIP 终端（Linphone）
+     *  上触发了解码初始化失败。解码器兼容子集方向是严格子集可被超集解码器
+     *  解，所以保留 Chrome 原值（超集）始终安全。 */
 
     /*  暴力 dump：rewrite 输出逐行打，确认 video m= 行到底是什么！ */
     {
         const char *dp = out; const char *dend = out + n;
+        int in_video = 0;
         for (int di = 0; dp && dp < dend; ++di) {
             const char *de = memchr(dp, '\n', (size_t)(dend - dp));
             size_t dl = de ? (size_t)(de - dp) : strlen(dp);
-            if (dl >= 2 && ((dp[0] == 'm' && dp[1] == '=') ||
-                dp[0] == 'c')) {
-                llog(LOG_INFO, "media", "REWRITE_OUT[%d]: %.*s", di, (int)dl, dp);
+            while (dl > 0 && dp[dl - 1] == '\r') --dl;
+            if (dl >= 7 && memcmp(dp, "m=video", 7) == 0) in_video = 1;
+            if (dl >= 2 && dp[0] == 'm' && dp[1] == '=' && memcmp(dp + 2, "audio", 5) != 0) in_video = 0;
+            /* 全量打印 m=video 之后所有行 + 后续 a= 属性 */
+            if (dl >= 2 && ((dp[0] == 'm' && dp[1] == '=') || dp[0] == 'c' ||
+                (in_video && dp[0] == 'a' && dp[1] == '='))) {
+                llog(LOG_INFO, "media", "REWRITE_OUT[%d%s]: %.*s", di,
+                     in_video ? "(video)" : "", (int)dl, dp);
             }
             dp = de ? de + 1 : NULL;
         }

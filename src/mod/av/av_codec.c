@@ -590,8 +590,11 @@ static int av_vid_enc_ensure(struct codec_sess *s, int w, int h)
     if (p->ffmpeg_id == AV_CODEC_ID_H264) {
         av_dict_set(&opts, "preset", "ultrafast", 0);
         av_dict_set(&opts, "tune", "zerolatency", 0);
-        /* 与 SDP 宣告的 profile-level-id=42e01f 对齐，避免浏览器按
-         * constrained baseline 解码时遇到 High profile 码流 */
+        /* profile=baseline 实测输出 SPS 为 67 42 C0 1F，即
+         * profile-level-id=42C01F。RFC 6184 §8.1：SDP 宣告必须与码流一致，
+         * 所以注册表 default_fmtp / NSBC_H264_LOCAL_PROFILE_ID 都宣告 42c01f。
+         * x264 没有输出 42E01F 的开关（x264-params 不认
+         * constrained-baseline，FFmpeg 会报 Error parsing option），不要加。 */
         av_dict_set(&opts, "profile", "baseline", 0);
         av_dict_set(&opts, "level", "3.1", 0);
         av_dict_set(&opts, "x264-params",
@@ -1404,8 +1407,12 @@ int av_register_all_codecs(void)
      * 失败时只声明 sprop-max-don-diff=0（与本端 AP 解包假设一致）。 */
     for (int i = 0; i < slot; ++i) {
         if (g_ops_slots[i].id == CODEC_H264 && g_ops_slots[i].default_fmtp == NULL)
+            /* level-asymmetry-allowed=1 — 允许对端以较低 Level 回复
+             * packetization-mode=1 — 非交错模式
+             * profile-level-id=42c01f — 本机 x264（profile=baseline/level=3.1）
+             *   实际输出的码流（SPS 67 42 C0 1F），见 av_vid_enc_ensure() */
             g_ops_slots[i].default_fmtp =
-                "packetization-mode=1;profile-level-id=42e01f";
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42c01f";
         if (g_ops_slots[i].id == CODEC_H265 && g_ops_slots[i].default_fmtp == NULL) {
 #ifdef HAVE_FFMPEG
             hevc_sprop_build_once();

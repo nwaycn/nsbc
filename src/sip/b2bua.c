@@ -2338,7 +2338,7 @@ static sip_txn_t *send_invite_b(b2b_call_t *c, int leg_idx,
      * 用于定位"头重复 + SDP 截断"等构建层损坏问题。 */
     {
         /* 前 512B 头区 + SDP 起始，足够看到头重复和 m= 行状态 */
-        size_t dump_len = (size_t)n < 1024 ? (size_t)n : 1024;
+        size_t dump_len = (size_t)n < 4096 ? (size_t)n : 4096;
         llog(LOG_INFO, "b2b", "★send_invite_b built %dB reinv=%d cseq=%ld "
              "branch=%s extra_len=%zu bodylen=%zu body_head=%.64s",
              n, reinv, cseq, branch,
@@ -9176,7 +9176,7 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                         if (left <= 0 || (size_t)left >= cap) goto _sdp_too_long;
                         p += left; cap -= (size_t)left;
                         /* fmtp 统一取自 codec 注册表元数据：
-                         *   H.264 → packetization-mode=1;profile-level-id=42e01f
+                         *   H.264 → level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42c01f
                          *   H.265 → sprop-max-don-diff=0;sprop-vps/sps/pps
                          *   VP8/VP9 无 fmtp（default_fmtp 为空 → 不输出）
                          * 注册表未提供时 H.264 保留原有兜底字符串。 */
@@ -9188,7 +9188,7 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                                 (vo && vo->default_fmtp && vo->default_fmtp[0])
                                     ? vo->default_fmtp : NULL;
                             if (!xf && !strcasecmp(video_list[i], "H264"))
-                                xf = "packetization-mode=1;profile-level-id=42e01f";
+                                xf = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42c01f";
                             if (xf) {
                                 left = snprintf(p, cap, "a=fmtp:%d %s\r\n",
                                                 video_pt[i], xf);
