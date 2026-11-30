@@ -2874,9 +2874,11 @@ static int attr_is_ice_dtls(const char *p, size_t llen)
          * relay 会重写入向 RTP 的 SSRC —— Chrome 严格按 a=ssrc: 匹配，
          * 剥掉后走 mid/msid 匹配。 */
         "a=ssrc:", "a=ssrc-group:", "a=ssrc-semantics:",
-        /*  WebRTC answer 清理：剥掉 B 侧（普通 SIP）私货属性，
-         * 避免泄漏到 A 侧（WebRTC）引发歧义或与 rtcp-mux 冲突。 */
-        "a=X-nat:", "a=rtcp:",
+        /* 注意：a=rtcp: / a=X-nat: 不在此表——它们是 answer 方向专属需求
+         * （WebRTC answer 清理：避免普通 SIP answer 私货泄漏到 WebRTC 引发歧义或与 rtcp-mux 冲突），
+         * 但 offer 方向（dir=PLAIN，发给 Linphone/FreeSWITCH 等传统 SIP 端）
+         * 必须保留 a=rtcp: 告诉对端 RTCP 接收端口，否则 Linphone 会回 a=recvonly！
+         * 这两个前缀在 bridge_rewrite_sdp 剥离段做了方向门控处理。 */
         NULL,
     };
     for (int i = 0; pfx[i]; ++i) {
@@ -3597,6 +3599,16 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
         /* ---- 剥离行（ICE/DTLS/WebRTC-only/bandwidth）---- */
         if (dir != MB_SDP_ASIS && llen >= 2 && p[0] == 'a' && p[1] == '=' &&
             attr_is_ice_dtls(p, llen)) {
+            p = eol ? eol + 1 : end;
+            continue;
+        }
+        /* 方向门控剥离：a=rtcp: / a=X-nat: 只在 dir==WS 时剥。
+         * 理由：rtcp-mux 是 WebRTC（WS）专属机制，a=rtcp: 与 rtcp-mux 语义冲突——
+         * rtcp-mux 声明 RTCP 与 RTP 共用端口，a=rtcp: 又说 RTCP 在另一端口，浏览器拒。
+         * 传统 SIP 端（PLAIN/ASIS）不认 rtcp-mux，必须保留 a=rtcp: 告诉 RTCP 端口，
+         * 否则 Linphone/FreeSWITCH 等会因 offer 不完整而回 a=recvonly。 */
+        if (dir == MB_SDP_WS && llen >= 2 && p[0] == 'a' && p[1] == '=' &&
+            (memcmp(p, "a=rtcp:", 7) == 0 || memcmp(p, "a=X-nat:", 8) == 0)) {
             p = eol ? eol + 1 : end;
             continue;
         }
