@@ -13,6 +13,8 @@
 #include "sip_profile.h"   /* sip_profile_at / sip_profile_count */
 #include "ws_listener.h"
 #include "security.h"     /* ban_is_banned / security_check_ip — reactor 层前置黑名单检查 */
+#include <unistd.h>       /* write() */
+#include <pthread.h>      /* pthread_mutex_lock/unlock */
 
 /* reactor 线程内本地接收端口传递（b2bua.c 写入，sip_tr_send 读取，
  * 同一 epoll 线程内同步执行）。定义在此文件：sip_transport 是核心公共模块，
@@ -201,6 +203,82 @@ typedef struct tr_conn {
     int      sbuf_want_epollout;
     pthread_mutex_t sbuf_lock;
 } tr_conn_t;
+
+/* ------------------------------------------------------------------ */
+/* P5-2：sip_tr_reply_last（boundary reply，privacy 424 等 txn 未建立场景）
+ * ========================================================================
+ * reactor 线程内"最后一次 recvfrom"的上下文缓存。
+ * sip_transport rx 回调调用链（UDP on_udp_event / TCP frame_cb → t->cfg.rx → b2b_on_rx）
+ * 在同一个 epoll 线程内同步执行 —— 在 rx 回调入口存这些变量，
+ * b2b_on_rx 里调 sip_tr_reply_last() 就能正确回包，不管对端走的是 UDP / TCP / TLS。
+ *
+ * 424 Failed Dependency（RFC 3323 critical 模式）场景下，
+ * txn 还没建立（sip_parse_ex 刚过），无法用 txn_send_response 回 ——
+ * 必须直接走 transport 层的 reply。
+ *
+ * __thread per reactor thread —— 零锁零竞争，同一 reactor 内同步执行。*/
+__thread sip_transport_t *g_reply_tr_last = NULL;
+__thread tr_conn_t       *g_reply_conn_last = NULL;    /* TCP/TLS 当前 conn（NULL=UDP）*/
+__thread nsbc_sa_t        g_reply_peer_last;            /* UDP/TCP/TLS 对端 peer 地址 */
+__thread int              g_reply_peer_set = 0;
+
+/* 在 rx 回调入口调：存下 transport + conn + peer */
+static void sip_tr_reply_ctx_set(sip_transport_t *t, tr_conn_t *c,
+                                  const nsbc_sa_t *peer)
+{
+    g_reply_tr_last = t;
+    g_reply_conn_last = c;
+    if (peer) { g_reply_peer_last = *peer; g_reply_peer_set = 1; }
+    else g_reply_peer_set = 0;
+}
+
+/* P5-2 公开 API：boundary reply。用 reactor 线程缓存的"最后一次 recvfrom"上下文
+ * 直接回包。必须在 sip_transport rx 回调调用链内调用（同一 reactor 线程）。
+ *
+ * TCP/TLS → pthread_mutex_lock(conn) + write(conn->fd) 复用入向 conn 回包
+ * UDP     → sip_tr_send(g_reply_tr_last, UDP, buf, len, &peer)
+ * WS/WSS  → NSBC_NOTSUP（WS 会话上下文不在 transport 层）
+ *
+ * 成功返回 NSBC_OK，失败返回 NSBC_NOMEM / NSBC_INVAL / NSBC_NOTSUP / NSBC_ERR */
+int sip_tr_reply_last(const char *buf, size_t len)
+{
+    if (!buf || len == 0) return NSBC_INVAL;
+
+    /* TCP/TLS：用缓存的 conn fd 直接 write（对端主动建立连接，复用同一 conn 回包）*/
+    if (g_reply_conn_last && g_reply_conn_last->fd >= 0
+        && !g_reply_conn_last->dead) {
+        pthread_mutex_lock(&g_reply_conn_last->sbuf_lock);
+        ssize_t sent = write(g_reply_conn_last->fd, buf, len);
+        pthread_mutex_unlock(&g_reply_conn_last->sbuf_lock);
+        if (sent == (ssize_t)len) {
+            char ip[INET6_ADDRSTRLEN] = {0};
+            nsbc_sa_fmt(&g_reply_conn_last->peer, ip, sizeof(ip));
+            llog(LOG_DEBUG, "tr", "reply_last TCP/TLS → %s:%d len=%zu",
+                 ip, nsbc_sa_port(&g_reply_conn_last->peer), len);
+            return NSBC_OK;
+        }
+        llog(LOG_WARN, "tr", "reply_last TCP/TLS write fail sent=%zd expect=%zu",
+             sent, len);
+        return NSBC_ERR;
+    }
+
+    /* UDP：走 transport 层（正确绑定 local_port）*/
+    if (g_reply_tr_last && g_reply_peer_set) {
+        int rc = sip_tr_send(g_reply_tr_last, SIP_TR_UDP,
+                             buf, len, &g_reply_peer_last);
+        if (rc == NSBC_OK) {
+            char ip[INET6_ADDRSTRLEN] = {0};
+            nsbc_sa_fmt(&g_reply_peer_last, ip, sizeof(ip));
+            llog(LOG_DEBUG, "tr", "reply_last UDP → %s:%d len=%zu",
+                 ip, nsbc_sa_port(&g_reply_peer_last), len);
+        }
+        return rc;
+    }
+
+    /* WS/WSS 或无缓存 ctx —— transport 层没有 WS 会话上下文 */
+    llog(LOG_WARN, "tr", "reply_last: no cached transport ctx (WS/WSS? or no peer?)");
+    return NSBC_NOTSUP;
+}
 
 /* ------------------------------------------------------------------ */
 /* (proto, peer) → conn* 哈希表（链地址法，64K 桶 — 取代 O(n) fd 空间扫描） */
@@ -513,6 +591,11 @@ static int frame_cb(void *ud, const uint8_t *msg, size_t len)
         sip_trace_dump(s_cur_conn->is_tls ? "TLS" : "TCP", 0, dip, dport,
                        (const char *)msg, len);
     }
+
+    /* ---- P5-2：reply_last 缓存 ---- */
+    sip_tr_reply_ctx_set(t, s_cur_conn, &s_cur_conn->peer);
+    g_rx_proto = s_cur_conn->is_tls ? SIP_TR_TLS : SIP_TR_TCP;
+
     t->cfg.rx(t->cfg.rx_ud,
               s_cur_conn->is_tls ? SIP_TR_TLS : SIP_TR_TCP,
               &s_cur_conn->peer, NULL, (const char *)msg, len);
@@ -1059,6 +1142,9 @@ static void on_udp_event(int fd, uint32_t ev, void *arg)
                 sip_trace_dump("UDP", 0, dip, dport,
                                (const char *)d->buf, d->len);
             }
+            /* ---- P5-2：reply_last 缓存 ---- */
+            sip_tr_reply_ctx_set(t, NULL, &d->peer);
+            g_rx_proto = SIP_TR_UDP;
             t->cfg.rx(t->cfg.rx_ud, SIP_TR_UDP, &d->peer, &d->local,
                       (const char *)d->buf, d->len);
         }

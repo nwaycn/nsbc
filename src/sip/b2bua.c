@@ -17,6 +17,7 @@
 #include "event_bus.h"          /* 白皮书 §10.3: SESSION_CREATE/ANSWER/END 事件触发 */
 #include "ha.h"                 /* REQ-HA-001: 主备角色门控（ha_role，主二进制内符号）
                                  * HA P1: ha_repl_publish() — 主→备对话状态复制接线点 */
+#include "topo_hide.h"          /* REQ-SEC-004: 拓扑隐藏 ingress hook（b2b_on_rx 内）*/
 #include "log.h"
 #include "location_db.h"    /* WS 断线宽限：按 AoR 查最新 ws_conn 重绑 */
 #include "media_bug.h"
@@ -8438,6 +8439,81 @@ void b2b_on_rx(void *ud, sip_tr_proto_t proto, const nsbc_sa_t *src,
         }
         llog(LOG_WARN, "b2b", "rx BAD sip from %s len=%zu", src_ip, len);
         return;
+    }
+
+    /* ---- topo_ingress：REQ-SEC-004 P0/P1 拓扑隐藏 ----
+     * sip_parse_ex 成功后立即剥外部指纹头。位置在 ACL 前 —— 让 ACL/profile/hnd
+     * 处理看到的是剥干净后的 hdrs[]。
+     *
+     * trusted 判定（P1 接线）：
+     *   trusted_net_cidr 空 → 全网不可信（trusted=0，全剥 Via/RR/PAI）
+     *   trusted_net_cidr 非空 → 用 sip_ip_in_cidr_list(src_ip, trusted_net_cidr) 判定
+     *   trusted=1 时保留 PAI/RR（码号/对话路由依赖），仅剥 Server/UA/Organization 指纹
+     *
+     * CIDR 匹配直接复用 sip_profile.c:159 的 sip_ip_in_cidr_list（生产级 IPv4 CIDR，
+     * RFC1918 私网 fast-path，strtok_r + inet_pton + cidr_match_one）。 */
+    if (topo_enabled()) {
+        int trusted = 0;
+        const topo_pol_t *tp = topo_policy_get();
+        if (tp->trusted_net_cidr[0]) {
+            char sip[INET6_ADDRSTRLEN] = {0};
+            sa_ip_str(src, sip, sizeof(sip));
+            trusted = sip_ip_in_cidr_list(tp->trusted_net_cidr, sip);
+        }
+        int trc = topo_ingress(&m, tp, trusted);
+        if (trc == NSBC_PRIVACY_424) {
+            /* P4-1：topo_ingress 返回 NSBC_PRIVACY_424 → 构造最小 424 Failed Dependency
+             * 回复直接回 UDP/TCP/TLS（transport 层 ctx 已缓存）。
+             * 424 是 txn 未建立时的 boundary reply —— 必须手工拼最小合法 SIP response。
+             * 取值：Call-ID/From/To/CSeq/top Via 的 value 字符串直接从 by_type[] 取。*/
+            sip_hdr_t *h_via    = m.by_type[SIP_H_VIA];
+            sip_hdr_t *h_cseq   = m.by_type[SIP_H_CSEQ];
+            sip_hdr_t *h_callid = m.by_type[SIP_H_CALL_ID];
+            sip_hdr_t *h_from   = m.by_type[SIP_H_FROM];
+            sip_hdr_t *h_to     = m.by_type[SIP_H_TO];
+
+            const char *via_v    = h_via    ? (char *)h_via->value.p    : "SIP/2.0/UDP unknown";
+            size_t      via_vl   = h_via    ? h_via->value.len         : strlen(via_v);
+            const char *cseq_v   = h_cseq   ? (char *)h_cseq->value.p   : "1 INVITE";
+            size_t      cseq_vl  = h_cseq   ? h_cseq->value.len        : strlen(cseq_v);
+            const char *callid_v = h_callid ? (char *)h_callid->value.p : "no-call-id";
+            size_t      callid_vl= h_callid ? h_callid->value.len      : strlen(callid_v);
+            const char *from_v   = h_from   ? (char *)h_from->value.p   : "unknown";
+            size_t      from_vl  = h_from   ? h_from->value.len        : strlen(from_v);
+            const char *to_v     = h_to     ? (char *)h_to->value.p     : "unknown";
+            size_t      to_vl    = h_to     ? h_to->value.len          : strlen(to_v);
+
+            static char resp[1024];
+            int n = snprintf(resp, sizeof(resp),
+                "SIP/2.0 424 Failed Dependency\r\n"
+                "Via: %.*s\r\n"
+                "CSeq: %.*s\r\n"
+                "Call-ID: %.*s\r\n"
+                "From: %.*s\r\n"
+                "To: %.*s;tag=nsbc-%lx\r\n"
+                "Privacy: none\r\n"
+                "Content-Length: 0\r\n\r\n",
+                (int)via_vl,    via_v,
+                (int)cseq_vl,   cseq_v,
+                (int)callid_vl, callid_v,
+                (int)from_vl,   from_v,
+                (int)to_vl,     to_v,
+                (unsigned long)nsbc_now_ms());
+            /* P5-2：boundary reply —— 走 transport 层缓存的"最后一次 recvfrom"上下文。
+             * UDP / TCP / TLS 都正确回包（WS/WSS 返回 NSBC_NOTSUP 跳过）。
+             * sip_tr_reply_last 内部：
+             *   - TCP/TLS → pthread_mutex_lock(conn) + write(conn->fd, ...)
+             *   - UDP     → sip_tr_send(g_reply_tr_last, UDP, buf, len, &peer)
+             *   - WS/WSS  → NSBC_NOTSUP（WS 需要会话上下文，transport 层不持有）*/
+            int rlc = sip_tr_reply_last(resp, n);
+            if (rlc != NSBC_OK) {
+                char ipbuf[INET6_ADDRSTRLEN];
+                sa_ip_str(src, ipbuf, sizeof(ipbuf));
+                llog(LOG_WARN, "b2b", "424 Failed Dependency reply fail rc=%d ip=%s",
+                     rlc, ipbuf);
+            }
+            return;
+        }
     }
 
     /* SIP Profile ACL 数据面（REQ-SIP-PROFILE-001）：

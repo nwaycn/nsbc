@@ -68,6 +68,13 @@ void sip_tr_set_tls_ctx(sip_transport_t *t, void *ctx);
 int sip_tr_send(sip_transport_t *t, sip_tr_proto_t proto,
                 const char *buf, size_t len, const nsbc_sa_t *dst);
 
+/* ---- P5-2：boundary reply（privacy 424 等 txn 未建立场景）----
+ * 用 reactor 线程缓存的"最后一次 recvfrom"上下文直接回包。
+ * UDP → 用 sip_tr_send 走 transport 层；TCP/TLS → write(conn->fd)。
+ * WS/WSS 返回 NSBC_NOTSUP（需要 WS 会话上下文）。
+ * 必须在 sip_transport rx 回调调用链内调用（同一 reactor 线程）。*/
+int sip_tr_reply_last(const char *buf, size_t len);
+
 typedef enum {
     UDP_CL_OK = 0,
     UDP_CL_DROP,   /* 多余字节/重复 CL/非数字：静默丢弃 */

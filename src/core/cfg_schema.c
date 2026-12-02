@@ -97,7 +97,43 @@ static const cfg_desc_t k_core[] = {
     {"sip.auto_redirect_302", CGT_BOOL, CGF_HOT, "true", NULL, 0, 0},
     {"sip.max_redirects", CGT_INT, CGF_HOT, "5", NULL, 0, 20},
     {"sip.udp_cl_strict", CGT_BOOL, CGF_HOT, "true", NULL, 0, 0},
-    {"sip.user_agent", CGT_STR, CGF_HOT, "NSBC/2.5", NULL, 0, 0},
+    {"sip.user_agent", CGT_STR, CGF_HOT, "NSBC", NULL, 0, 0},
+    /* REQ-SEC-004 拓扑隐藏 P0：入向剥外部指纹头，出向剥内部路由头。
+     * enabled=false（安全默认关）；设 true 启用 ingress+egress 双侧剥离。 */
+    {"sip.topo_hide.enabled", CGT_BOOL, CGF_HOT, "false", NULL, 0, 0},
+    /* trusted_net_cidr：可信域间中继网段（CIDR 列表，空=全网不可信，全剥 PAI/RR） */
+    {"sip.topo_hide.trusted_net_cidr", CGT_STR, CGF_HOT, "", NULL, 0, 0},
+    /* strip_via_branch：入向剥上游 Via 中 received/rport/mp 参数（默认开） */
+    {"sip.topo_hide.strip_via_branch", CGT_BOOL, CGF_HOT, "true", NULL, 0, 0},
+    /* strip_record_route：入向剥内部 RR（默认开） */
+    {"sip.topo_hide.strip_record_route", CGT_BOOL, CGF_HOT, "true", NULL, 0, 0},
+    /* strip_p_headers：入向剥 PAI/PPI/P-Early-Media（不可信来流，默认开） */
+    {"sip.topo_hide.strip_p_headers", CGT_BOOL, CGF_HOT, "true", NULL, 0, 0},
+    /* privacy_id：RFC 3323 强制 Privacy:id + PAI 匿名化（display=Anonymous, host 置空）。
+     * 开启后 strip_p_headers 不再剥 PAI —— 改为匿名化（更符合隐私语义）；
+     * P-Preferred-Identity / P-Early-Media 仍然整链剥 */
+    {"sip.topo_hide.privacy_id", CGT_BOOL, CGF_HOT, "false", NULL, 0, 0},
+    /* privacy_critical：RFC 3323 Privacy:id;critical — 比 privacy_id 更严格：
+     * 对端如果不支持匿名，nsbc 应该返回 424 Failed Dependency 而不是继续；
+     * 当前 P3 版本注入 Privacy:id;critical 头 + 匿名化 PAI（424 判定挪 P4） */
+    {"sip.topo_hide.privacy_critical", CGT_BOOL, CGF_HOT, "false", NULL, 0, 0},
+    /* privacy_mode（P4-3，推荐替代 privacy_id/privacy_critical 两个 boolean）：
+     * RFC 3323 完整模式："none"/"id"/"user"/"critical"/"id;critical"
+     * "none"        — 不做隐私（默认安全关）
+     * "id"          — 匿名化 PAI（display=Anonymous, host/port/user 全清）
+     * "user"        — 只清 userinfo（PAI user 清 0，host 保留）
+     * "critical"    — 等价 "id;critical"
+     * "id;critical" — 最强：匿名化 + 无法满足时返回 424 Failed Dependency */
+    {"sip.topo_hide.privacy_mode", CGT_STR, CGF_HOT, "none", NULL, 0, 0},
+    /* strip_fingerprints：批量剥开关（=1 等价 strip_server_ua + strip_via_branch + strip_record_route，
+     * 用一次 mask sweep 替代多次单 type strip）。开启后会覆盖 strip_via_branch 精细处理
+     *（直接 Via 整链剥）；trusted=1 时只剥 3 个指纹头（Server/UA/Organization），Via/RR 保留 */
+    {"sip.topo_hide.strip_fingerprints", CGT_BOOL, CGF_HOT, "false", NULL, 0, 0},
+    /* strip_server_ua：入/出向剥 Server/User-Agent 指纹（默认开） */
+    {"sip.topo_hide.strip_server_ua", CGT_BOOL, CGF_HOT, "true", NULL, 0, 0},
+    /* rewrite_contact：出向 Contact/RR host → edge_name（默认关，需配 edge_name） */
+    {"sip.topo_hide.rewrite_contact", CGT_BOOL, CGF_HOT, "false", NULL, 0, 0},
+    {"sip.topo_hide.edge_name", CGT_STR, CGF_HOT, "", NULL, 0, 0},
     {"sip.enable_udp", CGT_BOOL, CGF_RESTART, "true", NULL, 0, 0},
     {"sip.enable_tcp", CGT_BOOL, CGF_RESTART, "true", NULL, 0, 0},
     {"sip.realm", CGT_STR, CGF_RESTART, "nsbc.local", NULL, 0, 0},

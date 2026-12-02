@@ -5,6 +5,7 @@
 #include "metric_reg.h"
 #include "nsbc_hash.h"
 #include "nsbc_list.h"
+#include "topo_hide.h"   /* REQ-SEC-004: topo_egress t_send 接线 */
 #include "log.h"
 
 #include <pthread.h>
@@ -138,13 +139,32 @@ static void t_send(sip_txn_t *t, const char *buf, size_t len)
      * （txn_client_new 首发会走本函数，此时 local_port 已设好） */
     if (t->local_port > 0)
         g_rx_local_port = t->local_port;
+
+    /* ---- topo_egress：REQ-SEC-004 P0 拓扑隐藏（wire-format 行级剥离）----
+     * t_send 是唯一的实际发网点（首发 + 所有重发都走），在此剥掉 Server/UA/
+     * P-* 指纹头。malloc 临时 buffer，send 完释放。无剥离项时 out=NULL，
+     * 直接走原路径零开销。*/
+    char *stripped = NULL;
+    size_t stripped_len = 0;
+    const char *send_buf = buf;
+    size_t send_len = len;
+    if (topo_enabled()) {
+        int rc = topo_egress_strip_raw(buf, len, &stripped, &stripped_len);
+        if (rc == NSBC_OK && stripped) {
+            send_buf = stripped;
+            send_len = stripped_len;
+        }
+    }
+
     if (t->mgr->cfg.send) {
         char ps[128]; nsbc_sa_fmt(&t->peer, ps, sizeof(ps));
-        llog(LOG_DEBUG, "txn", "t_send: method=%d kind=%d len=%zu peer=%s reliable=%d",
-             t->method, t->kind, len, ps, t->reliable);
-        t->mgr->cfg.send(t->mgr->cfg.send_ud, buf, len, &t->peer,
+        llog(LOG_DEBUG, "txn", "t_send: method=%d kind=%d len=%zu peer=%s reliable=%d%s",
+             t->method, t->kind, send_len, ps, t->reliable,
+             stripped ? " (topo stripped)" : "");
+        t->mgr->cfg.send(t->mgr->cfg.send_ud, send_buf, send_len, &t->peer,
                          t->reliable);
     }
+    free(stripped);
 }
 
 /* ---- 定时器回调（时间轮线程，锁外） ---- */

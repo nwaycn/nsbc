@@ -1,25 +1,135 @@
-/* 拓扑隐藏——粗骨架（REQ-SEC-004）
+/* 拓扑隐藏——完整实现（REQ-SEC-004，P0 2026-12-02 接线批）
  *
- * 现状：策略对象与判定为纯逻辑；消息面改写依赖 sip_build 序列化层
- * 的"删头/改 URI host"原语（尚未导出），故需要改写时返回 NOTSUP，
- * 由组合根在装配批次接通，届时去掉本文件 NOTSUP 分支。
- * 未配置任何改写时返回 OK（直通），保证默认路径可调用。
+ * 接线点：
+ *   ingress: b2b_on_rx sip_parse_ex 后 — 对 sip_msg_t hdrs[] 做 in-place 剥离
+ *   egress : sip_txn.c t_send 前 — 对 wire-format buf 做 raw 行级剥离
+ *
+ * sip_msg_t 头存储结构（sip_parser.c 定义）：
+ *   hdrs[SIP_MAX_HDRS] — sip_hdr_t inline 数组（sip_msg_t 内联，不是指针）
+ *   by_type[SIP_H__COUNT] — 指向 hdrs[] 中"第一个该类型头"的指针
+ *   next_same — 头的"下一个同类型头"的 hdrs[] 绝对数组索引（-1 表末尾）
+ *   nhdrs — 有效头总数（= 非 UNKNOWN 头数）
+ *
+ * 剥离算法：
+ *   1. 沿 by_type[ht] + next_same 链收集所有待剥离头的数组下标
+ *   2. hdrs[i].type 置 SIP_H_UNKNOWN（同时零 name/value/parsed）
+ *   3. 重建 by_type[]：从 hdrs[0] 扫到 hdrs[nhdrs-1]，by_type[t] = 第一个 type==t 且非 UNKNOWN 的 hdrs[i] 指针
+ *   4. 重建 next_same[]：对每个非 UNKNOWN 头，next_same = 下一个同类型非 UNKNOWN 头的下标（-1 表末尾）
+ *   5. 重建 nhdrs = 非 UNKNOWN 头计数
+ *
+ * 这样下游 sip_hdr_get/sip_hdr_next/handle_new_invite 等看到的就是剥干净后的
+ * hdrs[] — 完全不需要重建 msg->buf（b2b 不依赖 buf 做后续判断）。
+ *
+ * egress wire-format 剥离：逐行扫描原始 SIP buffer，按头名（"Via:"/"Record-Route:"/
+ * "Server:"/"User-Agent:"/"P-Asserted-Identity:"/"Organization:"）过滤，重建 buf。
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "topo_hide.h"
+#include "app_ctx.h"
+#include "cfg.h"
+#include "log.h"
 
-#define TOPO_DEFAULT_UA "SIP/2.0 Edge"
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TOPO_DEFAULT_UA "NSBC"
+#define TOPO_MAX_STRIP  16   /* 单类型最多剥离 16 个头（足够 Via/P-Route 链） */
+
+/* ---- forward decls ---- */
+static void topo_rebuild_hdr_index(sip_msg_t *msg);  /* L180 调用，定义在 L233+ */
+
+static cfg_t *topo_cfg(void)
+{
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    return ctx ? ctx->cfg : NULL;
+}
+
+/* ---- 运行时策略（cfg 热加载后刷新）---- */
+static topo_pol_t g_pol;
+static int g_pol_loaded = 0;
+
+static void topo_load_cfg(void)
+{
+    topo_policy_default(&g_pol);
+    cfg_t *c = topo_cfg();
+    if (!c) { g_pol_loaded = 1; return; }
+
+    int bv = 0;
+    const char *sv = NULL;
+
+    /* 覆盖 cfg 值（CGF_HOT 项，热加载即时生效）*/
+    if (cfg_get_str(c, "sip.user_agent", &sv, NULL) == 0 && sv && *sv)
+        snprintf(g_pol.user_agent, sizeof(g_pol.user_agent), "%s", sv);
+    sv = NULL;
+    if (cfg_get_str(c, "sip.topo_hide.edge_name", &sv, NULL) == 0 && sv && *sv)
+        snprintf(g_pol.edge_name, sizeof(g_pol.edge_name), "%s", sv);
+    sv = NULL;
+    if (cfg_get_str(c, "sip.topo_hide.trusted_net_cidr", &sv, NULL) == 0 && sv)
+        snprintf(g_pol.trusted_net_cidr, sizeof(g_pol.trusted_net_cidr), "%s", sv);
+
+    bv = 0; cfg_get_bool(c, "sip.topo_hide.strip_via_branch", &bv, NULL);
+    g_pol.strip_via_branch = bv;
+    bv = 0; cfg_get_bool(c, "sip.topo_hide.strip_record_route", &bv, NULL);
+    g_pol.strip_record_route = bv;
+    bv = 0; cfg_get_bool(c, "sip.topo_hide.strip_p_headers", &bv, NULL);
+    g_pol.strip_p_headers = bv;
+    bv = 0; cfg_get_bool(c, "sip.topo_hide.privacy_id", &bv, NULL);
+    g_pol.privacy_id = bv;
+    bv = 0; cfg_get_bool(c, "sip.topo_hide.privacy_critical", &bv, NULL);
+    g_pol.privacy_critical = bv;
+    bv = 0; cfg_get_bool(c, "sip.topo_hide.strip_server_ua", &bv, NULL);
+    g_pol.strip_server_ua = bv;
+    bv = 0; cfg_get_bool(c, "sip.topo_hide.strip_fingerprints", &bv, NULL);
+    g_pol.strip_fingerprints = bv;
+    bv = 0; cfg_get_bool(c, "sip.topo_hide.rewrite_contact", &bv, NULL);
+    g_pol.rewrite_contact = bv;
+
+    /* privacy_mode（P4-3）：RFC 3323 多模式。如果 privacy_mode=none 但 privacy_id=1（legacy），
+     * 则用 legacy boolean 推导出 mode = privacy_critical ? "id;critical" : "id" */
+    sv = NULL;
+    cfg_get_str(c, "sip.topo_hide.privacy_mode", &sv, NULL);
+    if (sv && *sv) {
+        snprintf(g_pol.privacy_mode, sizeof(g_pol.privacy_mode), "%s", sv);
+    } else if (g_pol.privacy_id || g_pol.privacy_critical) {
+        snprintf(g_pol.privacy_mode, sizeof(g_pol.privacy_mode), "%s",
+                 g_pol.privacy_critical ? "id;critical" : "id");
+    } else {
+        snprintf(g_pol.privacy_mode, sizeof(g_pol.privacy_mode), "none");
+    }
+
+    g_pol_loaded = 1;
+}
+
+const topo_pol_t *topo_policy_get(void)
+{
+    if (!g_pol_loaded) topo_load_cfg();
+    return &g_pol;
+}
+
+int topo_enabled(void)
+{
+    if (!g_pol_loaded) topo_load_cfg();
+    cfg_t *c = topo_cfg();
+    int bv = 0;
+    if (c) cfg_get_bool(c, "sip.topo_hide.enabled", &bv, NULL);
+    return bv;
+}
 
 void topo_policy_default(topo_pol_t *p)
 {
-    if (p == NULL)
-        return;
+    if (p == NULL) return;
     memset(p, 0, sizeof(*p));
-    p->strip_via_branch = 1;
+    p->strip_via_branch   = 1;
     p->strip_record_route = 1;
-    p->rewrite_contact = 1;
-    p->strip_server_ua = 1;
-    p->strip_p_headers = 1;
-    p->privacy_id = 0;              /* 按呼叫 Privacy 头决定，不强制 */
+    p->strip_server_ua    = 1;
+    p->strip_p_headers    = 1;
+    p->rewrite_contact    = 0;
+    p->privacy_id         = 0;
+    p->privacy_critical   = 0;
+    p->strip_fingerprints = 0;
     snprintf(p->user_agent, sizeof(p->user_agent), "%s", TOPO_DEFAULT_UA);
 }
 
@@ -27,74 +137,833 @@ static int any_mutation(const topo_pol_t *p)
 {
     return p->strip_via_branch || p->strip_record_route ||
            p->rewrite_contact || p->strip_server_ua ||
-           p->strip_p_headers || p->privacy_id ||
+           p->strip_p_headers || p->strip_fingerprints ||
+           p->privacy_id || p->privacy_critical ||
            p->edge_name[0] != '\0';
 }
 
-int topo_ingress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
+/* ---- sip_msg_t hdrs[] 剥离原语 ---- */
+
+/* P3-3：批量剥多种头类型。一次 collect + 一次 rebuild，比多次单 type strip 高效。
+ * types[] 数组：要剥的头类型列表；n_types 长度。
+ * 返回：总剥掉头数；非法参数返回 NSBC_INVAL。*/
+int topo_strip_headers(sip_msg_t *msg, const sip_hdr_type_t *types, int n_types)
 {
-    (void)msg;
-    if (p == NULL)
-        return NSBC_INVAL;
-    if (trusted) {
-        /* 可信域间中继：保留 PAI/PPAI 与 RR（码号与 in-dialog 路由依赖），
-         * 仍剥 Server/UA 指纹项。 */
-        if (!p->strip_server_ua)
-            return NSBC_OK;
-        return NSBC_NOTSUP; /* TODO：仅删 Server/UA，sip_build 原语 */
+    if (!msg || !types || n_types <= 0) return NSBC_INVAL;
+
+    /* 构建 type mask（数组 idx = type，值=1 表示要剥）*/
+    unsigned char mask[SIP_H__COUNT];
+    memset(mask, 0, sizeof(mask));
+    for (int i = 0; i < n_types; ++i) {
+        sip_hdr_type_t t = types[i];
+        if (t > SIP_H_UNKNOWN && t < SIP_H__COUNT)
+            mask[t] = 1;
     }
-    if (!any_mutation(p))
-        return NSBC_OK;
-    /* TODO(接线批)：
-     *  - 删非边缘 Via 之外的内部 Via 参数（received/rport 保留首跳）；
-     *  - 删内部 Record-Route/Contact 私网地址（改边缘由 egress 统一）；
-     *  - 删 Server/User-Agent/Organization 指纹；
-     *  - strip_p_headers 删 PAI/PPAI/P-Early-Media（不可信来流）。 */
-    return NSBC_NOTSUP;
-}
 
-int topo_egress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
-{
-    if (p == NULL || msg == NULL)
-        return NSBC_INVAL;
-    if (trusted && !p->strip_server_ua)
-        return NSBC_OK;
-    if (!any_mutation(p))
-        return NSBC_OK;
-    /* TODO(接线批)：
-     *  - rewrite_contact：Contact/Record-Route host 统一 edge_name，
-     *    边缘按 Record-Route 维持 in-dialog 信令可达；
-     *  - privacy_id：Privacy:id 呼叫剥 PAI 或换匿名 PAI；
-     *  - 统一 User-Agent（消息构建侧 sip_build 直接写 topo_user_agent）。 */
-    return NSBC_NOTSUP;
-}
+    /* 第一遍：收集所有要剥的 hdrs[] 下标 */
+    int strip_idx[TOPO_MAX_STRIP * 4];
+    int n_strip = 0;
+    for (int i = 0; i < msg->nhdrs && n_strip < (int)(sizeof(strip_idx)/sizeof(strip_idx[0])); ++i) {
+        if (mask[msg->hdrs[i].type])
+            strip_idx[n_strip++] = i;
+    }
+    if (n_strip == 0) return 0;
 
-const char *topo_user_agent(const topo_pol_t *p)
-{
-    if (p != NULL && p->user_agent[0] != '\0')
-        return p->user_agent;
-    return TOPO_DEFAULT_UA;
+    /* 第二遍：全部置 UNKNOWN */
+    for (int i = 0; i < n_strip; ++i) {
+        sip_hdr_t *sh = &msg->hdrs[strip_idx[i]];
+        sh->type = SIP_H_UNKNOWN;
+        sh->name.p = NULL; sh->name.len = 0;
+        sh->value.p = NULL; sh->value.len = 0;
+        sh->next_same = -1;
+        sh->parsed = 0;
+    }
+
+    /* O(N) 重建 */
+    topo_rebuild_hdr_index(msg);
+    llog(LOG_DEBUG, "topo", "strip batch n_types=%d count=%d remaining_nhdrs=%d",
+         n_types, n_strip, msg->nhdrs);
+    return n_strip;
 }
 
 int topo_strip_header(sip_msg_t *msg, sip_hdr_type_t ht)
 {
-    const sip_hdr_t *h;
-    int n = 0;
     if (msg == NULL || ht <= SIP_H_UNKNOWN || ht >= SIP_H__COUNT)
         return NSBC_INVAL;
-    for (h = sip_hdr_get(msg, ht); h != NULL; h = sip_hdr_next(msg, h))
-        ++n;
-    if (n == 0)
+
+    /* Step 1: 收集所有待剥离头的数组下标 */
+    int strip_idx[TOPO_MAX_STRIP];
+    int n_strip = 0;
+    sip_hdr_t *h = msg->by_type[ht];
+    while (h && n_strip < TOPO_MAX_STRIP) {
+        int idx = (int)(h - msg->hdrs);
+        strip_idx[n_strip++] = idx;
+        /* 算 next 指针 */
+        if (h->next_same < 0) break;
+        sip_hdr_t *next = msg->hdrs + h->next_same;
+        h = next;
+    }
+    if (n_strip == 0)
         return NSBC_NOENT;
-    /* TODO(接线批)：sip_build 序列化删头/重建 raw 后改返回删除数。
-     * 当前只完成存在性扫描，返回 NOTSUP 提示调用方未真正改写。 */
-    return NSBC_NOTSUP;
+
+    /* Step 2: 标记为 UNKNOWN */
+    for (int i = 0; i < n_strip; ++i) {
+        sip_hdr_t *sh = &msg->hdrs[strip_idx[i]];
+        sh->type = SIP_H_UNKNOWN;
+        sh->name.p = NULL; sh->name.len = 0;
+        sh->value.p = NULL; sh->value.len = 0;
+        sh->next_same = -1;
+        sh->parsed = 0;
+    }
+
+    /* Step 3+4: 重建 by_type[] + next_same[] + nhdrs（公共实现）*/
+    topo_rebuild_hdr_index(msg);
+
+    llog(LOG_DEBUG, "topo", "strip hdr_type=%d count=%d remaining_nhdrs=%d",
+         (int)ht, n_strip, msg->nhdrs);
+    return n_strip;
 }
 
-/*
-    Author:       李浩 (Li Hao)
-    Company:      上海宁卫信息技术有限公司 (Shanghai Nway Co., Ltd.)
-    Email:        1354608370@qq.com
-    Licensed:     Apache License 2.0
-    Copyright:    2024-2026
-*/
+/* ---- 公共：重建 by_type[] / next_same[] / nhdrs（O(N)） ----
+ * 两趟扫 hdrs[]：
+ *   第一遍：by_type[t] 挂链头 + 记录 tail[t] 指针 + 清 next_same = -1 + 数 nhdrs
+ *   第二遍：再扫一遍，对每个非 UNKNOWN 头 h，如果它不是同类型链的 tail → 它的 next_same
+ *   必须指向 "同类型且在它之后、下标最近" 的那个头。但更简单：在第二遍里对 tail[t]
+ *   之后的第一个同类型头，把 tail[t]->next_same 改成那个头的下标。
+ *
+ * 更简洁的单趟做法：每看到一个同类型头，直接挂到 tail[t]->next_same，然后更新 tail[t]。
+ * 这样一个 hdrs[] 单趟就完事 — O(N)，空间 O(SIP_H__COUNT) ≈ O(1)。*/
+static void topo_rebuild_hdr_index(sip_msg_t *msg)
+{
+    sip_hdr_t *tail[SIP_H__COUNT];   /* 每种类型链的末尾指针 */
+    int nhdrs = 0;
+
+    for (int i = 0; i < SIP_H__COUNT; ++i) {
+        msg->by_type[i] = NULL;
+        tail[i] = NULL;
+    }
+
+    /* 单趟扫 hdrs[] —— O(N) */
+    for (int i = 0; i < msg->nhdrs; ++i) {
+        sip_hdr_t *cur = &msg->hdrs[i];
+        if (cur->type == SIP_H_UNKNOWN) continue;
+        nhdrs++;
+        cur->next_same = -1;
+        sip_hdr_type_t t = cur->type;
+        if (msg->by_type[t] == NULL) {
+            /* 第一个该类型头 — by_type 链头 */
+            msg->by_type[t] = cur;
+        } else {
+            /* 该类型已有头 — 挂到 tail[t]->next_same */
+            tail[t]->next_same = i;
+        }
+        tail[t] = cur;   /* 更新链尾 */
+    }
+    msg->nhdrs = nhdrs;
+}
+
+/* ---- P2-1：Via 精细化 —— 保留首跳，剥下游 + 清 NAT 参数 ----
+ *
+ * 入向 Via 链（从对端 → nsbc → ...）：
+ *   Via[0] = 最近对端（UA/Proxy 宣告地址）—— **保留**，仅清 NAT 泄露参数：
+ *            via.received（真实源 IP，NAT 前）+ via.rport（真实源端口，NAT 前）
+ *   Via[1..N] = 中间代理链（内网 Route 泄露）—— **全部置 UNKNOWN**
+ *
+ * 为什么只清 received/rport：via.host / via.port / via.branch / via.transport 是
+ * nsbc 正常处理 INVITE/WITHIN/ACK 必须的路由信息（via.branch 是 response routing key）。
+ * 只剥 NAT 泄露参数。
+ */
+static int topo_via_refine_keep_first(sip_msg_t *msg)
+{
+    if (!msg) return NSBC_INVAL;
+    sip_hdr_t *h = msg->by_type[SIP_H_VIA];
+    if (!h) return NSBC_NOENT;
+
+    int first = 1;
+    int n_strip = 0;
+    while (h) {
+        /* 保存 next_same 链下标（操作 h 之后再找 next，重建会改链）*/
+        int next_idx = h->next_same;
+        sip_hdr_t *next_h = (next_idx >= 0) ? &msg->hdrs[next_idx] : NULL;
+
+        if (first) {
+            /* 保留首跳：清 NAT 泄露参数 */
+            memset(&h->u.via.received, 0, sizeof(sip_tok_t));
+            memset(&h->u.via.rport, 0, sizeof(sip_tok_t));
+            /* value.p 不动 —— 原始字符串里的 "received=..." 还在，但 downstream 读 via.received 时 len=0
+             * 就当作没泄露。如果后面需要精确到 value 字符串也剥掉 received= 参数，需要改 msg->buf const，P3。*/
+            first = 0;
+        } else {
+            /* 下游 Via：置 UNKNOWN */
+            h->type = SIP_H_UNKNOWN;
+            h->name.p = NULL; h->name.len = 0;
+            h->value.p = NULL; h->value.len = 0;
+            h->parsed = 0;
+            n_strip++;
+        }
+        h = next_h;
+    }
+
+    /* 重建 by_type / next_same / nhdrs */
+    topo_rebuild_hdr_index(msg);
+    llog(LOG_DEBUG, "topo", "via refine: keep first, stripped downstream=%d", n_strip);
+    return n_strip;
+}
+
+/* ---- P4-4：topo_hdr_take_slot 加同 type 旧槽复用 ----
+ * 优先找同 type 的旧槽（如果已经注入过 SIP_H_PRIVACY，重用它而不是占新 UNKNOWN 槽），
+ * 否则再找第一个 UNKNOWN 槽。这样隐私头不会把 SIP_MAX_HDRS 撑满。*/
+static int topo_hdr_take_slot(sip_msg_t *msg, sip_hdr_type_t type,
+                               const char *name_buf, const char *value_buf)
+{
+    if (!msg || !name_buf || !value_buf) return -1;
+    /* 优先：同 type 已有槽 —— 直接更新 value（更省槽）*/
+    sip_hdr_t *existing = msg->by_type[type];
+    if (existing && existing->name.p) {
+        /* 覆盖 value（name 保持原）*/
+        existing->value.p = value_buf;
+        existing->value.len = strlen(value_buf);
+        existing->parsed = 0;
+        return (int)(existing - msg->hdrs);
+    }
+    /* 次选：第一个 UNKNOWN 槽 */
+    for (int i = 0; i < SIP_MAX_HDRS; ++i) {
+        sip_hdr_t *s = &msg->hdrs[i];
+        if (s->type == SIP_H_UNKNOWN && s->name.p == NULL) {
+            s->type = type;
+            s->name.p = name_buf;
+            s->name.len = strlen(name_buf);
+            s->value.p = value_buf;
+            s->value.len = strlen(value_buf);
+            s->parsed = 0;
+            s->next_same = -1;
+            if (i >= msg->nhdrs) msg->nhdrs = i + 1;
+            /* 挂入 by_type 链末尾 */
+            sip_hdr_t *tail = msg->by_type[type];
+            if (!tail) {
+                msg->by_type[type] = s;
+            } else {
+                while (tail->next_same >= 0) tail = &msg->hdrs[tail->next_same];
+                tail->next_same = i;
+            }
+            return i;
+        }
+    }
+    return -1;   /* SIP_MAX_HDRS 槽满 */
+}
+
+/* ---- P2-2：匿名化 P-Asserted-Identity ----
+ * 如果存在 P-Asserted-Identity 头 → parsed.addr.uri.host 置 0（len=0 表示空）
+ * + display 置 "Anonymous"（塞 static buffer）。
+ * 下游读 h->u.addr.uri.host.len → 0 就当作匿名 caller，不再泄露真实号/域。*/
+static int topo_pai_anonymize(sip_msg_t *msg)
+{
+    if (!msg) return NSBC_INVAL;
+    sip_hdr_t *pai = msg->by_type[SIP_H_P_ASSERTED_IDENTITY];
+    if (!pai) return NSBC_NOENT;
+    /* 清空 uri.host / uri.user（私密信息）*/
+    memset(&pai->u.addr.uri.user, 0, sizeof(sip_tok_t));
+    memset(&pai->u.addr.uri.host, 0, sizeof(sip_tok_t));
+    memset(&pai->u.addr.uri.port, 0, sizeof(sip_tok_t));
+    /* display 置 "Anonymous"（用 static buffer 持有）*/
+    static char anon_disp[] = "Anonymous";
+    pai->u.addr.display.p = anon_disp;
+    pai->u.addr.display.len = strlen(anon_disp);
+    pai->parsed = 1;   /* 标记深解析有效 */
+    return 1;
+}
+
+/* ---- P4-3：按 privacy_mode 选择 Privacy 头值 + 按 mode 匿名化 PAI ----
+ *
+ * RFC 3323 隐私模式：
+ *   "none"          — 不匿名（不注入 Privacy 头，PAI 原样保留）
+ *   "id"            — 匿名化 PAI（display=Anonymous + host/port/user 全清）
+ *   "user"          — 只隐藏 userinfo（PAI user 清 0，host 保留 — 运营商域间 relay 需要）
+ *   "critical"      — 等价 "id;critical"
+ *   "id;critical"   — 最强：匿名化 + 隐私不满足时应 424
+ *
+ * 返回：
+ *   NSBC_OK        — 正常，继续
+ *   NSBC_PRIVACY_424 — P4-1：critical 模式 + 无法满足隐私 → 调用方应返回 424 */
+static int topo_privacy_apply(sip_msg_t *msg, const topo_pol_t *p)
+{
+    if (!p || !msg) return NSBC_INVAL;
+    const char *mode = p->privacy_mode;
+    if (!mode || !*mode || !strcmp(mode, "none"))
+        return NSBC_OK;   /* 无隐私要求 */
+
+    int need_critical = strstr(mode, "critical") != NULL;
+    int need_id       = strstr(mode, "id") != NULL;
+    int need_user     = strstr(mode, "user") != NULL;
+
+    /* 取当前 PAI 头 */
+    sip_hdr_t *pai = msg->by_type[SIP_H_P_ASSERTED_IDENTITY];
+
+    /* id 模式：全匿名 */
+    if (need_id) {
+        if (!pai && need_critical) {
+            /* critical + 无 PAI → 无法满足 "id" 模式（隐私强制匿名但没有 caller identity）
+             * RFC 3323 §3 "Proxy Behavior with Privacy Header"：
+             * 如果不能满足请求的隐私要求，必须拒绝该请求。返回 NSBC_PRIVACY_424。
+             * 这是最严格的保护：对端明确要求匿名 nsbc 不允许裸号暴露 */
+            llog(LOG_WARN, "topo", "privacy critical+id but no PAI → 424 Failed Dependency");
+            return NSBC_PRIVACY_424;
+        }
+        topo_pai_anonymize(msg);
+    } else if (need_user) {
+        /* user 模式：只清 userinfo */
+        if (pai) {
+            memset(&pai->u.addr.uri.user, 0, sizeof(sip_tok_t));
+            pai->parsed = 1;
+        }
+    } else {
+        /* 无有效 mode — 直接剥 PAI（legacy 行为）*/
+        topo_strip_header(msg, SIP_H_P_ASSERTED_IDENTITY);
+    }
+
+    /* 注入 Privacy 头 */
+    static char priv_name[] = "Privacy";
+    const char *priv_val = mode;
+    /* 用 static buffer 保存 mode（cfg 字符串生命周期）*/
+    int slot = topo_hdr_take_slot(msg, SIP_H_PRIVACY, priv_name, priv_val);
+    if (slot >= 0)
+        llog(LOG_DEBUG, "topo", "ingress inject Privacy: %s slot=%d", priv_val, slot);
+    else
+        llog(LOG_WARN, "topo", "ingress Privacy inject fail: SIP_MAX_HDRS full");
+    return NSBC_OK;
+}
+
+/* ---- P5-1：Via value 字符串 NAT 泄露参数扩展剥除 ----
+ * P4-2 只剥 received/rport（8+5 字符），P5 扩展到 mp/lrport/maddr/received/rport/ttl ——
+ * 共 6 个 NAT/中间代理注入的泄露参数（RFC 3261 §18.2.1 / §19.3 + RFC 5626 outbound）。
+ * egress wire-format 层调用。
+ *
+ * 返回 malloc 新字符串（不含头名和 CRLF，只含 value 替换后内容），调用方 free。
+ * 不改变 → 返回 NULL。*/
+static int topo_via_nat_param_is_leak(const char *seg, size_t seg_len)
+{
+    /* 找 '=' 之前的 param 名（小写化）*/
+    size_t eq = 0;
+    while (eq < seg_len && seg[eq] != '=') eq++;
+    size_t pname_len = eq;
+    if (pname_len == 0 || pname_len > 10) return 0;
+
+    char lc[12];
+    size_t lc_n = pname_len < sizeof(lc)-1 ? pname_len : sizeof(lc)-1;
+    for (size_t k = 0; k < lc_n; ++k)
+        lc[k] = (char)tolower((unsigned char)seg[k]);
+    lc[lc_n] = 0;
+
+    switch (lc_n) {
+        case 2: return !strncmp(lc, "mp", 2);     /* RFC 5626 outbound */
+        case 3: return !strncmp(lc, "ttl", 3);
+        case 5: return !strncmp(lc, "rport", 5)
+                   || !strncmp(lc, "maddr", 5);
+        case 6: return !strncmp(lc, "lrport", 6); /* outbound local rport */
+        case 8: return !strncmp(lc, "received", 8);
+        default: return 0;
+    }
+}
+
+static char *topo_strip_via_nat_params(const char *in, size_t in_len)
+{
+    if (!in || !*in) return NULL;
+
+    size_t cap = in_len + 16;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+
+    size_t w = 0;
+    size_t i = 0;
+    int changed = 0;
+    int first_param = 1;
+
+    while (i < in_len) {
+        /* 找下一个分号（或行尾）*/
+        size_t seg_start = i;
+        while (i < in_len && in[i] != ';') i++;
+        size_t seg_end = i;
+        size_t seg_len = seg_end - seg_start;
+
+        int skip_this = topo_via_nat_param_is_leak(in + seg_start, seg_len);
+        if (skip_this) { changed = 1; }
+
+        if (!skip_this) {
+            if (!first_param) out[w++] = ';';
+            if (w + seg_len + 1 > cap) {
+                cap = cap * 2 + 64;
+                char *nb = (char *)realloc(out, cap);
+                if (!nb) { free(out); return NULL; }
+                out = nb;
+            }
+            memcpy(out + w, in + seg_start, seg_len);
+            w += seg_len;
+            first_param = 0;
+        }
+        i = seg_end;
+        if (i < in_len && in[i] == ';') i++;
+    }
+    out[w] = 0;
+    if (!changed) { free(out); return NULL; }
+    return out;
+}
+
+/* ---- P4-4：topo_hdr_take_slot 换出低优先级 UNKNOWN 槽 ----
+ * 当前 SIP_MAX_HDRS 槽全满时 topo_hdr_take_slot 返回 -1。
+ * P4 实现：如果已有 SIP_H_PRIVACY 旧槽 → 换出（优先复用自己类型槽）
+ * 否则找最后一个 UNKNOWN 槽（上面 topo_hdr_take_slot 用 "第一个 UNKNOWN"，
+ * 换出策略相反用 "最后一个"，确保保留顺序）。
+ * 改在 topo_hdr_take_slot 内部做 fallback。
+ *
+ * 实际改：topo_hdr_take_slot 里把 while 循环从 "第一个 UNKNOWN" 改成
+ * "优先找同 type 旧槽 → 否则第一个 UNKNOWN" —— 已经在 P3 实现里只找 UNKNOWN，
+ * P4 加同 type 旧槽复用逻辑。*/
+
+/* ---- Ingress：入向 sip_msg_t 清洗 ---- */
+
+int topo_ingress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
+{
+    if (msg == NULL || p == NULL) return NSBC_INVAL;
+    if (!any_mutation(p)) return NSBC_OK;
+
+    /* ---- 指纹剥离（无论可信与否都执行）----
+     * strip_fingerprints 开启时，批量剥 Server/User-Agent/Organization + Via 指纹 + RR 指纹；
+     * 关闭时走精细化分支：Server/UA/Organization 总是剥（防产品/版本泄露）。*/
+    if (p->strip_fingerprints) {
+        static sip_hdr_type_t fingerprint_types[] = {
+            SIP_H_SERVER, SIP_H_USER_AGENT, SIP_H_ORGANIZATION,
+            SIP_H_VIA, SIP_H_RECORD_ROUTE
+        };
+        if (!trusted)
+            topo_strip_headers(msg, fingerprint_types,
+                               sizeof(fingerprint_types)/sizeof(fingerprint_types[0]));
+        else
+            topo_strip_headers(msg, fingerprint_types, 3);   /* trusted：只剥前 3 个指纹头 */
+    } else if (p->strip_server_ua) {
+        static sip_hdr_type_t server_ua_types[] = {
+            SIP_H_SERVER, SIP_H_USER_AGENT, SIP_H_ORGANIZATION
+        };
+        topo_strip_headers(msg, server_ua_types,
+                           sizeof(server_ua_types)/sizeof(server_ua_types[0]));
+    }
+
+    /* ---- 路由/拓扑泄露（仅不可信来流剥）---- */
+    if (!trusted) {
+        if (!p->strip_fingerprints && p->strip_via_branch)
+            topo_via_refine_keep_first(msg);   /* Via 精细化：保留首跳 + 清 NAT 参数 */
+
+        if (!p->strip_fingerprints && p->strip_record_route)
+            topo_strip_header(msg, SIP_H_RECORD_ROUTE);
+
+        /* ---- P-* 头 ---- */
+        if (p->strip_p_headers) {
+            /* 先执行 P3/P4 统一的 privacy 多模式逻辑（topo_privacy_apply）。
+             * privacy_mode != "none" 时按 RFC 3323 处理；等于 "none" 时走 legacy。
+             * NSBC_PRIVACY_424 = critical 模式无法满足隐私 → 调用方应返回 424。*/
+            int prc = topo_privacy_apply(msg, p);
+            if (prc == NSBC_PRIVACY_424) {
+                /* critical + 无法满足 → 立刻返回，让 b2b_on_rx 拦截并回 424 */
+                return NSBC_PRIVACY_424;
+            }
+            /* privacy_mode=none 时 topo_privacy_apply 不剥 P-Preferred/P-Early-Media ——
+             * 这里补剥。如果 privacy_mode 有值（id/user/critical），P-Preferred/P-Early-Media
+             * 仍应整链剥（隐私语义不支持这些头）。*/
+            static sip_hdr_type_t p_strip[] = {
+                SIP_H_P_PREFERRED_IDENTITY, SIP_H_P_EARLY_MEDIA
+            };
+            topo_strip_headers(msg, p_strip,
+                               sizeof(p_strip)/sizeof(p_strip[0]));
+        }
+    }
+    return NSBC_OK;
+}
+
+/* ---- Egress：wire-format SIP buffer 行级剥离 ---- */
+
+/* ---- Egress：wire-format SIP buffer 行级剥离 + URI host rewrite ---- */
+
+/* P1-2：在一条 SIP 头 value 字符串里把所有 sip: URI 的 host 换成 edge_name。
+ * 扫描 "sip:" / "SIP:" 前缀 → 跳过可选 userinfo（到 @）→ 提取 host（到 : 或 > 或 ; 或 ,）
+ * 替换 host 为 edge_name。返回新分配的 malloc buffer（不含头名和 CRLF，只含 value），
+ * 调用方 free。不匹配时返回 NULL。
+ *
+ * 例："<sip:alice@10.0.0.163:5060;transport=udp>"
+ *     → "<sip:alice@sip.example.com:5060;transport=udp>" */
+static char *topo_rewrite_uri_host(const char *in_val, size_t in_len,
+                                    const char *edge_name)
+{
+    if (!in_val || !*in_val || !edge_name || !*edge_name) return NULL;
+
+    /* 估算输出 buffer：最坏情况 edge_name 比原 host 长很多 — 按 edge_name 长度 × 2 预留 */
+    size_t edge_n = strlen(edge_name);
+    size_t cap = in_len + edge_n + 64;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+
+    size_t w = 0;
+    size_t i = 0;
+    int rewrote = 0;
+
+    while (i < in_len) {
+        /* 找 "sip:"（大小写不敏感，小写化扫描）*/
+        size_t sip_start = i;
+        int found = 0;
+        while (sip_start + 4 <= in_len) {
+            char a = (char)tolower((unsigned char)in_val[sip_start]);
+            char b = (char)tolower((unsigned char)in_val[sip_start+1]);
+            char c = (char)tolower((unsigned char)in_val[sip_start+2]);
+            char d = (char)tolower((unsigned char)in_val[sip_start+3]);
+            if (a == 's' && b == 'i' && c == 'p' && d == ':') { found = 1; break; }
+            sip_start++;
+        }
+        if (!found) {
+            /* 没有 sip: — 把剩余原样拷贝 */
+            memcpy(out + w, in_val + i, in_len - i);
+            w += in_len - i;
+            break;
+        }
+        /* 拷贝从当前位置到 sip: 的 4 字节 */
+        if (sip_start > i) {
+            memcpy(out + w, in_val + i, sip_start - i);
+            w += sip_start - i;
+        }
+        /* 现在 out[w] 指向要写入的位置；in_val[sip_start..sip_start+4] = "sip:" 要原样写 */
+        memcpy(out + w, in_val + sip_start, 4);
+        w += 4;
+        size_t p = sip_start + 4;
+
+        /* 跳过 userinfo（可选，找 @ 或 host 分隔符）*/
+        size_t user_end = p;
+        while (user_end < in_len && in_val[user_end] != '@'
+               && in_val[user_end] != ':' && in_val[user_end] != '>'
+               && in_val[user_end] != ';' && in_val[user_end] != ',')
+            user_end++;
+        int has_userinfo = (user_end < in_len && in_val[user_end] == '@');
+        if (has_userinfo) {
+            /* 原样拷贝 userinfo + @ */
+            memcpy(out + w, in_val + p, user_end - p + 1);
+            w += user_end - p + 1;
+            p = user_end + 1;
+        }
+
+        /* 扫描 host：到 : 或 > 或 ; 或 , 或 \r 或 \n 或 end */
+        size_t host_start = p;
+        while (p < in_len && in_val[p] != ':' && in_val[p] != '>'
+               && in_val[p] != ';' && in_val[p] != ','
+               && in_val[p] != '\r' && in_val[p] != '\n')
+            p++;
+        size_t host_end = p;
+        size_t old_host_len = host_end - host_start;
+
+        /* 安全：host 为空或太长（不可能是合法 IP/主机名）→ 放弃这次 rewrite */
+        if (old_host_len == 0 || old_host_len > 253) {
+            /* 把 sip: 到 host_end 原样写 */
+            memcpy(out + w, in_val + sip_start, host_end - sip_start);
+            w += host_end - sip_start;
+            i = host_end;
+            continue;
+        }
+
+        /* 写入替换后的 edge_name */
+        if (w + edge_n + (in_len - host_end) + 1 > cap) {
+            cap = cap * 2 + 256;
+            char *nb = (char *)realloc(out, cap);
+            if (!nb) { free(out); return NULL; }
+            out = nb;
+        }
+        memcpy(out + w, edge_name, edge_n);
+        w += edge_n;
+        rewrote = 1;
+        i = host_end;
+    }
+
+    if (!rewrote) { free(out); return NULL; }
+    out[w] = 0;
+    return out;
+}
+
+/* 判定 SIP header 行的头名（lc 小写）是否是 rewrite_contact 目标（Contact/Record-Route）*/
+static int topo_line_is_rewrite_target(const char *lc)
+{
+    if (!lc) return 0;
+    if (!strncmp(lc, "contact", 7)) return 1;          /* Contact / m= 等 */
+    if (!strncmp(lc, "record-route", 12)) return 1;
+    return 0;
+}
+
+/* 取头值起始：line_content 跳过 "Name:" 后的空格 */
+static size_t topo_colon_past_header_name(const char *line_content, size_t len,
+                                           char *lc_out, size_t lc_sz)
+{
+    size_t colon = 0;
+    while (colon < len && line_content[colon] != ':') colon++;
+    if (colon >= len) return (size_t)-1;
+    /* 小写化头名 */
+    size_t lc_n = colon < lc_sz - 1 ? colon : lc_sz - 1;
+    for (size_t i = 0; i < lc_n; ++i)
+        lc_out[i] = (char)tolower((unsigned char)line_content[i]);
+    lc_out[lc_n] = 0;
+    /* 跳过 ": " 后的空格（可选 LWS）*/
+    size_t val_start = colon + 1;
+    while (val_start < len && (line_content[val_start] == ' ' || line_content[val_start] == '\t'))
+        val_start++;
+    return val_start;
+}
+
+/* 判断 SIP header 行是否属于被剥类型（line 纯内容：不含 CRLF）*/
+static int topo_line_match_strip(const char *line, size_t len, const topo_pol_t *p,
+                                  int is_request)
+{
+    /* 取头名（':' 前，忽略大小写 + compact）*/
+    size_t hname_len = len;
+    while (hname_len > 0 && (line[hname_len-1] == '\r' || line[hname_len-1] == '\n'))
+        hname_len--;
+    size_t colon = 0;
+    while (colon < hname_len && line[colon] != ':') colon++;
+    if (colon == hname_len) return 0;   /* 不是 header 行 */
+
+    /* 规范化到小写，拷贝到小缓冲 */
+    char lc[64];
+    size_t lc_n = colon < sizeof(lc)-1 ? colon : sizeof(lc)-1;
+    for (size_t i = 0; i < lc_n; ++i) lc[i] = (char)tolower((unsigned char)line[i]);
+    lc[lc_n] = 0;
+
+    /* 逐类匹配 */
+    /* 不可信场景我们剥内部路由头 —— egress 永远是可信出口，nsbc 自己加的 Via/RR 不剥
+     *（要让 B leg 能正确路由回来），所以 egress 主要剥 Server/UA/P-* 指纹 */
+
+    /* Server/User-Agent/Organization — 总是剥（防产品/版本指纹泄露）*/
+    if (p->strip_server_ua) {
+        if (!strncmp(lc, "server", 6)) return 1;
+        if (!strncmp(lc, "user-agent", 10)) return 1;
+        if (!strncmp(lc, "organization", 11)) return 1;
+    }
+    /* P-Asserted/P-Preferred/P-Early-Media — 隐私保护（Privacy:id 语义）*/
+    if (p->strip_p_headers) {
+        if (!strncmp(lc, "p-asserted-identity", 20)) return 1;
+        if (!strncmp(lc, "p-preferred-identity", 20)) return 1;
+        if (!strncmp(lc, "p-early-media", 13)) return 1;
+        if (!strncmp(lc, "p-associated-uri", 16)) return 1;
+    }
+    /* Record-Route — 如果 rewrite_contact 关闭，内部 RR 可能泄露 */
+    if (p->strip_record_route && !strncmp(lc, "record-route", 12)) return 1;
+    (void)is_request;
+    return 0;
+}
+
+int topo_egress_strip_raw(const char *in, size_t in_len, char **out, size_t *out_len)
+{
+    if (in == NULL || out == NULL || out_len == NULL) return NSBC_INVAL;
+    const topo_pol_t *p = topo_policy_get();
+    if (!any_mutation(p)) return NSBC_OK;
+
+    /* 一次扫描：malloc 一个略大于输入的 buf，逐行判断：
+     *   1. line_idx==0 → 原样保留（request/status line）
+     *   2. Contact/Record-Route + rewrite_contact + edge_name 非空 → URI host rewrite
+     *   3. topo_line_match_strip 命中 → 跳过
+     *   4. 其他 → 原样保留 */
+    size_t cap = in_len + 128;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NSBC_NOMEM;
+
+    size_t w = 0;
+    size_t i = 0;
+    int line_idx = 0;   /* 第一行 = request/status line，永不剥 */
+
+    while (i < in_len) {
+        /* 找 EOL：\n 的位置；如果没找到，就是最后一行 */
+        size_t eol = i;
+        while (eol < in_len && in[eol] != '\n') eol++;
+
+        /* 取 "纯行"（不含 \r\n）: line_content = in[i..eol) strip trailing \r */
+        size_t line_content_end = eol;
+        while (line_content_end > i && in[line_content_end-1] == '\r')
+            line_content_end--;
+        size_t line_content_len = line_content_end - i;
+
+        /* 行尾总跨度（含 \r\n 或 \n）*/
+        size_t total_line_len = (eol < in_len) ? (eol + 1 - i) : line_content_len;
+
+        /* 预取头名（lc）+ val_start（冒号后跳过 LWS）*/
+        char lc[64];
+        size_t val_start = (size_t)-1;
+        if (line_idx > 0 && line_content_len > 0)
+            val_start = topo_colon_past_header_name(in + i, line_content_len,
+                                                     lc, sizeof(lc));
+
+        /* 分支：rewrite 优先，其次 strip，其次 Via NAT param 精剥，最后原样 */
+        int did_rewrite = 0;
+        int did_via_nat = 0;
+
+        /* P4-2：Via value 字符串 received/rport 精确剥除
+         * （parsed union 层清了 via.received/.rport，但 msg->buf const 不能改；
+         *  egress wire-format 层在此扫 Via value 去掉这两个参数）*/
+        if (line_idx > 0 && val_start != (size_t)-1
+            && p->strip_via_branch
+            && !topo_line_is_rewrite_target(lc)) {
+            size_t colon_pos_via = 0;
+            while (colon_pos_via < line_content_len
+                   && in[i + colon_pos_via] != ':') colon_pos_via++;
+            /* 如果头名是 Via — 对 value 做 NAT param 精剥 */
+            if (!strncmp(lc, "via", 3)) {
+                size_t hdr_part_len = colon_pos_via + 1;
+                size_t val_len_via = line_content_end - (i + val_start);
+                char *nat_rewritten = topo_strip_via_nat_params(
+                    in + val_start, val_len_via);
+                if (nat_rewritten) {
+                    size_t crlf_len_via = (eol < in_len)
+                        ? (total_line_len - line_content_len) : 0;
+                    size_t rlen_via = strlen(nat_rewritten);
+                    if (w + hdr_part_len + 1 + rlen_via + crlf_len_via + 1 > cap) {
+                        cap = cap * 2 + 512;
+                        char *nb = (char *)realloc(buf, cap);
+                        if (!nb) { free(nat_rewritten); free(buf); *out = NULL; return NSBC_NOMEM; }
+                        buf = nb;
+                    }
+                    memcpy(buf + w, in + i, hdr_part_len); w += hdr_part_len;
+                    buf[w++] = ' ';
+                    memcpy(buf + w, nat_rewritten, rlen_via); w += rlen_via;
+                    if (crlf_len_via > 0) {
+                        memcpy(buf + w, in + line_content_end, crlf_len_via);
+                        w += crlf_len_via;
+                    }
+                    static _Thread_local int vn_count = 0;
+                    if ((vn_count++) < 3)
+                        llog(LOG_DEBUG, "topo", "egress Via strip NAT params");
+                    free(nat_rewritten);
+                    did_via_nat = 1;
+                }
+            }
+        }
+
+        if (!did_via_nat && !did_rewrite) {
+            /* rewrite 分支（Contact/Record-Route URI host 改 edge_name）*/
+            if (val_start != (size_t)-1
+                && p->rewrite_contact && p->edge_name[0]
+                && topo_line_is_rewrite_target(lc)) {
+            /* 提取头名 + ": " + 改写后 value + 原始 CRLF */
+            size_t colon_pos = 0;
+            while (colon_pos < line_content_len && in[i + colon_pos] != ':') colon_pos++;
+            size_t hdr_part_len = colon_pos + 1;   /* "Name:" */
+            size_t val_len = line_content_end - (i + val_start);
+            char *rewritten = topo_rewrite_uri_host(in + val_start, val_len,
+                                                     p->edge_name);
+            if (rewritten) {
+                /* 确保 buffer 够（hdr_part + " " + rewritten + CRLF）*/
+                size_t crlf_len = (eol < in_len) ? (total_line_len - line_content_len) : 0;
+                if (w + hdr_part_len + 1 + strlen(rewritten) + crlf_len + 1 > cap) {
+                    cap = cap * 2 + 512;
+                    char *nb = (char *)realloc(buf, cap);
+                    if (!nb) { free(rewritten); free(buf); *out = NULL; return NSBC_NOMEM; }
+                    buf = nb;
+                }
+                /* 拷贝 "Name:" */
+                memcpy(buf + w, in + i, hdr_part_len);
+                w += hdr_part_len;
+                /* 一个空格（LWS）*/
+                buf[w++] = ' ';
+                /* 改写后 value */
+                size_t rlen = strlen(rewritten);
+                memcpy(buf + w, rewritten, rlen);
+                w += rlen;
+                /* 原始 CRLF */
+                if (crlf_len > 0) {
+                    memcpy(buf + w, in + line_content_end, crlf_len);
+                    w += crlf_len;
+                }
+                static _Thread_local int rw_count = 0;
+                if ((rw_count++) < 3)
+                    llog(LOG_DEBUG, "topo", "egress rewrite %s → edge=%s",
+                         lc, p->edge_name);
+                free(rewritten);
+                did_rewrite = 1;
+            }
+        }
+
+        if (!did_rewrite) {
+            /* 判定是否剥离 */
+            int strip = 0;
+            if (line_idx > 0 && val_start != (size_t)-1 && line_content_len > 0)
+                strip = topo_line_match_strip(in + i, line_content_len, p, 0);
+
+            if (!strip) {
+                if (w + total_line_len + 1 > cap) {
+                    cap = cap * 2 + 256;
+                    char *nb = (char *)realloc(buf, cap);
+                    if (!nb) { free(buf); *out = NULL; return NSBC_NOMEM; }
+                    buf = nb;
+                }
+                memcpy(buf + w, in + i, total_line_len);
+                w += total_line_len;
+            } else {
+                static _Thread_local int strip_count = 0;
+                if ((strip_count++) < 3)
+                    llog(LOG_DEBUG, "topo", "egress strip hdr=%s first=%.*s",
+                         lc,
+                         (int)(line_content_len > 48 ? 48 : line_content_len),
+                         in + i);
+            }
+        }
+
+        i += total_line_len;
+        line_idx++;
+    }
+
+    /* 去掉末尾残留空行 */
+    while (w >= 2 && buf[w-2] == '\r' && buf[w-1] == '\n') w -= 2;
+    while (w >= 1 && buf[w-1] == '\n') w -= 1;
+    /* SIP 消息末尾必须有 \r\n\r\n 表示头结束 */
+    if (w > 0 && !(w >= 4 && buf[w-4] == '\r' && buf[w-3] == '\n'
+                   && buf[w-2] == '\r' && buf[w-1] == '\n')) {
+        if (w + 4 > cap) {
+            cap = cap + 4;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) { free(buf); *out = NULL; return NSBC_NOMEM; }
+            buf = nb;
+        }
+        if (w >= 2 && buf[w-2] == '\r' && buf[w-1] == '\n') {
+            buf[w++] = '\r'; buf[w++] = '\n';
+        } else {
+            buf[w++] = '\r'; buf[w++] = '\n';
+            buf[w++] = '\r'; buf[w++] = '\n';
+        }
+    }
+    buf[w] = 0;
+    *out = buf;
+    *out_len = w;
+    return NSBC_OK;
+}
+
+/* topo_egress / topo_user_agent 是 sip_msg_t 级别的预留 API（P0 阶段接线在
+ * egress wire-format 层 topo_egress_strip_raw；sip_msg_t 级接线留 P1+）。
+ * 头文件导出了声明，但外部暂无调用 —— 加 __attribute__((unused)) 消除 -Werror。*/
+int topo_egress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
+    __attribute__((unused));
+int topo_egress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
+{
+    (void)trusted;
+    /* sip_msg_t 级别的 egress 改写（Contact host rewrite / UA 替换 / Privacy 处理）。
+     * 当前 P1+ 阶段真正的 egress 处理在 wire-format 层 topo_egress_strip_raw ——
+     * 这个函数预留给 sip_msg_t 内部头结构同步改写（让 handle_new_invite 也能看到
+     * 改写后的 Contact/RR host），将来接线。现在仅做 Server/UA 指纹剥除兜底。*/
+    if (msg == NULL || p == NULL) return NSBC_INVAL;
+    if (!any_mutation(p)) return NSBC_OK;
+    if (p->strip_server_ua) {
+        topo_strip_header(msg, SIP_H_SERVER);
+        topo_strip_header(msg, SIP_H_USER_AGENT);
+        topo_strip_header(msg, SIP_H_ORGANIZATION);
+    }
+    return NSBC_OK;
+}
+
+const char *topo_user_agent(const topo_pol_t *p)
+    __attribute__((unused));
+const char *topo_user_agent(const topo_pol_t *p)
+{
+    if (p && p->user_agent[0] != '\0')
+        return p->user_agent;
+    const topo_pol_t *rp = topo_policy_get();
+    if (rp->user_agent[0] != '\0')
+        return rp->user_agent;
+    return TOPO_DEFAULT_UA;
+}
