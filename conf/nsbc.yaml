@@ -83,6 +83,22 @@ net:
 
 sip:
   bind: "0.0.0.0:5060"
+  # REQ-SEC-004 拓扑隐藏（P0 接线批 2026-12-02）
+  # 入向剥外部指纹头 / 出向剥内部路由头。安全默认关（enabled=false），
+  # 生产公网部署强烈建议开启。CGF_HOT 项：改完 reload 命令即时生效。
+  topo_hide:
+    enabled: false                        # true = 启用 ingress+egress 双侧剥离
+    trusted_net_cidr: ""                  # 空=全网不可信；CIDR 列表=可信域间中继（保留 PAI/RR）
+    strip_via_branch: true                # Via 精细化：保留首跳 + 清 NAT 参数 + 剥下游 Via 链
+    strip_record_route: true              # 剥内部 RR（入向 + egress P-Route 指纹）
+    strip_p_headers: true                 # 剥 P-Asserted/P-Preferred/P-Early-Media
+    privacy_id: false                     # [legacy] 等价 privacy_mode=id（推荐用 privacy_mode）
+    privacy_critical: false               # [legacy] 等价 privacy_mode=id;critical（推荐用 privacy_mode）
+    privacy_mode: "none"                  # P4-3 RFC 3323 完整多模式：none / id / user / critical / "id;critical"
+    strip_fingerprints: false             # P3 批量剥开关：=1 用 mask sweep 一次剥完 Server/UA/Via/RR（覆盖精细化 Via）
+    strip_server_ua: true                 # 入/出向剥 Server/User-Agent/Organization
+    rewrite_contact: false                # Contact/RR host 改 edge_name（需配 edge_name）
+    edge_name: ""                         # 对外边缘标识（SIP URI host，如 sip.example.com）
   ws:
     enabled: true
     port: 5062       # change to whatever you want
