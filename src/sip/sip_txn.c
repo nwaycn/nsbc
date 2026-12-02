@@ -43,6 +43,20 @@ struct sip_txn {
     char *resp;
     size_t resp_len;
 
+    /* ★ P1-4 ZERO-MALLOC：topo strip 零额外分配
+     * req_stripped / resp_stripped 在 txn 首发调用者那里预分配好
+     * （跟 req/resp 同 arena，一次 malloc 带 out 缓冲区），
+     * topo_egress_strip_raw 内部零 malloc，重发直接复用 —— 整个 txn 生命周期
+     * 对 topo strip 路径 0 malloc/free。strip_done 标记表示已做过且结果有效。*/
+    char  *req_stripped;
+    size_t req_stripped_len;
+    size_t req_stripped_cap;
+    char  *resp_stripped;
+    size_t resp_stripped_len;
+    size_t resp_stripped_cap;
+    int    req_stripped_done;    /* 0=未做过；1=已 strip 且结果有效；-1=无 topo 改写 */
+    int    resp_stripped_done;
+
     tw_node_t tm_retr; /* A/E/G */
     tw_node_t tm_dead; /* B/F/H 或 D/I/J/K */
     uint32_t interval;
@@ -114,6 +128,8 @@ static long t_unref(sip_txn_t *t)
             mem_arena_free(m->cfg.pkt_arena, t->req);
         if (t->resp)
             mem_arena_free(m->cfg.pkt_arena, t->resp);
+        /* ★ P1-4 ZERO-MALLOC: req_stripped / resp_stripped 和 req/resp 同 arena，
+         * arena_free 上一步已释放；这里不再 free。*/
         t->magic = 0; /* P1-2：归还 slab 前失效，外部裸指针可据此跳过 */
         mem_obj_release(t);
         __atomic_sub_fetch(&m->active, 1, __ATOMIC_RELAXED);
@@ -141,30 +157,67 @@ static void t_send(sip_txn_t *t, const char *buf, size_t len)
         g_rx_local_port = t->local_port;
 
     /* ---- topo_egress：REQ-SEC-004 P0 拓扑隐藏（wire-format 行级剥离）----
-     * t_send 是唯一的实际发网点（首发 + 所有重发都走），在此剥掉 Server/UA/
-     * P-* 指纹头。malloc 临时 buffer，send 完释放。无剥离项时 out=NULL，
-     * 直接走原路径零开销。*/
-    char *stripped = NULL;
-    size_t stripped_len = 0;
+     * ★ P1-4 ZERO-MALLOC：整个路径 0 malloc/free。
+     *   txn 首发时 topo strip 进 txn 预分配好的 out buffer（和 req/resp 同 arena），
+     *   cb_retr 重发直接命中 stripped_done 缓存跳过 strip，0 分配 0 扫描。
+     *   topo_egress_strip_raw 内部也零 malloc（栈上 512B tmp_val）。
+     *   兜底路径（指针不匹配 txn 字段）直接透传，不 strip 也零分配。*/
     const char *send_buf = buf;
     size_t send_len = len;
+
     if (topo_enabled()) {
-        int rc = topo_egress_strip_raw(buf, len, &stripped, &stripped_len);
-        if (rc == NSBC_OK && stripped) {
-            send_buf = stripped;
-            send_len = stripped_len;
+        char **cache_out = NULL;
+        size_t *cache_len_out = NULL;
+        size_t *cache_cap_out = NULL;
+        int    *done_out = NULL;
+
+        if (buf == t->req) {
+            cache_out = &t->req_stripped;
+            cache_len_out = &t->req_stripped_len;
+            cache_cap_out = &t->req_stripped_cap;
+            done_out = &t->req_stripped_done;
+        } else if (buf == t->resp) {
+            cache_out = &t->resp_stripped;
+            cache_len_out = &t->resp_stripped_len;
+            cache_cap_out = &t->resp_stripped_cap;
+            done_out = &t->resp_stripped_done;
         }
+
+        if (cache_out && *done_out == 1) {
+            /* 命中：首发已 strip 且结果有效 → 直接用，零开销 */
+            send_buf = *cache_out;
+            send_len = *cache_len_out;
+        } else if (cache_out && *done_out == -1) {
+            /* 命中：首发已 strip 过但无需改写（topo_egress_strip_raw 返回 NOMATCH）→ 直接透传 */
+        } else if (cache_out && *cache_out && *cache_cap_out > len + 8) {
+            /* 未 strip 过但预分配 out buffer 已就绪 → strip 进它，零 malloc */
+            size_t out_len = 0;
+            int rc = topo_egress_strip_raw(buf, len,
+                                            *cache_out, *cache_cap_out, &out_len);
+            if (rc == NSBC_OK) {
+                *cache_len_out = out_len;
+                *done_out = 1;
+                send_buf = *cache_out;
+                send_len = out_len;
+            } else if (rc == NSBC_NOMATCH) {
+                *done_out = -1;   /* 标记"无改写，下次不再 strip"*/
+            } else {
+                /* NOMEM / INVAL — 降级透传，不阻断发送 */
+                llog(LOG_WARN, "txn", "t_send topo_strip rc=%d (cap=%zu len=%zu), fallthrough",
+                     rc, *cache_cap_out, len);
+            }
+        }
+        /* 兜底：cache_out 为 NULL（buf 不匹配 t->req/t->resp）→ 透传，零分配 */
     }
 
     if (t->mgr->cfg.send) {
         char ps[128]; nsbc_sa_fmt(&t->peer, ps, sizeof(ps));
         llog(LOG_DEBUG, "txn", "t_send: method=%d kind=%d len=%zu peer=%s reliable=%d%s",
              t->method, t->kind, send_len, ps, t->reliable,
-             stripped ? " (topo stripped)" : "");
+             (send_buf != buf) ? " (topo stripped)" : "");
         t->mgr->cfg.send(t->mgr->cfg.send_ud, send_buf, send_len, &t->peer,
                          t->reliable);
     }
-    free(stripped);
 }
 
 /* ---- 定时器回调（时间轮线程，锁外） ---- */
@@ -475,6 +528,15 @@ sip_txn_t *txn_client_new(txn_mgr_t *m, txn_kind_t kind,
         return NULL;
     }
     t->req_len = len;
+
+    /* ★ P1-4 ZERO-MALLOC：预分配 topo_strip 输出缓冲区（和 req 同 arena）。
+     * strip 后输出比输入短最多只是剥掉几行头，cap = len + 8 足够（+4 补 CRLFCRLF）。
+     * 首发 t_send 直接 strip 进这个 buffer，重发零开销。*/
+    t->req_stripped_cap = len + 8;
+    t->req_stripped = (char *)mem_arena_alloc(m->cfg.pkt_arena, t->req_stripped_cap);
+    /* stripped 分配失败不致命 —— topo strip 降级跳过，req 正常发送 */
+    if (!t->req_stripped) { t->req_stripped_cap = 0; }
+
     t->interval = m->cfg.t1_ms;
     t->state = (kind == TXN_ICT) ? TXN_ICT_CALLING : TXN_NICT_TRYING;
 
@@ -487,8 +549,9 @@ sip_txn_t *txn_client_new(txn_mgr_t *m, txn_kind_t kind,
     t_ref(t); /* hash 引用 */
     pthread_mutex_unlock(&s->lock);
 
-    /* 首发 */
-    t_send(t, buf, len);
+    /* 首发 — 用 t->req 指针（已在 L510 copy 到 arena），让 t_send 内部的
+     * buf == t->req 匹配成立，首次 strip 后缓存，重发直接复用 */
+    t_send(t, t->req, t->req_len);
     if (!reliable) {
         arm(t, &t->tm_retr, m->cfg.t1_ms, cb_retr, now_ms); /* A/E */
     } else {
@@ -1010,12 +1073,28 @@ int txn_send_response(sip_txn_t *t, const char *buf, size_t len,
     pthread_mutex_lock(&s->lock);
     char *nb = copy_buf(m, buf, len);
     if (nb) {
-        if (t->resp)
+        if (t->resp) {
             mem_arena_free(m->cfg.pkt_arena, t->resp);
+            /* ★ P1-4 ZERO-MALLOC: resp 换新 → 旧的 stripped 输出 buffer 也作废
+             * （和 resp 同 arena，arena_free 已释放；stripped 新分配在下面）*/
+            t->resp_stripped = NULL;
+            t->resp_stripped_len = 0;
+            t->resp_stripped_cap = 0;
+            t->resp_stripped_done = 0;
+        }
         t->resp = nb;
         t->resp_len = len;
+
+        /* ★ P1-4 ZERO-MALLOC: 给新 resp 预分配 topo_strip 输出 buffer */
+        t->resp_stripped_cap = len + 8;
+        t->resp_stripped = (char *)mem_arena_alloc(m->cfg.pkt_arena, t->resp_stripped_cap);
+        if (!t->resp_stripped) { t->resp_stripped_cap = 0; }
     }
-    t_send(t, buf, len);
+    /* ★ P1-4: 用 t->resp 指针（已 copy 到 arena），让 t_send 内部匹配并缓存 strip 结果 */
+    if (t->resp)
+        t_send(t, t->resp, t->resp_len);
+    else
+        t_send(t, buf, len);  /* copy_buf 失败，兜底直接用原始 buf（不缓存）*/
 
     if (t->kind == TXN_IST) {
         if (status >= 200 && t->state == TXN_IST_PROCEEDING) {

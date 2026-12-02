@@ -1448,7 +1448,8 @@ packet_ready:
                         &r->node->rec_xcode[side], __ATOMIC_ACQUIRE);
                     if (rx != NULL) {
                         (void)video_xcode_input(rx, pkt.payload, pkt.payload_len,
-                                                pkt.marker, pkt.ts, NULL, NULL);
+                                                pkt.marker, pkt.seq, pkt.ts,
+                                                NULL, NULL);
                         if (video_xcode_take_pli(rx))
                             relay_video_request_pli(r, side, pkt.ssrc, 0);
                     }
@@ -1459,7 +1460,8 @@ packet_ready:
                         &r->node->tap_xcode[side], __ATOMIC_ACQUIRE);
                     if (tx != NULL) {
                         (void)video_xcode_input(tx, pkt.payload, pkt.payload_len,
-                                                pkt.marker, pkt.ts, NULL, NULL);
+                                                pkt.marker, pkt.seq, pkt.ts,
+                                                NULL, NULL);
                         if (video_xcode_take_pli(tx)) {
                             /* 与 vid_reasm 共用 2s 限频，避免关键帧等待期刷 PLI */
                             uint64_t tnow = nsbc_now_ms();
@@ -2043,7 +2045,7 @@ packet_ready:
                     vc.side = side;
                     vc.other = other;
                     (void)video_xcode_input(vx, pkt.payload, pkt.payload_len,
-                                            pkt.marker, pkt.ts,
+                                            pkt.marker, pkt.seq, pkt.ts,
                                             relay_video_emit, &vc);
                     if (video_xcode_take_pli(vx))
                         relay_video_request_pli(r, side, pkt.ssrc, 0);

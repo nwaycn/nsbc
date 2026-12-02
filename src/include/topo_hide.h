@@ -45,11 +45,12 @@ int topo_ingress(sip_msg_t *msg, const topo_pol_t *p, int trusted);
 /* sip_msg_t 级 egress 改写（P0：仅剥 Server/UA 指纹；P1：Contact host rewrite）*/
 int topo_egress(sip_msg_t *msg, const topo_pol_t *p, int trusted);
 
-/* wire-format SIP buffer 行级剥离 —— 给 sip_txn t_send 前用（malloc 新 buf）。
- * 成功时 *out 指向新分配的 buffer（调用方 free），*out_len 为有效字节数。
- * 无剥离项时直接返回 OK，*out=NULL。*/
+/* wire-format SIP buffer 行级剥离 —— 给 sip_txn t_send 前用。
+ * ★ P1-4 ZERO-MALLOC：调用者预分配 out buffer（cap ≥ in_len + 8），
+ *   函数内部零 malloc。返回 NSBC_OK → out/out_len 填好；
+ *   NSBC_NOMATCH → out 未改（无需剥离）；NSBC_NOMEM → out_cap 不够。*/
 int topo_egress_strip_raw(const char *in, size_t in_len,
-                          char **out, size_t *out_len);
+                          char *out, size_t out_cap, size_t *out_len);
 
 /* UA 串选择：配置空→固定中性串（不暴露产品/版本） */
 const char *topo_user_agent(const topo_pol_t *p);

@@ -465,13 +465,13 @@ static int topo_via_nat_param_is_leak(const char *seg, size_t seg_len)
     }
 }
 
-static char *topo_strip_via_nat_params(const char *in, size_t in_len)
+/* P0: 零 malloc —— 写调用者提供的 out buffer。
+ * 返回 NSBC_OK + out 已填好（len 含 \0）；NSBC_NOMEM 表示 out_cap 不够。
+ * 不剥离任何内容时 out 不修改，out_len 返回 0。*/
+static int topo_strip_via_nat_params_zc(const char *in, size_t in_len,
+                                         char *out, size_t out_cap, size_t *out_len)
 {
-    if (!in || !*in) return NULL;
-
-    size_t cap = in_len + 16;
-    char *out = (char *)malloc(cap);
-    if (!out) return NULL;
+    if (!in || !*in || !out || out_cap == 0) return NSBC_INVAL;
 
     size_t w = 0;
     size_t i = 0;
@@ -479,7 +479,6 @@ static char *topo_strip_via_nat_params(const char *in, size_t in_len)
     int first_param = 1;
 
     while (i < in_len) {
-        /* 找下一个分号（或行尾）*/
         size_t seg_start = i;
         while (i < in_len && in[i] != ';') i++;
         size_t seg_end = i;
@@ -489,13 +488,9 @@ static char *topo_strip_via_nat_params(const char *in, size_t in_len)
         if (skip_this) { changed = 1; }
 
         if (!skip_this) {
+            size_t need = seg_len + (first_param ? 0 : 1);  /* ';' + seg */
+            if (w + need + 1 > out_cap) return NSBC_NOMEM;
             if (!first_param) out[w++] = ';';
-            if (w + seg_len + 1 > cap) {
-                cap = cap * 2 + 64;
-                char *nb = (char *)realloc(out, cap);
-                if (!nb) { free(out); return NULL; }
-                out = nb;
-            }
             memcpy(out + w, in + seg_start, seg_len);
             w += seg_len;
             first_param = 0;
@@ -504,8 +499,9 @@ static char *topo_strip_via_nat_params(const char *in, size_t in_len)
         if (i < in_len && in[i] == ';') i++;
     }
     out[w] = 0;
-    if (!changed) { free(out); return NULL; }
-    return out;
+    *out_len = w;
+    if (!changed) return NSBC_NOMATCH;   /* 未改内容，调用者应不用 out */
+    return NSBC_OK;
 }
 
 /* ---- P4-4：topo_hdr_take_slot 换出低优先级 UNKNOWN 槽 ----
@@ -589,23 +585,20 @@ int topo_ingress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
  *
  * 例："<sip:alice@10.0.0.163:5060;transport=udp>"
  *     → "<sip:alice@sip.example.com:5060;transport=udp>" */
-static char *topo_rewrite_uri_host(const char *in_val, size_t in_len,
-                                    const char *edge_name)
+/* P0: 零 malloc —— 写调用者提供的 out buffer。
+ * 返回 NSBC_OK + out 填好；NSBC_NOMEM 表示 out_cap 不够；NSBC_NOMATCH 表示无 rewrite。*/
+static int topo_rewrite_uri_host_zc(const char *in_val, size_t in_len,
+                                     const char *edge_name,
+                                     char *out, size_t out_cap, size_t *out_len)
 {
-    if (!in_val || !*in_val || !edge_name || !*edge_name) return NULL;
+    if (!in_val || !edge_name || !out || out_cap == 0) return NSBC_INVAL;
 
-    /* 估算输出 buffer：最坏情况 edge_name 比原 host 长很多 — 按 edge_name 长度 × 2 预留 */
     size_t edge_n = strlen(edge_name);
-    size_t cap = in_len + edge_n + 64;
-    char *out = (char *)malloc(cap);
-    if (!out) return NULL;
-
     size_t w = 0;
     size_t i = 0;
     int rewrote = 0;
 
     while (i < in_len) {
-        /* 找 "sip:"（大小写不敏感，小写化扫描）*/
         size_t sip_start = i;
         int found = 0;
         while (sip_start + 4 <= in_len) {
@@ -617,22 +610,21 @@ static char *topo_rewrite_uri_host(const char *in_val, size_t in_len,
             sip_start++;
         }
         if (!found) {
-            /* 没有 sip: — 把剩余原样拷贝 */
+            if (w + (in_len - i) + 1 > out_cap) return NSBC_NOMEM;
             memcpy(out + w, in_val + i, in_len - i);
             w += in_len - i;
             break;
         }
-        /* 拷贝从当前位置到 sip: 的 4 字节 */
         if (sip_start > i) {
+            if (w + (sip_start - i) + 1 > out_cap) return NSBC_NOMEM;
             memcpy(out + w, in_val + i, sip_start - i);
             w += sip_start - i;
         }
-        /* 现在 out[w] 指向要写入的位置；in_val[sip_start..sip_start+4] = "sip:" 要原样写 */
+        if (w + 4 + 1 > out_cap) return NSBC_NOMEM;
         memcpy(out + w, in_val + sip_start, 4);
         w += 4;
         size_t p = sip_start + 4;
 
-        /* 跳过 userinfo（可选，找 @ 或 host 分隔符）*/
         size_t user_end = p;
         while (user_end < in_len && in_val[user_end] != '@'
                && in_val[user_end] != ':' && in_val[user_end] != '>'
@@ -640,13 +632,12 @@ static char *topo_rewrite_uri_host(const char *in_val, size_t in_len,
             user_end++;
         int has_userinfo = (user_end < in_len && in_val[user_end] == '@');
         if (has_userinfo) {
-            /* 原样拷贝 userinfo + @ */
+            if (w + (user_end - p + 1) + 1 > out_cap) return NSBC_NOMEM;
             memcpy(out + w, in_val + p, user_end - p + 1);
             w += user_end - p + 1;
             p = user_end + 1;
         }
 
-        /* 扫描 host：到 : 或 > 或 ; 或 , 或 \r 或 \n 或 end */
         size_t host_start = p;
         while (p < in_len && in_val[p] != ':' && in_val[p] != '>'
                && in_val[p] != ';' && in_val[p] != ','
@@ -655,31 +646,25 @@ static char *topo_rewrite_uri_host(const char *in_val, size_t in_len,
         size_t host_end = p;
         size_t old_host_len = host_end - host_start;
 
-        /* 安全：host 为空或太长（不可能是合法 IP/主机名）→ 放弃这次 rewrite */
         if (old_host_len == 0 || old_host_len > 253) {
-            /* 把 sip: 到 host_end 原样写 */
+            if (w + (host_end - sip_start) + 1 > out_cap) return NSBC_NOMEM;
             memcpy(out + w, in_val + sip_start, host_end - sip_start);
             w += host_end - sip_start;
             i = host_end;
             continue;
         }
 
-        /* 写入替换后的 edge_name */
-        if (w + edge_n + (in_len - host_end) + 1 > cap) {
-            cap = cap * 2 + 256;
-            char *nb = (char *)realloc(out, cap);
-            if (!nb) { free(out); return NULL; }
-            out = nb;
-        }
+        if (w + edge_n + 1 > out_cap) return NSBC_NOMEM;
         memcpy(out + w, edge_name, edge_n);
         w += edge_n;
         rewrote = 1;
         i = host_end;
     }
 
-    if (!rewrote) { free(out); return NULL; }
+    if (!rewrote) return NSBC_NOMATCH;
     out[w] = 0;
-    return out;
+    *out_len = w;
+    return NSBC_OK;
 }
 
 /* 判定 SIP header 行的头名（lc 小写）是否是 rewrite_contact 目标（Contact/Record-Route）*/
@@ -751,149 +736,126 @@ static int topo_line_match_strip(const char *line, size_t len, const topo_pol_t 
     return 0;
 }
 
-int topo_egress_strip_raw(const char *in, size_t in_len, char **out, size_t *out_len)
+/* P0: 零 malloc —— 调用者提供 out 缓冲区（cap 至少 in_len+8），
+ * 函数只做 memcpy + 判定 + 跳过，不 malloc/realloc/free 任何 buffer。
+ * 返回：
+ *   NSBC_OK      → out/out_len 填好，可能已改写
+ *   NSBC_NOMATCH → out/out_len 未改（不需要剥/改写任何东西）
+ *   NSBC_NOMEM   → out_cap 不够（调用者应给更大的 buffer，或降级）
+ *   NSBC_INVAL   → 参数非法
+ *
+ * ★ 这是关键的热路径优化：sip_txn.c 的 t_send 首发调一次（out 是 txn 结构体里
+ * 预分配的 arena 缓冲），重发直接用缓存，零 malloc/free。 */
+int topo_egress_strip_raw(const char *in, size_t in_len,
+                          char *out, size_t out_cap, size_t *out_len)
 {
-    if (in == NULL || out == NULL || out_len == NULL) return NSBC_INVAL;
+    if (!in || !out || !out_len || out_cap == 0) return NSBC_INVAL;
     const topo_pol_t *p = topo_policy_get();
-    if (!any_mutation(p)) return NSBC_OK;
-
-    /* 一次扫描：malloc 一个略大于输入的 buf，逐行判断：
-     *   1. line_idx==0 → 原样保留（request/status line）
-     *   2. Contact/Record-Route + rewrite_contact + edge_name 非空 → URI host rewrite
-     *   3. topo_line_match_strip 命中 → 跳过
-     *   4. 其他 → 原样保留 */
-    size_t cap = in_len + 128;
-    char *buf = (char *)malloc(cap);
-    if (!buf) return NSBC_NOMEM;
+    if (!any_mutation(p)) return NSBC_NOMATCH;
 
     size_t w = 0;
     size_t i = 0;
-    int line_idx = 0;   /* 第一行 = request/status line，永不剥 */
+    int line_idx = 0;
+
+    /* 临时小 buffer：Via NAT strip / rewrite_uri 结果写入 out 的内部位置，
+     * 不需要 malloc —— 因为它们最终要 memcpy 进 out，直接写到 out 预留位置
+     * 或用栈上小 buffer。栈上 512B 足够所有 Via/NAT rewrite 值（header value 不可能超过 512B）*/
+    char tmp_val[512];
+    size_t tmp_val_len = 0;
 
     while (i < in_len) {
-        /* 找 EOL：\n 的位置；如果没找到，就是最后一行 */
         size_t eol = i;
         while (eol < in_len && in[eol] != '\n') eol++;
 
-        /* 取 "纯行"（不含 \r\n）: line_content = in[i..eol) strip trailing \r */
         size_t line_content_end = eol;
         while (line_content_end > i && in[line_content_end-1] == '\r')
             line_content_end--;
         size_t line_content_len = line_content_end - i;
-
-        /* 行尾总跨度（含 \r\n 或 \n）*/
         size_t total_line_len = (eol < in_len) ? (eol + 1 - i) : line_content_len;
 
-        /* 预取头名（lc）+ val_start（冒号后跳过 LWS）*/
         char lc[64];
         size_t val_start = (size_t)-1;
         if (line_idx > 0 && line_content_len > 0)
             val_start = topo_colon_past_header_name(in + i, line_content_len,
                                                      lc, sizeof(lc));
 
-        /* 分支：rewrite 优先，其次 strip，其次 Via NAT param 精剥，最后原样 */
-        int did_rewrite = 0;
         int did_via_nat = 0;
+        int did_rewrite = 0;
 
-        /* P4-2：Via value 字符串 received/rport 精确剥除
-         * （parsed union 层清了 via.received/.rport，但 msg->buf const 不能改；
-         *  egress wire-format 层在此扫 Via value 去掉这两个参数）*/
+        /* —— Via NAT param 精剥（零 malloc 版本）—— */
         if (line_idx > 0 && val_start != (size_t)-1
             && p->strip_via_branch
-            && !topo_line_is_rewrite_target(lc)) {
+            && !topo_line_is_rewrite_target(lc)
+            && !strncmp(lc, "via", 3)) {
             size_t colon_pos_via = 0;
             while (colon_pos_via < line_content_len
                    && in[i + colon_pos_via] != ':') colon_pos_via++;
-            /* 如果头名是 Via — 对 value 做 NAT param 精剥 */
-            if (!strncmp(lc, "via", 3)) {
-                size_t hdr_part_len = colon_pos_via + 1;
-                size_t val_len_via = line_content_end - (i + val_start);
-                char *nat_rewritten = topo_strip_via_nat_params(
-                    in + val_start, val_len_via);
-                if (nat_rewritten) {
-                    size_t crlf_len_via = (eol < in_len)
-                        ? (total_line_len - line_content_len) : 0;
-                    size_t rlen_via = strlen(nat_rewritten);
-                    if (w + hdr_part_len + 1 + rlen_via + crlf_len_via + 1 > cap) {
-                        cap = cap * 2 + 512;
-                        char *nb = (char *)realloc(buf, cap);
-                        if (!nb) { free(nat_rewritten); free(buf); *out = NULL; return NSBC_NOMEM; }
-                        buf = nb;
-                    }
-                    memcpy(buf + w, in + i, hdr_part_len); w += hdr_part_len;
-                    buf[w++] = ' ';
-                    memcpy(buf + w, nat_rewritten, rlen_via); w += rlen_via;
-                    if (crlf_len_via > 0) {
-                        memcpy(buf + w, in + line_content_end, crlf_len_via);
-                        w += crlf_len_via;
-                    }
-                    static _Thread_local int vn_count = 0;
-                    if ((vn_count++) < 3)
-                        llog(LOG_DEBUG, "topo", "egress Via strip NAT params");
-                    free(nat_rewritten);
-                    did_via_nat = 1;
+            size_t hdr_part_len = colon_pos_via + 1;
+            size_t val_len_via = line_content_end - (i + val_start);
+
+            int rc = topo_strip_via_nat_params_zc(
+                in + val_start, val_len_via,
+                tmp_val, sizeof(tmp_val), &tmp_val_len);
+            if (rc == NSBC_OK) {
+                size_t crlf_len_via = (eol < in_len)
+                    ? (total_line_len - line_content_len) : 0;
+                if (w + hdr_part_len + 1 + tmp_val_len + crlf_len_via + 1 > out_cap)
+                    return NSBC_NOMEM;
+                memcpy(out + w, in + i, hdr_part_len); w += hdr_part_len;
+                out[w++] = ' ';
+                memcpy(out + w, tmp_val, tmp_val_len); w += tmp_val_len;
+                if (crlf_len_via > 0) {
+                    memcpy(out + w, in + line_content_end, crlf_len_via);
+                    w += crlf_len_via;
                 }
+                static _Thread_local int vn_count = 0;
+                if ((vn_count++) < 3)
+                    llog(LOG_DEBUG, "topo", "egress Via strip NAT params (zc)");
+                did_via_nat = 1;
             }
         }
 
-        if (!did_via_nat && !did_rewrite) {
-            /* rewrite 分支（Contact/Record-Route URI host 改 edge_name）*/
-            if (val_start != (size_t)-1
-                && p->rewrite_contact && p->edge_name[0]
-                && topo_line_is_rewrite_target(lc)) {
-            /* 提取头名 + ": " + 改写后 value + 原始 CRLF */
+        /* —— Contact/Record-Route rewrite（零 malloc 版本）—— */
+        if (!did_via_nat && val_start != (size_t)-1
+            && p->rewrite_contact && p->edge_name[0]
+            && topo_line_is_rewrite_target(lc)) {
             size_t colon_pos = 0;
-            while (colon_pos < line_content_len && in[i + colon_pos] != ':') colon_pos++;
-            size_t hdr_part_len = colon_pos + 1;   /* "Name:" */
+            while (colon_pos < line_content_len
+                   && in[i + colon_pos] != ':') colon_pos++;
+            size_t hdr_part_len = colon_pos + 1;
             size_t val_len = line_content_end - (i + val_start);
-            char *rewritten = topo_rewrite_uri_host(in + val_start, val_len,
-                                                     p->edge_name);
-            if (rewritten) {
-                /* 确保 buffer 够（hdr_part + " " + rewritten + CRLF）*/
+
+            int rc = topo_rewrite_uri_host_zc(
+                in + val_start, val_len, p->edge_name,
+                tmp_val, sizeof(tmp_val), &tmp_val_len);
+            if (rc == NSBC_OK) {
                 size_t crlf_len = (eol < in_len) ? (total_line_len - line_content_len) : 0;
-                if (w + hdr_part_len + 1 + strlen(rewritten) + crlf_len + 1 > cap) {
-                    cap = cap * 2 + 512;
-                    char *nb = (char *)realloc(buf, cap);
-                    if (!nb) { free(rewritten); free(buf); *out = NULL; return NSBC_NOMEM; }
-                    buf = nb;
-                }
-                /* 拷贝 "Name:" */
-                memcpy(buf + w, in + i, hdr_part_len);
-                w += hdr_part_len;
-                /* 一个空格（LWS）*/
-                buf[w++] = ' ';
-                /* 改写后 value */
-                size_t rlen = strlen(rewritten);
-                memcpy(buf + w, rewritten, rlen);
-                w += rlen;
-                /* 原始 CRLF */
+                if (w + hdr_part_len + 1 + tmp_val_len + crlf_len + 1 > out_cap)
+                    return NSBC_NOMEM;
+                memcpy(out + w, in + i, hdr_part_len); w += hdr_part_len;
+                out[w++] = ' ';
+                memcpy(out + w, tmp_val, tmp_val_len); w += tmp_val_len;
                 if (crlf_len > 0) {
-                    memcpy(buf + w, in + line_content_end, crlf_len);
+                    memcpy(out + w, in + line_content_end, crlf_len);
                     w += crlf_len;
                 }
                 static _Thread_local int rw_count = 0;
                 if ((rw_count++) < 3)
-                    llog(LOG_DEBUG, "topo", "egress rewrite %s → edge=%s",
+                    llog(LOG_DEBUG, "topo", "egress rewrite %s → edge=%s (zc)",
                          lc, p->edge_name);
-                free(rewritten);
                 did_rewrite = 1;
             }
         }
-        }
-        if (!did_rewrite) {
-            /* 判定是否剥离 */
+
+        /* —— strip 判定 —— */
+        if (!did_via_nat && !did_rewrite) {
             int strip = 0;
             if (line_idx > 0 && val_start != (size_t)-1 && line_content_len > 0)
                 strip = topo_line_match_strip(in + i, line_content_len, p, 0);
 
             if (!strip) {
-                if (w + total_line_len + 1 > cap) {
-                    cap = cap * 2 + 256;
-                    char *nb = (char *)realloc(buf, cap);
-                    if (!nb) { free(buf); *out = NULL; return NSBC_NOMEM; }
-                    buf = nb;
-                }
-                memcpy(buf + w, in + i, total_line_len);
+                if (w + total_line_len + 1 > out_cap) return NSBC_NOMEM;
+                memcpy(out + w, in + i, total_line_len);
                 w += total_line_len;
             } else {
                 static _Thread_local int strip_count = 0;
@@ -909,27 +871,17 @@ int topo_egress_strip_raw(const char *in, size_t in_len, char **out, size_t *out
         line_idx++;
     }
 
-    /* 去掉末尾残留空行 */
-    while (w >= 2 && buf[w-2] == '\r' && buf[w-1] == '\n') w -= 2;
-    while (w >= 1 && buf[w-1] == '\n') w -= 1;
-    /* SIP 消息末尾必须有 \r\n\r\n 表示头结束 */
-    if (w > 0 && !(w >= 4 && buf[w-4] == '\r' && buf[w-3] == '\n'
-                   && buf[w-2] == '\r' && buf[w-1] == '\n')) {
-        if (w + 4 > cap) {
-            cap = cap + 4;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); *out = NULL; return NSBC_NOMEM; }
-            buf = nb;
-        }
-        if (w >= 2 && buf[w-2] == '\r' && buf[w-1] == '\n') {
-            buf[w++] = '\r'; buf[w++] = '\n';
-        } else {
-            buf[w++] = '\r'; buf[w++] = '\n';
-            buf[w++] = '\r'; buf[w++] = '\n';
-        }
+    /* 尾部清理：去空行 + 补 CRLFCRLF 结尾 */
+    while (w >= 2 && out[w-2] == '\r' && out[w-1] == '\n') w -= 2;
+    while (w >= 1 && out[w-1] == '\n') w -= 1;
+    if (w > 0 && !(w >= 4 && out[w-4] == '\r' && out[w-3] == '\n'
+                   && out[w-2] == '\r' && out[w-1] == '\n')) {
+        int need = 4 - (w >= 2 && out[w-2] == '\r' && out[w-1] == '\n' ? 2 : 0);
+        if (w + need + 1 > out_cap) return NSBC_NOMEM;
+        if (need == 2) { out[w++] = '\r'; out[w++] = '\n'; }
+        else { out[w++] = '\r'; out[w++] = '\n'; out[w++] = '\r'; out[w++] = '\n'; }
     }
-    buf[w] = 0;
-    *out = buf;
+    out[w] = 0;
     *out_len = w;
     return NSBC_OK;
 }

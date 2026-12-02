@@ -72,7 +72,7 @@ static int h264_append_nal(rtp_h264_depack_t *d, const uint8_t *nal, size_t len)
 
 int rtp_h264_depack_feed(rtp_h264_depack_t *d,
                          const uint8_t *payload, size_t len,
-                         int marker, uint32_t ts,
+                         int marker, uint16_t seq, uint32_t ts,
                          const uint8_t **au, size_t *au_len,
                          uint32_t *au_ts, int *key)
 {
@@ -82,6 +82,7 @@ int rtp_h264_depack_feed(rtp_h264_depack_t *d,
     if (d->have_ts && ts != d->ts && d->len > 0) {
         d->len = 0;
         d->in_fu = 0;
+        d->have_seq = 0;
     }
 
     int type = payload[0] & 0x1F;
@@ -91,6 +92,7 @@ int rtp_h264_depack_feed(rtp_h264_depack_t *d,
         int rc = h264_append_nal(d, payload, len);
         if (rc != NSBC_OK) { d->len = 0; return rc; }
         d->in_fu = 0;
+        d->have_seq = 0;
     } else if (type == 24) {
         /* STAP-A: 2 字节长度前缀的 NAL 序列 */
         size_t off = 1;
@@ -103,6 +105,7 @@ int rtp_h264_depack_feed(rtp_h264_depack_t *d,
             off += nl;
         }
         d->in_fu = 0;
+        d->have_seq = 0;
     } else if (type == 28) {
         /* FU-A: indicator + fu_header */
         if (len < 3) return 0;
@@ -111,6 +114,10 @@ int rtp_h264_depack_feed(rtp_h264_depack_t *d,
         int end   = (fu & 0x40) != 0;
         int nt    = fu & 0x1F;
         if (start) {
+            /* ★ P0-1 RACE-FIX：新 FU-A 开始 → 重置 seq tracking，
+             * 期待下一中间 FU 的 seq = 当前 seq + 1 */
+            d->expect_seq = (uint16_t)(seq + 1);
+            d->have_seq = 1;
             uint8_t nh = (uint8_t)((payload[0] & 0xE0) | (uint8_t)nt);
             int rc = au_append(&d->au, &d->len, &d->cap, k_start_code, 4);
             if (rc == NSBC_OK)
@@ -120,19 +127,35 @@ int rtp_h264_depack_feed(rtp_h264_depack_t *d,
             if (rc != NSBC_OK) { d->len = 0; return rc; }
             d->in_fu = 1;
         } else {
-            /* 中间 FU：必须 in_fu 才能追加，否则是 gap（S 包丢了）→ 丢 AU。
-             * 参考 rtp_reasm.c:234-237 的正确实现 */
+            /* 中间 FU：必须满足两个条件
+             *   1. d->in_fu=1（S 包已到）
+             *   2. seq == expect_seq（P0-1：丢包/乱序检测） */
             if (!d->in_fu) {
                 llog(LOG_DEBUG, "rtp_vid",
                      "h264_fua_gap: fu_pkt start=F but in_fu=0 (seq gap, drop prev %zuB)",
                      d->len);
                 d->len = 0;
+                d->have_seq = 0;
                 return 0;
             }
+            if (d->have_seq && seq != d->expect_seq) {
+                llog(LOG_DEBUG, "rtp_vid",
+                     "h264_fua_seq_gap: expect_seq=%u got=%u drop prev %zuB",
+                     (unsigned)d->expect_seq, (unsigned)seq, d->len);
+                d->len = 0;
+                d->in_fu = 0;
+                d->have_seq = 0;
+                return 0;
+            }
+            /* 正常：更新期望 seq，追加 payload */
+            d->expect_seq = (uint16_t)(seq + 1);
             int rc = au_append(&d->au, &d->len, &d->cap, payload + 2, len - 2);
-            if (rc != NSBC_OK) { d->len = 0; d->in_fu = 0; return rc; }
+            if (rc != NSBC_OK) { d->len = 0; d->in_fu = 0; d->have_seq = 0; return rc; }
         }
-        if (end) d->in_fu = 0;
+        if (end) {
+            d->in_fu = 0;
+            d->have_seq = 0;
+        }
     } else {
         /* 其他类型（STAP-B/MTAP/FU-B）不支持，忽略 */
         return 0;
@@ -151,6 +174,7 @@ int rtp_h264_depack_feed(rtp_h264_depack_t *d,
     *key    = rtp_video_is_keyframe(RTP_PAYLOAD_H264, d->au, d->len);
     d->len  = 0;
     d->in_fu = 0;
+    d->have_seq = 0;
     return 1;
 }
 
@@ -166,6 +190,7 @@ int rtp_h264_depack_flush(rtp_h264_depack_t *d, uint32_t new_ts,
         /* FU-A 分片未收完：该 AU 不完整，丢弃等下一帧 */
         d->len = 0;
         d->in_fu = 0;
+        d->have_seq = 0;
         return 0;
     }
     au_zero_tail(d->au, d->cap, d->len);
@@ -175,6 +200,7 @@ int rtp_h264_depack_flush(rtp_h264_depack_t *d, uint32_t new_ts,
     *key    = rtp_video_is_keyframe(RTP_PAYLOAD_H264, d->au, d->len);
     d->len  = 0;
     d->in_fu = 0;
+    d->have_seq = 0;
     return 1;
 }
 
@@ -205,7 +231,7 @@ static int h265_append_nal(rtp_h265_depack_t *d, const uint8_t *nal, size_t len)
 
 int rtp_h265_depack_feed(rtp_h265_depack_t *d,
                          const uint8_t *payload, size_t len,
-                         int marker, uint32_t ts,
+                         int marker, uint16_t seq, uint32_t ts,
                          const uint8_t **au, size_t *au_len,
                          uint32_t *au_ts, int *key)
 {
@@ -215,6 +241,7 @@ int rtp_h265_depack_feed(rtp_h265_depack_t *d,
     if (d->have_ts && ts != d->ts && d->len > 0) {
         d->len = 0;
         d->in_fu = 0;
+        d->have_seq = 0;
     }
 
     int type = (payload[0] >> 1) & 0x3F;
@@ -224,6 +251,7 @@ int rtp_h265_depack_feed(rtp_h265_depack_t *d,
         int rc = h265_append_nal(d, payload, len);
         if (rc != NSBC_OK) { d->len = 0; return rc; }
         d->in_fu = 0;
+        d->have_seq = 0;
     } else if (type == 48) {
         /* AP：PayloadHdr(2) + [2 字节 NAL 长度 + NAL]...
          * 假设 sprop-max-don-diff=0（无 DONL）——主流 SDP 均如此。 */
@@ -237,6 +265,7 @@ int rtp_h265_depack_feed(rtp_h265_depack_t *d,
             off += nl;
         }
         d->in_fu = 0;
+        d->have_seq = 0;
     } else if (type == 49) {
         /* FU：PayloadHdr(2) + FU header(1)，重建 2 字节 NAL 头 */
         if (len < 3) return 0;
@@ -245,6 +274,9 @@ int rtp_h265_depack_feed(rtp_h265_depack_t *d,
         int end   = (fu & 0x40) != 0;
         int nt    = fu & 0x3F;
         if (start) {
+            /* ★ P0-1 RACE-FIX：同 H.264 —— 新 FU 开始重置 seq tracking */
+            d->expect_seq = (uint16_t)(seq + 1);
+            d->have_seq = 1;
             uint8_t nh[2];
             /* 保留 F / LayerId，替换 NAL 类型；TID/LayerId 低位沿用原 PayloadHdr */
             nh[0] = (uint8_t)((payload[0] & 0x81) | ((uint8_t)nt << 1));
@@ -256,11 +288,30 @@ int rtp_h265_depack_feed(rtp_h265_depack_t *d,
                 rc = au_append(&d->au, &d->len, &d->cap, payload + 3, len - 3);
             if (rc != NSBC_OK) { d->len = 0; return rc; }
             d->in_fu = 1;
-        } else if (d->in_fu) {
+        } else {
+            /* 中间 FU：in_fu=1 且 seq 连续（P0-1）*/
+            if (!d->in_fu) {
+                d->len = 0;
+                d->have_seq = 0;
+                return 0;
+            }
+            if (d->have_seq && seq != d->expect_seq) {
+                llog(LOG_DEBUG, "rtp_vid",
+                     "h265_fu_seq_gap: expect_seq=%u got=%u drop prev %zuB",
+                     (unsigned)d->expect_seq, (unsigned)seq, d->len);
+                d->len = 0;
+                d->in_fu = 0;
+                d->have_seq = 0;
+                return 0;
+            }
+            d->expect_seq = (uint16_t)(seq + 1);
             int rc = au_append(&d->au, &d->len, &d->cap, payload + 3, len - 3);
-            if (rc != NSBC_OK) { d->len = 0; d->in_fu = 0; return rc; }
+            if (rc != NSBC_OK) { d->len = 0; d->in_fu = 0; d->have_seq = 0; return rc; }
         }
-        if (end) d->in_fu = 0;
+        if (end) {
+            d->in_fu = 0;
+            d->have_seq = 0;
+        }
     } else {
         /* PACI(50)/保留类型不支持，忽略 */
         return 0;
@@ -279,6 +330,7 @@ int rtp_h265_depack_feed(rtp_h265_depack_t *d,
     *key    = rtp_video_is_keyframe(RTP_PAYLOAD_H265, d->au, d->len);
     d->len   = 0;
     d->in_fu = 0;
+    d->have_seq = 0;
     return 1;
 }
 

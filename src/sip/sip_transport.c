@@ -244,11 +244,15 @@ int sip_tr_reply_last(const char *buf, size_t len)
 {
     if (!buf || len == 0) return NSBC_INVAL;
 
-    /* TCP/TLS：用缓存的 conn fd 直接 write（对端主动建立连接，复用同一 conn 回包）*/
+    /* TCP/TLS：用缓存的 conn fd 直接回包（对端主动建立连接，复用同一 conn）
+     * ★ P0-2 RACE-FIX：用 send(MSG_NOSIGNAL) 替代裸 write()。
+     * 同文件 sip_tcp_flush(L548) 已证明 fd 是非阻塞的，send 在 TCP 窗口满时
+     * 返回 EAGAIN 而非阻塞 reactor 线程。424 是 boundary reject，丢了只是没拒
+     * — 对端重传时 txn 会收到，或顶层会再尝试回复，无需重发。 */
     if (g_reply_conn_last && g_reply_conn_last->fd >= 0
         && !g_reply_conn_last->dead) {
         pthread_mutex_lock(&g_reply_conn_last->sbuf_lock);
-        ssize_t sent = write(g_reply_conn_last->fd, buf, len);
+        ssize_t sent = send(g_reply_conn_last->fd, buf, len, MSG_NOSIGNAL);
         pthread_mutex_unlock(&g_reply_conn_last->sbuf_lock);
         if (sent == (ssize_t)len) {
             char ip[INET6_ADDRSTRLEN] = {0};
@@ -257,8 +261,22 @@ int sip_tr_reply_last(const char *buf, size_t len)
                  ip, nsbc_sa_port(&g_reply_conn_last->peer), len);
             return NSBC_OK;
         }
-        llog(LOG_WARN, "tr", "reply_last TCP/TLS write fail sent=%zd expect=%zu",
-             sent, len);
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* 非阻塞 fd 上 TCP 窗口满 — 丢包不拒（boundary reply，对端重传时
+             * txn 路由 / b2b_on_rx 还会到达，424 不是必须送达的业务关键包）*/
+            char ip[INET6_ADDRSTRLEN] = {0};
+            nsbc_sa_fmt(&g_reply_conn_last->peer, ip, sizeof(ip));
+            static _Thread_local int eagain_dropped = 0;
+            if (eagain_dropped++ < 5) {
+                llog(LOG_WARN, "tr",
+                     "reply_last TCP/TLS EAGAIN (TCP window full), drop → %s:%d",
+                     ip, nsbc_sa_port(&g_reply_conn_last->peer));
+            }
+            return NSBC_ERR;
+        }
+        llog(LOG_WARN, "tr",
+             "reply_last TCP/TLS send fail sent=%zd expect=%zu errno=%d(%s)",
+             sent, len, errno, strerror(errno));
         return NSBC_ERR;
     }
 

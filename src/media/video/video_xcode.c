@@ -327,7 +327,7 @@ static int xcode_deliver_au(video_xcode_t *vx, const uint8_t *au, size_t au_len,
 
 int video_xcode_input(video_xcode_t *vx,
                       const uint8_t *payload, size_t len,
-                      int marker, uint32_t rtp_ts,
+                      int marker, uint16_t rtp_seq, uint32_t rtp_ts,
                       video_xcode_emit_fn emit, void *ud)
 {
     /* emit 可为 NULL：此时只走 AU sink（录制），不产出 RTP 包 */
@@ -350,7 +350,8 @@ int video_xcode_input(video_xcode_t *vx,
     }
 
     if (vx->src_kind == 1)
-        r = rtp_h264_depack_feed(&vx->dep.h264, payload, len, marker, rtp_ts,
+        r = rtp_h264_depack_feed(&vx->dep.h264, payload, len,
+                                 marker, rtp_seq, rtp_ts,
                                  &au, &au_len, &au_ts, &key);
     else if (vx->src_kind == 2)
         r = rtp_vp9_depack_feed(&vx->dep.vp9, payload, len, marker, rtp_ts,
@@ -359,7 +360,8 @@ int video_xcode_input(video_xcode_t *vx,
         r = rtp_vp8_depack_feed(&vx->dep.vp8, payload, len, marker, rtp_ts,
                                 &au, &au_len, &au_ts, &key);
     else
-        r = rtp_h265_depack_feed(&vx->dep.h265, payload, len, marker, rtp_ts,
+        r = rtp_h265_depack_feed(&vx->dep.h265, payload, len,
+                                 marker, rtp_seq, rtp_ts,
                                  &au, &au_len, &au_ts, &key);
 
     if (r < 0) return r;

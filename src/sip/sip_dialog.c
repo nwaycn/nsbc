@@ -150,18 +150,18 @@ sip_dialog_t *dlg_uas_new(dlg_mgr_t *m, const sip_msg_t *req)
             ++n;
         }
     }
-    if (n == 0) {
-        /* 无 Record-Route → dialog route set 从 Route 头来
-         * （典型场景：UE 从 REGISTER Service-Route 拷过来的 Route: <sip:p-cscf;lr>） */
-        for (sip_hdr_t *rh = sip_hdr_get(req, SIP_H_ROUTE);
-             rh && n < DLG_ROUTE_MAX; rh = sip_hdr_next(req, rh)) {
-            if (rh->value.p && rh->value.len > 0) {
-                snprintf(d->routes[n], sizeof(d->routes[n]), "%.*s",
-                         (int)rh->value.len, rh->value.p);
-                ++n;
-            }
-        }
-    }
+    /* ★ B2BUA proxy 模式下，**绝对不能**从入站 INVITE 的 Route 头构造 dialog route set。
+     *
+     * RFC 3261 §12.2.1 说"dialog route set = 请求的 Record-Route 顺序"。当请求无 Record-Route 时，
+     * UAC 带的 Route 头是它从 REGISTER Service-Route 拷来的（RFC 3608 §6.1）—— 这是 UA 自己的
+     * outbound proxy 链，不是 B2BUA proxy 应该继承的路由。B2BUA 自己决定怎么路由到下一跳。
+     *
+     * 典型踩坑：MicroSIP 配了 OpenSIPS (10.0.0.80) 做 outbound → INVITE 带 Route: <sip:10.0.0.80;lr>
+     * → 旧代码 fallback 拷进 dialog.routes → leg[0].routes 也带黑洞 → send_bye_leg 拼 BYE 时
+     *   route_block() 把 Route 头带进去 → MicroSIP 沿 Route 走 10.0.0.80 → 黑洞挂断。
+     *
+     * 只有 Record-Route 是权威代理链（proxy 显式记录的），Route 头是 UA 的配置，B2BUA 不继承。
+     */
     d->nroutes = n;
 
     dlg_shard_t *s = shard(m, d->callid, strlen(d->callid), d->local_tag,

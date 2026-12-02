@@ -24,22 +24,27 @@ extern "C" {
 
 /* ---------------------------------------------------------------- H.264 */
 typedef struct {
-    uint8_t *au;
-    size_t   len;
-    size_t   cap;
-    uint32_t ts;
-    int      have_ts;
-    int      in_fu;
+    uint8_t  *au;
+    size_t    len;
+    size_t    cap;
+    uint32_t  ts;
+    int       have_ts;
+    int       in_fu;
+    /* ★ P0-1 RACE-FIX：FU-A mid-seq gap 检测 —— S 包记录后期望 seq+1，
+     * 中间 FU 若跳 seq（丢包/乱序）→ 整 AU 丢弃（AU 字节错位 → 解码器崩溃）*/
+    uint16_t  expect_seq;
+    int       have_seq;
 } rtp_h264_depack_t;
 
 int  rtp_h264_depack_init(rtp_h264_depack_t *d);
 void rtp_h264_depack_free(rtp_h264_depack_t *d);
 
 /* 返回 1=产出完整 access unit；0=尚未收齐；<0=参数/内存错误。
- * 输出指针仅在下次 feed 前有效。key=1 表示含 IDR/SPS。 */
+ * 输出指针仅在下次 feed 前有效。key=1 表示含 IDR/SPS。
+ * seq 用于 FU-A 分片连续性校验（P0-1），非 FU-A 帧任意值均可。 */
 int  rtp_h264_depack_feed(rtp_h264_depack_t *d,
                           const uint8_t *payload, size_t len,
-                          int marker, uint32_t ts,
+                          int marker, uint16_t seq, uint32_t ts,
                           const uint8_t **au, size_t *au_len,
                           uint32_t *au_ts, int *key);
 
@@ -91,21 +96,25 @@ int  rtp_vp9_depack_feed(rtp_vp9_depack_t *d,
 /* RFC 7798 —— 2 字节 NAL 头 / AP(48) / FU(49)；NAL 重建后仍用 Annex-B 起始码拼接。
  * 与 H.264 解包器相同的“每方向一个实例、单线程、按需扩容”约定。 */
 typedef struct {
-    uint8_t *au;
-    size_t   len;
-    size_t   cap;
-    uint32_t ts;
-    int      have_ts;
-    int      in_fu;
+    uint8_t  *au;
+    size_t    len;
+    size_t    cap;
+    uint32_t  ts;
+    int       have_ts;
+    int       in_fu;
+    /* ★ P0-1 RACE-FIX：同 H.264 —— FU 分片连续性校验 */
+    uint16_t  expect_seq;
+    int       have_seq;
 } rtp_h265_depack_t;
 
 int  rtp_h265_depack_init(rtp_h265_depack_t *d);
 void rtp_h265_depack_free(rtp_h265_depack_t *d);
 
-/* 返回 1=产出完整 access unit；0=尚未收齐；<0=参数/内存错误。 */
+/* 返回 1=产出完整 access unit；0=尚未收齐；<0=参数/内存错误。
+ * seq 用于 FU 分片连续性校验（P0-1），非 FU 帧任意值均可。 */
 int  rtp_h265_depack_feed(rtp_h265_depack_t *d,
                           const uint8_t *payload, size_t len,
-                          int marker, uint32_t ts,
+                          int marker, uint16_t seq, uint32_t ts,
                           const uint8_t **au, size_t *au_len,
                           uint32_t *au_ts, int *key);
 

@@ -2686,6 +2686,7 @@ static void respond_a(b2b_call_t *c, int status, const char *body,
         const nsbc_sa_t *peer = txn_peer(t);
         char src_ip[INET6_ADDRSTRLEN] = "";
         uint16_t src_port = peer ? nsbc_sa_port(peer) : 0;
+        int fam = peer ? peer->ss.ss_family : -1;
         if (peer && peer->ss.ss_family == AF_INET) {
             inet_ntop(AF_INET, &((const struct sockaddr_in *)&peer->ss)->sin_addr,
                       src_ip, sizeof(src_ip));
@@ -2693,7 +2694,12 @@ static void respond_a(b2b_call_t *c, int status, const char *body,
             inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&peer->ss)->sin6_addr,
                       src_ip, sizeof(src_ip));
         }
+        size_t before_patch = len;
         sip_via_patch_received_rport(out, &len, sizeof(out), src_ip, src_port);
+        llog(LOG_INFO, "b2b",
+             "★VIA_PATCH status=%d peer_fam=%d ip='%s' port=%u before=%zu after=%zu "
+             "via_hdr=%.120s",
+             status, fam, src_ip, src_port, before_patch, len, out);
     }
     int trc = txn_send_response(t, out, len, now_ms());
     llog(LOG_INFO, "b2b", "respond_a: txn_send_response rc=%d len=%zu t=%p status=%d", trc, len, t, status);
@@ -3906,6 +3912,27 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         }
         if (ev == TXN_EV_FINAL && m) {
             b2b_leg_t *b = &c->leg[1];  /* 外层作用域——P1-12 challenge 块也用 */
+            {
+                /* ★★★ P0 ROOT-CAUSE DIAG：直接从 sip_msg_t 内部看 parse 结果
+                 * 对比 sip_hdr_get(m, SIP_H_FROM) 的 value.p/len 是否正确 */
+                sip_hdr_t *hf = sip_hdr_get(m, SIP_H_FROM);
+                sip_hdr_t *ht = sip_hdr_get(m, SIP_H_TO);
+                size_t from_hlen = hf ? hf->value.len : 0;
+                size_t to_hlen = ht ? ht->value.len : 0;
+                llog(LOG_INFO, "b2b",
+                     "★DIAG_PARSED_HDRS status=%d nhdrs=%d "
+                     "FROM_val_p=%p FROM_val_len=%zu FROM_val=%.200s "
+                     "TO_val_p=%p TO_val_len=%zu TO_val=%.200s "
+                     "LEG_loc=[%.64s] LEG_rem=[%.64s] LEG_peer=[%.64s]",
+                     m->status, m->nhdrs,
+                     hf ? hf->value.p : NULL, from_hlen,
+                     hf ? hf->value.p : "(no-from)",
+                     ht ? ht->value.p : NULL, to_hlen,
+                     ht ? ht->value.p : "(no-to)",
+                     c->leg[1].loc_tag[0] ? c->leg[1].loc_tag : "(no-loc)",
+                     c->leg[1].rem_tag[0] ? c->leg[1].rem_tag : "(no-rem)",
+                     c->leg[1].peer_tag[0] ? c->leg[1].peer_tag : "(no-peer)");
+            }
             tok_from_tag(m, c->leg[1].rem_tag, DLG_TAG_MAX);
             tok_to_tag(m, c->leg[1].peer_tag, DLG_TAG_MAX);
             {
@@ -3913,11 +3940,18 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 char mttag[DLG_TAG_MAX] = "(no-to-tag)";
                 tok_from_tag(m, mftag, sizeof(mftag));
                 tok_to_tag(m, mttag, sizeof(mttag));
+                /* ★ P0 diag: 直接 dump 原始 From/To header value，确认
+                 * txn 层是否改写过 From header 或 sip_parse 是否继承了错误值 */
+                sip_hdr_t *hf = sip_hdr_get(m, SIP_H_FROM);
+                sip_hdr_t *ht = sip_hdr_get(m, SIP_H_TO);
                 llog(LOG_INFO, "b2b",
                      "★B200OK_TAGS m.status=%d msg.From.tag=[%s] msg.To.tag=[%s] "
-                     "→ set leg1.rem_tag=[%s] leg1.peer_tag=[%s] loc_tag=[%s]",
+                     "→ set leg1.rem_tag=[%s] leg1.peer_tag=[%s] loc_tag=[%s] "
+                     "RAW_FROM=%.200s RAW_TO=%.200s",
                      m->status, mftag, mttag,
-                     c->leg[1].rem_tag, c->leg[1].peer_tag, c->leg[1].loc_tag);
+                     c->leg[1].rem_tag, c->leg[1].peer_tag, c->leg[1].loc_tag,
+                     hf ? hf->value.p : "(no-from)",
+                     ht ? ht->value.p : "(no-to)");
             }
             dlg_uac_on_response(co->cfg.dlg, m);
             disarm_noanswer_timer(c); /* 任何终态都 disarm ring timer */
@@ -8483,7 +8517,7 @@ void b2b_on_rx(void *ud, sip_tr_proto_t proto, const nsbc_sa_t *src,
             const char *to_v     = h_to     ? (char *)h_to->value.p     : "unknown";
             size_t      to_vl    = h_to     ? h_to->value.len          : strlen(to_v);
 
-            static char resp[1024];
+            static __thread char resp[1024];  /* ★ P0-3 FIX: reactor pool 多线程安全 */
             int n = snprintf(resp, sizeof(resp),
                 "SIP/2.0 424 Failed Dependency\r\n"
                 "Via: %.*s\r\n"

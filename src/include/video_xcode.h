@@ -41,10 +41,11 @@ video_xcode_t *video_xcode_create_tap(codec_id_t src, uint8_t src_pt);
 void video_xcode_destroy(video_xcode_t *vx);
 
 /* 输入一个源腿 RTP 载荷；收齐完整帧时内部解码/重编码并多次回调 emit。
- * 返回 0=已消费；<0=内部错误（调用方丢弃即可）。 */
+ * 返回 0=已消费；<0=内部错误（调用方丢弃即可）。
+ * rtp_seq 用于 FU-A/FU 分片连续性校验（P0-1），调用方传 pkt.seq。 */
 int video_xcode_input(video_xcode_t *vx,
                       const uint8_t *payload, size_t len,
-                      int marker, uint32_t rtp_ts,
+                      int marker, uint16_t rtp_seq, uint32_t rtp_ts,
                       video_xcode_emit_fn emit, void *ud);
 
 /* 取走一次“需要上游关键帧”的请求（PLI/FIR 由调用方发送）。 */
