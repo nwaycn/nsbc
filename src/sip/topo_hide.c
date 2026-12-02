@@ -879,7 +879,7 @@ int topo_egress_strip_raw(const char *in, size_t in_len, char **out, size_t *out
                 did_rewrite = 1;
             }
         }
-
+        }
         if (!did_rewrite) {
             /* 判定是否剥离 */
             int strip = 0;
