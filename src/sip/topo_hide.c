@@ -934,11 +934,11 @@ int topo_egress_strip_raw(const char *in, size_t in_len, char **out, size_t *out
     return NSBC_OK;
 }
 
-/* topo_egress / topo_user_agent 是 sip_msg_t 级别的预留 API（P0 阶段接线在
- * egress wire-format 层 topo_egress_strip_raw；sip_msg_t 级接线留 P1+）。
- * 头文件导出了声明，但外部暂无调用 —— 加 __attribute__((unused)) 消除 -Werror。*/
-int topo_egress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
-    __attribute__((unused));
+/* topo_egress / topo_user_agent 是头文件 topo_hide.h 导出的预留 API。
+ * 当前 P0 阶段外部暂无调用（真正的 egress 处理在 wire-format 层
+ * topo_egress_strip_raw 接线），加 __attribute__((unused)) 消除 -Werror。
+ * 将来 b2b/sip_msg_t 级接线直接复用这些函数，删除 attribute 即可。*/
+__attribute__((unused))
 int topo_egress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
 {
     (void)trusted;
@@ -956,8 +956,7 @@ int topo_egress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
     return NSBC_OK;
 }
 
-const char *topo_user_agent(const topo_pol_t *p)
-    __attribute__((unused));
+__attribute__((unused))
 const char *topo_user_agent(const topo_pol_t *p)
 {
     if (p && p->user_agent[0] != '\0')
