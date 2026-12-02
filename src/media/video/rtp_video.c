@@ -1,5 +1,6 @@
 /* 视频 RTP 打包 / 解包实现（RFC 6184 / RFC 7798 / RFC 7741 / RFC 9628） */
 #include "rtp_video.h"
+#include "log.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -118,7 +119,16 @@ int rtp_h264_depack_feed(rtp_h264_depack_t *d,
                 rc = au_append(&d->au, &d->len, &d->cap, payload + 2, len - 2);
             if (rc != NSBC_OK) { d->len = 0; return rc; }
             d->in_fu = 1;
-        } else if (d->in_fu) {
+        } else {
+            /* 中间 FU：必须 in_fu 才能追加，否则是 gap（S 包丢了）→ 丢 AU。
+             * 参考 rtp_reasm.c:234-237 的正确实现 */
+            if (!d->in_fu) {
+                llog(LOG_DEBUG, "rtp_vid",
+                     "h264_fua_gap: fu_pkt start=F but in_fu=0 (seq gap, drop prev %zuB)",
+                     d->len);
+                d->len = 0;
+                return 0;
+            }
             int rc = au_append(&d->au, &d->len, &d->cap, payload + 2, len - 2);
             if (rc != NSBC_OK) { d->len = 0; d->in_fu = 0; return rc; }
         }

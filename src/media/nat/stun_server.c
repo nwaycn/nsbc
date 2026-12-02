@@ -1,15 +1,12 @@
 /* NSBC STUN Server — RFC 5389  Binding Request/Response
  *
- * 最小实现（Phase 1）：
- *   - UDP bind (默认 :3478) → pthread recvfrom loop
- *   - Binding Request (method=1, class=0) → Binding Success Response (0x0101)
- *   - 返回 MAPPED-ADDRESS (legacy) + XOR-MAPPED-ADDRESS (RFC 5389 推荐)
- *   - FINGERPRINT (CRC32 ^ "STUN") — 请求带就回带
- *   - SOFTWARE (NSBC/<ver>)
+ * Phase 2 (2026-12-02 加固):
+ *   - 强制 FINGERPRINT 属性（RFC 5389 §15.5 "MUST 存在"，无 FINGERPRINT 的请求直接拒）
+ *   - per-source IP 固定窗口限速（MAX_REQ_PER_SEC = 5）
+ *   - SOFTWARE 去版本号（防 UA 指纹采集）
+ *   - 绑定地址可 cfg（nat.stun.bind_addr，默认 0.0.0.0）
  *
- * 复用 src/include/stun_msg.h：stun_parse(), stun_attr_find()
- * 自己实现：Binding Success Response 构造 + CRC32
- *
+ * 复现 stun_msg.h 解析 + 自己实现构造 + CRC32
  * 线程模型：单 pthread recvfrom loop，每包无状态处理
  */
 #ifndef _GNU_SOURCE
@@ -24,7 +21,10 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netinet/in.h>
@@ -38,6 +38,12 @@
 /* ==== RFC 5389 响应 class/method ==== */
 #define STUN_CLASS_SUCCESS   0x10   /* bit4 = C0 */
 #define STUN_FINGERPRINT_XOR 0x5354554eu   /* "STUN" */
+
+/* ==== P0 加固：限速常量 ==== */
+#define STUN_RATE_WINDOW_SEC   1         /* 固定窗口 1 秒 */
+#define STUN_RATE_MAX_PER_IP   5         /* 每源 IP ≤ 5 req/s */
+#define STUN_RATE_BUCKET_SZ    256       /* 最多跟踪 256 个活跃 IP（哈希链）*/
+#define STUN_REQUIRE_FP        1         /* 默认强制 FINGERPRINT（RFC 5389）*/
 
 /* ==== CRC32 (IEEE 802.3) — stun_msg.c 没有，自己做 ==== */
 static uint32_t stun_crc32(const uint8_t *data, size_t len)
@@ -197,22 +203,73 @@ typedef struct {
 
 static stun_state_t g_stun = { .fd = -1 };
 
+/* ==== P0 加固：per-source IP 固定窗口限速 ==== */
+typedef struct {
+    uint32_t ip_be;              /* 大端序 IPv4（key） */
+    time_t   window_start;       /* 当前窗口起点 */
+    int      count;              /* 窗口内请求数 */
+} stun_rate_t;
+
+static stun_rate_t g_rate_bucket[STUN_RATE_BUCKET_SZ];
+
+static int stun_rate_check(uint32_t ip_be)
+{
+    time_t now = time(NULL);
+    /* 先找已有 */
+    int slot = -1;
+    for (int i = 0; i < STUN_RATE_BUCKET_SZ; ++i) {
+        if (g_rate_bucket[i].ip_be == ip_be) { slot = i; break; }
+        if (g_rate_bucket[i].ip_be == 0) {
+            if (slot < 0) slot = i;  /* 空槽备选 */
+        }
+    }
+    if (slot < 0) {
+        /* 桶满：拒绝（策略保守，STUN 请求应来自少量 ICE 客户端）*/
+        return 0;
+    }
+    stun_rate_t *r = &g_rate_bucket[slot];
+    if (r->window_start == 0 || now - r->window_start >= STUN_RATE_WINDOW_SEC) {
+        /* 新窗口 */
+        r->window_start = now;
+        r->count = 0;
+        r->ip_be = ip_be;
+    }
+    r->count++;
+    if (r->count > STUN_RATE_MAX_PER_IP) {
+        static _Thread_local int rate_warned = 0;
+        if (!rate_warned++)
+            llog(LOG_WARN, "stun",
+                 "rate_limited: 0x%08x exceeded %d req/s (drop)",
+                 ip_be, STUN_RATE_MAX_PER_IP);
+        return 0;
+    }
+    return 1;
+}
+
 /* ==== recvfrom 主循环 ==== */
 static void *stun_server_thread(void *ud)
 {
     (void)ud;
     char sw_version[64];
-    snprintf(sw_version, sizeof(sw_version), "NSBC/%s", NSBC_VERSION);
+    snprintf(sw_version, sizeof(sw_version), "NSBC");   /* P0 加固：去掉版本号 */
 
     static const int RECV_SZ = 2048;
     static const int SEND_SZ = 2048;
-    uint8_t *rcv = (uint8_t *)alloca(RECV_SZ);
-    uint8_t *snd = (uint8_t *)alloca(SEND_SZ);
+    /* P0 加固：alloca → malloc（2048×2 栈上分配在某些系统会 stack overflow）*/
+    uint8_t *rcv = (uint8_t *)malloc(RECV_SZ);
+    uint8_t *snd = (uint8_t *)malloc(SEND_SZ);
+    if (!rcv || !snd) {
+        llog(LOG_ERR, "stun", "malloc rcv/snd fail");
+        free(rcv); free(snd);
+        return NULL;
+    }
 
     struct sockaddr_in cli;
     socklen_t cli_len;
 
-    llog(LOG_INFO, "stun", "server thread started, UDP :%u", g_stun.port);
+    llog(LOG_INFO, "stun",
+         "server thread started, UDP :%u require_fp=%d rate_limit=%d/s/ip",
+         g_stun.port, STUN_REQUIRE_FP, STUN_RATE_MAX_PER_IP);
 
     for (;;) {
         if (g_stun.stop_flag) break;
@@ -224,8 +281,7 @@ static void *stun_server_thread(void *ud)
                              (struct sockaddr *)&cli, &cli_len);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
-                continue;   /* 超时或信号中断 → 回到顶部检查 stop_flag */
-            /* 其他错误（EBADF 等）：打日志但不退出 */
+                continue;
             static int err_warned = 0;
             if (!err_warned++)
                 llog(LOG_WARN, "stun", "recvfrom errno=%d(%s) — continue",
@@ -233,6 +289,11 @@ static void *stun_server_thread(void *ud)
             continue;
         }
         if (n < STUN_HDR_LEN) continue;
+
+        /* P0 加固：per-source IP 限速 */
+        uint32_t sip = (uint32_t)cli.sin_addr.s_addr;
+        if (!stun_rate_check(sip))
+            continue;
 
         /* 用 stun_msg.h 解析 */
         stun_msg_t msg;
@@ -242,13 +303,20 @@ static void *stun_server_thread(void *ud)
         if (stun_class(&msg) != STUN_C_REQUEST) continue;
         if (stun_method(&msg) != STUN_M_BINDING) continue;
 
-        /* 检查请求里有没有 FINGERPRINT */
+        /* P0 加固：强制 FINGERPRINT（RFC 5389 §15.5 "MUST 存在"）
+         * 无 FINGERPRINT → 大概率 spoofed amplification 攻击包 → 直接丢 */
         int need_fp = 0;
         stun_attr_t fp_attr;
         if (stun_attr_find(&msg, STUN_A_FINGERPRINT, &fp_attr))
             need_fp = 1;
+        else if (STUN_REQUIRE_FP) {
+            static _Thread_local int fp_dropped = 0;
+            if (fp_dropped++ < 5)
+                llog(LOG_INFO, "stun", "drop: binding_req without FINGERPRINT (suspicious)");
+            continue;
+        }
 
-        /* 构造响应（TID 原样复制） */
+        /* 构造响应（TID 原样复制）*/
         int resp_len = build_binding_success(
             msg.tid, &cli, sw_version, need_fp,
             snd, SEND_SZ);
@@ -262,6 +330,7 @@ static void *stun_server_thread(void *ud)
             llog(LOG_DEBUG, "stun", "binding_req count=%u", g_stun.req_count);
     }
 
+    free(rcv); free(snd);
     llog(LOG_INFO, "stun", "server thread stopped, total_req=%u", g_stun.req_count);
     return NULL;
 }

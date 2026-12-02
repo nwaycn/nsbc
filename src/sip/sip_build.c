@@ -159,7 +159,7 @@ int sip_build_response(char *buf, size_t cap, const sip_msg_t *req,
     /* User-Agent：sip_build_response 没有 sip_req_spec_t 参数，
      * 所以直接写默认值（topo_hide egress 层会覆盖 response 的 UA 头，
      * 这里只作为 response 构建时的默认值）。 */
-    sipb_cat(&b, "User-Agent: NSBC/2.7\r\n");
+    sipb_cat(&b, "User-Agent: NSBC\r\n");
     if (extra)
         sipb_cat(&b, extra);
     if (body && bodylen)
@@ -255,7 +255,7 @@ int sip_build_request(char *buf, size_t cap, const sip_req_spec_t *s)
     if (s->user_agent)
         sipb_catf(&b, "User-Agent: %s\r\n", s->user_agent);
     else
-        sipb_cat(&b, "User-Agent: NSBC/2.7\r\n");
+        sipb_cat(&b, "User-Agent: NSBC\r\n");
     if (s->extra)
         sipb_cat(&b, s->extra);
     if (s->body && s->bodylen) {

@@ -657,8 +657,27 @@ static void bridge_video_frame_cb(void *ud, const uint8_t *frame,
 }
 #endif
 
+/* M1+ 视频录制 —— H.264 腿 vid_reasm 零转码路径的 AU 回调。
+ * vid_frame_cb_t 签名（4 参数）：与 bridge_rec_au_cb（5 参数，带 key）不同。
+ * Annex-B 重组完整 AU 后调用，喂 rec_feed_video 落盘。 */
+static void bridge_reasm_au_cb(void *ud, const uint8_t *au, size_t len,
+                               uint32_t ts)
+{
+    vid_hook_ud_t *u = (vid_hook_ud_t *)ud;
+    if (u == NULL || u->node == NULL || !b2b_call_is_alive(u->node->call))
+        return;
+    b2b_call_t *call = (b2b_call_t *)u->node->call;
+    int leg = u->side;
+    if (leg < 0 || leg > 1) return;
+    /* rec stop 用 __atomic_exchange(NULL) 摘 sess —— 这里必须原子读取 */
+    rec_sess_t *sess = (rec_sess_t *)__atomic_load_n(&call->rec[leg],
+                                                     __ATOMIC_ACQUIRE);
+    if (sess != NULL)
+        rec_feed_video(sess, au, len, ts);
+}
+
 /* M2 视频录制 —— VP8/VP9/H.265 腿经 rec_xcode 转成 H.264 后的 AU 回调。
- * 与 bridge_video_frame_cb 等价：按 side 取对应腿的录音 sess 喂帧。 */
+ * 与 bridge_reasm_au_cb 等价（前者零转码，后者重编码），签名多一个 key 参数。 */
 static void bridge_rec_au_cb(void *ud, const uint8_t *au, size_t len,
                              uint32_t ts, int key)
 {
@@ -2563,21 +2582,7 @@ static void relay_cb(int fd, uint32_t ev, void *arg)
      * 清 slots[fd].cb，这里也能拦截。 */
     if (__atomic_load_n(&r->dead, __ATOMIC_ACQUIRE))
         return;
-    /* DEBUG 2026-11-13: relay_cb 是否被 reactor 回调？
-     * P0-3 FIX: hits 是函数级 static，跨所有 relay 累计，所以新 relay 启动
-     * 时可能 hits 已经 > 10，导致前 10 次都不打印。改成 per-relay hits 存
-     * 在 relay 内部成员里（见 rtp_relay_t 的 cb_hits），但 struct 里没这个字段
-     * —— 简化：只要 hits <= 10 || hits % 1000 == 0 都打，确保生产首次 arm 时
-     * 能看到前几条。 */
-    {
-        static int hits = 0;
-        if (hits <= 10 || hits % 1000 == 0) {
-            fprintf(stderr, "[RELAY_CB] fd=%d ev=0x%x r=%p rtp=[%d,%d] rtcp=[%d,%d]\n",
-                    fd, (unsigned)ev, (void*)r,
-                    r->fd_rtp[0], r->fd_rtp[1], r->fd_rtcp[0], r->fd_rtcp[1]);
-        }
-        ++hits;
-    }
+    /* DEBUG 已清除（热路径 fprintf(stderr) 全局锁争用 P0 — 生产日志走 llog） */
     /* REQ-DTLS-001：STUN/DTLS/SRTP demux 全在 relay_recv_one 内部
      * （peek 分型：STUN 应答、DTLS 喂握手、SRTP 解密后 relay）——
      * 此处不做状态分流，避免 BIO_dgram 与 relay 层抢读同 fd。 */
@@ -7797,15 +7802,15 @@ static void build_leg_pmap(cnode_t *e, int side, const char *sdp, size_t len,
     llog(LOG_INFO, "media", "payload map side=%d n=%d", side, n);
 }
 
-/* ──────────── 视频录制规划（late-start 补建 rec_xcode 的独立入口） ────────────
+/* ──────────── 视频录制规划（late-start 补建 vid_reasm / rec_xcode 的独立入口） ────────────
  *
- * 和 bridge_confirm 内部录像规划块同逻辑，但有两个关键不同：
- *   1) 所有视频腿统一走 rec_xcode（src→H264 重编码），
- *      包括 H.264→H.264 —— 不再走零转码 vid_reasm 路径
- *   2) 录像 sess 检查时 bc->rec[side] 此刻应已非空（late-start 场景）
+ * 和 bridge_confirm 内部录像规划块同逻辑。录像时按源 codec 分流：
+ *   1) H.264 腿    → vid_reasm 零转码路径
+ *                    （Annex-B RTP 重组 → bridge_reasm_au_cb → rec_feed_video）
+ *   2) 非 H.264 腿 → rec_xcode 定向重编码（src→H264 → bridge_rec_au_cb → rec_feed_video）
  *
- * 幂等：sig 签名查重，bridge_confirm 早期已跑过一次，recording late-start
- * 再调时会跳过已建好的实例。
+ * 没有录像 sess 时所有腿都不建（省 CPU）。late-start 场景（recording.c app_record 触发）
+ * 录像 sess 此刻应已非空。幂等：cid+pt 签名查重，late-start 再调时跳过已建好的实例。
  *
  * ★ 锁纪律（防自死锁，2026-12-01 事故教训）：
  *   - _locked 版：调用方已持有 shard 锁（bridge_confirm 内部），
@@ -7870,8 +7875,13 @@ static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
             continue;
         }
 
-        /* ② 观察实例（tap）—— 非 H.264 腿始终有（抓图用）*/
-        if (cid != CODEC_H264) {
+        /* ② 观察实例（tap）—— 所有视频腿始终建（抓图用）。
+         *    tap_xcode 只做 RTP depack（不解码不编码），把源编码完整 AU 喂给
+         *    bridge_tap_au_cb → media_bug_dispatch_video_au → snapshot_job worker
+         *    线程做 FFmpeg H.264/Vp8 decode → MJPEG encode → 落盘。
+         *    与 vid_reasm / rec_xcode 并存（各自 sink 独立）。
+         *    ★ 注释见 video_xcode_create_tap: "供录像(H.264腿)与抓图(全部编码)使用" */
+        {
             int tsig = ((int)cid << 24) ^ ((int)r_pt[side] << 8);
             if (e->tap_xcode[side] == NULL ||
                 e->tap_xcode_sig[side] != tsig ||
@@ -7898,30 +7908,76 @@ static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
             }
         }
 
-        /* ③ 销毁旧 vid_reasm —— 所有腿统一走 rec_xcode，reasm 零转码路径废弃 */
-        if (e->vid_reasm[side] != NULL) {
-            vid_reasm_destroy(e->vid_reasm[side]);
-            e->vid_reasm[side] = NULL;
-            llog(LOG_INFO, "media",
-                 "VIDEO_REASM call=%p side=%d DESTROYED (replaced by rec_xcode)",
-                 call_key, side);
-        }
-
-        /* ④ 检查该腿是否有录音 sess —— 无 sess 不建 rec_xcode（省 CPU）*/
+        /* ③ 检查该腿是否有录音 sess —— 无 sess 不建任何录视频节点（省 CPU）*/
         rec_sess_t *rs = bc ? (rec_sess_t *)__atomic_load_n(&bc->rec[side],
                                                             __ATOMIC_ACQUIRE) : NULL;
         if (rs == NULL) {
+            /* 清理之前残留的 vid_reasm / rec_xcode（re-INVITE 后 codec 变化）*/
             if (e->rec_xcode[side] != NULL) {
                 cnode_drop_rec_xcode(e, side);
                 llog(LOG_INFO, "media",
                      "VIDEO_REC_XCODE call=%p side=%d DESTROYED (no rec sess)",
                      call_key, side);
             }
+            if (e->vid_reasm[side] != NULL) {
+                vid_reasm_destroy(e->vid_reasm[side]);
+                e->vid_reasm[side] = NULL;
+                llog(LOG_INFO, "media",
+                     "VIDEO_REASM call=%p side=%d DESTROYED (no rec sess)",
+                     call_key, side);
+            }
             continue;
         }
 
-        /* ⑤ 复用通话转码 —— 该腿已有 vxcode 且目标是 H264 时，
-         *    把录制 sink 挂到现有 vxcode 上，省掉一条独立解码+编码链 */
+        /* ── 按 codec 分流 ── */
+        if (cid == CODEC_H264) {
+            /* ④-H：H.264 腿 → vid_reasm 零转码路径
+             *    RTP 喂入 vid_reasm → Annex-B 重组 → bridge_reasm_au_cb → rec_feed_video
+             *    比 rec_xcode（libx264 decode + encode）省 CPU，质量无损。 */
+            if (e->rec_xcode[side] != NULL) {
+                /* H264 腿不该有 rec_xcode —— 清理掉（可能之前强制建了）*/
+                cnode_drop_rec_xcode(e, side);
+                llog(LOG_INFO, "media",
+                     "VIDEO_REC_XCODE call=%p side=%d DROPPED (H264 uses vid_reasm)",
+                     call_key, side);
+            }
+            if (e->vid_reasm[side] != NULL) {
+                llog(LOG_DEBUG, "media",
+                     "VIDEO_REASM call=%p side=%d SKIP (already built H264 pt=%u)",
+                     call_key, side, (unsigned)r_pt[side]);
+                continue;
+            }
+            vid_reasm_t *vr = NULL;
+            int rc = vid_reasm_create(&vr, bridge_reasm_au_cb, &e->rec_ud[side]);
+            if (rc != NSBC_OK || vr == NULL) {
+                llog(LOG_WARN, "media",
+                     "VIDEO_REASM call=%p side=%d CREATE FAIL H264(pt=%u)"
+                     " — video 轨将缺失（检查内存）",
+                     call_key, side, (unsigned)r_pt[side]);
+                continue;
+            }
+            e->rec_ud[side].node = e;
+            e->rec_ud[side].side = side;
+            e->vid_reasm[side] = vr;
+            llog(LOG_INFO, "media",
+                 "VIDEO_REASM call=%p side=%d H264(pt=%u) CREATED (零转码录制)",
+                 call_key, side, (unsigned)r_pt[side]);
+            continue;
+        }
+
+        /* ④-V：非 H.264 腿 → rec_xcode 定向重编码（src→H264 落盘）*/
+
+        /* 清理之前残留的 vid_reasm（非 H264 腿不该有）*/
+        if (e->vid_reasm[side] != NULL) {
+            vid_reasm_destroy(e->vid_reasm[side]);
+            e->vid_reasm[side] = NULL;
+            llog(LOG_INFO, "media",
+                 "VIDEO_REASM call=%p side=%d DESTROYED (non-H264 uses rec_xcode)",
+                 call_key, side);
+        }
+
+        /* 复用通话转码 —— 该腿已有 vxcode 且目标是 H264 时，
+         * 把录制 sink 挂到现有 vxcode 上，省掉一条独立解码+编码链 */
         codec_id_t dst_cid = r_cid[1 - side];
         if (e->vxcode[side] != NULL && dst_cid == CODEC_H264) {
             if (e->rec_xcode[side] != NULL) cnode_drop_rec_xcode(e, side);
@@ -7935,8 +7991,7 @@ static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
             continue;
         }
 
-        /* ⑥ 强制建 rec_xcode —— 所有视频腿 src→H264 重编码
-         *    （包括 H.264→H.264，video_xcode_create 已放开 src==dst 限制）*/
+        /* 强制建 rec_xcode —— VP8/VP9/H.265 腿 src→H264 重编码 */
         int sig = ((int)cid << 24) ^ ((int)r_pt[side] << 8);
         if (e->rec_xcode[side] != NULL &&
             e->rec_xcode_sig[side] == sig &&
