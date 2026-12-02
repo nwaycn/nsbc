@@ -211,6 +211,14 @@ int bridge_register_call(bridge_mgr_t *m, void *call_key,
 int bridge_confirm(bridge_mgr_t *m, void *call_key, const char *offer,
                    size_t offer_len, const char *answer, size_t answer_len);
 
+/* 视频录制规划：检查每腿协商的视频 codec，确保录像路径有正确的转码链。
+ * 与 bridge_confirm 内录像规划块同逻辑，抽出来让 late-start 录像能
+ * 在录音 sess 创建后补建 rec_xcode。幂等（sig 签名查重）。
+ * 调用线程不限 —— 内部用 entry_get 自持 shard lock。
+ * 录像 sess 尚未创建时跳过，稍后再调会自动建。
+ * 所有视频腿统一走 rec_xcode 重编码（H.264→H.264 也走，不再零转码 reasm）。 */
+int bridge_plan_video_recording(bridge_mgr_t *m, void *call_key);
+
 /* 呼叫媒体面只读视图（REQ-MEDIA-SEC-003⑤ / REQ-OBS-010，OAM 低频路径）。
  * 数组下标为 relay 物理侧：[0]=朝 A（answer 对 A 广告 a_rtp，fd_rtp[0]
  * 收 A 报文）、[1]=朝 B（offer 对 B 广告 b_rtp，fd_rtp[1] 收 B 报文）；

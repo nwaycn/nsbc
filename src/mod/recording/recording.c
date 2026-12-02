@@ -514,6 +514,18 @@ static app_rc_t app_record_exec(app_ctx_t *c, const char *data, void *ud)
         __atomic_store_n((void **)&call->rec[leg], sess, __ATOMIC_RELEASE);
         llog(LOG_INFO, "rec", "app_record START callid=%s leg=%d sess=%p",
              call->leg[0].callid, leg, (void *)sess);
+        /* ★ late-start 录像补建视频转码节点（bridge_plan_video_recording 幂等）*/
+        {
+            bridge_mgr_t *bm = sig_bridge_instance(g_ctx);
+            if (bm) {
+                int rc = bridge_plan_video_recording(bm, call);
+                if (rc != NSBC_OK) {
+                    llog(LOG_WARN, "rec",
+                         "app_record: video_plan callid=%s rc=%d",
+                         call->leg[0].callid, rc);
+                }
+            }
+        }
     } else {
         rec_sess_t *sess = recording_find_by_callid(call->leg[0].callid, leg);
         if (sess) {

@@ -163,7 +163,10 @@ video_xcode_t *video_xcode_create(codec_id_t src, codec_id_t dst,
                                   uint8_t src_pt, uint8_t dst_pt,
                                   uint32_t out_ssrc)
 {
-    if (src == CODEC_NONE || dst == CODEC_NONE || src == dst) return NULL;
+    if (src == CODEC_NONE || dst == CODEC_NONE) return NULL;
+    /* src==dst 允许 —— 录像统一重编码（如 H.264→H.264 压成 baseline profile）。
+     * 但必须确认 codec_ops 有 decode+encode（同 codec 重编码仍然跑完整
+     * 解包→解码→编码链）。 */
 
     const codec_ops_t *dop = codec_registry_find(dst);
     if (!dop) return NULL;

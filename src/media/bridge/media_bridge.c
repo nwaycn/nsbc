@@ -1,4 +1,4 @@
-/*
+﻿/*
  * NSBC media bridge — RTP relay, DTLS-SRTP, SDP rewrite, transcoding orchestration.
  * Copyright 2024-2026 李浩 (Li Hao), 上海宁卫信息技术有限公司
  * Contact: 1354608370@qq.com
@@ -631,6 +631,7 @@ static int pt_in_list(uint8_t pt, const uint8_t *list, int count)
  * side=0 → call->rec[0]（A 腿音频录音 sess）
  * side=1 → call->rec[1]（B 腿音频录音 sess）
  * 两条腿都挂 video=1（recording.c start 时设置）；无 rec_sess（纯视频通话无录音）则跳过。 */
+#if 0
 static void bridge_video_frame_cb(void *ud, const uint8_t *frame,
                                   size_t len, uint32_t ts)
 {
@@ -654,6 +655,7 @@ static void bridge_video_frame_cb(void *ud, const uint8_t *frame,
                                     vssrc);
     }
 }
+#endif
 
 /* M2 视频录制 —— VP8/VP9/H.265 腿经 rec_xcode 转成 H.264 后的 AU 回调。
  * 与 bridge_video_frame_cb 等价：按 side 取对应腿的录音 sess 喂帧。 */
@@ -3572,6 +3574,7 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
     const char *p = in;
     const char *end = in + in_len;
     uint16_t media_port = rtp_port;
+    uint16_t sec_rtp_port = 0;  /* 当前 m= 段改写后的 RTP 端口（a=rtcp 占位改写用） */
     int media_idx = 0;
     /*  PLEN 方向：先算出 m=video 里最终保留 rtpmap 的 PT 集合，
      *  避免 fmt-list 保留全部 PT 而 rtpmap 只输出少数几条（非法 SDP）。 */
@@ -3611,6 +3614,27 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
             (memcmp(p, "a=rtcp:", 7) == 0 || memcmp(p, "a=X-nat:", 8) == 0)) {
             p = eol ? eol + 1 : end;
             continue;
+        }
+        /*  PLAIN：浏览器 offer 的 a=rtcp:9 IN IP4 0.0.0.0 是 discard 占位
+         *  （RFC 3605 port 9 = 不收 RTCP；0.0.0.0 是 WebRTC BUNDLE 副产物）。
+         *  原样透传给 Linphone/FreeSWITCH 会拿到伪 RTCP 端口/地址——这是与
+         *  FreeSWITCH offer 的最大可见差异。改写成 SBC 真实 RTCP 地址
+         *  （本段 RTP 端口 + 1，RFC 3550 §11），与 FS 生成的 offer 形态对齐。
+         *  判定从严：仅 port==9 且含 0.0.0.0 时才改，真实 a=rtcp 值不动。 */
+        if (dir == MB_SDP_PLAIN && llen >= 7 &&
+            memcmp(p, "a=rtcp:", 7) == 0 && sec_rtp_port != 0) {
+            int rport = atoi(p + 7);
+            if (rport == 9 && memmem(p, llen, "0.0.0.0", 7) != NULL) {
+                int n = snprintf(tmp, sizeof(tmp), "a=rtcp:%u IN IP4 %s",
+                                 (unsigned)(sec_rtp_port + 1u), ip);
+                if (n > 0 && (size_t)n < sizeof(tmp)) {
+                    outp = tmp;
+                    outlen = (size_t)n;
+                    llog(LOG_INFO, "media",
+                         "rewrite: a=rtcp placeholder 9/0.0.0.0 -> %u IN IP4 %s (dir=PLAIN)",
+                         (unsigned)(sec_rtp_port + 1u), ip);
+                }
+            }
         }
         if (dir == MB_SDP_PLAIN && llen >= 2 && p[0] == 'a' && p[1] == '=' &&
             attr_is_webrtc_only(p, llen)) {
@@ -3771,6 +3795,9 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
                         this_port = video_port;
                     (void)media_idx;
                 }
+                /* 记录本段改写后的真实 RTP 端口 —— a=rtcp 占位改写要用。
+                 * 覆盖上面三个分支（BYPASS 保留原端口 / port=0 拒绝 / relay 端口）。 */
+                sec_rtp_port = this_port;
 
                 const char *ps = port_end;
                 while (ps < p + llen && *ps == ' ') ++ps;
@@ -7770,6 +7797,199 @@ static void build_leg_pmap(cnode_t *e, int side, const char *sdp, size_t len,
     llog(LOG_INFO, "media", "payload map side=%d n=%d", side, n);
 }
 
+/* ──────────── 视频录制规划（late-start 补建 rec_xcode 的独立入口） ────────────
+ *
+ * 和 bridge_confirm 内部录像规划块同逻辑，但有两个关键不同：
+ *   1) 所有视频腿统一走 rec_xcode（src→H264 重编码），
+ *      包括 H.264→H.264 —— 不再走零转码 vid_reasm 路径
+ *   2) 录像 sess 检查时 bc->rec[side] 此刻应已非空（late-start 场景）
+ *
+ * 幂等：sig 签名查重，bridge_confirm 早期已跑过一次，recording late-start
+ * 再调时会跳过已建好的实例。
+ *
+ * ★ 锁纪律（防自死锁，2026-12-01 事故教训）：
+ *   - _locked 版：调用方已持有 shard 锁（bridge_confirm 内部），
+ *     直接复用传入的 e，绝不 entry_get（entry_get 会再锁同一 shard → 死锁）
+ *   - 对外版：无锁上下文（signaling resolve_cb / recording app_record），
+ *     先 entry_get 拿 e 再调 _locked */
+static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
+                                              void *call_key)
+{
+    if (!m || !e || !call_key) return NSBC_INVAL;
+
+    /* 拿 offer / B-SDP（bridge_confirm 执行过，SDP 原文已 stash 到 entry）*/
+    const char *offer   = e->a_offer_sdp;
+    size_t      offer_l = e->a_offer_len;
+    const char *b_sdp   = e->b_answer_sdp;
+    size_t      b_sdp_l = e->b_answer_len;
+    if (!b_sdp && e->b_offer_sdp) {   /* B 发起 re-INVITE 场景 */
+        b_sdp = e->b_offer_sdp;
+        b_sdp_l = e->b_offer_len;
+    }
+
+    uint8_t offer_vpts[8], ans_vpts[8];
+    int offer_vn = (offer && offer_l) ?
+        sdp_extract_video_codecs(offer, offer_l, offer_vpts, 8) : 0;
+    int ans_vn = (b_sdp && b_sdp_l) ?
+        sdp_extract_video_codecs(b_sdp, b_sdp_l, ans_vpts, 8) : 0;
+
+    /* 协商 codec（优先用 answer_hook 算好的 neg_v_*，fallback sdp_video_select）*/
+    codec_id_t r_cid[2] = { CODEC_NONE, CODEC_NONE };
+    uint8_t    r_pt[2]  = { 0xFF, 0xFF };
+    if (e->neg_v_valid) {
+        r_cid[0] = e->neg_v_a_cid; r_pt[0] = e->neg_v_a_pt;
+        r_cid[1] = e->neg_v_b_cid; r_pt[1] = e->neg_v_b_pt;
+    } else {
+        if (offer && offer_l) {
+            sdp_vsel_t va;
+            if (sdp_video_select(offer, offer_l, &va) && va.port > 0) {
+                r_cid[0] = va.cid; r_pt[0] = (uint8_t)va.pt;
+            }
+        }
+        if (b_sdp && b_sdp_l) {
+            sdp_vsel_t vb;
+            if (sdp_video_select(b_sdp, b_sdp_l, &vb) && vb.port > 0) {
+                r_cid[1] = vb.cid; r_pt[1] = (uint8_t)vb.pt;
+            }
+        }
+    }
+
+    b2b_call_t *bc = (b2b_call_t *)call_key;
+    for (int side = 0; side < 2; ++side) {
+        int have_video = (offer_vn > 0 && ans_vn > 0);
+        codec_id_t cid = have_video ? r_cid[side] : CODEC_NONE;
+
+        /* ① 该腿无视频 → 清理所有视频节点 */
+        if (cid == CODEC_NONE) {
+            if (e->rec_xcode[side] != NULL)  cnode_drop_rec_xcode(e, side);
+            if (e->tap_xcode[side] != NULL)  cnode_drop_tap(e, side);
+            if (e->vid_reasm[side] != NULL) {
+                vid_reasm_destroy(e->vid_reasm[side]);
+                e->vid_reasm[side] = NULL;
+            }
+            continue;
+        }
+
+        /* ② 观察实例（tap）—— 非 H.264 腿始终有（抓图用）*/
+        if (cid != CODEC_H264) {
+            int tsig = ((int)cid << 24) ^ ((int)r_pt[side] << 8);
+            if (e->tap_xcode[side] == NULL ||
+                e->tap_xcode_sig[side] != tsig ||
+                e->tap_xcode_pt[side]  != r_pt[side]) {
+                if (e->tap_xcode[side] != NULL) cnode_drop_tap(e, side);
+                video_xcode_t *tv = video_xcode_create_tap(cid, r_pt[side]);
+                if (tv) {
+                    e->tap_ud[side].node = e;
+                    e->tap_ud[side].side = side;
+                    e->tap_ud[side].cid  = cid;
+                    video_xcode_set_au_sink(tv, bridge_tap_au_cb,
+                                            &e->tap_ud[side]);
+                    e->tap_xcode_sig[side] = tsig;
+                    e->tap_xcode_pt[side]  = r_pt[side];
+                    __atomic_store_n(&e->tap_xcode[side], tv, __ATOMIC_RELEASE);
+                    llog(LOG_INFO, "media",
+                         "VIDEO_TAP call=%p side=%d codec=%d(pt=%u) CREATED (snapshot)",
+                         call_key, side, (int)cid, (unsigned)r_pt[side]);
+                } else {
+                    llog(LOG_WARN, "media",
+                         "VIDEO_TAP call=%p side=%d CREATE FAIL codec=%d(pt=%u)",
+                         call_key, side, (int)cid, (unsigned)r_pt[side]);
+                }
+            }
+        }
+
+        /* ③ 销毁旧 vid_reasm —— 所有腿统一走 rec_xcode，reasm 零转码路径废弃 */
+        if (e->vid_reasm[side] != NULL) {
+            vid_reasm_destroy(e->vid_reasm[side]);
+            e->vid_reasm[side] = NULL;
+            llog(LOG_INFO, "media",
+                 "VIDEO_REASM call=%p side=%d DESTROYED (replaced by rec_xcode)",
+                 call_key, side);
+        }
+
+        /* ④ 检查该腿是否有录音 sess —— 无 sess 不建 rec_xcode（省 CPU）*/
+        rec_sess_t *rs = bc ? (rec_sess_t *)__atomic_load_n(&bc->rec[side],
+                                                            __ATOMIC_ACQUIRE) : NULL;
+        if (rs == NULL) {
+            if (e->rec_xcode[side] != NULL) {
+                cnode_drop_rec_xcode(e, side);
+                llog(LOG_INFO, "media",
+                     "VIDEO_REC_XCODE call=%p side=%d DESTROYED (no rec sess)",
+                     call_key, side);
+            }
+            continue;
+        }
+
+        /* ⑤ 复用通话转码 —— 该腿已有 vxcode 且目标是 H264 时，
+         *    把录制 sink 挂到现有 vxcode 上，省掉一条独立解码+编码链 */
+        codec_id_t dst_cid = r_cid[1 - side];
+        if (e->vxcode[side] != NULL && dst_cid == CODEC_H264) {
+            if (e->rec_xcode[side] != NULL) cnode_drop_rec_xcode(e, side);
+            e->rec_ud[side].node = e;
+            e->rec_ud[side].side = side;
+            video_xcode_set_au_sink(e->vxcode[side], bridge_rec_au_cb,
+                                    &e->rec_ud[side]);
+            llog(LOG_INFO, "media",
+                 "VIDEO_REC_XCODE call=%p side=%d REUSED vxcode (dst=H264)",
+                 call_key, side);
+            continue;
+        }
+
+        /* ⑥ 强制建 rec_xcode —— 所有视频腿 src→H264 重编码
+         *    （包括 H.264→H.264，video_xcode_create 已放开 src==dst 限制）*/
+        int sig = ((int)cid << 24) ^ ((int)r_pt[side] << 8);
+        if (e->rec_xcode[side] != NULL &&
+            e->rec_xcode_sig[side] == sig &&
+            e->rec_xcode_pt[side]  == r_pt[side]) {
+            /* 同组合已建好 —— 幂等跳过 */
+            if (e->rec_xcode[side] != NULL) {
+                llog(LOG_DEBUG, "media",
+                     "VIDEO_REC_XCODE call=%p side=%d SKIP (already built %d->H264 pt=%u)",
+                     call_key, side, (int)cid, (unsigned)r_pt[side]);
+            }
+            continue;
+        }
+
+        uint32_t ssrc = 0x4E534300u ^
+                        (uint32_t)((uintptr_t)e & 0xFFFFu) ^
+                        ((uint32_t)side << 1);
+        video_xcode_t *nv =
+            video_xcode_create(cid, CODEC_H264, r_pt[side], 255, ssrc);
+        if (nv == NULL) {
+            llog(LOG_WARN, "media",
+                 "VIDEO_REC_XCODE call=%p side=%d CREATE FAIL %d->H264(pt=%u)"
+                 " — video轨将缺失（检查 mod_av 编码器 availability）",
+                 call_key, side, (int)cid, (unsigned)r_pt[side]);
+            if (e->rec_xcode[side] != NULL) cnode_drop_rec_xcode(e, side);
+            continue;
+        }
+        e->rec_ud[side].node = e;
+        e->rec_ud[side].side = side;
+        video_xcode_set_au_sink(nv, bridge_rec_au_cb, &e->rec_ud[side]);
+        if (e->rec_xcode[side] != NULL) cnode_drop_rec_xcode(e, side);
+        e->rec_xcode_sig[side] = sig;
+        e->rec_xcode_pt[side]  = r_pt[side];
+        __atomic_store_n(&e->rec_xcode[side], nv, __ATOMIC_RELEASE);
+        llog(LOG_INFO, "media",
+             "VIDEO_REC_XCODE call=%p side=%d %d(pt=%u) -> H264 CREATED (录制重编码)",
+             call_key, side, (int)cid, (unsigned)r_pt[side]);
+    }
+
+    return NSBC_OK;
+}
+
+/* 对外版（无锁上下文用）：entry_get 拿 e 再调 _locked。
+ * entry_get 是 find-or-create，呼叫存在期调用 entry 必在；
+ * release 之后调用会新建孤儿 entry —— 调用方需保证呼叫生命周期内调用。 */
+int bridge_plan_video_recording(bridge_mgr_t *m, void *call_key)
+{
+    if (!m || !call_key) return NSBC_INVAL;
+
+    cnode_t *e = entry_get(m, call_key);
+    if (!e) return NSBC_NOMEM;
+    return bridge_plan_video_recording_locked(m, e, call_key);
+}
+
 int bridge_confirm(bridge_mgr_t *m, void *call, const char *offer,
                    size_t offer_len, const char *answer, size_t answer_len)
 {
@@ -8106,164 +8326,19 @@ video_plan_done: ;
                  call, offer_video_n, answer_video_n);
         }
 
-        /*  M1+/M2 视频录制：按每条腿实际协商的视频 codec 分别建立录制 tap。
-         *    - H.264 腿：vid_reasm 重组 Annex-B → rec_feed_video（零转码）
-         *    - VP8/VP9/H.265 腿：rec_xcode 定向转码到 H.264，AU sink → rec_feed_video
-         *  与语音分腿录音一致：side=0 录 A 的视频，side=1 录 B 的视频。
-         *  re-INVITE 改 codec / 去掉 video 时按新协商销毁或重建。 */
+        /* 视频录制规划：所有视频腿统一走 rec_xcode 重编码
+         * (H.264→H.264 也走)，替代旧的 reasm 零转码路径。
+         * late-start 录像在 recording.c 里也会调同一个函数补建 rec_xcode。
+         * 幂等：sig 签名查重，bridge_confirm 早期已跑过一次，late-start 再调跳过。
+         * ★ 此刻 shard 锁正被持有（L8013 lock → 函数尾才 unlock）——
+         *   必须调 _locked 版直接传 e，绝不能调对外版（entry_get 会再锁同一
+         *   shard → 非递归 mutex 自死锁 → TU 线程冻结 → 呼叫不通+注册无响应） */
         {
-            codec_id_t r_cid[2] = { CODEC_NONE, CODEC_NONE };
-            uint8_t    r_pt[2]  = { 0xFF, 0xFF };
-            if (e->neg_v_valid) {
-                r_cid[0] = e->neg_v_a_cid; r_pt[0] = e->neg_v_a_pt;
-                r_cid[1] = e->neg_v_b_cid; r_pt[1] = e->neg_v_b_pt;
-            } else {
-                sdp_vsel_t va, vb;
-                if (sdp_video_select(offer, offer_len, &va) && va.port > 0) {
-                    r_cid[0] = va.cid;
-                    r_pt[0]  = (uint8_t)va.pt;
-                }
-                if (sdp_video_select(b_sdp, b_sdp_len, &vb) && vb.port > 0) {
-                    r_cid[1] = vb.cid;
-                    r_pt[1]  = (uint8_t)vb.pt;
-                }
-            }
-
-            b2b_call_t *bc = (b2b_call_t *)call;
-            for (int side = 0; side < 2; ++side) {
-                /* 与原 M1 语义一致：仅当 offer/answer 双向都协商了视频才录制，
-                 * 避免把“只在一侧出现的视频”误录进通话录像。 */
-                int have_video = (offer_video_n > 0 && answer_video_n > 0);
-                codec_id_t cid = have_video ? r_cid[side] : CODEC_NONE;
-
-                /* H.264：用便宜的 reasm，不依赖录音 sess 是否已启动，
-                 * 允许通话中 record start 后继续录到后续帧。 */
-                if (cid == CODEC_H264) {
-                    if (e->rec_xcode[side] != NULL)
-                        cnode_drop_rec_xcode(e, side);
-                    /* 重新协商回 H.264：观察实例不再需要（reasm 接管抓图） */
-                    if (e->tap_xcode[side] != NULL)
-                        cnode_drop_tap(e, side);
-                    if (e->vid_reasm[side] == NULL) {
-                        e->vid_ud[side].node = e;
-                        e->vid_ud[side].side = side;
-                        if (vid_reasm_create(&e->vid_reasm[side],
-                                             bridge_video_frame_cb,
-                                             &e->vid_ud[side]) == NSBC_OK) {
-                            llog(LOG_INFO, "media",
-                                 "VIDEO_REASM call=%p side=%d CREATED (H.264 relay recording)",
-                                 call, side);
-                        } else {
-                            llog(LOG_WARN, "media",
-                                 "VIDEO_REASM call=%p side=%d CREATE FAIL — video recording disabled",
-                                 call, side);
-                        }
-                    }
-                    continue;
-                }
-
-                /* 非 H.264：不再需要 H.264 重组器 */
-                if (e->vid_reasm[side] != NULL) {
-                    vid_reasm_destroy(e->vid_reasm[side]);
-                    e->vid_reasm[side] = NULL;
-                    llog(LOG_INFO, "media",
-                         "VIDEO_REASM call=%p side=%d DESTROYED (renegotiated to non-H.264)",
-                         call, side);
-                }
-
-                /*  观察实例（tap）：非 H.264 腿即使与对侧同编码（无通话转码）
-                 *  也建立，保证抓图可用；只解包，不占解码/编码算力。 */
-                int tsig = ((int)cid << 24) ^ ((int)r_pt[side] << 8);
-                if (cid == CODEC_NONE) {
-                    if (e->tap_xcode[side] != NULL)
-                        cnode_drop_tap(e, side);
-                } else if (e->tap_xcode[side] == NULL ||
-                           e->tap_xcode_sig[side] != tsig) {
-                    if (e->tap_xcode[side] != NULL)
-                        cnode_drop_tap(e, side);
-                    video_xcode_t *tv = video_xcode_create_tap(cid, r_pt[side]);
-                    if (tv == NULL) {
-                        llog(LOG_WARN, "media",
-                             "VIDEO_TAP call=%p side=%d CREATE FAIL codec=%d(pt=%u)"
-                             " — snapshot unavailable on this leg",
-                             call, side, (int)cid, (unsigned)r_pt[side]);
-                    } else {
-                        e->tap_ud[side].node = e;
-                        e->tap_ud[side].side = side;
-                        e->tap_ud[side].cid  = cid;
-                        video_xcode_set_au_sink(tv, bridge_tap_au_cb,
-                                                &e->tap_ud[side]);
-                        e->tap_xcode_sig[side] = tsig;
-                        e->tap_xcode_pt[side]  = r_pt[side];
-                        __atomic_store_n(&e->tap_xcode[side], tv,
-                                         __ATOMIC_RELEASE);
-                        llog(LOG_INFO, "media",
-                             "VIDEO_TAP call=%p side=%d codec=%d(pt=%u) CREATED"
-                             " (snapshot)",
-                             call, side, (int)cid, (unsigned)r_pt[side]);
-                    }
-                }
-
-                /* VP8/VP9/H.265：仅在该腿已存在录音 sess 时建立定向转码，
-                 * 避免未录音通话白白占用解码器/编码器 CPU。 */
-                rec_sess_t *rs = NULL;
-                if (bc != NULL)
-                    rs = (rec_sess_t *)__atomic_load_n(&bc->rec[side],
-                                                       __ATOMIC_ACQUIRE);
-                /* 方案 A：该腿已有通话转码、且其目标编码就是 H.264 时，
-                 * 直接把录制 AU sink 挂到既有 vxcode 上，复用转码输出，
-                 * 省掉一条独立的解码+编码链路（复用转码解码输出）。 */
-                codec_id_t dst_cid = r_cid[1 - side];
-                if (rs != NULL && cid != CODEC_NONE &&
-                    e->vxcode[side] != NULL && dst_cid == CODEC_H264) {
-                    if (e->rec_xcode[side] != NULL)
-                        cnode_drop_rec_xcode(e, side);
-                    e->rec_ud[side].node = e;
-                    e->rec_ud[side].side = side;
-                    video_xcode_set_au_sink(e->vxcode[side], bridge_rec_au_cb,
-                                            &e->rec_ud[side]);
-                    continue;
-                }
-
-                int need = (cid == CODEC_VP8 || cid == CODEC_VP9 ||
-                            cid == CODEC_H265) && rs != NULL;
-                if (!need) {
-                    if (e->rec_xcode[side] != NULL)
-                        cnode_drop_rec_xcode(e, side);
-                    continue;
-                }
-
-                int sig = ((int)cid << 24) ^ ((int)r_pt[side] << 8);
-                if (e->rec_xcode[side] != NULL &&
-                    e->rec_xcode_sig[side] == sig &&
-                    e->rec_xcode_pt[side] == r_pt[side])
-                    continue;   /* 同组合已建好 */
-
-                uint32_t ssrc = 0x4E534300u ^
-                                (uint32_t)((uintptr_t)e & 0xFFFFu) ^
-                                ((uint32_t)side << 1);
-                video_xcode_t *nv =
-                    video_xcode_create(cid, CODEC_H264, r_pt[side], 255, ssrc);
-                if (nv == NULL) {
-                    llog(LOG_WARN, "media",
-                         "VIDEO_REC_XCODE call=%p side=%d CREATE FAIL %d->H264(pt=%u)"
-                         " — 本腿视频轨将缺失（检查 mod_av/libx264）",
-                         call, side, (int)cid, (unsigned)r_pt[side]);
-                    if (e->rec_xcode[side] != NULL)
-                        cnode_drop_rec_xcode(e, side);
-                    continue;
-                }
-                e->rec_ud[side].node = e;
-                e->rec_ud[side].side = side;
-                video_xcode_set_au_sink(nv, bridge_rec_au_cb, &e->rec_ud[side]);
-                if (e->rec_xcode[side] != NULL)
-                    cnode_drop_rec_xcode(e, side);
-                e->rec_xcode_sig[side] = sig;
-                e->rec_xcode_pt[side]  = r_pt[side];
-                __atomic_store_n(&e->rec_xcode[side], nv, __ATOMIC_RELEASE);
-                llog(LOG_INFO, "media",
-                     "VIDEO_REC_XCODE call=%p side=%d %d(pt=%u) -> H264（录制转码）",
-                     call, side, (int)cid, (unsigned)r_pt[side]);
+            int rc = bridge_plan_video_recording_locked(m, e, call);
+            if (rc != NSBC_OK) {
+                llog(LOG_WARN, "media",
+                     "BRIDGE_VIDEO_REC_PLAN call=%p rc=%d — video recording nodes may be incomplete",
+                     call, rc);
             }
         }
 

@@ -907,6 +907,24 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
                     llog(LOG_INFO, "sig", "rec bind leg=%d sess=%p callid=%s", leg, sess, call->leg[0].callid);
                 }
             }
+            /* ★ late-start / auto-start 录像统一在这里补建视频转码节点：
+             * bridge_plan_video_recording 内部幂等（sig 签名查重），
+             * bridge_confirm 早期已跑过一次，这里再调会跳过已建好的实例；
+             * 但 late-start 场景下 call->rec[side] 刚 atomic_store，
+             * 此时就能正确建 rec_xcode（之前 rs=NULL 导致规划块跳过）。
+             * early-start 场景（dialplan 自动录像）：此时 neg_v_* 可能还未就绪，
+             * bridge_confirm 之后会再次调到，幂等跳过已建节点。 */
+            if (s->bridge) {
+                int rc = bridge_plan_video_recording(s->bridge, call);
+                if (rc != NSBC_OK) {
+                    llog(LOG_WARN, "sig",
+                         "rec_video_plan callid=%s rc=%d (may retry after bridge_confirm)",
+                         call->leg[0].callid, rc);
+                } else {
+                    llog(LOG_INFO, "sig",
+                         "rec_video_plan callid=%s done", call->leg[0].callid);
+                }
+            }
         }
     }
     /* REQ-PBX-DP-003：DP 层主叫 CLIP 改写 → 直接写 b2b_call_t.clip
