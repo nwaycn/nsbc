@@ -5859,13 +5859,11 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
 
     /* --- 1. From 头构建 --- */
     char from_base[B2B_HDR_MAX];
-    int from_has_tag = 0;
     if (c->privacy_id) {
         snprintf(from_base, sizeof(from_base), "Anonymous");
     } else if (rw->sip_invite_from[0]) {
-        /* 完整 From 值覆盖（可能自带 tag） */
+        /* 完整 From 值覆盖（可能自带 tag —— 后面会强制剥掉用 b->loc_tag） */
         snprintf(from_base, sizeof(from_base), "%s", rw->sip_invite_from);
-        from_has_tag = !!strstr(from_base, ";tag=");
     } else if (rw->sip_invite_from_uri[0]) {
         /* 纯 URI 覆盖（FS sip_invite_from_uri）→ 叠加 display name（若有） */
         if (rw->sip_from_display[0])
@@ -5925,28 +5923,28 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
     } else {
         strip_tag_str(from_base, sizeof(from_base), a->from);
     }
-    /* From params：在 ;tag= 之前插入 */
+    /* From params + ★ B-leg 强制使用独立 loc_tag（绝不透传 A-leg tag）
+     *
+     * B2BUA 的 B-腿是 NSBC 与对端（webrtc/trunk）之间的独立 dialog，
+     * 必须有自己独立的 From tag = b->loc_tag（L5843 nsbc_rand_token 生成）。
+     * 绝不能透传 A-腿的 From tag —— 否则：
+     *   webrtc 收到的 INVITE From tag = microsip tag
+     *   → webrtc 回 200 OK 时 From tag 也用 microsip tag
+     *   → NSBC B200OK handler tok_from_tag 把 microsip tag 写到 rem_tag
+     *   → leg1.rem_tag == leg1.loc_tag（都等于 microsip tag）
+     *   → 后续所有 dialog 内请求（INFO 转发、BYE 发起、re-INVITE）
+     *     都会因为 tag 不匹配或 dialog 错乱而 481/错误路由。
+     *
+     * 修复：不管 from_base 原本有没有 tag，全部剥掉用 b->loc_tag 重建。 */
     {
-        if (from_has_tag) {
-            /* 已有 tag，拆 body 和 tag，params 加在 body 后 */
-            char tag_bak[64] = {0};
-            char *p = strstr(from_base, ";tag=");
-            if (p) {
-                strncpy(tag_bak, p + 5, sizeof(tag_bak) - 1);
-                *p = '\0';
-            }
-            if (rw->sip_invite_from_params[0])
-                snprintf(b->from, sizeof(b->from), "%s;%s;tag=%s",
-                         from_base, rw->sip_invite_from_params, tag_bak);
-            else
-                snprintf(b->from, sizeof(b->from), "%s;tag=%s", from_base, tag_bak);
-        } else {
-            if (rw->sip_invite_from_params[0])
-                snprintf(b->from, sizeof(b->from), "%s;%s;tag=%s",
-                         from_base, rw->sip_invite_from_params, b->loc_tag);
-            else
-                snprintf(b->from, sizeof(b->from), "%s;tag=%s", from_base, b->loc_tag);
-        }
+        /* 先剥掉 from_base 里可能存在的 ;tag=xxx 片段，确保 body 干净 */
+        char *p = strstr(from_base, ";tag=");
+        if (p) *p = '\0';
+        if (rw->sip_invite_from_params[0])
+            snprintf(b->from, sizeof(b->from), "%s;%s;tag=%s",
+                     from_base, rw->sip_invite_from_params, b->loc_tag);
+        else
+            snprintf(b->from, sizeof(b->from), "%s;tag=%s", from_base, b->loc_tag);
     }
 
     /* === FreeSWITCH effective_caller_id_*：运行时合成值 ===
@@ -8073,7 +8071,33 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         int leg = -1;
         sip_hdr_t *cid = sip_hdr_get(m, SIP_H_CALL_ID);
         b2b_call_t *c = cid ? tbl_find_ref(co, cid->value.p, cid->value.len, NULL) : NULL;
+
+        /* ★ INFO diag: 完整 tag/dialog 匹配日志 — 排查 "481 但 call 存在" 问题 */
+        {
+            char from_tok[DLG_TAG_MAX] = "(no-from)", to_tok[DLG_TAG_MAX] = "(no-to)";
+            tok_from_tag(m, from_tok, sizeof(from_tok));
+            tok_to_tag(m, to_tok, sizeof(to_tok));
+            llog(LOG_INFO, "b2b",
+                 "INFO_DIAG callid=%.*s FromTag=[%s] ToTag=[%s] "
+                 "call=%p found=%d dead=%d "
+                 "leg0_loc=[%s] leg0_rem=[%s] leg0_s=%d "
+                 "leg1_loc=[%s] leg1_rem=[%s] leg1_s=%d",
+                 (int)(cid ? cid->value.len : 0),
+                 cid ? cid->value.p : "?",
+                 from_tok, to_tok,
+                 c, c ? 1 : 0,
+                 c ? c->dead : -1,
+                 c ? c->leg[0].loc_tag : "(null)",
+                 c ? c->leg[0].rem_tag : "(null)",
+                 c ? (int)c->leg[0].state : -1,
+                 c ? c->leg[1].loc_tag : "(null)",
+                 c ? c->leg[1].rem_tag : "(null)",
+                 c ? (int)c->leg[1].state : -1);
+        }
+
         if (!c) {
+            llog(LOG_WARN, "b2b", "INFO → 481 reason=tbl_not_found callid=%.*s",
+                 (int)(cid ? cid->value.len : 0), cid ? cid->value.p : "?");
             respond_txn(co, t, 481, NULL, NULL, NULL, 0);
             return;
         }
@@ -8082,6 +8106,12 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         if (!c->dead)
             leg = find_leg_by_dialog(c, m);
         if (leg < 0) {
+            char ttag2[DLG_TAG_MAX] = "(no-to)";
+            tok_to_tag(m, ttag2, sizeof(ttag2));
+            llog(LOG_WARN, "b2b",
+                 "INFO → 481 reason=leg_not_match "
+                 "INFO_ToTag=[%s] vs leg0_loc=[%s] leg1_loc=[%s] dead=%d",
+                 ttag2, c->leg[0].loc_tag, c->leg[1].loc_tag, c->dead);
             call_unlock(c);
             call_put(c);
             respond_txn(co, t, 481, NULL, NULL, NULL, 0);

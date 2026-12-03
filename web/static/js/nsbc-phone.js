@@ -30,6 +30,24 @@ let remoteStream = null;
 let dc = null, dcOpen = false;
 let isHangingUp = false;
 
+// ============ WebRTC ICE 重连状态机 ============
+// SIP 信令 WebSocket 有完整的 10s 宽限 + UA 重建兜底（见 doRegister），
+// 但 WebRTC 媒体层（ICE/DTLS/SRTP）的 ICE connection 与信令完全独立。
+// 一旦网络抖动导致 ICE 超时，PC.connectionState → disconnected/failed，
+// 通话媒体就中断了，但 SIP INVITE 对话还活着 —— 这就是"呼叫链路保持但通话断了"的根因。
+// 解法：监听 PC connectionState / iceConnectionState，
+//   disconnected 时给浏览器 3s 自恢复（它还在尝试），
+//   3s 还没好 → pc.restartIce() + session.renegotiate() 触发 re-INVITE，
+//   failed 时直接 restartIce（ICE agent 已放弃），
+//   最多重试 MAX_ICE_RETRIES 次，超过则标记 Media Lost 不再尝试。
+let _pcRecoveryTimer = null;       // 等待自恢复的定时器
+let _pcRecoveryRetries = 0;       // 本轮通话 ICE restart 已尝试次数
+let _pcRecoveryActive = false;    // 当前正在执行重连（防止重复触发）
+let _pcWasConnected = false;      // 本通话是否曾达到 connected（排除初始化阶段的 disconnected）
+const MAX_ICE_RETRIES = 3;
+const ICE_DISCONNECTED_WAIT_MS = 3000;   // disconnected 后等浏览器自恢复的宽限
+const ICE_RESTART_GRACE_MS = 2000;       // restartIce 后再等 ICE gather + SDP 协商
+
 // ============ 通话计时（呼叫时间 / 接续时长 / 通话时长）============
 const _tm = { callAt: 0, acceptAt: 0, ticker: null };
 function _fmtHHMMSS(ms) {
@@ -468,6 +486,14 @@ function attachPC(pc, session) {
     const st = pc.connectionState;
     log(st === 'connected' || st === 'completed' ? 'ok' : 'info', `📶 PC conn: ${st}`);
     if (st === 'connected' || st === 'completed') {
+      _pcWasConnected = true;
+      // 之前在重连中 → 标记恢复成功
+      if (_pcRecoveryActive || _pcRecoveryRetries > 0) {
+        log('ok', `📶 PC conn 已恢复！ (重试 ${_pcRecoveryRetries} 次)`);
+        try { ElMessage && ElMessage.success('网络恢复，通话继续 ✅'); } catch (_) {}
+        _updateCallStatus('Active ✅', 'ok');
+        _resetPcRecoveryState();
+      }
       dumpMediaStats(pc, 'connected');
       // ★ Media管道完全就绪后，再统一绑 srcObject + play()
       // 此时 DTLS/SRTP 已建立，Chrome 不会再因内部 load() 打断 play()
@@ -479,9 +505,40 @@ function attachPC(pc, session) {
     if (st === 'failed' || st === 'disconnected') {
       log('err', `❌ PC conn ${st}`);
       dumpMediaStats(pc, `fail-${st}`);
+      // 只有曾达到过 connected 的通话才尝试恢复（排除初始化阶段）
+      if (_pcWasConnected) {
+        if (st === 'disconnected') {
+          // disconnected：ICE agent 还在尝试，先等 3s 看它自己能不能回来
+          log('warn', '⏳ disconnected 等待浏览器自恢复 3s…');
+          if (_pcRecoveryTimer) clearTimeout(_pcRecoveryTimer);
+          _pcRecoveryTimer = setTimeout(() => {
+            _pcRecoveryTimer = null;
+            if (pc.connectionState === 'disconnected') {
+              _tryIceRestart('disconnected-wait3s');
+            } else if (pc.connectionState === 'connected' || pc.connectionState === 'completed') {
+              log('ok', '📶 浏览器自恢复成功（disconnected→connected）');
+            } else {
+              log('info', `📶 等待期间 PC conn 变为 ${pc.connectionState}，跳过重启`);
+            }
+          }, ICE_DISCONNECTED_WAIT_MS);
+        } else if (st === 'failed') {
+          // failed：ICE agent 已放弃，直接 restartIce
+          _tryIceRestart('failed');
+        }
+      } else {
+        log('warn', `📶 PC conn ${st}（尚未 connected 过，跳过 ICE restart）`);
+      }
     }
   };
-  pc.oniceconnectionstatechange = () => log('info', `🧊 ICE: ${pc.iceConnectionState}`);
+  pc.oniceconnectionstatechange = () => {
+    const ice = pc.iceConnectionState;
+    log('info', `🧊 ICE: ${ice}`);
+    // ICE 层 failed 时，辅助触发 recovery（某些浏览器先触发 ICE failed，再触发 conn failed）
+    if (ice === 'failed' && _pcWasConnected && !_pcRecoveryActive && currentSession) {
+      // 不直接 restart，等 connectionState 也变了再统一处理
+      log('warn', '🧊 ICE failed → 等待 connectionState 同步后统一 recovery');
+    }
+  };
   pc.onicegatheringstatechange = () => log('info', `🧊 ICE gather: ${pc.iceGatheringState}`);
   pc.onsignalingstatechange = () => log('info', `📡 signaling: ${pc.signalingState}`);
 
@@ -597,6 +654,7 @@ function makeSessionHandlers(isCallee) {
 }
 
 function onSessionConfirmed(session, isCallee) {
+  _resetPcRecoveryState();  // 新通话建立 → 清空上一次通话残留的重连状态
   currentSession = session;
   pendingSession = null;
   _markCallAccepted();   // ★ 应答/Established：接续时长锁定 + 通话计时开始
@@ -651,6 +709,24 @@ function bindSessionNonPC(session, isCallee, skipPeerConn) {
     stopRingTone();
     onSessionConfirmed(session, isCallee);
   });
+
+  // ★ INFO handler: JsSIP 3.x 收到 INFO 不会自动回复 200 OK！
+  //   如果不回，NSBC 侧 Timer F (4s) timeout → 408 回对端 → 对端挂了。
+  //   常见触发：MicroSIP 视频通话时发 <picture_fast_update/> 请求关键帧。
+  session.on('sipInfo', (e) => {
+    const body = e.request.body || '';
+    const ct = (e.request.getHeader('Content-Type') || '').split(';')[0].trim();
+    log('info', `📥 SIP INFO: method=${e.request.method} ct=[${ct}] len=${body.length} "` +
+        (body.length ? body.slice(0, 120) : '(empty)') + '"');
+    // 无条件回 200 OK — 不处理 INFO body（fast_update/PARTYLINE/DO_NOT_DISTURB 等），
+    // WebRTC 自己的 RTCP PLI/FIR 会处理关键帧请求
+    try {
+      e.request.reply(200);
+    } catch (err) {
+      log('warn', `📥 SIP INFO reply 200 failed: ${err.message}`);
+    }
+  });
+
   session.on('ended', (e) => {
     stopRingTone();
     const org = e && e.originator;
@@ -942,6 +1018,8 @@ async function doHangup() {
 }
 
 function onCallEnd(reason) {
+  _resetPcRecoveryState();  // ★ 通话结束 → 清理 ICE 重连状态（含定时器）
+  if (_callGraceTimer) { clearTimeout(_callGraceTimer); _callGraceTimer = null; }
   _destroyRingTone();   // ★ 彻底停Ringing + 关闭 AudioContext，防止资源残留
   _stopCallTimer();     // ★ 停通话计时
   if (_tm.callAt && _tm.acceptAt) {
@@ -1043,6 +1121,110 @@ function dcSend() {
   dc.send(msg);
   dcLog(msg, false);
   $('dcMsg').value = '';
+}
+
+// ============ WebRTC 媒体层断线恢复（ICE Restart + re-INVITE） ============
+// 触发条件：已 established 的通话（_pcWasConnected=true），
+//   PC connectionState → disconnected/failed
+//   且不是 Hold 状态（Hold 时 connectionState 本来就会变）
+function _updateCallStatus(text, cls) {
+  const el = $('callStatus');
+  if (el) {
+    el.textContent = text;
+    el.className = cls || '';  // 允许调用方清空或附加自定义类
+  }
+}
+
+function _resetPcRecoveryState() {
+  if (_pcRecoveryTimer) { clearTimeout(_pcRecoveryTimer); _pcRecoveryTimer = null; }
+  _pcRecoveryActive = false;
+  _pcRecoveryRetries = 0;
+  _pcWasConnected = false;
+}
+
+function _canAttemptRecovery() {
+  const session = currentSession;
+  if (!session) return false;
+  if (session.isEnded()) return false;
+  if (session.isInProgress()) return false;     // 还没 established
+  // Hold 时 connectionState 会暂时变，不做重连
+  if (typeof nsbcPhone !== 'undefined' && nsbcPhone.isHeld && nsbcPhone.isHeld()) return false;
+  // 正在重连中，忽略重复触发
+  if (_pcRecoveryActive) return false;
+  if (_pcRecoveryRetries >= MAX_ICE_RETRIES) return false;
+  return true;
+}
+
+async function _tryIceRestart(reason) {
+  const session = currentSession;
+  if (!session) return;
+  const pc = session.connection;
+  if (!pc) return;
+  if (!_canAttemptRecovery()) {
+    log('warn', `🔁 ICE Restart 跳过（retries=${_pcRecoveryRetries}/${MAX_ICE_RETRIES} canRecovery=${_canAttemptRecovery()}）`);
+    return;
+  }
+
+  _pcRecoveryActive = true;
+  _pcRecoveryRetries++;
+  const retry = _pcRecoveryRetries;
+
+  log('warn', `🔁 ICE Restart #${retry}/${MAX_ICE_RETRIES} (trigger=${reason})`);
+  _updateCallStatus(`Reconnecting… 🔁 (${retry}/${MAX_ICE_RETRIES})`, 'warn');
+
+  // 先 restartIce，让 ICE agent 从零 gather 新 candidates
+  try {
+    if (typeof pc.restartIce === 'function') {
+      pc.restartIce();
+      log('info', `🧊 restartIce() 已调用 (retry ${retry})`);
+    } else {
+      log('err', '❌ pc.restartIce() 不可用（浏览器不支持），无法恢复');
+      _pcRecoveryActive = false;
+      return;
+    }
+  } catch (e) {
+    log('err', `❌ restartIce() 异常: ${e.message}`);
+    _pcRecoveryActive = false;
+    return;
+  }
+
+  // 等 ICE gather 完（或超时），再发起 re-INVITE 重协商
+  // JsSIP 的 renegotiate() 会 createOffer → setLocal → send re-INVITE
+  _pcRecoveryTimer = setTimeout(() => {
+    _pcRecoveryTimer = null;
+    _doSessionRenegotiate(retry);
+  }, ICE_RESTART_GRACE_MS);
+}
+
+function _doSessionRenegotiate(retry) {
+  const session = currentSession;
+  if (!session || session.isEnded()) { _pcRecoveryActive = false; return; }
+
+  log('info', `📤 session.renegotiate() 发起 re-INVITE (retry ${retry})`);
+  let ok = false;
+  try {
+    ok = session.renegotiate({ useUpdate: false });  // 用 re-INVITE，兼容服务端
+  } catch (e) {
+    log('err', `❌ session.renegotiate() 异常: ${e.message}`);
+    ok = false;
+  }
+
+  if (!ok) {
+    log('err', `❌ renegotiate() 返回 false（signaling 状态不适合或 session 不 ready）`);
+    _pcRecoveryActive = false;
+    // 标记 Media Lost
+    if (_pcRecoveryRetries >= MAX_ICE_RETRIES) {
+      _markMediaLost();
+    } else {
+      _updateCallStatus(`⚠️ 媒体不稳，呼叫链路仍在`, 'warn');
+    }
+  }
+}
+
+function _markMediaLost() {
+  log('err', '❌ 多次 ICE Restart 均失败 → 标记 Media Lost（呼叫链路仍在，用户可手动 Hangup）');
+  _updateCallStatus('❌ Media Lost（Call still alive）', 'err');
+  try { ElMessage && ElMessage.error('媒体已中断，呼叫链路仍存活；请检查网络或挂断重拨'); } catch (_) {}
 }
 
 // ============ Media Stats ============
