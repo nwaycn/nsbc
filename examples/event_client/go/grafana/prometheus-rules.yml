@@ -1,0 +1,170 @@
+# Prometheus 告警规则 — nsbc AI Agent
+# 
+# 部署路径: /etc/prometheus/rules/ai_agent.yml
+# 加载: prometheus --config.file=prometheus.yml
+#
+# prometheus.yml 片段:
+#   rule_files: ["rules/*.yml"]
+#   scrape_configs:
+#     - job_name: 'ai-agent'
+#       static_configs:
+#         - targets: ['127.0.0.1:8080']
+
+groups:
+  # =============================================================================
+  # Provider 熔断器告警（最关键）
+  # =============================================================================
+  - name: ai_agent_breaker
+    interval: 15s
+    rules:
+      # 熔断器 OPEN 超过 30s → 严重
+      - alert: AIProviderBreakerOpen
+        expr: ai_agent_provider_breaker_state == 2
+        for: 30s
+        labels:
+          severity: critical
+          team: ai-agent
+        annotations:
+          summary: "Provider {{ $labels.provider_type }}/{{ $labels.provider_name }} 熔断器 OPEN"
+          description: "tenant={{ $labels.tenant }} 的 {{ $labels.provider_name }} 熔断器打开超过 30s，所有调用被快速失败。检查 Provider 服务健康。"
+
+      # HALF-OPEN 持续太久（5min）→ 可能反复抖动
+      - alert: AIProviderBreakerFlapping
+        expr: ai_agent_provider_breaker_state == 3
+        for: 5m
+        labels:
+          severity: warning
+          team: ai-agent
+        annotations:
+          summary: "Provider {{ $labels.provider_name }} 熔断器 HALF-OPEN 持续 5min"
+          description: "熔断器反复在 OPEN ↔ HALF-OPEN 间抖动，Provider 可能不稳定。"
+
+  # =============================================================================
+  # LLM / ASR / TTS 错误率
+  # =============================================================================
+  - name: ai_agent_errors
+    interval: 30s
+    rules:
+      - alert: AILLMErrorRateHigh
+        expr: >
+          sum(rate(ai_agent_llm_calls_total{result!="ok"}[5m]))
+          /
+          sum(rate(ai_agent_llm_calls_total[5m]))
+          > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          team: ai-agent
+        annotations:
+          summary: "LLM 错误率 > 10%"
+          description: "LLM {{ $labels.provider }} 错误率达 {{ $value | humanizePercentage }}"
+
+      - alert: AIASRErrorRateHigh
+        expr: >
+          sum(rate(ai_agent_asr_calls_total{result!="ok"}[5m]))
+          /
+          sum(rate(ai_agent_asr_calls_total[5m]))
+          > 0.1
+        for: 5m
+        labels: { severity: warning, team: ai-agent }
+        annotations: { summary: "ASR 错误率 > 10%", description: "ASR {{ $labels.provider }} 错误率达 {{ $value | humanizePercentage }}" }
+
+      - alert: AITTSErrorRateHigh
+        expr: >
+          sum(rate(ai_agent_tts_calls_total{result!="ok"}[5m]))
+          /
+          sum(rate(ai_agent_tts_calls_total[5m]))
+          > 0.1
+        for: 5m
+        labels: { severity: warning, team: ai-agent }
+        annotations: { summary: "TTS 错误率 > 10%", description: "TTS {{ $labels.provider }} 错误率达 {{ $value | humanizePercentage }}" }
+
+  # =============================================================================
+  # LLM 延迟
+  # =============================================================================
+  - name: ai_agent_latency
+    interval: 30s
+    rules:
+      - alert: AILLMLatencyP95High
+        expr: histogram_quantile(0.95, sum(rate(ai_agent_llm_latency_seconds_bucket[5m])) by (le)) > 4
+        for: 5m
+        labels: { severity: warning, team: ai-agent }
+        annotations:
+          summary: "LLM P95 延迟 > 4s"
+          description: "P95={{ $value | humanize }}，实时对话体验受影响"
+
+  # =============================================================================
+  # 资源 / 并发
+  # =============================================================================
+  - name: ai_agent_resources
+    interval: 30s
+    rules:
+      - alert: AISessionsTooMany
+        expr: sum(ai_agent_sessions_active) > 500
+        for: 3m
+        labels: { severity: warning, team: ai-agent }
+        annotations:
+          summary: "活跃会话 > 500"
+          description: "检查是否需要扩容或 campaign 限流"
+
+      - alert: AITrunkFull
+        expr: ai_agent_trunk_health == 2
+        for: 2m
+        labels: { severity: warning, team: ai-agent }
+        annotations:
+          summary: "Trunk {{ $labels.trunk }} 已满 (full)"
+          description: "新增外呼将失败，检查 trunk.max_channels 或增加线路"
+
+      - alert: AILineGroupHighUtilization
+        expr: ai_agent_line_group_utilization > 0.85
+        for: 5m
+        labels: { severity: warning, team: ai-agent }
+        annotations:
+          summary: "LineGroup {{ $labels.group }} 使用率 > 85%"
+          description: "接近并发硬控上限，考虑扩容或 campaign 限流"
+
+  # =============================================================================
+  # Boundary 收敛异常（突然拦截暴增可能是 LLM 坏掉）
+  # =============================================================================
+  - name: ai_agent_boundary
+    interval: 1m
+    rules:
+      - alert: AIBoundaryHitsSpike
+        expr: >
+          sum(rate(ai_agent_boundary_hits_total[5m]))
+          /
+          sum(rate(ai_agent_llm_calls_total[5m]))
+          > 0.3
+        for: 5m
+        labels: { severity: warning, team: ai-agent }
+        annotations:
+          summary: "Boundary 拦截率 > 30% of LLM calls"
+          description: "最近 LLM reply 被 boundary 拦截比例异常高，可能 LLM 产生违规内容或 safety 阈值过严"
+
+      - alert: AIBoundaryLLMAuditHigh
+        expr: >
+          sum(rate(ai_agent_boundary_hits_total{type="llm_audit"}[10m]))
+          > 5
+        for: 5m
+        labels: { severity: info, team: ai-agent }
+        annotations:
+          summary: "LLM Audit 拦截 > 5/min"
+          description: "AI reply 被 llm_audit 频繁拦截，检查 prompt 或 RAG 数据质量"
+
+  # =============================================================================
+  # API 健康
+  # =============================================================================
+  - name: ai_agent_api
+    interval: 30s
+    rules:
+      - alert: AIAdminAPI5xx
+        expr: >
+          sum(rate(ai_agent_http_requests_total{status=~"5.."}[5m]))
+          /
+          sum(rate(ai_agent_http_requests_total[5m]))
+          > 0.05
+        for: 3m
+        labels: { severity: critical, team: ai-agent }
+        annotations:
+          summary: "Admin API 5xx > 5%"
+          description: "Admin API 出现 {{ $value | humanizePercentage }} 的 5xx 错误"

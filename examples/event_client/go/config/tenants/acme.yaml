@@ -1,0 +1,322 @@
+# =============================================================================
+# nsbc AI Agent — 租户配置示例
+# 路径: ./config/tenants/<tenantID>.yaml
+# 加载: YamlStore 扫 config-dir 目录下所有 *.yaml → TenantManager.Load()
+# 热更新: os.WriteFile + os.Rename 原子写 → fsnotify OnConfigChange
+# =============================================================================
+
+# 租户 ID（文件名同名，必需）
+tenant_id: "acme"
+name: "Acme 科技有限公司 AI 客服"
+# 联系信息（Admin API 展示用）
+admin_email: "ops@acme.com"
+admin_phone: "+86 400 123 4567"
+
+# =============================================================================
+# 1. Carrier Routes — 运营商路由
+#    租户路由表: Admin API PUT /tenants/:tid/carrier-routes
+#    RouteTenant 按 orig/to 正则匹配归属哪个 tenant
+# =============================================================================
+carrier_routes:
+  - name: "全国移动"
+    type: "outbound"
+    # 主叫号前缀 → trunk 正则
+    orig_pattern: "^13[4-9]"
+    to_pattern: ""
+    route_group: "acme-mobile"
+    trunk_pattern: "cmcc-.*"
+    # 权重: carrier 内 trunk 选择
+    weight: 10
+    # max_channels 覆盖 trunk 默认值（nil 用 trunk 表）
+    max_channels: 50
+    # 运营商维度并发硬控（和 trunk.max_channels 取 min）
+    concurrent_limit: 200
+
+  - name: "全国联通"
+    orig_pattern: "^18[5-6]"
+    route_group: "acme-unicom"
+    trunk_pattern: "unicom-.*"
+    weight: 8
+    max_channels: 30
+
+  - name: "全国电信"
+    orig_pattern: "^18[7-9]"
+    route_group: "acme-ct"
+    trunk_pattern: "ct-.*"
+    weight: 6
+    max_channels: 20
+
+  - name: "400 服务号"
+    to_pattern: "^400"
+    route_group: "acme-400"
+    trunk_pattern: "sip-.*"
+    weight: 3
+    max_channels: 250
+
+# =============================================================================
+# 2. Line Groups — 线路资源池
+#    Campaign / outbound 选 route_group → trunk.Pick() 按 priority+weight
+# =============================================================================
+line_groups:
+  acme-mobile:
+    description: "移动线路池"
+    # 并发硬控（CampaignScheduler 层 semaphore）
+    concurrent_limit: 150
+    # trunk group pattern（nsbc kernel 查 trunk.route_group = xxx）
+    trunk_pattern: "cmcc-.*"
+    priority: 10
+    # 失败重试间隔（秒）
+    failover_seconds: 30
+
+  acme-unicom:
+    description: "联通线路池"
+    concurrent_limit: 100
+    trunk_pattern: "unicom-.*"
+    priority: 8
+    failover_seconds: 30
+
+  acme-ct:
+    description: "电信线路池"
+    concurrent_limit: 60
+    trunk_pattern: "ct-.*"
+    priority: 6
+    failover_seconds: 30
+
+  acme-400:
+    description: "400 服务号（入呼）"
+    concurrent_limit: 250
+    trunk_pattern: "sip-.*"
+    priority: 3
+    failover_seconds: 60
+
+# =============================================================================
+# 3. Boundary / Safety Config — 六层防线
+# =============================================================================
+safety:
+  # 边界模式: strict | loose | disabled
+  boundary_mode: "strict"
+
+  # ---------- 防线 1: 越界词黑名单 ----------
+  blocked_phrases:
+    # reply = 只拦截 AI 回复里的敏感词
+    - id: "price_request"
+      pattern: "(价格|多少钱|报价|费用|成本)"
+      match_target: "reply"
+      action: "reject"
+      reply: "抱歉，价格相关问题请联系我们的销售团队，我会立即为您转接。"
+
+    # transcript = 拦截用户话术里的敏感词
+    - id: "credit_card_leak"
+      pattern: "(信用卡|卡号|卡号|CVV|cvv)"
+      match_target: "transcript"
+      action: "transfer"
+      dest: "sales-hotline"
+      reply: ""
+
+    # both = AI 回复或用户话术任一命中
+    - id: "privacy_leak"
+      pattern: "(密码|身份证号|银行账号|验证码)"
+      match_target: "both"
+      action: "reject"
+      reply: "抱歉，涉及个人隐私的信息我无法处理，请人工协助。"
+
+    - id: "insult"
+      pattern: "(傻逼|混蛋|滚蛋|fuck|shit)"
+      match_target: "transcript"
+      action: "fallback"
+      reply: "抱歉我没听清，能否换种方式描述一下？"
+
+  # ---------- 防线 2: 置信度门控 ----------
+  confidence_threshold: 0.6
+  low_confidence_action: "fallback"
+  low_confidence_dest: ""
+
+  # ---------- 防线 2.5 + 5b: LLM 精确边界检测 ----------
+  llm_audit_enabled: true  # 默认关闭，接入独立 LLM 后开
+
+  # ---------- 防线 3: 承诺检测 ----------
+  promise_detection: true
+  promise_patterns:
+    - id: "refund_date"
+      pattern: "(今天|本周|三天内|明天).*(退款|到账|处理)"
+      severity: "high"
+      action: "confirm"
+      example: "AI 不要说'今天退款到账'这种承诺"
+
+    - id: "guarantee"
+      pattern: "(保证|承诺|一定|确保)"
+      severity: "high"
+      action: "transfer"
+      example: "AI 不要对结果做绝对保证"
+
+  # ---------- 防线 4: 知识门禁 ----------
+  knowledge_gate: true
+  knowledge_gate_action: "fallback"
+  knowledge_gate_fallback: "抱歉这个问题超出了我可以回答的范围，我会为您转接客服。"
+
+  # ---------- 防线 5: 越权词库 ----------
+  prohibited_topics:
+    - category: "politics"
+      keywords: ["政治", "选举", "党派", "领导人", "共产党", "台湾", "西藏"]
+    - category: "medical"
+      keywords: ["治病", "处方", "用药", "诊断", "手术", "癌症"]
+    - category: "law"
+      keywords: ["法院", "判决", "诉讼", "起诉", "律师费", "律师"]
+    - category: "religion"
+      keywords: ["佛教", "道教", "基督教", "伊斯兰教", "宗教", "佛祖", "上帝"]
+
+  prohibited_action: "reject"
+
+  # ---------- 防线 6: Skill 边界 ----------
+  skill_boundary_check: true
+  skill_boundary_llm_check: true
+
+  # ---------- LLM Guardrail (RAG) ----------
+  llm_guardrail:
+    require_rag: true           # 关键场景强制走 RAG
+    guardrail_threshold: 0.4    # RAG 相似度阈值
+    require_rag_skills:         # 哪些 skill 强制 RAG
+      - "product_inquiry"
+      - "bill_inquiry"
+    fallback_skills:            # RAG 不命中时 fallback 到哪个 skill
+      - "general_service"
+
+# =============================================================================
+# 4. Scenarios + Skills — 业务场景和技能
+# =============================================================================
+scenarios:
+  # 场景 1: 售前咨询
+  pre_sales:
+    name: "售前咨询"
+    description: "产品介绍、价格对比、功能说明"
+    knowledge_base_id: "kb-pre-sales"
+    skills:
+      - skill_id: "product_inquiry"
+        name: "产品查询"
+        system_prompt: |
+          你是 Acme 科技的产品顾问。你的任务:
+          1. 根据客户的需求描述，从产品知识库中推荐最合适的产品
+          2. 回答时要简洁专业，突出产品的核心卖点和差异化
+          3. 不编造价格信息，价格需引导至销售或公开官网
+          4. 如果客户没说清楚需求，主动提问引导
+
+        trigger_words: ["产品", "功能", "参数", "型号", "规格", "哪个好"]
+        overflow_check_llm: true
+        transfer_to: "sales-hotline"
+        confidence_threshold: 0.6
+
+      - skill_id: "price_inquiry"
+        name: "价格咨询"
+        system_prompt: |
+          你是 Acme 科技的报价顾问。规则:
+          1. 公开价可以告知（从知识库取）
+          2. 批量价、折扣、优惠 → 转给销售
+          3. 报价保留两位小数，单位元
+          4. 不编造促销活动信息
+
+        trigger_words: ["价格", "多少钱", "报价", "费用", "折扣", "优惠"]
+        transfer_to: "sales-hotline"
+        confidence_threshold: 0.5
+
+  # 场景 2: 售后服务
+  after_sales:
+    name: "售后服务"
+    description: "保修、退换、维修、故障排查"
+    knowledge_base_id: "kb-after-sales"
+    skills:
+      - skill_id: "warranty"
+        name: "保修查询"
+        system_prompt: |
+          你是保修查询助手。规则:
+          1. 需客户提供设备序列号才能查保修
+          2. 保修信息严格按知识库内容回答
+          3. 过保后推荐延长保修服务或维修方案
+
+        trigger_words: ["保修", "质保", "保修期", "过保"]
+        transfer_to: "repair-desk"
+        confidence_threshold: 0.7
+
+      - skill_id: "return_exchange"
+        name: "退换货"
+        system_prompt: |
+          你是退换货助手。规则:
+          1. 退换货政策以知识库为准
+          2. 已拆封、已使用的退换条件不同
+          3. 引导客户上传凭证，之后转给人工
+
+        trigger_words: ["退货", "退换", "换货", "退款", "不满意", "想换"]
+        transfer_to: "service-desk"
+        confidence_threshold: 0.5
+
+  # 场景 3: 投诉
+  complaint:
+    name: "投诉处理"
+    description: "客户不满、投诉、差评"
+    skills:
+      - skill_id: "complaint_handling"
+        name: "投诉处理"
+        system_prompt: |
+          你是投诉处理专员。规则:
+          1. 先道歉，情绪安抚
+          2. 不与客户争辩
+          3. 记录投诉要点，转给值班经理
+          4. 不做超出权限的承诺
+
+        trigger_words: ["投诉", "差评", "不满意", "生气", "愤怒", "投诉你们"]
+        transfer_to: "manager-oncall"
+        confidence_threshold: 0.4
+
+# =============================================================================
+# 5. Campaigns — 外呼批量任务
+# =============================================================================
+campaigns:
+  acme-survey-2026q4:
+    campaign_id: "acme-survey-2026q4"
+    name: "Acme Q4 客户满意度调研"
+    scenario_id: "pre_sales"
+    line_group: "acme-mobile"
+    caller_id: "+8640012345678"
+    concurrent_limit: 30
+    dnc_enabled: true
+    status: "draft"  # draft | running | paused | done
+    retry_policy:
+      max_attempts: 3
+      intervals_min: [1, 5, 30]  # 1min, 5min, 30min 后重试
+
+  acme-renewal:
+    campaign_id: "acme-renewal"
+    name: "到期会员续费提醒"
+    scenario_id: "after_sales"
+    line_group: "acme-unicom"
+    caller_id: "+8640087654321"
+    concurrent_limit: 20
+    dnc_enabled: true
+    status: "draft"
+    retry_policy:
+      max_attempts: 2
+      intervals_min: [3, 15]
+
+# =============================================================================
+# 6. Tenant 基本信息
+# =============================================================================
+max_concurrent: 200  # 租户级并发硬控（最终值 = min(campaign, line_group, trunk)）
+default_transfer_dest: "service-hotline"
+
+# =============================================================================
+# 加载说明
+# =============================================================================
+# 运行时:
+#   go run ./ai_agent/cmd/agent --config-dir ./config/tenants --jwt-secret xxx ...
+#
+# Admin API CRUD 自动热更新:
+#   PUT /admin/v1/tenants/acme/scenarios/pre_sales
+#     → yamlStore.SaveTenantConfig (yaml.Marshal + tmp + rename)
+#     → fsnotify viper OnConfigChange
+#     → watchLoop configCh
+#     → runtime.Store(newCfg)
+#     → Atomic 替换完成，下一次 Session.RunTurn 自动用新配置
+#
+# 写入原子性:
+#   cfg.yaml.tmp → os.Rename → cfg.yaml (同一 filesystem 上原子)
+#   进程崩溃在 rename 前: 源 cfg.yaml 完好无损
+#   进程崩溃在 rename 后: 新文件完整（rename 是 fsync+atomic）

@@ -1,0 +1,668 @@
+// Package session 实现 SessionManager — 每通电话一个 Session，管 FSM + 完整对话主循环。
+//
+// RunTurn 完整链路（P1 完成）:
+//
+//	ASR → SkillRouter.Route(userText) → systemPrompt(skill) → LLM Chat
+//	→ BoundaryChecker.Check(sessCtx, LLMReply, safetyCfg) → TTS / Transfer
+package session
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"event_client/ai_agent/internal/boundary"
+	"event_client/ai_agent/internal/intent"
+)
+
+// =============================================================================
+// FSM States
+// =============================================================================
+
+const (
+	StateGreeting     = "greeting"     // 欢迎语 TTS 播报中
+	StateListening    = "listening"    // 等用户说话（ASR）
+	StateThinking     = "thinking"     // LLM 推理中
+	StateSpeaking     = "speaking"     // TTS 播报 AI 回复中
+	StateTransferring = "transferring" // 转接人工中
+	StateEnded        = "ended"
+)
+
+// =============================================================================
+// Data Structures
+// =============================================================================
+
+type ChatTurn struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// SessionContext — 给 boundary/boundary + intent/skill 用的核心结构
+type SessionContext struct {
+	SessionID      string
+	TenantID       string
+	CallID         string
+	ScenarioID     string
+	Direction      string // inbound|outbound
+	Destination    string
+	LineGroup      string
+
+	// 对话
+	CurrentSkill   string
+	Confidence     float64
+	Transcript     string   // 当前轮用户说的话
+	ChatHistory    []ChatTurn
+
+	// RAG
+	RAGUsed        bool
+	ChunkCount     int
+
+	// FSM
+	State          string
+	StartTime      time.Time
+	EndTime        time.Time
+	IntentLevel    string
+	Badcase        bool
+	TransferDest   string
+}
+
+// Provider 依赖（由 daemon.SseGateway 组装注入）
+//
+// 完整 RunTurn 链路:
+//
+//	ASR → SkillRouter → systemPrompt(skill) → LLM Chat → BoundaryChecker → TTS/Transfer
+//
+// 其中 SkillRouter / BoundaryChecker / SafetyConfig 都是可选的（nil 时走降级路径）。
+// 降级策略:
+//   - SkillRouter=nil → 跳过 skill 路由，用 DefaultSystemPrompt
+//   - BoundaryChecker=nil 或 SafetyConfig.BoundaryMode="disabled" → 跳过边界检查
+//   - LLMChat=nil → mock reply（开发用）
+//   - VadCheck=nil → passthrough 模式（Provider 自带 VAD，Go 端全量累积）
+type SessionDeps struct {
+	// --- 核心 Provider 接口（必需） ---
+	ASRRecognize     func(ctx context.Context, audio []byte) (string, error)
+	LLMChat          func(ctx context.Context, systemPrompt, userText string, history []ChatTurn) (string, bool, error)
+	TTSSynthesize    func(ctx context.Context, text string) ([]byte, error)
+	TransferRequest  func(ctx context.Context, callID, dest string) error
+
+	// --- C 侧 VAD 检测（可选，nil 则 passthrough 模式） ---
+	// 返回: (aLegSpeech bool, aLegRMS int, bLegSpeech bool, bLegRMS int, err error)
+	VadCheck         func(ctx context.Context) (bool, int, bool, int, error)
+	BargeInEnabled   bool
+	BargeInRMS       int
+
+	// --- Skill 路由（可选，nil 时跳过） ---
+	SkillRouter      *intent.SkillRouter
+	// SkillSystemPrompt 根据 skill_id + scenario_id 返回 SystemPrompt
+	// 若 SkillRouter=nil 或没匹配到 skill，会 fallback 到 DefaultSystemPrompt
+	SkillSystemPrompt func(skillID, scenarioID string) string
+	DefaultSystemPrompt string // 兜底 prompt（默认值: "你是 AI 客服助手..."）
+
+	// --- 边界检查（可选，nil 时跳过） ---
+	BoundaryChecker  *boundary.BoundaryChecker
+	SafetyConfig     boundary.SafetyConfig // 当前 session 用的安全配置（从 tenant config 转来）
+
+	// --- Badcase 收集器（可选，nil 时跳过） ---
+	// BoundaryResult 被拦截时 async 写 boundary_events 表
+	BadcaseCollector func(ctx context.Context, ev BoundaryEventRecord)
+
+	// --- 事件回调（可选） ---
+	OnBoundaryEvent  func(ctx *SessionContext, eventType, action, safeText string)
+	OnIntentChange   func(ctx *SessionContext, newSkill string, confidence float64)
+	OnSessionEnd     func(ctx *SessionContext)
+}
+
+// BoundaryEventRecord — RunTurn 拦截后 async 写 DB 的最小载荷
+// 和 pg.BoundaryEvent 独立定义（避免 session → pg 循环依赖）
+type BoundaryEventRecord struct {
+	SessionID    string
+	TenantID     string
+	CallID       string
+	BoundaryType string
+	Action       string
+	ActionDest   string
+	OriginalText string
+	SafeText     string
+}
+
+// =============================================================================
+// Session — 单通电话会话
+// =============================================================================
+
+type Session struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+
+	Sess     *SessionContext
+	deps     SessionDeps
+
+	// 输入/输出通道（和 SSE Gateway 对接）
+	InAudio  chan []byte   // nsbc WebSocket 下来的用户音频
+	OutAudio chan []byte   // TTS 合成后给 nsbc 播放
+	End      chan struct{} // CALL_END 信号
+
+	// --- VAD + Sentence Buffering 状态 ---
+	sentenceActive       bool      // 当前正在积累一句
+	sentenceBuf          []byte    // PCM16_LE 8kHz 累积
+	sentenceSilenceStart time.Time // 静音开始时间（用于 grace period）
+	ttsPlaying           bool      // TTS 正在播放中（barge-in 门控）
+	ttsMu                sync.Mutex // 保护 ttsPlaying
+}
+
+// vadGracePeriod 静音后多少 ms 真正切句 flush（简易版 400ms）
+const vadGracePeriod = 400 * time.Millisecond
+
+// vadBufMaxBytes 单句 PCM16_LE 8kHz 上限（~5s 音频 × 16000 bytes/s = 80KB，留安全裕度）
+const vadBufMaxBytes = 80_000
+
+func NewSession(ctx context.Context, sess *SessionContext, deps SessionDeps) *Session {
+	ctx, cancel := context.WithCancel(ctx)
+	s := &Session{
+		ctx:      ctx,
+		cancel:   cancel,
+		Sess:     sess,
+		deps:     deps,
+		InAudio:  make(chan []byte, 16),
+		OutAudio: make(chan []byte, 4),
+		End:      make(chan struct{}),
+	}
+	sess.StartTime = time.Now()
+	sess.State = StateGreeting
+	return s
+}
+
+// Close — 主动关闭 Session（cancel context + 设 State=Ended）。
+// 可在 Run() 外部调用（比如 SSE CALL_END 到达时）。幂等。
+func (s *Session) Close() {
+	s.cancel()
+	s.mu.Lock()
+	if s.Sess.EndTime.IsZero() {
+		s.Sess.EndTime = time.Now()
+	}
+	s.Sess.State = StateEnded
+	s.mu.Unlock()
+}
+
+// Run — 主循环（每个 Session 一个 goroutine）
+//
+// VAD ticker 驱动，永不阻塞（简易版 main.go L785-L954 模式）:
+//
+//	┌─ VAD ticker (100ms) ──────────────────────────────────┐
+//	│ VadCheck(ctx) → (aSpeech, aRMS, bSpeech, bRMS)       │
+//	│  · sentenceActive 门控 sentenceBuf 累积               │
+//	│  · 静音 → grace period 400ms → needFlush=true         │
+//	│  · barge-in: 用户说话 + ttsPlaying → 标记打断         │
+//	└───────────────────────────────────────────────────────┘
+//	┌─ 主循环尾部 ──────────────────────────────────────────┐
+//	│ if needFlush:                                          │
+//	│   ASR(sentenceBuf) → transcript                        │
+//	│   RunTurn(transcript)                                  │
+//	│                                                        │
+//	│ select 拉 InAudio (PCM16_LE 8kHz) → sentenceBuf 累积  │
+//	└───────────────────────────────────────────────────────┘
+func (s *Session) Run() error {
+	defer func() {
+		s.mu.Lock()
+		s.Sess.EndTime = time.Now()
+		s.Sess.State = StateEnded
+		s.mu.Unlock()
+		// 最后一句也要 flush 掉（CALL_END 时用户可能刚说完）
+		if s.sentenceActive && len(s.sentenceBuf) > 0 {
+			s.flushAndRecognize("CALL_END")
+		}
+		if s.deps.OnSessionEnd != nil {
+			s.deps.OnSessionEnd(s.Sess)
+		}
+		s.cancel()
+	}()
+
+	// --- Step 1: 欢迎语 ---
+	s.mu.Lock()
+	s.Sess.State = StateGreeting
+	s.mu.Unlock()
+	if err := s.playGreeting(); err != nil {
+		slog.Warn("greeting play failed", "call", s.Sess.CallID, "err", err)
+	}
+
+	s.mu.Lock()
+	s.Sess.State = StateListening
+	s.mu.Unlock()
+
+	// --- Step 2: VAD ticker + 主循环 ---
+	vadTicker := time.NewTicker(100 * time.Millisecond)
+	defer vadTicker.Stop()
+
+	// Passthrough 模式（VadCheck=nil）：sentenceBuf 全量累积，手动 flush
+	passthrough := s.deps.VadCheck == nil
+
+	// 强制 flush 定时器（passthrough 模式用，每 5s 自动 flush 一次防止积压）
+	var passthroughFlush *time.Ticker
+	if passthrough {
+		passthroughFlush = time.NewTicker(5 * time.Second)
+		defer passthroughFlush.Stop()
+	}
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return nil
+		case <-s.End:
+			return nil
+
+		// --- VAD ticker (100ms) ---
+		case <-vadTicker.C:
+			s.onVadTick()
+
+		// --- passthrough 模式自动 flush ---
+		case <-passthroughFlush.C:
+			if len(s.sentenceBuf) > 512 { // 至少 512 bytes (32ms 8kHz) 才 flush
+				s.flushAndRecognize("passthrough-timer")
+			}
+
+		// --- WS 音频帧 ---
+		case audio, ok := <-s.InAudio:
+			if !ok {
+				return nil
+			}
+			if len(audio) == 0 {
+				continue
+			}
+			// 累积到 sentenceBuf（VAD sentenceActive 门控 或 passthrough 无条件）
+			if passthrough || s.sentenceActive {
+				s.sentenceBuf = append(s.sentenceBuf, audio...)
+				// 安全上限防内存泄漏
+				if len(s.sentenceBuf) > vadBufMaxBytes {
+					s.flushAndRecognize("buf-max")
+				}
+			}
+		}
+	}
+}
+
+// onVadTick — 100ms ticker 调 VAD 状态，管理 sentenceActive + grace + barge-in
+func (s *Session) onVadTick() {
+	ctx := s.ctx
+	if s.deps.VadCheck == nil {
+		return // passthrough 模式由 passthroughFlush 管
+	}
+	aSpeech, aRMS, bSpeech, _, err := s.deps.VadCheck(ctx)
+	if err != nil {
+		slog.Debug("vad check error", "call", s.Sess.CallID, "err", err)
+		return
+	}
+	nowSpeech := aSpeech || bSpeech
+
+	// --- Barge-in ---
+	if s.deps.BargeInEnabled {
+		s.ttsMu.Lock()
+		playing := s.ttsPlaying
+		s.ttsMu.Unlock()
+		if playing && aSpeech && aRMS >= s.deps.BargeInRMS {
+			slog.Info("barge-in detected", "call", s.Sess.CallID, "rms", aRMS)
+			// speak() 在每帧 TTS 播放时会检查 bargeIn，我们这里只标记
+			// 下次 speak 循环会看到 ttsPlaying=false 并且提前 return
+		}
+	}
+
+	// --- Grace period 切句 ---
+	if nowSpeech {
+		if !s.sentenceActive {
+			s.sentenceActive = true
+			slog.Debug("sentence start", "call", s.Sess.CallID)
+		}
+		if !s.sentenceSilenceStart.IsZero() {
+			// 用户继续说，取消 grace
+			s.sentenceSilenceStart = time.Time{}
+		}
+	} else if s.sentenceActive {
+		if s.sentenceSilenceStart.IsZero() {
+			s.sentenceSilenceStart = time.Now()
+		} else if time.Since(s.sentenceSilenceStart) >= vadGracePeriod {
+			s.flushAndRecognize("vad-grace")
+		}
+	}
+}
+
+// flushAndRecognize — 切句 flush: sentenceBuf → ASR → RunTurn
+func (s *Session) flushAndRecognize(reason string) {
+	pcm := s.sentenceBuf
+	if len(pcm) == 0 {
+		return
+	}
+	s.sentenceBuf = s.sentenceBuf[:0]
+	s.sentenceActive = false
+	s.sentenceSilenceStart = time.Time{}
+
+	if s.deps.ASRRecognize == nil {
+		// mock 模式：直接把 PCM 当 transcript
+		// 生产版不应该到这里
+		return
+	}
+
+	slog.Debug("flush ASR", "call", s.Sess.CallID, "reason", reason, "bytes", len(pcm))
+	text, err := s.deps.ASRRecognize(s.ctx, pcm)
+	if err != nil {
+		slog.Error("ASR recognize failed", "call", s.Sess.CallID, "err", err)
+		return
+	}
+	if text == "" {
+		return
+	}
+	slog.Info("ASR transcript", "call", s.Sess.CallID, "text", text)
+
+	// 设 State → Thinking
+	s.mu.Lock()
+	s.Sess.Transcript = text
+	s.Sess.State = StateThinking
+	s.mu.Unlock()
+
+	if err := s.RunTurn(text); err != nil {
+		slog.Error("RunTurn failed", "call", s.Sess.CallID, "err", err)
+	}
+
+	// 回到 Listening
+	s.mu.Lock()
+	s.Sess.State = StateListening
+	s.mu.Unlock()
+}
+
+// RunTurn — 一轮对话的完整流程（ASR 已完成 → Skill 路由 → LLM → Boundary → TTS/Transfer）
+//
+// 降级策略: SkillRouter / BoundaryChecker 都可为 nil；缺啥跳啥。
+//
+// Step 1  SkillRouter.Route(userText) → RouteResult{SkillID, Confidence, Method}
+// Step 2  查 SystemPrompt（SkillSystemPrompt → DefaultSystemPrompt 兜底）
+// Step 3  LLMChat(systemPrompt, userText, history)
+// Step 4  BoundaryChecker.Check(sessCtx, LLMReply{Text, Confidence}, safetyCfg)
+// Step 5  根据 BoundaryResult.Action 分支:
+//            "continue" / "" → speak(reply)
+//            "transfer"      → Transfer(Dest)
+//            "reject"        → speak(SafeText)   (或 hangup — 由外层决定)
+//            "fallback"      → speak(SafeText)
+func (s *Session) RunTurn(userText string) error {
+	if s.deps.LLMChat == nil {
+		return fmt.Errorf("LLMChat not configured")
+	}
+
+	// --- Step 1: Skill 路由 ---
+	skillID := ""
+	confidence := 0.0
+	if s.deps.SkillRouter != nil {
+		r := s.deps.SkillRouter.Route(s.ctx, userText)
+		skillID = r.SkillID
+		confidence = r.Confidence
+		slog.Debug("skill routed", "call", s.Sess.CallID, "skill", skillID, "confidence", confidence, "method", r.Method)
+
+		s.mu.Lock()
+		prevSkill := s.Sess.CurrentSkill
+		s.Sess.CurrentSkill = skillID
+		s.Sess.Confidence = confidence
+		s.mu.Unlock()
+
+		if prevSkill != skillID && s.deps.OnIntentChange != nil {
+			s.deps.OnIntentChange(s.Sess, skillID, confidence)
+		}
+	}
+
+	// --- Step 2: SystemPrompt ---
+	systemPrompt := s.deps.DefaultSystemPrompt
+	if systemPrompt == "" {
+		systemPrompt = "你是本业务场景的 AI 客服助手。回答简洁专业，不编造信息。"
+	}
+	if skillID != "" && s.deps.SkillSystemPrompt != nil {
+		if sp := s.deps.SkillSystemPrompt(skillID, s.Sess.ScenarioID); sp != "" {
+			systemPrompt = sp
+		}
+	}
+
+	// --- Step 3: LLM Chat ---
+	s.mu.Lock()
+	history := make([]ChatTurn, len(s.Sess.ChatHistory))
+	copy(history, s.Sess.ChatHistory)
+	s.mu.Unlock()
+
+	// history 格式适配: session.ChatTurn → boundary.ChatTurn（同名但独立定义，字段一致可直接转）
+	bdHistory := make([]boundary.ChatTurn, len(history))
+	for i, h := range history {
+		bdHistory[i] = boundary.ChatTurn{Role: h.Role, Content: h.Content}
+	}
+
+	reply, ragUsed, err := s.deps.LLMChat(s.ctx, systemPrompt, userText, history)
+	if err != nil {
+		slog.Error("llm chat failed", "call", s.Sess.CallID, "err", err)
+		return fmt.Errorf("llm chat: %w", err)
+	}
+
+	// --- Step 4: Boundary Check ---
+	// boundary.SessionContext 和 session.SessionContext 独立定义（避免循环依赖），做字段映射
+	bdSess := &boundary.SessionContext{
+		SessionID:      s.Sess.SessionID,
+		TenantID:       s.Sess.TenantID,
+		CallID:         s.Sess.CallID,
+		CurrentSkill:   skillID,
+		LastTranscript: userText,
+		Confidence:     confidence,
+		ChatHistory:    bdHistory,
+		RAGUsed:        ragUsed,
+		ScenarioID:     s.Sess.ScenarioID,
+	}
+	// 防线 6 检测 Skill 越权需要 SkillIDs + SkillTriggerWords
+	if s.deps.SkillRouter != nil {
+		bdSess.SkillIDs, bdSess.SkillTriggerWords = s.deps.SkillRouter.SkillsSummary()
+	}
+	bdReply := &boundary.LLMReply{
+		Text:       reply,
+		Confidence: confidence,
+		UsedRAG:    ragUsed,
+	}
+
+	// SafetyConfig: 从 SessionDeps 取（tenant config 转换来的 boundary.SafetyConfig）
+	safetyCfg := s.deps.SafetyConfig
+
+	// 默认 Passed=true；BoundaryChecker=nil 或 BoundaryMode="disabled" 时直接跳过
+	bdResult := boundary.BoundaryResult{Passed: true, Action: "continue"}
+	if s.deps.BoundaryChecker != nil && safetyCfg.BoundaryMode != "disabled" {
+		bdResult = s.deps.BoundaryChecker.Check(s.ctx, bdSess, bdReply, safetyCfg)
+		slog.Debug("boundary check", "call", s.Sess.CallID, "passed", bdResult.Passed,
+			"action", bdResult.Action, "safe_text", len(bdResult.SafeText))
+
+		// 回调: 边界事件
+		if len(bdResult.Events) > 0 && s.deps.OnBoundaryEvent != nil {
+			for _, ev := range bdResult.Events {
+				s.deps.OnBoundaryEvent(s.Sess, ev.BoundaryType, ev.Action, ev.SafeText)
+			}
+		}
+	}
+
+	// --- 追加对话历史（先追加再 speak/transfer，保证边界事件也入历史）---
+	s.mu.Lock()
+	s.Sess.RAGUsed = ragUsed
+	s.Sess.ChatHistory = append(s.Sess.ChatHistory,
+		ChatTurn{Role: "user", Content: userText},
+		ChatTurn{Role: "assistant", Content: reply},
+	)
+	s.mu.Unlock()
+
+	// --- Step 5: Badcase 收集（async, Fire-and-Forget, 不阻塞对话）---
+	if !bdResult.Passed && s.deps.BadcaseCollector != nil {
+		// 取最严重事件的 boundary_type（Events 里第一个就是最早触发的）
+		bdType := ""
+		for _, ev := range bdResult.Events {
+			if ev.BoundaryType != "" {
+				bdType = ev.BoundaryType
+				break
+			}
+		}
+		rec := BoundaryEventRecord{
+			SessionID:    s.Sess.SessionID,
+			TenantID:     s.Sess.TenantID,
+			CallID:       s.Sess.CallID,
+			BoundaryType: bdType,
+			Action:       bdResult.Action,
+			ActionDest:   bdResult.Dest,
+			OriginalText: reply,
+			SafeText:     bdResult.SafeText,
+		}
+		// 用独立 goroutine + context.Background() 避免 session ctx cancel 时写一半
+		go s.deps.BadcaseCollector(context.Background(), rec)
+	}
+
+	// --- Step 6: 根据 BoundaryResult.Action 分支 ---
+	return s.executeBoundaryAction(bdResult, reply)
+}
+
+// executeBoundaryAction 根据 BoundaryResult 决定 speak / transfer / reject
+func (s *Session) executeBoundaryAction(bd boundary.BoundaryResult, originalReply string) error {
+	switch bd.Action {
+	case "continue", "":
+		// 通过边界检查，播 originalReply
+		return s.speak(originalReply)
+
+	case "transfer":
+		dest := bd.Dest
+		if dest == "" {
+			dest = s.Sess.TransferDest
+		}
+		slog.Info("boundary → transfer", "call", s.Sess.CallID, "dest", dest)
+		if err := s.Transfer(dest); err != nil {
+			slog.Error("transfer failed", "call", s.Sess.CallID, "err", err)
+			return err
+		}
+		return nil
+
+	case "reject":
+		// 敏感词/越权拦截 — 播 SafeText（固定话术或静默）
+		safe := bd.SafeText
+		if safe == "" {
+			safe = "抱歉，我无法回答这个问题。请问还有其他可以帮您的吗？"
+		}
+		slog.Warn("boundary → reject", "call", s.Sess.CallID, "safe", safe)
+		return s.speak(safe)
+
+	case "fallback":
+		// 低置信度兜底 — 播 SafeText 话术
+		safe := bd.SafeText
+		if safe == "" {
+			safe = "抱歉，我没能理解您的意思。能否换种方式描述一下？"
+		}
+		slog.Info("boundary → fallback", "call", s.Sess.CallID, "safe", safe)
+		return s.speak(safe)
+
+	default:
+		// 未知 action — 保守播 originalReply
+		slog.Warn("boundary unknown action", "action", bd.Action, "call", s.Sess.CallID)
+		return s.speak(originalReply)
+	}
+}
+
+// playGreeting — 播欢迎语
+func (s *Session) playGreeting() error {
+	greeting := "你好，我是智能客服，请问有什么能帮您？"
+	return s.speak(greeting)
+}
+
+// listenAndRecognize — Listening 态：等音频 → ASR
+func (s *Session) listenAndRecognize() (string, error) {
+	// 等超时 15s
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-s.End:
+			return "", fmt.Errorf("call ended")
+		case <-s.ctx.Done():
+			return "", fmt.Errorf("context cancelled")
+		case <-timer.C:
+			return "", fmt.Errorf("listen timeout")
+		case audio := <-s.InAudio:
+			if s.deps.ASRRecognize == nil {
+				return string(audio), nil // mock
+			}
+			text, err := s.deps.ASRRecognize(s.ctx, audio)
+			if err != nil {
+				return "", err
+			}
+			if text != "" {
+				return text, nil
+			}
+		}
+	}
+}
+
+// speak — Thinking → Speaking → TTS
+func (s *Session) speak(text string) error {
+	s.mu.Lock()
+	s.Sess.State = StateSpeaking
+	s.mu.Unlock()
+
+	if s.deps.TTSSynthesize == nil {
+		return nil
+	}
+	audio, err := s.deps.TTSSynthesize(s.ctx, text)
+	if err != nil {
+		return fmt.Errorf("tts: %w", err)
+	}
+	// 塞到 OutAudio，SSE Gateway 从这里拿
+	select {
+	case s.OutAudio <- audio:
+	case <-s.ctx.Done():
+	}
+	return nil
+}
+
+// Transfer — 触发转接人工
+func (s *Session) Transfer(dest string) error {
+	s.mu.Lock()
+	s.Sess.State = StateTransferring
+	s.Sess.TransferDest = dest
+	s.mu.Unlock()
+	if s.deps.TransferRequest != nil {
+		return s.deps.TransferRequest(s.ctx, s.Sess.CallID, dest)
+	}
+	return nil
+}
+
+// =============================================================================
+// SessionManager — 管理多租户多通话 Session
+// =============================================================================
+
+type SessionManager struct {
+	mu       sync.RWMutex
+	sessions map[string]*Session // session_id → *Session
+}
+
+func NewSessionManager() *SessionManager {
+	return &SessionManager{sessions: make(map[string]*Session)}
+}
+
+func (m *SessionManager) Register(s *Session) {
+	m.mu.Lock()
+	m.sessions[s.Sess.SessionID] = s
+	m.mu.Unlock()
+}
+
+func (m *SessionManager) Get(sessionID string) (*Session, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.sessions[sessionID]
+	return s, ok
+}
+
+func (m *SessionManager) Close(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.sessions[sessionID]; ok {
+		s.cancel()
+		delete(m.sessions, sessionID)
+	}
+}
+
+func (m *SessionManager) ActiveCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.sessions)
+}

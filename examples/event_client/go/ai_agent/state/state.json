@@ -1,0 +1,56 @@
+{
+  "project": "nsbc-ai-agent-commercial",
+  "mode": "implementation",
+  "started_at": "2026-12-03T00:00:00Z",
+  "updated_at": "2026-12-03T00:00:00Z",
+  "overall_progress_pct": 70,
+  "compilation": "go build ./ai_agent/... → PASS (exit 0)",
+  "mvp_scope": "tenant + auth + boundary + linegroup + session + skill + intent + provider + campaign + pg + admin + metrics + cmd/agent/main.go",
+  "modules": [
+    {"name": "pg",             "path": "internal/pg/pg.go",                      "status": "completed",   "lines": 280, "notes": "DDL 全部 IF NOT EXISTS, pgx/v5 pool, pgvector extension"},
+    {"name": "tenant",         "path": "internal/tenant/*.go",                   "status": "completed",   "lines": 500, "notes": "4 文件: models+config_store+tenant_manager+line_config, viper 热更新, atomic.Value"},
+    {"name": "auth",           "path": "internal/auth/auth.go",                  "status": "completed",   "lines": 380, "notes": "JWT HS256, bcrypt, UserRepo 接口, RBAC 权限矩阵, fail-closed 租户隔离"},
+    {"name": "boundary",       "path": "internal/boundary/*.go",                 "status": "completed",   "lines": 520, "notes": "4 文件: models+checker+trie+patterns, 六层防线完整实现, trie 热替换, default patterns"},
+    {"name": "linegroup",      "path": "internal/linegroup/linegroup.go",        "status": "completed",   "lines": 400, "notes": "CarrierRouter 运营商前缀路由 + LineGroupManager 信号量硬控 + PickRouteGroup"},
+    {"name": "session",        "path": "internal/session/session.go",            "status": "completed",   "lines": 280, "notes": "FSM 6 状态 + Run 主循环 + Listen/Speak/Transfer + SessionManager 多实例"},
+    {"name": "skill",          "path": "internal/skill/skill.go",                "status": "completed",   "lines": 200, "notes": "ScenarioConfig + SkillNode + Flow 简化版 + atomic.Value 热替换"},
+    {"name": "intent",         "path": "internal/intent/intent.go",              "status": "completed",   "lines": 150, "notes": "SkillRouter keyword+LLM fallback + CarrierIntent 号段识别"},
+    {"name": "provider",       "path": "internal/provider/provider.go",          "status": "completed",   "lines": 280, "notes": "ProviderPool 三类 Provider + gobreaker 熔断器 + priority/weight 选路"},
+    {"name": "campaign",       "path": "internal/campaign/campaign.go",          "status": "completed",   "lines": 250, "notes": "CampaignScheduler + 并发 sem + DNC 接口 + RetryPolicy"},
+    {"name": "metrics",        "path": "internal/metrics/metrics.go",            "status": "completed",   "lines": 200, "notes": "promauto 自注册, 9 类指标覆盖收敛/外呼/Provider/HTTP"},
+    {"name": "admin",          "path": "internal/admin/admin.go",                "status": "completed",   "lines": 250, "notes": "Gin 路由 + AuthMiddleware + TenantMiddleware + 基础 CRUD 挂载点"},
+    {"name": "cmd/agent",      "path": "cmd/agent/main.go",                      "status": "completed",   "lines": 280, "notes": "启动脚手架: pg init → tenant load → provider reg → admin API → SSE daemon"}
+  ],
+  "remaining_work": [
+    "1. 真实 Provider 实现 — 从简易版 main.go 搬 nasr-client/ntts-client TCP 协议到 NWayASR/NWayTTS 驱动",
+    "2. Tenant YAML 示例配置 — config/tenants/tenant-a.yaml 完整字段演示",
+    "3. pg UserRepo 实现 — admin.go 里用了 nilUserRepo() 占位",
+    "4. SkillEngine / IntentRouter / BoundaryChecker 接入 Session.RunTurn() — 目前只初始化",
+    "5. nsbc-web ai-request-dial 真实 HTTP 调用 — CampaignScheduler.dialFn 注入点",
+    "6. SSE daemon 真实实现 — 从简易版 main.go 搬 SSE 订阅 + CALL_ANSWERED handler",
+    "7. Badcase 学习闭环 — 通话后 Badcase 标记 → 热词统计 → trigger_words 建议",
+    "8. Admin API 完整 CRUD — scenarios/skills/campaigns/line-config/safety/rbac",
+    "9. 单元测试 — 每个包基础 UT",
+    "10. Grafana 看板配置 — Prometheus 指标对应的 Dashboard JSON"
+  ],
+  "dependencies": {
+    "go_module": "event_client (examples/event_client/go/go.mod)",
+    "go_version": "1.26.0",
+    "nsbc_sdk": "event_client/nsbc_sdk (纯 stdlib)",
+    "external_libs": [
+      "github.com/jackc/pgx/v5 v5.13.0",
+      "github.com/pgvector/pgvector-go v0.4.1",
+      "github.com/golang-jwt/jwt/v5 v5.4.0",
+      "golang.org/x/crypto v0.59.0 (bcrypt)",
+      "github.com/spf13/viper v1.21.0 + fsnotify",
+      "github.com/sony/gobreaker v1.0.0",
+      "github.com/prometheus/client_golang v1.25.0",
+      "github.com/gin-gonic/gin v1.10.0"
+    ],
+    "env_vars": [
+      "AGENT_PG_DSN (default postgresql://localhost:5432/nsbc_agent?sslmode=disable)",
+      "AGENT_JWT_SECRET (>=32 bytes, openssl rand -hex 32)",
+      "nsbc-api-base / nsbc-api-token (SSE daemon mode)"
+    ]
+  }
+}

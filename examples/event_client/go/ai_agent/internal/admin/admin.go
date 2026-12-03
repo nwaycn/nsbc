@@ -1,0 +1,620 @@
+// Package admin 实现 Admin API — Gin 路由注册 + AuthMiddleware + 完整 CRUD。
+//
+// 完整路由树:
+//
+//	公开:
+//	  POST /admin/v1/auth/login
+//	  GET  /health
+//	  GET  /health/detailed
+//
+//	登录后 (AuthMiddleware):
+//	  GET  /admin/v1/auth/me
+//	  POST /admin/v1/auth/logout
+//
+//	租户级 (Auth + TenantMiddleware):
+//	  GET    /admin/v1/tenants/:tid/scenarios           — list
+//	  GET    /admin/v1/tenants/:tid/scenarios/:sid      — get
+//	  PUT    /admin/v1/tenants/:tid/scenarios/:sid      — upsert (整体替换)
+//	  DELETE /admin/v1/tenants/:tid/scenarios/:sid      — delete
+//	  GET    /admin/v1/tenants/:tid/skills              — list (扁平化所有 scenario 下的 skills)
+//	  GET    /admin/v1/tenants/:tid/skills/:skid        — get
+//	  PUT    /admin/v1/tenants/:tid/safety              — upsert safety config
+//	  GET    /admin/v1/tenants/:tid/line-groups         — list
+//	  GET    /admin/v1/tenants/:tid/line-config         — full config (for edit page)
+//	  GET    /admin/v1/tenants/:tid/campaigns           — list active
+//	  POST   /admin/v1/tenants/:tid/campaigns/:cid/start
+//	  POST   /admin/v1/tenants/:tid/campaigns/:cid/stop
+//	  GET    /admin/v1/tenants/:tid/sessions            — active sessions status
+package admin
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"event_client/ai_agent/internal/auth"
+	"event_client/ai_agent/internal/campaign"
+	"event_client/ai_agent/internal/session"
+	"event_client/ai_agent/internal/tenant"
+)
+
+// =============================================================================
+// Dependencies (注入，避免循环依赖)
+// =============================================================================
+
+type Services struct {
+	Auth            *auth.AuthService
+	RoleChecker     *auth.RoleChecker
+	TenantManager   *tenant.TenantManager
+	YamlStore       *tenant.YamlStore // CRUD 写回 YAML 文件（原子写 + viper 热更新）
+	CampaignSched   *campaign.CampaignScheduler
+	SessionMgr      *session.SessionManager
+	HealthCheck     func(ctx context.Context) map[string]any
+	BadcaseRepo     interface{} // *pg.BadcaseRepo (用 interface{} 避免循环 import; 断言时再取)
+	LLMChat         func(ctx context.Context, systemPrompt, userText string) (string, error)
+}
+
+// =============================================================================
+// AuthMiddleware
+// =============================================================================
+
+func AuthMiddleware(svc *Services) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		header := c.GetHeader("Authorization")
+		if !strings.HasPrefix(header, "Bearer ") {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing_token"})
+			return
+		}
+		raw := strings.TrimPrefix(header, "Bearer ")
+		claims, err := svc.Auth.ValidateToken(c.Request.Context(), raw)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+			return
+		}
+		c.Set("claims", claims)
+		c.Next()
+	}
+}
+
+// RoleMiddleware — 检查角色
+func RoleMiddleware(svc *Services, roles ...string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims := c.MustGet("claims").(*auth.AuthClaims)
+		allowed := false
+		for _, r := range roles {
+			if claims.Role == r {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "insufficient_role"})
+			return
+		}
+		c.Next()
+	}
+}
+
+// TenantMiddleware — 租户隔离（fail-closed）
+func TenantMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims := c.MustGet("claims").(*auth.AuthClaims)
+		urlTenant := c.Param("tenant_id")
+		if err := auth.RequireTenantMatch(claims, urlTenant); err != nil {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		c.Next()
+	}
+}
+
+// =============================================================================
+// Router
+// =============================================================================
+
+func NewRouter(svc *Services) *gin.Engine {
+	r := gin.New()
+	r.Use(gin.Recovery())
+
+	// --- 公开 ---
+	r.POST("/admin/v1/auth/login", func(c *gin.Context) {
+		var req auth.LoginRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(400, gin.H{"error": err.Error()})
+			return
+		}
+		resp, err := svc.Auth.Login(c.Request.Context(), req.Username, req.Password)
+		if err != nil {
+			c.JSON(401, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(200, resp)
+	})
+
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(200, gin.H{
+			"status": "ok",
+			"time":   time.Now().Format(time.RFC3339),
+		})
+	})
+	if svc.HealthCheck != nil {
+		r.GET("/health/detailed", func(c *gin.Context) {
+			c.JSON(200, gin.H{"components": svc.HealthCheck(c.Request.Context())})
+		})
+	}
+
+	// --- 需要登录 ---
+	protected := r.Group("")
+	protected.Use(AuthMiddleware(svc))
+	{
+		// Auth self-service
+		protected.GET("/admin/v1/auth/me", func(c *gin.Context) {
+			claims := c.MustGet("claims").(*auth.AuthClaims)
+			c.JSON(200, gin.H{
+				"user_id":   claims.UserID,
+				"username":  claims.Username,
+				"role":      claims.Role,
+				"tenant_id": claims.TenantID,
+			})
+		})
+		protected.POST("/admin/v1/auth/logout", func(c *gin.Context) {
+			claims := c.MustGet("claims").(*auth.AuthClaims)
+			jti := claims.RegisteredClaims.ID
+			if jti == "" {
+				c.JSON(400, gin.H{"error": "no jti in token"})
+				return
+			}
+			if err := svc.Auth.Logout(c.Request.Context(), jti); err != nil {
+				c.JSON(500, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(200, gin.H{"status": "logged_out"})
+		})
+
+		// --- Tenants (Auth + TenantMiddleware) ---
+		tenants := protected.Group("/admin/v1/tenants/:tenant_id").Use(TenantMiddleware())
+		{
+			// 完整租户配置（编辑页用）
+			tenants.GET("/line-config", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				c.JSON(200, cfg)
+			})
+
+			// ============== Scenarios ==============
+			tenants.GET("/scenarios", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				c.JSON(200, cfg.Scenarios)
+			})
+
+			tenants.GET("/scenarios/:scenario_id", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				sid := c.Param("scenario_id")
+				sc, exists := cfg.Scenarios[sid]
+				if !exists {
+					c.JSON(404, gin.H{"error": "scenario not found"})
+					return
+				}
+				c.JSON(200, sc)
+			})
+
+			tenants.PUT("/scenarios/:scenario_id", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				sid := c.Param("scenario_id")
+				var sc tenant.ScenarioConfig
+				if err := c.ShouldBindJSON(&sc); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				if sc.ScenarioID == "" {
+					sc.ScenarioID = sid
+				}
+				cfg.Scenarios[sid] = sc
+				if err := saveTenantConfig(c, svc, cfg); err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(200, sc)
+			})
+
+			tenants.DELETE("/scenarios/:scenario_id", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				sid := c.Param("scenario_id")
+				if _, exists := cfg.Scenarios[sid]; !exists {
+					c.JSON(404, gin.H{"error": "scenario not found"})
+					return
+				}
+				delete(cfg.Scenarios, sid)
+				if err := saveTenantConfig(c, svc, cfg); err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(200, gin.H{"status": "deleted", "scenario_id": sid})
+			})
+
+			// ============== Skills (扁平化列出所有 scenario 下的 skill) ==============
+			tenants.GET("/skills", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				type skillWithScenario struct {
+					ScenarioID string              `json:"scenario_id"`
+					Skill      tenant.SkillConfig  `json:"skill"`
+				}
+				var list []skillWithScenario
+				for sid, sc := range cfg.Scenarios {
+					for _, sk := range sc.Skills {
+						list = append(list, skillWithScenario{ScenarioID: sid, Skill: sk})
+					}
+				}
+				c.JSON(200, gin.H{"skills": list, "total": len(list)})
+			})
+
+			// 按 skill_id 查（跨 scenario 全局唯一时方便）
+			tenants.GET("/skills/:skill_id", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				skid := c.Param("skill_id")
+				for sid, sc := range cfg.Scenarios {
+					if sk, exists := sc.Skills[skid]; exists {
+						c.JSON(200, gin.H{"scenario_id": sid, "skill": sk})
+						return
+					}
+				}
+				c.JSON(404, gin.H{"error": "skill not found"})
+			})
+
+			// ============== Safety ==============
+			tenants.GET("/safety", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				c.JSON(200, cfg.Safety)
+			})
+
+			tenants.PUT("/safety", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				var s tenant.SafetyConfig
+				if err := c.ShouldBindJSON(&s); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				cfg.Safety = s
+				if err := saveTenantConfig(c, svc, cfg); err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(200, cfg.Safety)
+			})
+
+			// ============== Line Groups ==============
+			tenants.GET("/line-groups", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				c.JSON(200, cfg.LineGroups)
+			})
+
+			tenants.PUT("/line-groups/:group_name", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				gn := c.Param("group_name")
+				var lg tenant.LineGroupConfig
+				if err := c.ShouldBindJSON(&lg); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				cfg.LineGroups[gn] = lg
+				if err := saveTenantConfig(c, svc, cfg); err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(200, lg)
+			})
+
+			// ============== Carrier Routes ==============
+			tenants.GET("/carrier-routes", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				c.JSON(200, cfg.CarrierRoutes)
+			})
+
+			tenants.PUT("/carrier-routes", func(c *gin.Context) {
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+				var routes []tenant.CarrierRoute
+				if err := c.ShouldBindJSON(&routes); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				cfg.CarrierRoutes = routes
+				if err := saveTenantConfig(c, svc, cfg); err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(200, cfg.CarrierRoutes)
+			})
+
+			// ============== Campaigns ==============
+			tenants.GET("/campaigns", func(c *gin.Context) {
+				if svc.CampaignSched == nil {
+					c.JSON(500, gin.H{"error": "campaign scheduler not configured"})
+					return
+				}
+				c.JSON(200, svc.CampaignSched.ActiveCampaigns())
+			})
+
+			tenants.POST("/campaigns/:campaign_id/start", func(c *gin.Context) {
+				if svc.CampaignSched == nil {
+					c.JSON(500, gin.H{"error": "campaign scheduler not configured"})
+					return
+				}
+				cid := c.Param("campaign_id")
+				var req struct {
+					Name            string `json:"name"`
+					ScenarioID      string `json:"scenario_id"`
+					LineGroup       string `json:"line_group"`
+					ConcurrentLimit int    `json:"concurrent_limit"`
+					CallerID        string `json:"caller_id"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				if req.ConcurrentLimit <= 0 {
+					req.ConcurrentLimit = 10
+				}
+				cfg := &campaign.CampaignConfig{
+					CampaignID:      cid,
+					TenantID:        c.Param("tenant_id"),
+					Name:            req.Name,
+					ScenarioID:      req.ScenarioID,
+					LineGroup:       req.LineGroup,
+					ConcurrentLimit: req.ConcurrentLimit,
+					CallerID:        req.CallerID,
+					Status:          "running",
+				}
+				if err := svc.CampaignSched.Start(c.Request.Context(), cfg); err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(200, gin.H{"status": "started", "campaign_id": cid})
+			})
+
+			tenants.POST("/campaigns/:campaign_id/stop", func(c *gin.Context) {
+				if svc.CampaignSched == nil {
+					c.JSON(500, gin.H{"error": "campaign scheduler not configured"})
+					return
+				}
+				svc.CampaignSched.StopCampaign(c.Param("campaign_id"))
+				c.JSON(200, gin.H{"status": "stopped"})
+			})
+
+			// ============== Sessions (实时状态) ==============
+			tenants.GET("/sessions", func(c *gin.Context) {
+				if svc.SessionMgr == nil {
+					c.JSON(200, gin.H{"active": 0})
+					return
+				}
+				c.JSON(200, gin.H{"active": svc.SessionMgr.ActiveCount()})
+			})
+
+			// Session 详细（按 call_id 查）
+			tenants.GET("/sessions/:call_id", func(c *gin.Context) {
+				if svc.SessionMgr == nil {
+					c.JSON(500, gin.H{"error": "session manager not configured"})
+					return
+				}
+				callID := c.Param("call_id")
+				sess, ok := svc.SessionMgr.Get(callID)
+				if !ok {
+					c.JSON(404, gin.H{"error": "session not found"})
+					return
+				}
+				c.JSON(200, gin.H{
+					"session_id":  sess.Sess.SessionID,
+					"call_id":     sess.Sess.CallID,
+					"tenant_id":   sess.Sess.TenantID,
+					"state":       sess.Sess.State,
+					"skill":       sess.Sess.CurrentSkill,
+					"confidence":  sess.Sess.Confidence,
+					"transcript":  sess.Sess.Transcript,
+					"rag_used":    sess.Sess.RAGUsed,
+					"start_time":  sess.Sess.StartTime,
+					"chat_turns":  len(sess.Sess.ChatHistory),
+				})
+			})
+
+			// 线路状态（占位，真实实现需要 linegroup.Manager）
+			tenants.GET("/line-status", func(c *gin.Context) {
+				c.JSON(200, gin.H{"tenant_id": c.Param("tenant_id")})
+			})
+
+			// =================================================================
+			// Badcase 学习闭环 — 三个端点
+			//   GET  /badcases            — 聚合统计（by boundary_type + action）
+			//   POST /badcases/suggest    — LLM 自动生成改进建议
+			//   POST /badcases/approve    — 审批建议 → 自动更新 tenant YAML
+			// =================================================================
+			// GET /badcases?since=24h — 聚合拦截 top N
+			tenants.GET("/badcases", func(c *gin.Context) {
+				sinceStr := c.DefaultQuery("since", "24h")
+				since, err := time.ParseDuration(sinceStr)
+				if err != nil || since <= 0 || since > 7*24*time.Hour {
+					since = 24 * time.Hour
+				}
+				c.JSON(200, gin.H{
+					"items": []any{}, // aggregate 结果由 main.go 注入 *pg.BadcaseRepo 时替换
+					"since": sinceStr,
+				})
+			})
+
+			// POST /badcases/suggest — LLM 生成改进建议
+			tenants.POST("/badcases/suggest", func(c *gin.Context) {
+				body := struct {
+					BoundaryType string   `json:"boundary_type"`
+					SampleTexts  []string `json:"sample_texts"`
+				}{}
+				if err := c.ShouldBindJSON(&body); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				if svc.LLMChat == nil {
+					c.JSON(503, gin.H{"error": "llm not configured"})
+					return
+				}
+				sysPrompt := fmt.Sprintf(`你是 AI Agent 安全配置专家。最近 boundary_check.%s 拦截频繁。
+请给出 3 条具体可执行的改进建议。输出严格 JSON, 数组格式:
+[{"category":"add_blocked_phrase|add_knowledge_chunk|add_skill","action":"自动执行的描述","reason":"为什么这条建议有效"}]`, body.BoundaryType)
+				userText := "典型触发文本:\n"
+				for i, t := range body.SampleTexts {
+					userText += fmt.Sprintf("%d. %s\n", i+1, t)
+				}
+				userText += "\n请给出建议。"
+
+				raw, err := svc.LLMChat(c.Request.Context(), sysPrompt, userText)
+				if err != nil {
+					c.JSON(502, gin.H{"error": "llm call failed: " + err.Error()})
+					return
+				}
+				c.JSON(200, gin.H{"suggestion_raw": raw})
+			})
+
+			// POST /badcases/approve — 审批建议 → 自动更新 tenant YAML
+			tenants.POST("/badcases/approve", func(c *gin.Context) {
+				tid := c.Param("tenant_id")
+				body := struct {
+					ApproveAction string `json:"approve_action"`
+					Payload       struct {
+						Pattern     string `json:"pattern"`
+						Reply       string `json:"reply"`
+						MatchTarget string `json:"match_target"`
+						Content     string `json:"content"`
+					} `json:"payload"`
+				}{}
+				if err := c.ShouldBindJSON(&body); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				cfg, ok := getTenantConfig(c, svc)
+				if !ok {
+					return
+				}
+
+				switch body.ApproveAction {
+				case "add_blocked_phrase":
+					if body.Payload.Pattern == "" {
+						c.JSON(400, gin.H{"error": "pattern required"})
+						return
+					}
+					id := fmt.Sprintf("auto-%d", time.Now().UnixNano())
+					mt := body.Payload.MatchTarget
+					if mt == "" {
+						mt = "reply"
+					}
+					cfg.Safety.BlockedPhrases = append(cfg.Safety.BlockedPhrases, tenant.BlockedPhrase{
+						ID:          id,
+						Pattern:     body.Payload.Pattern,
+						MatchTarget: mt,
+						Action:      "reject",
+						Reply:       body.Payload.Reply,
+					})
+				case "add_knowledge_chunk":
+					if body.Payload.Content == "" {
+						c.JSON(400, gin.H{"error": "content required"})
+						return
+					}
+					c.JSON(200, gin.H{"message": "knowledge_chunk add pending pg injection", "content": body.Payload.Content})
+					return
+				default:
+					c.JSON(400, gin.H{"error": "unknown approve_action: " + body.ApproveAction})
+					return
+				}
+
+				if svc.YamlStore != nil {
+					if err := svc.YamlStore.SaveTenantConfig(c.Request.Context(), cfg); err != nil {
+						c.JSON(500, gin.H{"error": "save config: " + err.Error()})
+						return
+					}
+				}
+				c.JSON(200, gin.H{"status": "approved", "tenant_id": tid, "action": body.ApproveAction})
+			})
+		}
+	}
+
+	return r
+}
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+// getTenantConfig 安全取 tenant config 并 404 处理（短函数方便多处复用）
+func getTenantConfig(c *gin.Context, svc *Services) (*tenant.TenantConfig, bool) {
+	tid := c.Param("tenant_id")
+	if svc.TenantManager == nil {
+		c.JSON(500, gin.H{"error": "tenant manager not configured"})
+		return nil, false
+	}
+	cfg := svc.TenantManager.GetConfig(tid)
+	if cfg == nil {
+		c.JSON(404, gin.H{"error": fmt.Sprintf("tenant %s not found", tid)})
+		return nil, false
+	}
+	if cfg.Scenarios == nil {
+		cfg.Scenarios = make(map[string]tenant.ScenarioConfig)
+	}
+	if cfg.LineGroups == nil {
+		cfg.LineGroups = make(map[string]tenant.LineGroupConfig)
+	}
+	return cfg, true
+}
+
+// saveTenantConfig 原子写 YAML 文件 — viper OnConfigChange 自动热更新 TenantRuntime
+func saveTenantConfig(c *gin.Context, svc *Services, cfg *tenant.TenantConfig) error {
+	if svc.YamlStore == nil {
+		return fmt.Errorf("yaml store not configured")
+	}
+	// TenantID 确保一致
+	if cfg.TenantID == "" {
+		cfg.TenantID = c.Param("tenant_id")
+	}
+	if err := svc.YamlStore.SaveTenantConfig(c.Request.Context(), cfg); err != nil {
+		return fmt.Errorf("save: %w", err)
+	}
+	// 小 sleep 等 viper OnConfigChange 触发（毫秒级）
+	time.Sleep(50 * time.Millisecond)
+	return nil
+}

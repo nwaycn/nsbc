@@ -1,0 +1,420 @@
+// Package daemon — SSE Gateway 核心循环。
+//
+// 100% 照搬简易版 main.go daemon 模式 (L1070-L1223) 的事件路由逻辑，
+// 拆成独立包 + 依赖注入，不再把 callTracker/callSession/aiTracker 内联在 main.go。
+//
+// 事件路由:
+//
+//	AI_SESSION_OPENED   → aiTracker.markOpened(callID)          (C 侧拨号规则命中 ai app)
+//	AI_SESSION_CLOSED   → aiTracker.markClosed(callID)
+//	CALL_ANSWERED        → 双重门控: aiTracker.isAICall(callID)
+//	                       → Session lifecycle (create + WS + Run)
+//	CALL_END / END       → Session.End channel + cleanup (producer=0, WS close)
+//	CALL_INCOMING / CDR  → 只打日志
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"event_client/ai_agent/internal/session"
+	"event_client/nsbc_sdk"
+)
+
+// =============================================================================
+// DaemonDeps — 外部依赖（由 cmd/agent/main.go 组装注入）
+// =============================================================================
+
+// DaemonDeps 把 SSE Gateway 对外部系统的依赖全部集中起来，方便测试替换。
+type DaemonDeps struct {
+	ApiClient *ApiClient      // nsbc-web HTTP ext/v1/cmd
+	BaseURL   string          // nsbc-web API base（"https://127.0.0.1:443"）
+	APIToken  string          // nsbc-web ext API key
+	SSEURL    string          // 显式 SSE URL — 空则拼 BaseURL + /ext/v1/events/stream
+
+	// SessionDeps 工厂 — 每通电话新 session 注入一组 deps
+	// ASR/TTS/LLM 从 ProviderPool 动态取（可能跨 tenant 路由）
+	BuildSessionDeps func(callID, tenantID string) session.SessionDeps
+
+	// SessionContext 工厂 — 从 SSE CALL_ANSWERED 事件字段构建初始 SessionContext
+	BuildSessionCtx func(callID, tenantID, orig, to string) *session.SessionContext
+
+	// 可选: tenant 路由 — 从主叫号匹配租户。空则走 default-tenant
+	RouteTenant func(orig, to string) string
+}
+
+// =============================================================================
+// SseGateway — 主循环
+// =============================================================================
+
+// SseGateway 是 nsbc-web 事件流的消费入口。单例，内部维护所有活跃 Session。
+type SseGateway struct {
+	deps DaemonDeps
+
+	mu       sync.Mutex
+	sessions map[string]*session.Session // callID → Session
+	aiTrack  map[string]bool             // callID → true 表示 C 侧已 ai_session
+
+	// 并发硬控信号（每通电话可被 Session.Run 的 End channel 触发退出）
+	stopCh chan struct{}
+}
+
+// NewSseGateway 创建未启动的 Gateway。Run() 启动 SSE 订阅 + 事件循环。
+func NewSseGateway(deps DaemonDeps) *SseGateway {
+	if deps.RouteTenant == nil {
+		deps.RouteTenant = func(orig, to string) string { return "default-tenant" }
+	}
+	if deps.BuildSessionCtx == nil {
+		deps.BuildSessionCtx = func(callID, tenantID, orig, to string) *session.SessionContext {
+			return &session.SessionContext{
+				SessionID: callID,
+				CallID:    callID,
+				TenantID:  tenantID,
+				Direction: "inbound",
+			}
+		}
+	}
+	return &SseGateway{
+		deps:     deps,
+		sessions: make(map[string]*session.Session),
+		aiTrack:  make(map[string]bool),
+		stopCh:   make(chan struct{}),
+	}
+}
+
+// Run — 启动 SSE 订阅 + 主循环。阻塞直到 ctx cancel / SIGTERM / SSE 断开。
+func (g *SseGateway) Run(ctx context.Context) error {
+	sseURL := g.deps.SSEURL
+	if sseURL == "" {
+		sseURL = strings.TrimRight(g.deps.BaseURL, "/") + "/ext/v1/events/stream"
+	}
+	slog.Info("SSE gateway starting", "url", sseURL)
+
+	headers := map[string]string{}
+	if g.deps.APIToken != "" {
+		headers["Authorization"] = "Bearer " + g.deps.APIToken
+	}
+
+	client := nsbc_sdk.NewSseClient(sseURL, 30, headers)
+	if err := client.Connect(); err != nil {
+		return fmt.Errorf("SSE connect: %w", err)
+	}
+	defer client.Close()
+	slog.Info("SSE connected", "url", sseURL)
+
+	rawCh := make(chan nsbc_sdk.SseEvent, 64)
+	go client.IterEventsCtx(ctx, rawCh)
+
+	for {
+		select {
+		case <-ctx.Done():
+			slog.Info("SSE gateway shutting down", "active_sessions", g.activeCount())
+			g.stopAll()
+			return nil
+
+		case <-g.stopCh:
+			g.stopAll()
+			return nil
+
+		case ev, ok := <-rawCh:
+			if !ok {
+				slog.Warn("SSE channel closed — reconnect loop handles it")
+				return nil
+			}
+			frame := nsbc_sdk.SseEventToFrame(ev)
+			if frame == nil {
+				continue
+			}
+			g.handleFrame(ctx, frame)
+		}
+	}
+}
+
+// Stop — 外部可调用优雅停止
+func (g *SseGateway) Stop() {
+	select {
+	case <-g.stopCh:
+	default:
+		close(g.stopCh)
+	}
+}
+
+// ActiveCount — 当前活跃 Session 数
+func (g *SseGateway) ActiveCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.sessions)
+}
+
+func (g *SseGateway) activeCount() int {
+	return g.ActiveCount()
+}
+
+// =============================================================================
+// Frame 路由
+// =============================================================================
+
+func (g *SseGateway) handleFrame(ctx context.Context, frame *nsbc_sdk.Frame) {
+	callID := strField(frame.Fields, "call_id")
+	if callID == "" || callID == "?" || callID == "unknown" {
+		return
+	}
+
+	orig := strField(frame.Fields, "orig")
+	if orig == "?" {
+		orig = strField(frame.Fields, "from")
+	}
+	to := strField(frame.Fields, "to")
+
+	switch frame.Domain {
+	case "AI_SESSION_OPENED":
+		g.markAIOpened(callID)
+		slog.Info("AI_SESSION_OPENED", "call", callID)
+
+	case "AI_SESSION_CLOSED":
+		g.markAIClosed(callID)
+		slog.Info("AI_SESSION_CLOSED", "call", callID)
+
+	case "CALL_ANSWERED":
+		g.onCallAnswered(ctx, callID, orig, to)
+
+	case "CALL_END", "END":
+		g.onCallEnd(callID, strField(frame.Fields, "disposition"))
+
+	case "CALL_INCOMING":
+		slog.Debug("CALL_INCOMING", "call", callID, "from", orig, "to", to)
+
+	case "CALL_OUTGOING":
+		slog.Debug("CALL_OUTGOING", "call", callID, "from", orig, "to", to)
+
+	case "CDR":
+		slog.Info("CDR", "call", callID, "from", orig, "to", to,
+			"disp", strField(frame.Fields, "disposition"),
+			"dur", strField(frame.Fields, "duration_s"),
+			"bill", strField(frame.Fields, "billsec"))
+
+	default:
+		slog.Debug("SSE event", "domain", frame.Domain, "call", callID)
+	}
+}
+
+// =============================================================================
+// AI 双重事件门控
+// =============================================================================
+
+func (g *SseGateway) markAIOpened(callID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.aiTrack[callID] = true
+}
+
+func (g *SseGateway) markAIClosed(callID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.aiTrack, callID)
+}
+
+// isAICall — CALL_ANSWERED 时检查: C 侧有没有 AI_SESSION_OPENED 记录？
+// 没有 → 拨号规则没命中 ai → 这是普通通话 → Go agent 不接管
+func (g *SseGateway) isAICall(callID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.aiTrack[callID]
+}
+
+// =============================================================================
+// CALL_ANSWERED — Session 生命周期起点
+// =============================================================================
+
+func (g *SseGateway) onCallAnswered(ctx context.Context, callID, orig, to string) {
+	slog.Info("CALL_ANSWERED", "call", callID, "from", orig, "to", to)
+
+	// 双重事件门控 — 只有收到 AI_SESSION_OPENED 的 call 才接管
+	if !g.isAICall(callID) {
+		slog.Debug("CALL_ANSWERED skipped (no AI_SESSION_OPENED)", "call", callID)
+		return
+	}
+
+	// 防止重复处理
+	g.mu.Lock()
+	if _, exists := g.sessions[callID]; exists {
+		g.mu.Unlock()
+		slog.Warn("CALL_ANSWERED duplicate", "call", callID)
+		return
+	}
+	g.mu.Unlock()
+
+	// 租约路由 — 主叫号/被叫号匹配租户
+	tenantID := g.deps.RouteTenant(orig, to)
+
+	// 1. 组装 SessionContext
+	sessCtx := g.deps.BuildSessionCtx(callID, tenantID, orig, to)
+
+	// 2. 组装 SessionDeps（ASR/LLM/TTS 从 ProviderPool 取，ApiClient 封装好的 control fn）
+	deps := g.deps.BuildSessionDeps(callID, tenantID)
+
+	// 3. 创建 Session
+	sess := session.NewSession(ctx, sessCtx, deps)
+
+	// 4. SessionManager 级别的注册（我们用自己的 map 简化，与 session.SessionManager 等价）
+	g.mu.Lock()
+	g.sessions[callID] = sess
+	g.mu.Unlock()
+
+	// 5. 启动音频双向 goroutine（WS → Session.InAudio，Session.OutAudio → WS/HTTP）
+	//    + Session.Run() 主循环 goroutine
+	go g.runCall(ctx, callID, sess, orig, to)
+}
+
+// runCall — 每通电话一个 goroutine（从 CALL_ANSWERED 到 CALL_END）
+func (g *SseGateway) runCall(ctx context.Context, callID string, sess *session.Session, orig, to string) {
+	slog.Info("Session goroutine started", "call", callID, "tenant", sess.Sess.TenantID)
+
+	// --- 启动 WebSocket（音频双向）---
+	ws, err := NewWsTransport(g.deps.BaseURL, g.deps.APIToken, callID)
+	if err != nil {
+		slog.Error("ws connect failed", "call", callID, "err", err)
+		// WS 连接失败 → Session 直接 End
+		g.cleanupSession(callID, sess)
+		return
+	}
+	defer ws.Close()
+
+	// producer=1 — 告诉 C 侧"AI 开始接管音频"
+	if g.deps.ApiClient != nil {
+		if ok := g.deps.ApiClient.SetProducer(callID, 1); !ok {
+			slog.Warn("ai-set-producer=1 failed", "call", callID)
+		}
+	}
+
+	defer func() {
+		// producer=0 — 释放
+		if g.deps.ApiClient != nil {
+			_ = g.deps.ApiClient.SetProducer(callID, 0)
+		}
+	}()
+
+	// --- WS 读循环 → Session.InAudio ---
+	wsRxCh := make(chan []byte, 128)
+	wsErrCh := make(chan error, 1)
+	go ws.RunReadLoop(wsRxCh, wsErrCh)
+
+	// --- Session.Run() goroutine ---
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- sess.Run()
+	}()
+
+	// --- 主事件循环：三路汇合 ---
+	for {
+		select {
+		case <-ctx.Done():
+			// 全局 shutdown
+			g.cleanupSession(callID, sess)
+			return
+
+		case <-sess.End:
+			// Session 内部调用 End 关闭
+			slog.Info("Session.End triggered", "call", callID)
+			g.cleanupSession(callID, sess)
+			return
+
+		case err := <-runErrCh:
+			// Session.Run() 正常退出 / error
+			slog.Info("Session.Run exited", "call", callID, "err", err)
+			g.cleanupSession(callID, sess)
+			return
+
+		case wsAudio, ok := <-wsRxCh:
+			// WS 推来用户 PCM16_LE 8kHz 音频 → Session 缓冲 / ASR
+			if !ok {
+				continue
+			}
+			// 简单桥接：直接塞 InAudio（简易版用 VAD ticker + ring buffer，
+			// 新架构里 Session.listenAndRecognize() 会从 InAudio 取）
+			select {
+			case sess.InAudio <- wsAudio:
+			default:
+				// consumer lagging — drop oldest 发新的
+				<-sess.InAudio
+				sess.InAudio <- wsAudio
+			}
+
+		case err := <-wsErrCh:
+			// WS 断线 / zombie / pong timeout
+			slog.Error("WS fatal", "call", callID, "err", err)
+			g.cleanupSession(callID, sess)
+			return
+
+		case ttsAudio := <-sess.OutAudio:
+			// Session.speak() TTS 合成后 → 发给 C 侧播放
+			if g.deps.ApiClient != nil {
+				// 首选 WS 直推
+				ws.SendAudio(ttsAudio)
+			}
+		}
+	}
+}
+
+func (g *SseGateway) cleanupSession(callID string, sess *session.Session) {
+	slog.Info("Session cleanup", "call", callID, "state", sess.Sess.State, "duration", time.Since(sess.Sess.StartTime))
+	sess.Close() // cancel context + mark EndTime + State=Ended
+	g.mu.Lock()
+	delete(g.sessions, callID)
+	g.mu.Unlock()
+}
+
+// =============================================================================
+// CALL_END — Session 生命周期终点
+// =============================================================================
+
+func (g *SseGateway) onCallEnd(callID, disposition string) {
+	slog.Info("CALL_END", "call", callID, "disp", disposition)
+
+	// 双清：Session map + aiTracker
+	g.mu.Lock()
+	sess, ok := g.sessions[callID]
+	delete(g.sessions, callID)
+	delete(g.aiTrack, callID)
+	g.mu.Unlock()
+
+	if ok {
+		// 通知 runCall goroutine 退出
+		select {
+		case sess.End <- struct{}{}:
+		default:
+			// 可能已经在 cleanup
+		}
+	}
+}
+
+func (g *SseGateway) stopAll() {
+	g.mu.Lock()
+	for callID, sess := range g.sessions {
+		select {
+		case sess.End <- struct{}{}:
+		default:
+		}
+		go sess.Close()
+		delete(g.sessions, callID)
+	}
+	g.mu.Unlock()
+}
+
+// =============================================================================
+// Utils
+// =============================================================================
+
+func strField(m map[string]interface{}, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	if v, ok := m[key].(float64); ok {
+		return fmt.Sprintf("%v", v)
+	}
+	return "?"
+}
