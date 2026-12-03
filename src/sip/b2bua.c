@@ -8072,37 +8072,33 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         sip_hdr_t *cid = sip_hdr_get(m, SIP_H_CALL_ID);
         b2b_call_t *c = cid ? tbl_find_ref(co, cid->value.p, cid->value.len, NULL) : NULL;
 
-        /* ★ INFO diag: 完整 tag/dialog 匹配日志 — 排查 "481 但 call 存在" 问题 */
-        {
-            char from_tok[DLG_TAG_MAX] = "(no-from)", to_tok[DLG_TAG_MAX] = "(no-to)";
-            tok_from_tag(m, from_tok, sizeof(from_tok));
-            tok_to_tag(m, to_tok, sizeof(to_tok));
-            llog(LOG_INFO, "b2b",
-                 "INFO_DIAG callid=%.*s FromTag=[%s] ToTag=[%s] "
-                 "call=%p found=%d dead=%d "
-                 "leg0_loc=[%s] leg0_rem=[%s] leg0_s=%d "
-                 "leg1_loc=[%s] leg1_rem=[%s] leg1_s=%d",
-                 (int)(cid ? cid->value.len : 0),
-                 cid ? cid->value.p : "?",
-                 from_tok, to_tok,
-                 c, c ? 1 : 0,
-                 c ? c->dead : -1,
-                 c ? c->leg[0].loc_tag : "(null)",
-                 c ? c->leg[0].rem_tag : "(null)",
-                 c ? (int)c->leg[0].state : -1,
-                 c ? c->leg[1].loc_tag : "(null)",
-                 c ? c->leg[1].rem_tag : "(null)",
-                 c ? (int)c->leg[1].state : -1);
-        }
-
         if (!c) {
             llog(LOG_WARN, "b2b", "INFO → 481 reason=tbl_not_found callid=%.*s",
                  (int)(cid ? cid->value.len : 0), cid ? cid->value.p : "?");
             respond_txn(co, t, 481, NULL, NULL, NULL, 0);
             return;
         }
-        /* P0-1：全程持引用 + call_lock */
+        /* P0-1：全程持引用 + call_lock —— INFO_DIAG 必须在锁内读 c->leg[]
+         * 字段，否则 data race：tbl_find_ref 只保证对象不释放（refcnt+1），
+         * 不保护 leg.loc_tag/rem_tag/state 不被并发修改。 */
         call_lock(c);
+
+        /* ★ INFO diag: 完整 tag/dialog 匹配日志 — 在 call_lock 内安全读字段 */
+        {
+            char from_tok[DLG_TAG_MAX] = "(no-from)", to_tok[DLG_TAG_MAX] = "(no-to)";
+            tok_from_tag(m, from_tok, sizeof(from_tok));
+            tok_to_tag(m, to_tok, sizeof(to_tok));
+            llog(LOG_INFO, "b2b",
+                 "INFO_DIAG callid=%.*s FromTag=[%s] ToTag=[%s] "
+                 "dead=%d leg0=[%s|%s|%d] leg1=[%s|%s|%d]",
+                 (int)(cid ? cid->value.len : 0),
+                 cid ? cid->value.p : "?",
+                 from_tok, to_tok,
+                 c->dead,
+                 c->leg[0].loc_tag, c->leg[0].rem_tag, (int)c->leg[0].state,
+                 c->leg[1].loc_tag, c->leg[1].rem_tag, (int)c->leg[1].state);
+        }
+
         if (!c->dead)
             leg = find_leg_by_dialog(c, m);
         if (leg < 0) {
