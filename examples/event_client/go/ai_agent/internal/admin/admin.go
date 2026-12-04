@@ -29,18 +29,26 @@ package admin
 
 import (
 	"context"
+	"embed"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"event_client/ai_agent/internal/auth"
 	"event_client/ai_agent/internal/campaign"
+	"event_client/ai_agent/internal/pg"
 	"event_client/ai_agent/internal/session"
 	"event_client/ai_agent/internal/tenant"
 )
+
+//go:embed crud-ui
+var crudUIFS embed.FS
 
 // =============================================================================
 // Dependencies (注入，避免循环依赖)
@@ -56,6 +64,7 @@ type Services struct {
 	HealthCheck     func(ctx context.Context) map[string]any
 	BadcaseRepo     interface{} // *pg.BadcaseRepo (用 interface{} 避免循环 import; 断言时再取)
 	LLMChat         func(ctx context.Context, systemPrompt, userText string) (string, error)
+	PgPool          *pgxpool.Pool // 供 NewDBRoutes 注册 51 张表的 PG CRUD 路由
 }
 
 // =============================================================================
@@ -151,6 +160,34 @@ func NewRouter(svc *Services) *gin.Engine {
 	protected := r.Group("")
 	protected.Use(AuthMiddleware(svc))
 	{
+		// ===== PostgreSQL CRUD — 51 张表自动注册 RESTful 路由 =====
+		if svc.PgPool != nil {
+			NewDBRoutes(protected, svc.PgPool)
+
+			// DB 元数据 — 供前端动态渲染表选择器 + 列头
+			protected.GET("/admin/v1/db/schema", func(c *gin.Context) {
+				metas := pg.AllTableMetas()
+				out := make([]gin.H, 0, len(metas))
+				for name, m := range metas {
+					// route_path 对应 crud.go 里 registerDBRoutes 注册的 URL 路径 (短横线)
+					routePath := strings.ReplaceAll(name, "_", "-")
+					out = append(out, gin.H{
+						"name":          name,
+						"route_path":    routePath,
+						"module":        m.Module,
+						"table_name":    m.TableName,
+						"pk_column":     m.PKColumn,
+						"id_kind":       m.IDKind,
+						"tenant_column": m.TenantColumn,
+						"is_tenant":     m.TenantColumn != "",
+						"select_cols":   m.SelectCols,
+						"write_cols":    m.WriteCols,
+					})
+				}
+				c.JSON(200, gin.H{"tables": out, "total": len(out)})
+			})
+		}
+
 		// Auth self-service
 		protected.GET("/admin/v1/auth/me", func(c *gin.Context) {
 			claims := c.MustGet("claims").(*auth.AuthClaims)
@@ -570,6 +607,28 @@ func NewRouter(svc *Services) *gin.Engine {
 					}
 				}
 				c.JSON(200, gin.H{"status": "approved", "tenant_id": tid, "action": body.ApproveAction})
+			})
+		}
+	}
+
+	// --- 静态文件: Admin UI (embed 到二进制) ---
+	if uiFS, err := fs.Sub(crudUIFS, "crud-ui"); err == nil {
+		indexHTML, _ := uiFS.Open("index.html")
+		if indexHTML != nil {
+			indexBytes, _ := io.ReadAll(indexHTML)
+			indexHTML.Close()
+			// 只注册根路径，避免 /*filepath wildcard 与 RESTful 路由冲突
+			r.GET("/", func(c *gin.Context) {
+				c.Data(200, "text/html; charset=utf-8", indexBytes)
+			})
+			// SPA fallback: 非 API 路径返回 index.html
+			r.NoRoute(func(c *gin.Context) {
+				p := c.Request.URL.Path
+				if strings.HasPrefix(p, "/admin/") || strings.HasPrefix(p, "/health") {
+					c.JSON(404, gin.H{"error": "not found"})
+					return
+				}
+				c.Data(200, "text/html; charset=utf-8", indexBytes)
 			})
 		}
 	}

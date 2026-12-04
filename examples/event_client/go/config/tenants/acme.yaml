@@ -191,7 +191,8 @@ scenarios:
     description: "产品介绍、价格对比、功能说明"
     knowledge_base_id: "kb-pre-sales"
     skills:
-      - skill_id: "product_inquiry"
+      product_inquiry:
+        skill_id: "product_inquiry"
         name: "产品查询"
         system_prompt: |
           你是 Acme 科技的产品顾问。你的任务:
@@ -205,7 +206,8 @@ scenarios:
         transfer_to: "sales-hotline"
         confidence_threshold: 0.6
 
-      - skill_id: "price_inquiry"
+      price_inquiry:
+        skill_id: "price_inquiry"
         name: "价格咨询"
         system_prompt: |
           你是 Acme 科技的报价顾问。规则:
@@ -224,7 +226,8 @@ scenarios:
     description: "保修、退换、维修、故障排查"
     knowledge_base_id: "kb-after-sales"
     skills:
-      - skill_id: "warranty"
+      warranty:
+        skill_id: "warranty"
         name: "保修查询"
         system_prompt: |
           你是保修查询助手。规则:
@@ -236,7 +239,8 @@ scenarios:
         transfer_to: "repair-desk"
         confidence_threshold: 0.7
 
-      - skill_id: "return_exchange"
+      return_exchange:
+        skill_id: "return_exchange"
         name: "退换货"
         system_prompt: |
           你是退换货助手。规则:
@@ -253,7 +257,8 @@ scenarios:
     name: "投诉处理"
     description: "客户不满、投诉、差评"
     skills:
-      - skill_id: "complaint_handling"
+      complaint_handling:
+        skill_id: "complaint_handling"
         name: "投诉处理"
         system_prompt: |
           你是投诉处理专员。规则:

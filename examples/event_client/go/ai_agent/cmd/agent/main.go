@@ -30,7 +30,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,6 +48,8 @@ import (
 	"event_client/ai_agent/internal/session"
 	"event_client/ai_agent/internal/skill"
 	"event_client/ai_agent/internal/tenant"
+
+	"github.com/spf13/viper"
 )
 
 func main() {
@@ -62,7 +66,8 @@ func main() {
 	}()
 
 	// =========================================================================
-	// Flags
+	// Flags（仅保留最核心的，其余走 yaml）
+	// 优先级: flag > AGENT_CONFIG env 指定的文件 > exe 同目录 agent.yaml > 代码默认值
 	// =========================================================================
 	pgDSN := flag.String("pg-dsn", env("AGENT_PG_DSN", "postgresql://localhost:5432/nsbc_agent?sslmode=disable"), "PostgreSQL DSN")
 	jwtSecret := flag.String("jwt-secret", os.Getenv("AGENT_JWT_SECRET"), "JWT signing secret (>=32 bytes)")
@@ -76,6 +81,98 @@ func main() {
 	ttsDriver := flag.String("tts", "mock", "TTS driver: mock|nway|elevenlabs")
 	ttsAddr := flag.String("tts-addr", "localhost:9999", "TTS TCP/HTTP addr")
 	flag.Parse()
+
+	// =========================================================================
+	// 定位 yaml: AGENT_CONFIG env 优先 → exe 同目录 agent.yaml → cwd agent.yaml
+	// =========================================================================
+	var cfgFile string
+	if v := os.Getenv("AGENT_CONFIG"); v != "" {
+		cfgFile = v
+	} else {
+		if exe, err := os.Executable(); err == nil {
+			candidate := filepath.Join(filepath.Dir(exe), "agent.yaml")
+			if _, err := os.Stat(candidate); err == nil {
+				cfgFile = candidate
+			}
+		}
+		if cfgFile == "" {
+			if _, err := os.Stat("agent.yaml"); err == nil {
+				cfgFile = "agent.yaml"
+			}
+		}
+	}
+
+	// defaults — 只有 flag 仍等于这些值（或空）才会被 yaml 覆盖
+	defaults := map[string]string{
+		"pg-dsn":       "postgresql://localhost:5432/nsbc_agent?sslmode=disable",
+		"jwt-secret":   "",
+		"config-dir":   "./config/tenants",
+		"http-listen":  ":8080",
+		"nsbc-api-base":"https://127.0.0.1:443",
+		"nsbc-api-token":"",
+		"asr":          "mock",
+		"asr-addr":     "localhost:8888",
+		"llm":          "mock",
+		"tts":          "mock",
+		"tts-addr":     "localhost:9999",
+	}
+
+	if cfgFile != "" {
+		v := viper.New()
+		v.SetConfigFile(cfgFile)
+		v.SetConfigType("yaml")
+		v.AutomaticEnv()
+		v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+		if err := v.ReadInConfig(); err == nil {
+			slog.Info("config loaded", "file", cfgFile)
+			type override struct {
+				yamlPath string
+				flagName string
+				target   *string
+			}
+			overrides := []override{
+				{"pg.dsn",                       "pg-dsn",        pgDSN},
+				{"jwt.secret",                   "jwt-secret",    jwtSecret},
+				{"tenant.config_dir",            "config-dir",    configDir},
+				{"http.listen",                  "http-listen",   httpListen},
+				{"nsbc.api_base",                "nsbc-api-base", nsbcAPIBase},
+				{"nsbc.api_token",               "nsbc-api-token",nsbcAPIToken},
+				{"providers.asr.driver",         "asr",           asrDriver},
+				{"providers.asr.addr",           "asr-addr",      asrAddr},
+				{"providers.llm.driver",         "llm",           llmDriver},
+				{"providers.tts.driver",         "tts",           ttsDriver},
+				{"providers.tts.addr",           "tts-addr",      ttsAddr},
+			}
+			for _, o := range overrides {
+				yval := v.GetString(o.yamlPath)
+				if yval == "" {
+					continue
+				}
+				cur := *o.target
+				if cur == "" || cur == defaults[o.flagName] {
+					*o.target = yval
+					slog.Debug("config override", "key", o.yamlPath, "value", yval)
+				}
+			}
+		} else {
+			slog.Warn("config file read failed", "file", cfgFile, "error", err)
+		}
+	} else {
+		slog.Info("agent.yaml not found (looked: next to exe + cwd), using flags/env only")
+	}
+
+	// config-dir 如果是相对路径，按 exe 目录解析，避免随 cwd 漂移
+	if !filepath.IsAbs(*configDir) {
+		if exe, err := os.Executable(); err == nil {
+			abs := filepath.Clean(filepath.Join(filepath.Dir(exe), *configDir))
+			if _, err := os.Stat(abs); err == nil {
+				*configDir = abs
+				slog.Info("config-dir resolved", "dir", abs)
+			} else {
+				slog.Warn("config-dir not found at exe-relative path", "path", abs, "error", err)
+			}
+		}
+	}
 
 	// =========================================================================
 	// 1. PostgreSQL
@@ -230,6 +327,7 @@ func main() {
 		YamlStore:     yamlStore, // CRUD 写回 YAML（原子写 + viper 自动热更新）
 		SessionMgr:    sessMgr,
 		BadcaseRepo:   badcaseRepo,
+		PgPool:        pool, // 51 张表 PG CRUD 路由
 		LLMChat: func(ctx context.Context, systemPrompt, userText string) (string, error) {
 			llm, err := pool2.GetLLM(ctx)
 			if err != nil {
@@ -238,8 +336,13 @@ func main() {
 			return llm.Chat(ctx, systemPrompt, userText, nil, 0.2)
 		},
 		HealthCheck: func(ctx context.Context) map[string]any {
+			pgErr := pool.Ping(ctx)
+			pgStatus := "ok"
+			if pgErr != nil {
+				pgStatus = pgErr.Error()
+			}
 			return map[string]any{
-				"postgres":     pool.Ping(ctx).Error(),
+				"postgres":     pgStatus,
 				"sessions":     sessMgr.ActiveCount(),
 				"providers":    pool2.HealthCheck(ctx),
 				"tenants":      tm.ListTenantIDs(),

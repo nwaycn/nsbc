@@ -94,7 +94,7 @@ func (m *TenantManager) Load(ctx context.Context, tenantID string) error {
 	m.mu.Unlock()
 
 	// 启动 watch goroutine
-	m.watchLoop(rtCtx, rt, tenantID)
+	go m.watchLoop(rtCtx, rt, tenantID)
 
 	slog.Info("tenant loaded", "tenant_id", tenantID, "name", initial.Name)
 	return nil

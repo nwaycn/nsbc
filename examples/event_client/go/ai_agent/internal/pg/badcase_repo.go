@@ -19,42 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// =============================================================================
-// BoundaryEvent — 一条收敛事件
-// =============================================================================
-
-type BoundaryEvent struct {
-	EventID      int64          `json:"event_id"`
-	SessionID    string         `json:"session_id"`
-	TenantID     string         `json:"tenant_id"`
-	CallID       string         `json:"call_id"`
-	BoundaryType string         `json:"boundary_type"`
-	Action       string         `json:"action"`
-	ActionDest   string         `json:"action_dest"`
-	OriginalText string         `json:"original_text"`
-	SafeText     string         `json:"safe_text"`
-	Details      map[string]any `json:"details"`
-	CreatedAt    time.Time      `json:"created_at"`
-}
-
-// BadcaseSuggestion — Admin API 返回的一条建议
-type BadcaseSuggestion struct {
-	Category      string `json:"category"`       // blocked_phrase_add | knowledge_gap | skill_add
-	Summary       string `json:"summary"`        // 一句话描述
-	SampleTexts   []string `json:"sample_texts"` // 典型触发文本
-	Suggestion    string `json:"suggestion"`     // 具体建议（LLM 生成）
-	ApproveAction string `json:"approve_action"` // add_blocked_phrase | add_knowledge_chunk | add_skill
-}
-
-// BadcaseAggregate — 聚合视图
-type BadcaseAggregate struct {
-	BoundaryType string `json:"boundary_type"`
-	Action       string `json:"action"`
-	Count        int    `json:"count"`
-	SampleText   string `json:"sample_text"`
-	SampleReason string `json:"sample_reason"`
-}
-
+// BadcaseRepo — 复用 models.go 里的 BoundaryEventDB / BadcaseSuggestion / BadcaseAggregate
 type BadcaseRepo struct {
 	pool *pgxpool.Pool
 }

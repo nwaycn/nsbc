@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NSBC Admin — DB CRUD Console</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.7/dist/cdn.min.js"></script>
+<!-- persist 插件容易加载失败, 我们用原生 localStorage 代替 -->
+<style>
+  [x-cloak] { display: none !important; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .col-pk { background: #f0f9ff; font-weight: 600; }
+  .col-tenant { background: #fffbeb; }
+  pre.json-view { max-height: 400px; overflow: auto; font-size: 12px; }
+  .modal-backdrop { background: rgba(0,0,0,.45); backdrop-filter: blur(2px); }
+</style>
+</head>
+<body class="bg-slate-50 text-slate-800">
+
+<!-- =============== 登录页 =============== -->
+<div x-data="login" x-init="checkToken()" x-show="!loggedIn" x-cloak
+     class="min-h-screen flex items-center justify-center p-6 modal-backdrop">
+  <div class="bg-white rounded-2xl shadow-xl p-8 w-full max-w-md">
+    <div class="text-center mb-6">
+      <div class="inline-flex items-center gap-2 mb-2">
+        <div class="w-10 h-10 rounded-xl bg-blue-600 text-white grid place-items-center font-bold text-lg">N</div>
+        <h1 class="text-2xl font-bold">NSBC Admin</h1>
+      </div>
+      <p class="text-slate-500 text-sm">DB CRUD Console · 51 Tables</p>
+    </div>
+    <form @submit.prevent="doLogin" class="space-y-4">
+      <div>
+        <label class="text-sm font-medium text-slate-700 block mb-1">用户名</label>
+        <input x-model="username" class="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none" placeholder="admin">
+      </div>
+      <div>
+        <label class="text-sm font-medium text-slate-700 block mb-1">密码</label>
+        <input x-model="password" type="password" class="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none" placeholder="admin123">
+      </div>
+      <div x-show="error" x-text="error" class="text-red-600 text-sm bg-red-50 rounded-lg px-3 py-2"></div>
+      <button type="submit" :disabled="loading" class="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-medium rounded-lg py-2.5 transition">
+        <span x-show="!loading">登 录</span><span x-show="loading">登录中...</span>
+      </button>
+    </form>
+  </div>
+</div>
+
+<!-- =============== 主界面 =============== -->
+<div x-show="loggedIn" x-cloak class="min-h-screen" x-data="app" x-init="loadSchema()">
+
+  <!-- 顶部栏 -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex items-center gap-4">
+      <div class="flex items-center gap-2">
+        <div class="w-8 h-8 rounded-lg bg-blue-600 text-white grid place-items-center font-bold text-sm">N</div>
+        <span class="font-bold">NSBC Admin</span>
+        <span class="text-slate-400 text-sm">DB Console</span>
+      </div>
+      <div class="flex-1"></div>
+      <div x-text="userInfo" class="text-sm text-slate-600"></div>
+      <button @click="logout" class="text-sm px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100">退出</button>
+    </div>
+  </header>
+
+  <div class="max-w-7xl mx-auto flex gap-0">
+
+    <!-- ===== 左侧: 表菜单侧边栏 ===== -->
+    <aside class="w-64 shrink-0 bg-white border-r border-slate-200 min-h-[calc(100vh-57px)] sticky top-[57px] overflow-y-auto">
+      <div class="p-3">
+        <div class="text-xs font-semibold text-slate-400 uppercase tracking-wider px-2 mb-2">表菜单 · <span x-text="tables.length"></span></div>
+
+        <!-- 租户 ID 输入 -->
+        <div class="px-2 mb-3">
+          <label class="text-xs text-slate-500 block mb-1">租户 ID</label>
+          <input x-model="tenantId" class="w-full border border-slate-300 rounded-md px-2 py-1.5 text-sm focus:ring-2 focus:ring-blue-500 outline-none" placeholder="acme">
+        </div>
+
+        <!-- 按 module 分组 -->
+        <template x-for="g in groupedTables" :key="g.module">
+          <div class="mb-3">
+            <div class="text-[11px] font-semibold text-slate-400 px-2 py-1 tracking-wide" x-text="g.module"></div>
+            <template x-for="t in g.tables" :key="t.name">
+              <button @click="selectedTable = t.name; onTableChange()"
+                      class="w-full text-left px-3 py-1.5 text-sm rounded-md flex items-center gap-2 transition"
+                      :class="selectedTable === t.name ? 'bg-blue-50 text-blue-700 font-medium' : 'hover:bg-slate-100 text-slate-700'">
+                <span class="truncate flex-1" x-text="t.name"></span>
+                <span x-show="t.is_tenant" class="text-[10px] bg-amber-100 text-amber-700 px-1.5 rounded">T</span>
+              </button>
+            </template>
+          </div>
+        </template>
+      </div>
+    </aside>
+
+    <!-- ===== 右侧: CRUD 主区域 ===== -->
+    <main class="flex-1 p-4 md:p-6 min-w-0 space-y-4">
+
+      <!-- 工具栏 -->
+      <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-4 flex items-center gap-3">
+        <div x-show="currentMeta" class="flex items-center gap-2">
+          <span class="font-semibold text-slate-800 text-lg" x-text="selectedTable"></span>
+          <span class="bg-blue-50 text-blue-700 px-2 py-0.5 rounded text-xs mono" x-text="currentMeta ? 'PK=' + currentMeta.pk_column : ''"></span>
+          <span x-show="currentMeta?.is_tenant" class="bg-amber-50 text-amber-700 px-2 py-0.5 rounded text-xs" x-text="currentMeta?.tenant_column ? 'tenant=' + currentMeta.tenant_column : ''"></span>
+        </div>
+        <div class="flex-1"></div>
+        <button @click="refreshList" :disabled="!selectedTable" class="px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 disabled:opacity-50 text-sm font-medium">🔄 刷新</button>
+        <button @click="openCreate" :disabled="!selectedTable || (currentMeta?.is_tenant && !tenantId)"
+                class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white text-sm font-medium">＋ 新建</button>
+      </div>
+
+    <!-- 错误/提示 -->
+    <div x-show="toast" x-transition class="rounded-lg px-4 py-2 text-sm"
+         :class="toastType==='error' ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-green-50 text-green-700 border border-green-200'"
+         x-text="toast"></div>
+
+    <!-- 表格 -->
+    <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+      <div x-show="!selectedTable" class="p-12 text-center text-slate-400">
+        <div class="text-5xl mb-3">🗄️</div>
+        <div class="text-lg">请从左侧菜单选择一张表开始 CRUD</div>
+      </div>
+
+      <div x-show="selectedTable && loading" class="p-8 text-center text-slate-400">加载中...</div>
+
+      <div x-show="selectedTable && !loading" class="overflow-x-auto">
+        <table class="w-full text-sm">
+          <thead class="bg-slate-50 border-b border-slate-200">
+            <tr>
+              <th class="text-left px-3 py-2 w-24 sticky left-0 bg-slate-50">操作</th>
+              <template x-for="col in displayCols" :key="col">
+                <th class="text-left px-3 py-2 font-medium text-slate-600 whitespace-nowrap"
+                    :class="{'col-pk': col === currentMeta?.pk_column, 'col-tenant': col === currentMeta?.tenant_column}"
+                    x-text="col"></th>
+              </template>
+            </tr>
+          </thead>
+          <tbody>
+            <tr x-show="page.items.length === 0">
+              <td :colspan="displayCols.length + 1" class="text-center text-slate-400 py-12">暂无数据</td>
+            </tr>
+            <template x-for="(row, i) in page.items" :key="row[currentMeta?.pk_column] || i">
+              <tr class="border-b border-slate-100 hover:bg-slate-50">
+                <td class="px-3 py-2 whitespace-nowrap sticky left-0 bg-white hover:bg-slate-50">
+                  <button @click="openGet(row)" class="text-blue-600 hover:underline mr-2">查看</button>
+                  <button @click="openEdit(row)" class="text-amber-600 hover:underline mr-2">编辑</button>
+                  <button @click="openPatch(row)" class="text-purple-600 hover:underline mr-2">补丁</button>
+                  <button @click="openDelete(row)" class="text-red-600 hover:underline">删除</button>
+                </td>
+                <template x-for="col in displayCols" :key="col + rowIdx(row, col)">
+                  <td class="px-3 py-2 whitespace-nowrap mono max-w-[220px] truncate"
+                      :class="{'col-pk': col === currentMeta?.pk_column, 'col-tenant': col === currentMeta?.tenant_column}"
+                      :title="fmtVal(row[col])"
+                      x-html="fmtVal(row[col])"></td>
+                </template>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 分页 -->
+      <div x-show="selectedTable && page.total > page.page_size"
+           class="px-4 py-3 flex items-center justify-between border-t border-slate-200 bg-slate-50 text-sm">
+        <div class="text-slate-500">
+          共 <b x-text="page.total"></b> 条 · 第 <b x-text="page.page"></b> / <b x-text="totalPages"></b> 页
+        </div>
+        <div class="flex gap-2">
+          <button @click="gotoPage(page.page - 1)" :disabled="page.page <= 1"
+                  class="px-3 py-1 rounded border border-slate-300 hover:bg-white disabled:opacity-50">← 上一页</button>
+          <button @click="gotoPage(page.page + 1)" :disabled="page.page >= totalPages"
+                  class="px-3 py-1 rounded border border-slate-300 hover:bg-white disabled:opacity-50">下一页 →</button>
+        </div>
+      </div>
+    </div>
+  </main>
+  </div><!-- /flex 两栏 -->
+
+  <!-- =============== 弹窗: GET 详情 =============== -->
+  <div x-show="modal.type === 'get'" @click.self="closeModal" x-cloak
+       class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <h3 class="font-semibold">详情 — <span class="text-blue-600 mono" x-text="modal.table"></span></h3>
+        <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
+      </div>
+      <div class="p-5 overflow-auto">
+        <pre class="json-view bg-slate-900 text-green-300 p-4 rounded-lg mono"
+             x-text="JSON.stringify(modal.data, null, 2)"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- =============== 弹窗: CREATE / EDIT =============== -->
+  <div x-show="modal.type === 'create' || modal.type === 'edit'" @click.self="closeModal" x-cloak
+       class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <h3 class="font-semibold">
+          <span x-show="modal.type === 'create'">新建</span>
+          <span x-show="modal.type === 'edit'">编辑</span>
+          <span class="text-blue-600 mono ml-2" x-text="modal.table"></span>
+        </h3>
+        <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
+      </div>
+      <div class="p-5 overflow-auto">
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <template x-for="col in modalCols" :key="col">
+            <div>
+              <label class="text-xs font-medium text-slate-600 block mb-1"
+                     :class="{'text-amber-700': col === currentMeta?.tenant_column, 'text-blue-700': col === currentMeta?.pk_column}">
+                <span x-text="col"></span>
+                <span x-show="col === currentMeta?.pk_column" class="ml-1 text-blue-500">(PK)</span>
+                <span x-show="col === currentMeta?.tenant_column" class="ml-1 text-amber-500">(auto)</span>
+              </label>
+              <textarea x-show="isJSON(modal.data[col])" x-model="modal.data[col]" rows="2"
+                        class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm mono"></textarea>
+              <input x-show="!isJSON(modal.data[col])" x-model="modal.data[col]"
+                     class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm">
+            </div>
+          </template>
+        </div>
+      </div>
+      <div class="px-5 py-4 border-t border-slate-200 flex gap-2 justify-end">
+        <button @click="closeModal" class="px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-sm">取消</button>
+        <button @click="saveModal" :disabled="modal.saving"
+                class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm">
+          <span x-show="modal.type === 'create'">创建</span>
+          <span x-show="modal.type === 'edit'">保存</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =============== 弹窗: PATCH =============== -->
+  <div x-show="modal.type === 'patch'" @click.self="closeModal" x-cloak
+       class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <h3 class="font-semibold">PATCH 部分更新 — <span class="text-blue-600 mono" x-text="modal.table"></span></h3>
+        <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
+      </div>
+      <div class="p-5 overflow-auto space-y-3">
+        <template x-for="col in modalCols" :key="col">
+          <div>
+            <label class="text-xs font-medium text-slate-600 block mb-1" x-text="col"></label>
+            <div class="flex gap-2 items-center">
+              <input type="checkbox" x-model="modal.patchSet[col]" class="w-4 h-4">
+              <input :disabled="!modal.patchSet[col]" x-model="modal.data[col]"
+                     class="flex-1 border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:opacity-40">
+            </div>
+          </div>
+        </template>
+      </div>
+      <div class="px-5 py-4 border-t border-slate-200 flex gap-2 justify-end">
+        <button @click="closeModal" class="px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-sm">取消</button>
+        <button @click="saveModal" :disabled="modal.saving"
+                class="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-sm">PATCH</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =============== 弹窗: DELETE =============== -->
+  <div x-show="modal.type === 'delete'" @click.self="closeModal" x-cloak
+       class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-md">
+      <div class="p-5">
+        <div class="text-red-600 text-4xl mb-3">⚠️</div>
+        <h3 class="font-semibold text-lg mb-2">确认删除</h3>
+        <p class="text-sm text-slate-600">
+          即将删除 <span class="mono text-blue-600" x-text="modal.table"></span> 表中
+          <span class="mono font-semibold" x-text="modal.pkVal"></span>，此操作不可恢复。
+        </p>
+      </div>
+      <div class="px-5 py-4 border-t border-slate-200 flex gap-2 justify-end bg-slate-50">
+        <button @click="closeModal" class="px-4 py-2 rounded-lg border border-slate-300 hover:bg-white text-sm">取消</button>
+        <button @click="saveModal" :disabled="modal.saving"
+                class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-sm">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- =============== Alpine.js 逻辑 =============== -->
+<script>
+// ---- 通用 fetch 包装 ----
+const API = {
+  base: window.location.origin,
+  async req(method, path, body) {
+    const token = localStorage.getItem('nsbc_token');
+    const url = API.base + path;
+    const opts = {
+      method,
+      headers: { 'Content-Type': 'application/json' }
+    };
+    if (token) opts.headers['Authorization'] = 'Bearer ' + token;
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    const res = await fetch(url, opts);
+    let data;
+    try { data = await res.json(); } catch { data = null; }
+    if (!res.ok) {
+      const err = (data && (data.error || data.message)) || ('HTTP ' + res.status);
+      throw new Error(err);
+    }
+    return data;
+  }
+};
+
+// ---- 登录 ----
+document.addEventListener('alpine:init', () => {
+  Alpine.data('login', () => ({
+    username: 'admin',
+    password: 'admin123',
+    loading: false,
+    error: '',
+    // 用原生 localStorage 状态恢复, 不依赖 $persist 插件
+    loggedIn: localStorage.getItem('nsbc_token') !== '',
+    userInfo: localStorage.getItem('nsbc_user') || '',
+
+    async checkToken() {
+      const tok = localStorage.getItem('nsbc_token');
+      if (!tok) { this.loggedIn = false; return; }
+      try {
+        const me = await API.req('GET', '/admin/v1/auth/me');
+        this.userInfo = me.username + ' (' + me.role + ')';
+        localStorage.setItem('nsbc_user', this.userInfo);
+        this.loggedIn = true;
+      } catch {
+        localStorage.removeItem('nsbc_token');
+        localStorage.removeItem('nsbc_user');
+        this.loggedIn = false;
+      }
+    },
+
+    async doLogin() {
+      this.loading = true; this.error = '';
+      try {
+        const resp = await API.req('POST', '/admin/v1/auth/login', {
+          username: this.username, password: this.password
+        });
+        localStorage.setItem('nsbc_token', resp.access_token);
+        const me = await API.req('GET', '/admin/v1/auth/me');
+        this.userInfo = me.username + ' (' + me.role + ')';
+        localStorage.setItem('nsbc_user', this.userInfo);
+        this.loggedIn = true;
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.loading = false;
+      }
+    }
+  }));
+
+  Alpine.data('app', () => ({
+    // state
+    tables: [],
+    selectedTable: '',
+    tenantId: 'acme',
+    loading: false,
+    userInfo: localStorage.getItem('nsbc_user') || '',
+    page: { items: [], total: 0, page: 1, page_size: 20 },
+    modal: { type: null, table: '', data: {}, patchSet: {}, saving: false, pkVal: null },
+    toast: '',
+    toastType: 'ok',
+    get loggedIn() { return !!localStorage.getItem('nsbc_token'); },
+
+    // computed
+    get sortedTables() { return [...this.tables].sort((a,b) => a.name.localeCompare(b.name)); },
+    // 按 module 分组: [{module: '租户管理', tables: [...]}, ...]
+    get groupedTables() {
+      const groups = {};
+      this.tables.forEach(t => {
+        const m = t.module || '其他';
+        if (!groups[m]) groups[m] = [];
+        groups[m].push(t);
+      });
+      // 组内按 name 排序, 组按第一个表名排序
+      return Object.keys(groups).sort().map(m => ({
+        module: m,
+        tables: groups[m].sort((a,b) => a.name.localeCompare(b.name))
+      }));
+    },
+    get currentMeta() { return this.tables.find(t => t.name === this.selectedTable); },
+    get displayCols() {
+      if (!this.currentMeta) return [];
+      const cols = [...this.currentMeta.select_cols];
+      const pk = this.currentMeta.pk_column;
+      const tc = this.currentMeta.tenant_column;
+      const ordered = [];
+      if (tc) ordered.push(tc);
+      if (pk !== tc) ordered.push(pk);
+      cols.forEach(c => { if (c !== pk && c !== tc) ordered.push(c); });
+      return ordered;
+    },
+    get modalCols() {
+      if (!this.currentMeta) return [];
+      const wc = this.currentMeta.write_cols.filter(c => c !== this.currentMeta.tenant_column);
+      const pk = this.currentMeta.pk_column;
+      return [...new Set([pk, ...wc])];
+    },
+    get totalPages() { return Math.max(1, Math.ceil(this.page.total / this.page.page_size)); },
+
+    // init: 等 token 就绪再拉 schema (登录后再进来的场景)
+    async loadSchema() {
+      for (let i = 0; i < 30 && !localStorage.getItem('nsbc_token'); i++) await new Promise(r => setTimeout(r, 100));
+      if (!localStorage.getItem('nsbc_token')) return;
+      try {
+        const resp = await API.req('GET', '/admin/v1/db/schema');
+        this.tables = resp.tables;
+      } catch (e) {
+        if (e.message && e.message.includes('401')) {
+          localStorage.removeItem('nsbc_token');
+          localStorage.removeItem('nsbc_user');
+          setTimeout(() => window.location.reload(), 500);
+          return;
+        }
+        console.warn('loadSchema failed:', e.message);
+      }
+    },
+
+    onTableChange() {
+      this.page.page = 1;
+      this.closeModal();
+      this.refreshList();
+    },
+
+    tablePrefix() {
+      const route = (this.currentMeta && this.currentMeta.route_path) || this.selectedTable.replace(/_/g, '-');
+      return this.currentMeta?.is_tenant
+        ? `/admin/v1/tenants/${this.tenantId}/db/${route}`
+        : `/admin/v1/db/${route}`;
+    },
+
+    async refreshList() {
+      if (!this.selectedTable) return;
+      this.loading = true;
+      try {
+        const data = await API.req('GET',
+          this.tablePrefix() + `?page=${this.page.page}&page_size=20`);
+        this.page = data;
+      } catch (e) {
+        this.showToast(e.message, 'error');
+      } finally {
+        this.loading = false;
+      }
+    },
+
+    gotoPage(p) {
+      if (p < 1 || p > this.totalPages) return;
+      this.page.page = p;
+      this.refreshList();
+    },
+
+    // ---- modal ops ----
+    openCreate() {
+      const pk = this.currentMeta.pk_column;
+      // IDKindString=0, IDKindInt64=1
+      const pkDefault = this.currentMeta.id_kind === 0
+        ? ('auto-' + Date.now() + '-' + Math.floor(Math.random()*1000))
+        : '';
+      this.modal = { type: 'create', table: this.selectedTable, data: { [pk]: pkDefault }, patchSet: {}, saving: false };
+    },
+    async openGet(row) {
+      this.modal = { type: 'get', table: this.selectedTable, data: row, patchSet: {}, saving: false };
+      // 也调一次 GET 拿完整数据
+      try {
+        const pkVal = row[this.currentMeta.pk_column];
+        const full = await API.req('GET', this.tablePrefix() + '/' + pkVal);
+        this.modal.data = full;
+      } catch {}
+    },
+    openEdit(row) {
+      this.modal = { type: 'edit', table: this.selectedTable, data: JSON.parse(JSON.stringify(row)), patchSet: {}, saving: false, pkVal: row[this.currentMeta.pk_column] };
+    },
+    openPatch(row) {
+      const data = JSON.parse(JSON.stringify(row));
+      const pset = {};
+      this.currentMeta.write_cols.forEach(c => pset[c] = false);
+      this.modal = { type: 'patch', table: this.selectedTable, data, patchSet: pset, saving: false, pkVal: row[this.currentMeta.pk_column] };
+    },
+    openDelete(row) {
+      this.modal = { type: 'delete', table: this.selectedTable, data: {}, patchSet: {}, saving: false, pkVal: row[this.currentMeta.pk_column] };
+    },
+    closeModal() {
+      this.modal.type = null;
+    },
+
+    async saveModal() {
+      const m = this.modal;
+      m.saving = true;
+      try {
+        if (m.type === 'create') {
+          const body = this.cleanBody(m.data);
+          await API.req('POST', this.tablePrefix(), body);
+          this.showToast('创建成功');
+        } else if (m.type === 'edit') {
+          const body = this.cleanBody(m.data);
+          await API.req('PUT', this.tablePrefix() + '/' + m.pkVal, body);
+          this.showToast('更新成功');
+        } else if (m.type === 'patch') {
+          const patches = {};
+          Object.keys(m.patchSet).forEach(col => {
+            if (m.patchSet[col]) patches[col] = this.coerce(m.data[col]);
+          });
+          await API.req('PATCH', this.tablePrefix() + '/' + m.pkVal, patches);
+          this.showToast('PATCH 成功');
+        } else if (m.type === 'delete') {
+          await API.req('DELETE', this.tablePrefix() + '/' + m.pkVal);
+          this.showToast('删除成功');
+        }
+        this.closeModal();
+        this.refreshList();
+      } catch (e) {
+        this.showToast(e.message, 'error');
+      } finally {
+        m.saving = false;
+      }
+    },
+
+    // helpers
+    cleanBody(obj) {
+      // 过滤掉空值，让 JSON 里省略（列走 DB DEFAULT）
+      const out = {};
+      const pk = this.currentMeta?.pk_column;
+      const isInt64PK = this.currentMeta?.id_kind === 1;
+      Object.keys(obj).forEach(k => {
+        const v = obj[k];
+        if (v === undefined || v === null || v === '') return;
+        // INT64 PK 为 0 时不传（让后端 RETURNING 生成）
+        if (isInt64PK && k === pk && v === 0) return;
+        // Boolean: 空字符串转 false
+        out[k] = this.coerce(v);
+      });
+      return out;
+    },
+    coerce(v) {
+      if (typeof v !== 'string') return v;
+      // 尝试 JSON.parse（array/object/number/boolean）
+      try {
+        if (v === 'true') return true;
+        if (v === 'false') return false;
+        if (/^-?\d+$/.test(v)) return parseInt(v, 10);
+        if (/^-?\d+\.\d+$/.test(v)) return parseFloat(v);
+        if (v.startsWith('[') || v.startsWith('{')) return JSON.parse(v);
+      } catch {}
+      return v;
+    },
+    isJSON(v) {
+      if (v === null || v === undefined) return false;
+      if (Array.isArray(v)) return true;
+      if (typeof v === 'object') return true;
+      if (typeof v === 'string' && (v.startsWith('[') || v.startsWith('{'))) {
+        try { JSON.parse(v); return true; } catch { return false; }
+      }
+      return false;
+    },
+    fmtVal(v) {
+      if (v === null || v === undefined) return '<span class="text-slate-400 italic">null</span>';
+      if (typeof v === 'boolean') return v ? '<span class="text-green-600">true</span>' : '<span class="text-red-500">false</span>';
+      if (Array.isArray(v) || typeof v === 'object') {
+        const s = JSON.stringify(v);
+        return `<span class="text-purple-700" title="${s.replace(/"/g,'&quot;')}">${s.slice(0,60)}${s.length>60?'...':''}</span>`;
+      }
+      return String(v);
+    },
+    rowIdx(row, col) { return row[col] ?? ''; },
+
+    showToast(msg, type = 'ok') {
+      this.toast = msg;
+      this.toastType = type;
+      setTimeout(() => { if (this.toast === msg) this.toast = ''; }, 4000);
+    },
+
+    logout() {
+      localStorage.removeItem('nsbc_token');
+      localStorage.removeItem('nsbc_user');
+      window.location.reload();
+    }
+  }));
+});
+</script>
+</body>
+</html>
