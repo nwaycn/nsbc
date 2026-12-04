@@ -245,4 +245,109 @@ Week 4: Badcase 闭环 + Grafana 看板 + 单元测试 + 压测
 | boundary-checker-implementation.md | **话术收敛六层防线**完整 Check() 代码 |
 | line-config-implementation.md | **线路资源 × nsbc trunk** 三层映射 + 四层并发硬控 |
 
+---
+
+## 9. Admin 工作台专业设计器交付（2026-12-04 新增）
+
+### 背景
+
+原始 admin/admin.go 只有基础 Gin 路由骨架 + CRUD 挂载点，没有前端。本次交付将通用 DB CRUD 控制台升级为**专业 AI 客服运营工作台**。
+
+### 两个 commit
+
+```
+commit 369827f — add admin DB console with generic CRUD for 51 tables
+commit 7dcd3e5 — professional admin workspace with 7 design tools + SSE live observe
+```
+
+### 新增/修改文件
+
+| 文件 | 类型 | 量 | 说明 |
+|------|------|----|------|
+| `internal/pg/crud.go` | 新建 | +887 行 | Repo[T] 泛型 + 51 表全量 DisplayName 中文名 + Module 分组 + route_path 辅助字段 |
+| `internal/admin/crud.go` | 新建 | +335 行 | `registerDBRoutes[T]` 泛型，每表自动生成 6 端点 GET(list)/GET/POST/PUT/PATCH/DELETE |
+| `internal/admin/observe.go` | 新建 | +440 行 | ObserveBus pub/sub + DBPoller 3s 轮询 + SSE endpoint |
+| `internal/admin/crud-ui/index.html` | 新建 | +2800 行 | Alpine.js + Tailwind SPA，7 大专业设计器 + EventSource 实时观察台 |
+| `internal/admin/admin.go` | 修改 | +22 行 | schema API 加 `display_name`/`route_path` · AuthMiddleware 支持 `?token=xxx` query param · SSE 路由注册 |
+| `cmd/agent/main.go` | 修改 | +11 行 | InitObserveBus + Start(ctx) goroutine |
+
+### 7 大专业设计器（前端）
+
+| 表名 | 设计器 | 核心能力 |
+|------|--------|----------|
+| `scenarios` | sceneDesigner 🎯 | 4 Tab 基本/流程/高级/版本 · 可视化流程节点条: 开场→默认技能→意图路由→安全兜底→结束技能 · 开场问候变量支持 |
+| `skills` | skillsDesigner 💬 | 4 Tab 角色/触发词/对话/高级 · System Prompt 大编辑框 · 标签化触发词（回车加 × 删）· 置信度滑块 0-100% |
+| `boundary_events` | safetyDesigner 🛡️ | 2 Tab 配置/预览 · 8 种规则类型（敏感词/涉政/辱骂/欺诈/转人工/投诉/信息泄露/自定义）· **触发预览即时验证**（输入测试话术看规则会不会命中） |
+| `agent_sessions` | observeDesigner 👂 | **实时 SSE** · 时间轴对话视角（绿=客户 / 紫=AI / 黄=系统事件）· 意图/技能徽章 · BADCASE 高亮 · 左侧状态过滤 |
+| `campaigns` | campaignDesigner 📞 | 3 Tab 基本/时间/意图 · 5 指标卡片（计划/已拨/接通/成功率/并发）· 进度条 · 一键启动/暂停 · 时间窗口预览网格 |
+| `contacts` | contactDesigner 👥 | 渐变头像首字母 · A/B/C/D 意向等级下拉 · 来源标签 · 搜索过滤 |
+| `knowledge_bases` | kbDesigner 📚 | 4 指标卡片（文档/切片/切片大小/重叠字数）· Embedding 模型输入 · 索引状态徽章 · 关联文档列表 · 一键重新索引 |
+| 其他 44 表 | 通用 CRUD 📋 | 自动回退 registerDBRoutes 泛型端点 |
+
+### 关键踩坑（必须记住）
+
+| 坑 | 原因 | 解法 |
+|---|---|---|
+| **InitObserveBus 顺序** | 第一次写在 NewRouter 之后 → 路由注册时 GlobalObserveBus() 返回 nil → 整个 SSE handler 被跳过，日志里出现 WARN "GlobalObserveBus is nil" | **InitObserveBus(pool) 必须在 NewRouter() 之前** |
+| **EventSource 无 Authorization header** | 浏览器 EventSource API 不允许自定义 header，AuthMiddleware 只查 header → SSE 被拦 401 | AuthMiddleware 加 query param `?token=xxx` fallback，前端 Alpine 自动拼接 |
+| **Alpine.$persist 不是 Alpine 3 API** | 原始代码用了 Alpine 2 的 `Alpine.$persist(false)`，Alpine 3 CDN 没有 → Alpine 初始化直接抛 TypeError → 后续所有 Alpine.data() 注册中断 → 所有字段 undefined | 删掉 persist 插件 CDN，用原生 localStorage.getItem/setItem 代替 |
+| **route_path vs table_name** | `agent_session_events` (下划线) 不能直接拼 URL，后端路由注册用的是 `agent-session-events` (短横线) | schema API 加 `route_path: strings.ReplaceAll(name, "_", "-")` 字段，前端用它拼 URL |
+| **DB Poller 不依赖 Session 写表** | session.Session 当前不写 agent_session_events 表 → 观察台靠 3s poller 兜底，只要 DB 有新行就能推 | 这是**设计正确** — 不依赖谁在写 DB |
+| **AuthMiddleware 双路径** | header 正常 fetch/ajax 走 Authorization，EventSource 走 query param | 两者都支持，代码里先查 header，再 fallback query |
+
+### SSE 实时架构
+
+```
+DB (PostgreSQL)
+  ├── agent_session_events  → pollEventTable(event_id > last_id, 3s, max 200 rows)
+  └── agent_sessions        → pollSessionTable(updated_at epoch > last, 3s)
+         │
+         ▼
+  ObserveBus goroutine — broadcast() 带缓冲 channel 64, 消费者慢自动丢最旧
+         │
+         ▼
+  SSE Handler (Gin) — text/event-stream, 15s ": keepalive\n\n" 心跳
+  GET /admin/v1/stream/observe?tenant=acme&token=xxx
+         │
+         ▼
+  前端 EventSource — hello/agent_session_events/agent_sessions 事件监听
+  observeDesigner.connectSSE() Alpine init 时自动连接
+```
+
+### 远端部署
+
+```bash
+# SSH
+10.0.0.80:22322  root / Nway@2025
+
+# Binary 位置
+/home/github/nsbc/examples/event_client/go/ai_agent/cmd/agent/agent
+
+# Restart (幂等)
+bash /tmp/restart.sh
+
+# Admin
+http://10.0.0.80:8080/  admin / admin123
+
+# 实时数据验证
+curl -N -m 5 "http://10.0.0.80:8080/admin/v1/stream/observe?token=..."
+# → event: hello
+#   data: {"status":"connected", "subscribe":1, ...}
+```
+
+### Session 未写 DB 的现状
+
+**重要**：`session.Session` 内部 `RunTurn()` 当前只调 LLM，**不写 `agent_session_events` 表**。观察台靠 DB Poller 兜底 — 只要 DB 有新行（谁写都行：未来 nsbcd / nsbc-web / 外部工具）就能被看到（最多 3s 延迟）。
+
+后续如果要让 Session 内部主动推事件，可以在 `RunTurn()` 关键节点调 `ObserveBus.Broadcast()` 直接推到 pub/sub，DB Poller 就不用等 3s 了。
+
+### 本次未做
+
+- Session.RunTurn() 完整串 SkillRouter + BoundaryChecker + LLM + TTS（只初始化，没调用链）
+- 真实 Provider（nasr-client/ntts-client TCP 协议）
+- Badcase 闭环学习
+- Grafana 看板配置
+- 单元测试
+
+
 所有代码**严格对应文档规格**——实现和文档一致，改文档时同步改代码。

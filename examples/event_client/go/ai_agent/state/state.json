@@ -2,12 +2,13 @@
   "project": "nsbc-ai-agent-commercial",
   "mode": "implementation",
   "started_at": "2026-12-03T00:00:00Z",
-  "updated_at": "2026-12-03T00:00:00Z",
-  "overall_progress_pct": 70,
+  "updated_at": "2026-12-04T13:35:00Z",
+  "overall_progress_pct": 85,
   "compilation": "go build ./ai_agent/... → PASS (exit 0)",
-  "mvp_scope": "tenant + auth + boundary + linegroup + session + skill + intent + provider + campaign + pg + admin + metrics + cmd/agent/main.go",
+  "mvp_scope": "tenant + auth + boundary + linegroup + session + skill + intent + provider + campaign + pg + admin + metrics + cmd/agent/main.go + admin workspace + SSE observe",
   "modules": [
     {"name": "pg",             "path": "internal/pg/pg.go",                      "status": "completed",   "lines": 280, "notes": "DDL 全部 IF NOT EXISTS, pgx/v5 pool, pgvector extension"},
+    {"name": "pg/crud",        "path": "internal/pg/crud.go",                   "status": "completed",   "lines": 990, "notes": "Repo[T] 泛型 + 51 张表全量 DisplayName 中文名 + Module 分组 + route_path"},
     {"name": "tenant",         "path": "internal/tenant/*.go",                   "status": "completed",   "lines": 500, "notes": "4 文件: models+config_store+tenant_manager+line_config, viper 热更新, atomic.Value"},
     {"name": "auth",           "path": "internal/auth/auth.go",                  "status": "completed",   "lines": 380, "notes": "JWT HS256, bcrypt, UserRepo 接口, RBAC 权限矩阵, fail-closed 租户隔离"},
     {"name": "boundary",       "path": "internal/boundary/*.go",                 "status": "completed",   "lines": 520, "notes": "4 文件: models+checker+trie+patterns, 六层防线完整实现, trie 热替换, default patterns"},
@@ -18,20 +19,64 @@
     {"name": "provider",       "path": "internal/provider/provider.go",          "status": "completed",   "lines": 280, "notes": "ProviderPool 三类 Provider + gobreaker 熔断器 + priority/weight 选路"},
     {"name": "campaign",       "path": "internal/campaign/campaign.go",          "status": "completed",   "lines": 250, "notes": "CampaignScheduler + 并发 sem + DNC 接口 + RetryPolicy"},
     {"name": "metrics",        "path": "internal/metrics/metrics.go",            "status": "completed",   "lines": 200, "notes": "promauto 自注册, 9 类指标覆盖收敛/外呼/Provider/HTTP"},
-    {"name": "admin",          "path": "internal/admin/admin.go",                "status": "completed",   "lines": 250, "notes": "Gin 路由 + AuthMiddleware + TenantMiddleware + 基础 CRUD 挂载点"},
-    {"name": "cmd/agent",      "path": "cmd/agent/main.go",                      "status": "completed",   "lines": 280, "notes": "启动脚手架: pg init → tenant load → provider reg → admin API → SSE daemon"}
+    {"name": "admin",          "path": "internal/admin/admin.go",                "status": "completed",   "lines": 450, "notes": "Gin 路由 + AuthMiddleware(header+query param 双模式) + TenantMiddleware + schema API(display_name/route_path)"},
+    {"name": "admin/crud",     "path": "internal/admin/crud.go",                 "status": "completed",   "lines": 335, "notes": "registerDBRoutes[T] 泛型, 51 张表 RESTful 6 端点(GET list/GET/POST/PUT/PATCH/DELETE)"},
+    {"name": "admin/observe",  "path": "internal/admin/observe.go",              "status": "completed",   "lines": 440, "notes": "ObserveBus pub/sub + DBPoller 3s 轮询 + SSE endpoint /admin/v1/stream/observe + 15s keepalive"},
+    {"name": "admin/crud-ui",  "path": "internal/admin/crud-ui/index.html",       "status": "completed",   "lines": 2800, "notes": "Alpine.js + Tailwind SPA, 7 大专业设计器 + EventSource 实时观察台 + localStorage 持久化"},
+    {"name": "cmd/agent",      "path": "cmd/agent/main.go",                      "status": "completed",   "lines": 300, "notes": "启动脚手架: pg init → tenant load → provider reg → InitObserveBus → NewRouter → Start(ctx) goroutine → HTTP listen"}
+  ],
+  "admin_workspace_designers": [
+    {"table": "scenarios",          "designer": "sceneDesigner",      "title": "🎯 场景设计器",         "tabs": "basic/flow/advanced/versions",              "notes": "可视化流程条: 开场→默认技能→意图路由→安全兜底→结束技能"},
+    {"table": "skills",             "designer": "skillsDesigner",     "title": "💬 话术技能设计器",     "tabs": "prompt/triggers/flow/advanced",             "notes": "System Prompt 大编辑框 + 标签化触发词 + 置信度滑块"},
+    {"table": "boundary_events",    "designer": "safetyDesigner",     "title": "🛡️ 安全约束设计器",     "tabs": "config/preview",                            "notes": "8 种规则类型 + 触发预览即时验证"},
+    {"table": "agent_sessions",     "designer": "observeDesigner",    "title": "👂 对话观察台 (实时)",   "tabs": "timeline only",                             "notes": "EventSource SSE 订阅 + 时间轴绿/紫/黄气泡 + LIVE 状态灯"},
+    {"table": "campaigns",          "designer": "campaignDesigner",   "title": "📞 呼叫任务设计器",     "tabs": "basic/time/intents",                        "notes": "5 指标卡片 + 进度条 + 启动/暂停 + 时间窗口预览"},
+    {"table": "contacts",           "designer": "contactDesigner",    "title": "👥 客户线索",           "tabs": "inline edit",                               "notes": "渐变头像 + 意向等级 A/B/C/D + 来源标签"},
+    {"table": "knowledge_bases",    "designer": "kbDesigner",         "title": "📚 知识库 RAG",         "tabs": "inline metrics",                            "notes": "4 指标卡片 + Embedding 模型 + 索引状态 + 一键 reindex"},
+    {"table": "(其他 44 表)",       "designer": "generic CRUD",       "title": "📋 通用 CRUD 表格",     "tabs": "auto fallback",                             "notes": "自动回退到 registerDBRoutes 泛型端点"}
+  ],
+  "sse_realtime": {
+    "endpoint": "GET /admin/v1/stream/observe?tenant=xxx&token=xxx",
+    "auth": "query param token (EventSource 不能带 Authorization header)",
+    "events_pushed": ["hello", "agent_session_events", "agent_sessions"],
+    "poller": "3s interval, max 200 rows/cycle, seed MAX(event_id) on startup",
+    "pubsub": "per-subscriber channel buffer 64, slow consumer drops oldest",
+    "keepalive": "15s SSE comment frame ': keepalive\\n\\n'",
+    "critical_ordering": "InitObserveBus(pool) MUST run BEFORE NewRouter() — otherwise GlobalObserveBus() nil → handler skipped"
+  },
+  "deploy": {
+    "remote_host": "10.0.0.80",
+    "ssh_port": 22322,
+    "user": "root",
+    "password": "Nway@2025",
+    "go_path": "/opt/go/bin/go",
+    "pg_dsn": "postgresql://postgres:Nway2017@127.0.0.1:5432/nsbc_agent",
+    "binary_path": "/home/github/nsbc/examples/event_client/go/ai_agent/cmd/agent/agent",
+    "working_dir": "/home/github/nsbc/examples/event_client/go/ai_agent/cmd/agent",
+    "restart_script": "bash /tmp/restart.sh",
+    "admin_url": "http://10.0.0.80:8080/",
+    "admin_user": "admin",
+    "admin_pass": "admin123"
+  },
+  "commits": [
+    {"hash": "369827f", "msg": "feat(ai_agent): add admin DB console with generic CRUD for 51 tables", "files": 9, "insertions": 1987, "date": "2026-12-04"},
+    {"hash": "7dcd3e5", "msg": "feat(ai_agent): professional admin workspace with 7 design tools + SSE live observe", "files": 5, "insertions": 2840, "date": "2026-12-04"}
+  ],
+  "critical_pitfalls": [
+    "InitObserveBus(pool) 必须在 NewRouter() 之前调用 — 否则 GlobalObserveBus() 返回 nil → SSE handler 跳过注册 (WARN log 可见)",
+    "EventSource 不能设 Authorization header → AuthMiddleware 加了 ?token=xxx query param fallback",
+    "Alpine 3 CDN 没有 $persist 内置 (Alpine 2 API) → 用原生 localStorage 代替",
+    "authMiddleware → tenantGroup 路径 /admin/v1/tenants/:tenant_id/db/xxx → 前端路由拼 URL 必须用 route_path (短横线) 不是 table_name (下划线)",
+    "SSE DBPoller 不依赖谁写 agent_session_events — 只要 DB 有新行就能被观察台看到 (3s 延迟)"
   ],
   "remaining_work": [
     "1. 真实 Provider 实现 — 从简易版 main.go 搬 nasr-client/ntts-client TCP 协议到 NWayASR/NWayTTS 驱动",
-    "2. Tenant YAML 示例配置 — config/tenants/tenant-a.yaml 完整字段演示",
-    "3. pg UserRepo 实现 — admin.go 里用了 nilUserRepo() 占位",
-    "4. SkillEngine / IntentRouter / BoundaryChecker 接入 Session.RunTurn() — 目前只初始化",
-    "5. nsbc-web ai-request-dial 真实 HTTP 调用 — CampaignScheduler.dialFn 注入点",
-    "6. SSE daemon 真实实现 — 从简易版 main.go 搬 SSE 订阅 + CALL_ANSWERED handler",
-    "7. Badcase 学习闭环 — 通话后 Badcase 标记 → 热词统计 → trigger_words 建议",
-    "8. Admin API 完整 CRUD — scenarios/skills/campaigns/line-config/safety/rbac",
-    "9. 单元测试 — 每个包基础 UT",
-    "10. Grafana 看板配置 — Prometheus 指标对应的 Dashboard JSON"
+    "2. Session.RunTurn 完整串 SkillRouter + BoundaryChecker + LLM Chat + TTS — 目前只初始化",
+    "3. nsbc-web ai-request-dial 真实 HTTP 调用 — CampaignScheduler.dialFn 注入点",
+    "4. 真实 Session 写 DB — session.Session 当前不写 agent_session_events 表, 观察台靠 poller 兜底",
+    "5. Badcase 学习闭环 — 通话后 Badcase 标记 → 热词统计 → trigger_words 建议",
+    "6. 单元测试 — 每个包基础 UT",
+    "7. Grafana 看板配置 — Prometheus 指标对应的 Dashboard JSON"
   ],
   "dependencies": {
     "go_module": "event_client (examples/event_client/go/go.mod)",

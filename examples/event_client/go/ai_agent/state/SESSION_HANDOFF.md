@@ -1,210 +1,131 @@
 # NSBC AI Agent — Session Handoff
 
-> Generated: 2026-12-03 | Base commit: `b8fd5e4` (46 files, +15449 LOC)
+> Generated: 2026-12-04 | **2 commits** | Base: `7dcd3e5`
 
 ---
 
-## 1. 代码已交付（ squash 成 1 个 commit）
+## 0. 最新 commit（本轮 admin workspace + SSE）
 
 ```
-commit b8fd5e4 feat(ai_agent): 商业版 AI Agent 完整实现 — 多租户 RBAC 六层收敛 外呼 Campaign Badcase 闭环
- parent: 6bac16e fix(b2bua): move INFO_DIAG inside call_lock to close data race
+commit 7dcd3e5 feat(ai_agent): professional admin workspace with 7 design tools + SSE live observe
+ 5 files changed, 2840 insertions(+), 413 deletions(-)
+ create mode 100644 examples/event_client/go/ai_agent/internal/admin/observe.go
+  modify internal/pg/crud.go (+103 DisplayName)
+  modify internal/admin/admin.go (+22 query param auth + SSE route)
+  modify internal/admin/crud-ui/index.html (+2677 7 designers)
+  modify cmd/agent/main.go (+11 InitObserveBus before NewRouter)
 
-git branch backup/ai-agent-14   ← 原 14 个 commit 备份（可还原）
-```
-
-**目录结构**（全部在 `examples/event_client/go/`）：
-```
-ai_agent/
-  cmd/agent/main.go           入口（脚手架 + 依赖注入 + Daemon 启动 + Admin API）
-  docs/                       requirements / architecture / skill-design / admin-auth / boundary-checker / line-config
-  internal/
-    auth/       JWT HS256 + bcrypt + RBAC + tenant fail-closed
-    admin/      Gin AuthMiddleware + TenantMiddleware + 30+ CRUD + 3 badcase 端点
-    boundary/   六层防线 + BoundaryChecker + llmAudit/llmClassify factory + trie
-    campaign/   CampaignScheduler + DialFn + DNCInterface + RunLoop SKIP LOCKED
-    daemon/     SseGateway + ApiClient + wsTransport (RFC6455 + 心跳)
-    intent/     SkillRouter (关键词 + LLM fallback) + NegativeWord
-    linegroup/  CarrierRouter regex + LineGroupManager semaphore
-    metrics/    promauto 9 metric families
-    pg/         pgxpool DDL 11 表 + UserRepo + NumberRepo + DNCRepo + BadcaseRepo
-    provider/   ProviderPool + gobreaker + nway ASR/TTS TCP
-    session/    FSM 6 状态 + Run VAD ticker + executeBoundaryAction + BadcaseCollector
-    skill/      SkillEngine + ScenarioConfig
-    tenant/     TenantManager + YamlStore + viper OnConfigChange 热更新
-  state/        handoff.md + state.json
-config/tenants/acme.yaml      示例 YAML 完整字段
-grafana/
-  ai-agent-dashboard.json     14 panel v10 dashboard
-  prometheus-rules.yml        13 alerts, 5 groups
-go.mod / go.sum              +64 mod, +153 sum
-```
-
-**质量闸门全绿**：
-```
-go build ./ai_agent/...  EXIT 0
-go vet ./ai_agent/...    EXIT 0 (zero warning)
-go test ./ai_agent/...   EXIT 0 (boundary 21, intent 10, campaign 12 sub-cases)
+commit 369827f feat(ai_agent): add admin DB console with generic CRUD for 51 tables
+ 9 files changed, 1987 insertions(+), 210 deletions(-)
+ create internal/admin/crud.go — registerDBRoutes[T] generic
+ create internal/admin/crud-ui/index.html — Alpine + Tailwind SPA v1
+  modify internal/pg/crud.go — Repo[T] + 51 tables module grouping
+  modify internal/admin/admin.go — schema API + route_path
+  modify cmd/agent/main.go — admin server mount
+  modify internal/pg/models.go / pg.go / badcase_repo.go — generic adapt
+  modify internal/tenant/tenant_manager.go + acme.yaml — init adjust
 ```
 
 ---
 
-## 2. 端到端架构
+## 1. 交付全景图
 
 ```
-nsbc-web /ext/v1/events/stream (SSE Bearer <api_token>)
-  │
-  ├─ CALL_ANSWERED → SseGateway → RouteTenant(orig/to regex) → BuildSessionDeps
-  │                                  ↓
-  │                          NewSession(ctx, sessCtx, deps)
-  │                                  ↓
-  │                          Session.Run() goroutine
-  │                            ├─ playGreeting() → TTS → OutAudio → WS → C 侧播放
-  │                            ├─ vadTicker 100ms → apiClient.VadState(callID) → C 侧 ai-vad-state
-  │                            │   sentenceActive=true → sentenceBuf 累积 PCM16_LE 8kHz
-  │                            │   静音 400ms grace → flushAndRecognize("vad-grace")
-  │                            │   aSpeech + aRMS>=24 → barge-in → speak 提前 return
-  │                            │
-  │                            └─ flushAndRecognize → ASRRecognize → RunTurn(transcript)
-  │                                 ├─ Step1 SkillRouter.Route() → skillID + confidence
-  │                                 ├─ Step2 SystemPrompt(skill)
-  │                                 ├─ Step3 LLMChat(ProviderPool)
-  │                                 ├─ Step4 BoundaryChecker.Check() ← 六层防线
-  │                                 │   防线1 BlockedPhrase regex (reply/transcript/both)
-  │                                 │   防线2 LowConfidence
-  │                                 │   防线2.5 LLM Audit (factory)
-  │                                 │   防线3 Promise pattern regex
-  │                                 │   防线4 Knowledge gate + RAG guard
-  │                                 │   防线5 Prohibited topics Trie scan
-  │                                 │   防线5b LLM Audit 兜底
-  │                                 │   防线6 Skill overflow (trigger_words + LLM classify)
-  │                                 ├─ Step5 async BadcaseCollector goroutine → pg.SaveBoundaryEvent
-  │                                 └─ Step6 executeBoundaryAction
-  │                                      continue → speak(reply) → TTS → WS
-  │                                      transfer → apiClient.Transfer → ai-request-transfer
-  │                                      reject/fallback → speak(SafeText)
-  │
-  └─ CALL_END → Session.Close → apiClient.SetProducer(0) → WS close
+admin workspace (7 professional designers)
+├── 🎯 scenarioDesigner      — 4 tabs, visual flow strip: 开场→默认技能→意图路由→安全兜底→结束
+├── 💬 skillsDesigner       — 4 tabs, System Prompt editor, tag trigger words, confidence slider
+├── 🛡️ safetyDesigner       — 2 tabs, 8 boundary types, live trigger preview test dialog
+├── 👂 observeDesigner ⚡SSE — real-time EventSource, timeline bubbles, LIVE indicator
+├── 📞 campaignDesigner     — 3 tabs, 5 KPI cards, progress bar, start/pause
+├── 👥 contactDesigner      — gradient avatar, A/B/C/D intent grade, source tags
+├── 📚 kbDesigner RAG       — 4 metric cards, embedding model, index status, reindex
+└── 📋 generic CRUD (44 tables fallback)
 
-外呼 Campaign:
-  Admin POST /campaigns/:cid/start → CampaignScheduler.Start(ctx, cfg)
-  1s ticker → FetchPending SKIP LOCKED → MarkDialing → dialOne
-    → IsDNC (pg dnc_records) → PickRouteGroup → apiClient.Originate
-    → nsbc-web /ext/v1/originate → nsbc kernel → INVITE → 同上 CALL_ANSWERED 链路
-
-Badcase 闭环:
-  RunTurn → Boundary not passed → goroutine SaveBoundaryEvent
-  Admin GET /badcases?since=24h → AggregateByType (GROUP BY boundary_type+action)
-  Admin POST /badcases/suggest → LLMChat 生成 JSON suggestions
-  Admin POST /badcases/approve → SaveTenantConfig → atomic rename yaml → viper 热更新
+SSE real-time data source
+├── ObserveBus — in-process pub/sub, per-subscriber channel buffer 64
+├── DBPoller — 3s interval, max 200 rows/cycle, seed MAX(event_id) on startup
+├── SSE endpoint — GET /admin/v1/stream/observe?tenant=&token= (query param auth fallback)
+├── Events — hello, agent_session_events, agent_sessions
+└── Heartbeat — 15s ": keepalive\n\n" for nginx compatibility
 ```
 
 ---
 
-## 3. Provider 协议细节（从简易版搬过来的，DO NOT change）
+## 2. 关键踩坑（必须记住）
 
-```
-nway-asr TCP: 127.0.0.1:8089
-  → [4B_LE sample_count] + [PCM16_LE 16kHz mono]  (必须 upsample 8k→16k)
-  ← [4B_LE text_len] + [UTF-8 transcript]
-
-nway-tts TCP: 127.0.0.1:8090
-  → [4B_LE text_len] + [UTF-8 text]
-  ← 循环包: 0x01 HEAD 4B sample_rate | 0x02 DATA 4B plen + PCM16_LE | 0x03 END | 0xFF ERR
-  必须 downsample 16k→8k (C 侧 format=1 期望 8kHz)
-```
+| # | Pitfall | Root Cause | Fix |
+|---|---------|------------|-----|
+| 1 | **InitObserveBus 顺序** | 写在 NewRouter 之后 → GlobalObserveBus() nil → SSE handler skipped (WARN log visible) | **InitObserveBus(pool) MUST run BEFORE NewRouter()** |
+| 2 | **EventSource 无 Authorization header** | Browser EventSource API 不允许 custom header → AuthMiddleware 只查 header → SSE 401 | AuthMiddleware add `?token=xxx` query param fallback |
+| 3 | **Alpine.$persist 是 Alpine 2 API** | Alpine 3 CDN 没有 → Alpine 初始化抛 TypeError → 所有 Alpine.data() registrations interrupted → 所有 fields undefined | Delete persist plugin CDN, use native localStorage |
+| 4 | **route_path vs table_name** | `agent_session_events` (underscore) 不能拼 URL → backend routes use `agent-session-events` (kebab) | schema API emits `route_path: strings.ReplaceAll(name, "_", "-")` |
+| 5 | **DB Poller 不依赖谁写 DB** | session.Session 当前不写 agent_session_events 表 → poller 兜底 | **Design correct** — works regardless of writer |
+| 6 | **scope 对齐** | HTML 重构拆栏时 login 组件字段 `userInfo` 没同步到 app 组件 → Alpine ReferenceError | 所有 scope fields self-consistent |
 
 ---
 
-## 4. Pending: 10.0.0.80 Debian 12 部署（未完成）
+## 3. 远端部署
 
-**服务器信息**:
-- IP: 10.0.0.80:22322 (SSH, root / Nway@2025)
-- 已有 nsbc 核心 v3.8.0 跑在 /home/github/nsbc
-- PostgreSQL: username=postgres, password=Nway2017 (应该跑在 5432)
+```bash
+SSH: 10.0.0.80:22322  root / Nway@2025
 
-**网络**:
-- `Test-NetConnection 10.0.0.80:22322 → True` (TCP 可达)
-- `Test-NetConnection 10.0.0.80:22 → False` (22 refused)
-- Windows 自带 ssh.exe 无 sshpass/plink，无法自动化密码登录
-- **需要先手动连一次建立 trust**: ssh -p 22322 root@10.0.0.80
+# Restart (everything in one script)
+bash /tmp/restart.sh
+# → pkill -9 agent; go build; setsid agent > /tmp/ai_agent.log; ss -lntp | grep :8080
 
-**部署步骤（下次会话执行）**:
-```powershell
-# 1. 先手动 SSH 一次接受 host key + 验证 Go/pg
-ssh -p 22322 root@10.0.0.80
+Admin: http://10.0.0.80:8080/  admin / admin123
 
-# 2. 本地 rsync/scp 同步
-scp -P 22322 -r examples/event_client/go root@10.0.0.80:/home/github/nsbc/examples/event_client/go
-
-# 3. 远程编译
-ssh -p 22322 root@10.0.0.80
-  cd /home/github/nsbc/examples/event_client/go
-  go mod tidy
-  go build ./ai_agent/...
-
-# 4. PostgreSQL 建库 + DDL
-# （先装 pgvector: apt-get install postgresql-15-pgvector）
-sudo -u postgres psql -c "CREATE DATABASE nsbc_agent;"
-sudo -u postgres psql -d nsbc_agent -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pgcrypto;"
-# pg.go DDL 在 Init() 里自动执行
-
-# 5. 启动 Agent
-./ai_agent/cmd/agent/agent \
-  --pg-dsn "postgresql://postgres:Nway2017@127.0.0.1:5432/nsbc_agent?sslmode=disable" \
-  --nsbc-api-base https://127.0.0.1:443 \
-  --nsbc-api-token <从 nsbc-web 拿 ext_api_key> \
-  --asr nway --asr-addr 127.0.0.1:8089 \
-  --tts nway --tts-addr 127.0.0.1:8090 \
-  --jwt-secret "changeme-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" \
-  --http-listen :8080
-```
-
-**风险点**:
-- Debian 12 自带 Go 可能是 1.19，需要 `apt install golang-1.22` 或 `curl https://go.dev/dl/go1.22.linux-amd64.tar.gz | tar -C /usr/local`
-- pgvector 在 Debian 12 postgresql-15 需要额外 apt 源
-- nsbc-web API URL: 如果和 nsbcd 同机跑，可能是 https://127.0.0.1:443 或 http://127.0.0.1:8080
-- nway ASR/TTS 服务 8089/8090 是否已在运行？
-
----
-
-## 5. 关键设计约束（DO NOT change）
-
-1. **模块路径**: `event_client` （定义在 `examples/event_client/go/go.mod`）
-2. **租户→依赖注入**: 每个 tenant 独立 SkillRouter + BoundaryChecker + SafetyConfig（热更新）
-3. **RunTurn Badcase 收集**: `context.Background()` + goroutine — session ctx cancel 不阻塞 DB 写
-4. **SKIP LOCKED**: Campaign runLoop 分布式安全，多 scheduler 实例同表无冲突
-5. **LineGroup 四层硬控**: trunk.max_channels (nsbc C) → linegroup semaphore → campaign semaphore → tenant max_concurrent
-6. **YAML 原子写**: `.tmp → os.Rename` 同一 filesystem — 崩溃不丢配置
-7. **ProviderPool**: gobreaker 熔断，OPEN>30s critical 告警
-
----
-
-## 6. 常用命令
-
-```powershell
-# Build + vet + test
-cd examples/event_client/go
-go build ./ai_agent/...      # BUILD_EXIT=0
-go vet ./ai_agent/...        # VET_EXIT=0
-go test ./ai_agent/... -v    # TEST_EXIT=0 (boundary 21, intent 10, campaign 12)
-
-# 启动（mock provider，Admin API only）
-go run ./ai_agent/cmd/agent --jwt-secret "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-
-# Admin API smoke test
-curl -X POST http://localhost:8080/admin/v1/auth/login -H "Content-Type: application/json" -d "{\"username\":\"admin\",\"password\":\"changeme\"}"
-curl http://localhost:8080/health
-curl http://localhost:8080/health/detailed
-
-# 还原 14 个 commit
-git reset --hard backup/ai-agent-14
+# SSE health check
+curl -s -m 5 -N "http://10.0.0.80:8080/admin/v1/stream/observe?tenant=acme&token=xxx"
+# → event: hello
+#   data: {"status":"connected","subscribe":1,...}
 ```
 
 ---
 
-## 7. 下一会话优先做
+## 4. 文件清单（7 个 designer 涉及的全部文件）
 
-1. **部署 10.0.0.80**: SSH trust → rsync → build → pg init → agent 启动 → 冒烟测试
-2. **nsbc-web ext_api_key**: Admin API 登录后哪里拿？可能要先在数据库 `nsbc_web.users` 表里配好 admin user
-3. **nway ASR/TTS**: 8089/8090 服务是否已在 10.0.0.80 上运行？简易版 main.go 用的 `10.0.0.80:8089`，但现在代码默认 `127.0.0.1:8089`（因为 10.0.0.80 上 ASR 应该也跑本机）
+### 新建
+- `internal/pg/crud.go` — Repo[T] 泛型 + 51 表 DisplayName + Module 分组
+- `internal/admin/crud.go` — registerDBRoutes[T] 6 endpoints auto-generate
+- `internal/admin/observe.go` — ObserveBus + DBPoller + SSE Handler (440 行)
+- `internal/admin/crud-ui/index.html` — Alpine + Tailwind SPA, 2800 行
+
+### 修改
+- `internal/admin/admin.go` — schema API + query param auth + SSE route register
+- `cmd/agent/main.go` — InitObserveBus + Start(ctx) goroutine
+- `state/state.json` — progress update
+- `state/handoff.md` — Section 9 new chapter (this session)
+
+---
+
+## 5. 会话 Session 未写 DB 的现状
+
+**当前**：`session.Session.RunTurn()` 只调 LLM，不写 `agent_session_events` 表。观察台靠 DB Poller 兜底（3s 延迟）。
+
+**后续**：如果要主动推事件，在 `RunTurn()` 关键节点调 `ObserveBus.Broadcast()` — 跳过 3s poller 等。
+
+---
+
+## 6. 未完成（按优先级）
+
+1. Session.RunTurn() 完整串 SkillRouter + BoundaryChecker + LLM + TTS
+2. 真实 Provider（nasr-client/ntts-client TCP 协议）
+3. nsbc-web ai-request-dial HTTP 调用
+4. Session 内部写 agent_session_events 表（主动推 SSE）
+5. Badcase 学习闭环
+6. Grafana 看板配置
+7. 单元测试
+
+---
+
+## 7. 验证 checklist（接手时快速确认）
+
+- [ ] `go build ./ai_agent/...` exit 0
+- [ ] `ss -lntp | grep :8080` 有 LISTEN
+- [ ] `curl http://10.0.0.80:8080/health` → 200
+- [ ] `curl -N -m 3 .../stream/observe?token=xxx` → event: hello
+- [ ] `admin.go` 日志有 `SSE observe handler registered`
+- [ ] `admin.go` 日志有 `ObserveBus started`
+- [ ] 浏览器 Ctrl+Shift+R 强刷 → 登录 → 左侧菜单 → 会话对话 → 对话会话 → 右上 ✅ LIVE 绿灯
+- [ ] 左侧菜单 → 对话场景 → 能看到 4 Tab 流程设计器
