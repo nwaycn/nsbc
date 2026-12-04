@@ -350,7 +350,18 @@ func main() {
 		},
 	}
 
+	// === 对话观察台 SSE 实时数据源 ===
+	if pool != nil {
+		admin.InitObserveBus(pool) // 必须在 NewRouter 之前, 这样 GlobalObserveBus() 非 nil
+	}
+
 	router := admin.NewRouter(svcs)
+
+	// Start ObserveBus poller (after NewRouter, so goroutine sees global bus)
+	if pool != nil {
+		go admin.GlobalObserveBus().Start(ctx)
+		slog.Info("ObserveBus started — 对话观察台实时事件总线已就绪")
+	}
 
 	srv := &http.Server{
 		Addr:         *httpListen,

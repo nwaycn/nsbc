@@ -35,6 +35,7 @@ const (
 
 type TableMeta struct {
 	TableName    string   // "tenants"
+	DisplayName  string   // 中文显示名: "租户"
 	Module       string   // 模块分组: "租户管理" / "话术技能" / "线路SIP" / ...
 	PKColumn     string   // "tenant_id"
 	IDKind       IDKind   // IDKindString / IDKindInt64
@@ -486,7 +487,7 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 1: 租户 & 用户 & RBAC =====
 		"tenants": {
-			TableName: "tenants", Module: "租户管理", PKColumn: "tenant_id", IDKind: IDKindString, TenantColumn: "",
+			TableName: "tenants", DisplayName: "租户", Module: "租户管理", PKColumn: "tenant_id", IDKind: IDKindString, TenantColumn: "",
 			SelectCols: []string{"tenant_id", "name", "display_name", "industry", "api_key", "max_concurrent",
 				"seat_limit", "time_zone", "locale", "enabled", "status", "plan", "trial_ends_at",
 				"signed_up_at", "created_at", "updated_at"},
@@ -494,7 +495,7 @@ func AllTableMetas() map[string]TableMeta {
 				"seat_limit", "time_zone", "locale", "enabled", "status", "plan", "trial_ends_at", "signed_up_at"},
 		},
 		"admin_users": {
-			TableName: "admin_users", Module: "租户管理", PKColumn: "user_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "admin_users", DisplayName: "管理员", Module: "租户管理", PKColumn: "user_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"user_id", "username", "password", "email", "phone", "display_name",
 				"avatar_url", "role", "tenant_id", "department", "status", "must_change_pw", "last_login",
 				"last_login_ip", "login_attempts", "locked_until", "created_at", "updated_at"},
@@ -503,19 +504,19 @@ func AllTableMetas() map[string]TableMeta {
 				"login_attempts", "locked_until"},
 		},
 		"roles": {
-			TableName: "roles", Module: "租户管理", PKColumn: "role_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "roles", DisplayName: "角色", Module: "租户管理", PKColumn: "role_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"role_id", "tenant_id", "code", "name", "description", "permissions", "builtin", "created_at", "updated_at"},
 			WriteCols:  []string{"tenant_id", "code", "name", "description", "permissions", "builtin"},
 		},
 		"user_sessions": {
-			TableName: "user_sessions", Module: "租户管理", PKColumn: "session_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "user_sessions", DisplayName: "用户会话", Module: "租户管理", PKColumn: "session_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"session_id", "user_id", "tenant_id", "device_info", "access_token_hash",
 				"access_expires_at", "refresh_expires_at", "revoked_at", "revoked_reason", "ip", "user_agent", "created_at"},
 			WriteCols: []string{"user_id", "tenant_id", "device_info", "access_token_hash", "access_expires_at",
 				"refresh_expires_at", "revoked_at", "revoked_reason", "ip", "user_agent"},
 		},
 		"api_keys": {
-			TableName: "api_keys", Module: "租户管理", PKColumn: "key_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "api_keys", DisplayName: "API 密钥", Module: "租户管理", PKColumn: "key_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"key_id", "tenant_id", "user_id", "name", "key_hash", "last_8_chars",
 				"scopes", "enabled", "rate_limit", "expires_at", "last_used_at", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "user_id", "name", "key_hash", "last_8_chars", "scopes",
@@ -524,7 +525,7 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 2: 话术/技能/RAG =====
 		"skills": {
-			TableName: "skills", Module: "话术技能", PKColumn: "skill_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "skills", DisplayName: "话术技能", Module: "话术技能", PKColumn: "skill_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"skill_id", "tenant_id", "name", "display_name", "version", "description",
 				"category", "system_prompt", "trigger_words", "trigger_pattern", "overflow_check_llm",
 				"transfer_to", "transfer_to_skill_id", "confidence_threshold", "priority", "max_duration_sec",
@@ -534,12 +535,12 @@ func AllTableMetas() map[string]TableMeta {
 				"transfer_to_skill_id", "confidence_threshold", "priority", "max_duration_sec", "enabled", "created_by_user_id"},
 		},
 		"skill_versions": {
-			TableName: "skill_versions", Module: "话术技能", PKColumn: "version_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "skill_versions", DisplayName: "技能版本", Module: "话术技能", PKColumn: "version_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"version_id", "skill_id", "version_no", "snapshot", "change_log", "created_by", "created_at"},
 			WriteCols:  []string{"skill_id", "version_no", "snapshot", "change_log", "created_by"},
 		},
 		"scenarios": {
-			TableName: "scenarios", Module: "话术技能", PKColumn: "scenario_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "scenarios", DisplayName: "对话场景", Module: "话术技能", PKColumn: "scenario_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"scenario_id", "tenant_id", "name", "display_name", "description", "kind", "mode",
 				"version", "greeting", "skills", "default_skill_id", "fallback_skill_id", "default_line_group",
 				"knowledge_base_id", "safety_config", "silence_timeout_sec", "max_turns", "end_skill_id", "enabled",
@@ -549,17 +550,17 @@ func AllTableMetas() map[string]TableMeta {
 				"safety_config", "silence_timeout_sec", "max_turns", "end_skill_id", "enabled", "created_by_user_id"},
 		},
 		"scenario_versions": {
-			TableName: "scenario_versions", Module: "话术技能", PKColumn: "version_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "scenario_versions", DisplayName: "场景版本", Module: "话术技能", PKColumn: "version_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"version_id", "scenario_id", "version_no", "snapshot", "change_log", "created_by", "created_at"},
 			WriteCols:  []string{"scenario_id", "version_no", "snapshot", "change_log", "created_by"},
 		},
 		"phrase_libraries": {
-			TableName: "phrase_libraries", Module: "话术技能", PKColumn: "phrase_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "phrase_libraries", DisplayName: "触发词库", Module: "话术技能", PKColumn: "phrase_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"phrase_id", "tenant_id", "scenario_id", "category", "phrase", "weight", "enabled", "created_at", "updated_at"},
 			WriteCols:  []string{"tenant_id", "scenario_id", "category", "phrase", "weight", "enabled"},
 		},
 		"knowledge_bases": {
-			TableName: "knowledge_bases", Module: "话术技能", PKColumn: "kb_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "knowledge_bases", DisplayName: "知识库", Module: "话术技能", PKColumn: "kb_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"kb_id", "tenant_id", "name", "description", "category", "embedding_model",
 				"chunk_size", "chunk_overlap", "chunk_count", "doc_count", "index_status", "last_indexed_at",
 				"enabled", "created_at", "updated_at"},
@@ -567,21 +568,21 @@ func AllTableMetas() map[string]TableMeta {
 				"chunk_overlap", "chunk_count", "doc_count", "index_status", "last_indexed_at", "enabled"},
 		},
 		"knowledge_documents": {
-			TableName: "knowledge_documents", Module: "话术技能", PKColumn: "doc_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "knowledge_documents", DisplayName: "知识文档", Module: "话术技能", PKColumn: "doc_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"doc_id", "kb_id", "title", "source_type", "source_url", "mime_type", "file_size",
 				"content_hash", "content", "metadata", "chunk_count", "index_status", "indexed_at", "created_at", "updated_at"},
 			WriteCols: []string{"kb_id", "title", "source_type", "source_url", "mime_type", "file_size", "content_hash",
 				"content", "metadata", "chunk_count", "index_status", "indexed_at"},
 		},
 		"knowledge_chunks": {
-			TableName: "knowledge_chunks", Module: "话术技能", PKColumn: "chunk_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "knowledge_chunks", DisplayName: "知识切片", Module: "话术技能", PKColumn: "chunk_id", IDKind: IDKindInt64, TenantColumn: "",
 			// 注意: embedding (vector 类型) 不在 SelectCols 里 — 需要 pgvector Go driver 扫描,
 			// 普通 pgx 连接会 panic. admin UI 不需要展示 1024 维向量.
 			SelectCols: []string{"chunk_id", "kb_id", "doc_id", "chunk_seq", "content", "metadata", "created_at"},
 			WriteCols:  []string{"kb_id", "doc_id", "chunk_seq", "content", "metadata"},
 		},
 		"knowledge_questions": {
-			TableName: "knowledge_questions", Module: "话术技能", PKColumn: "kq_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "knowledge_questions", DisplayName: "意图问答", Module: "话术技能", PKColumn: "kq_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"kq_id", "kb_id", "question", "answer", "keywords", "hits", "good_answer",
 				"bad_answer", "created_at", "updated_at"},
 			WriteCols: []string{"kb_id", "question", "answer", "keywords", "hits", "good_answer", "bad_answer"},
@@ -589,7 +590,7 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 3: 线路/SIP/号码 =====
 		"trunks": {
-			TableName: "trunks", Module: "线路SIP", PKColumn: "trunk_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "trunks", DisplayName: "SIP 线路", Module: "线路SIP", PKColumn: "trunk_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"trunk_id", "tenant_id", "name", "provider", "ip", "port", "transport", "username",
 				"auth_password", "caller_id_pool", "max_concurrent", "registered", "last_register", "enabled",
 				"created_at", "updated_at"},
@@ -597,34 +598,34 @@ func AllTableMetas() map[string]TableMeta {
 				"caller_id_pool", "max_concurrent", "registered", "last_register", "enabled"},
 		},
 		"trunk_stats": {
-			TableName: "trunk_stats", Module: "线路SIP", PKColumn: "trunk_id", IDKind: IDKindString, TenantColumn: "",
+			TableName: "trunk_stats", DisplayName: "线路统计", Module: "线路SIP", PKColumn: "trunk_id", IDKind: IDKindString, TenantColumn: "",
 			SelectCols: []string{"trunk_id", "stat_time", "concurrent_calls", "calls_inbound", "calls_outbound",
 				"duration_seconds", "asr_seconds", "tts_seconds", "pdd_ms_avg", "rtp_loss_pct", "created_at"},
 			WriteCols: []string{"trunk_id", "stat_time", "concurrent_calls", "calls_inbound", "calls_outbound",
 				"duration_seconds", "asr_seconds", "tts_seconds", "pdd_ms_avg", "rtp_loss_pct"},
 		},
 		"line_groups": {
-			TableName: "line_groups", Module: "线路SIP", PKColumn: "group_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "line_groups", DisplayName: "线路组", Module: "线路SIP", PKColumn: "group_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"group_id", "tenant_id", "name", "route_group", "trunk_ids", "concurrent_limit",
 				"max_share_per_trunk", "strategy", "enabled", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "name", "route_group", "trunk_ids", "concurrent_limit",
 				"max_share_per_trunk", "strategy", "enabled"},
 		},
 		"carrier_routes": {
-			TableName: "carrier_routes", Module: "线路SIP", PKColumn: "route_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "carrier_routes", DisplayName: "运营商路由", Module: "线路SIP", PKColumn: "route_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"route_id", "tenant_id", "name", "pattern", "line_group", "priority", "direction",
 				"enabled", "hit_count", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "name", "pattern", "line_group", "priority", "direction", "enabled", "hit_count"},
 		},
 		"phone_numbers": {
-			TableName: "phone_numbers", Module: "线路SIP", PKColumn: "number_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "phone_numbers", DisplayName: "号码池", Module: "线路SIP", PKColumn: "number_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"number_id", "tenant_id", "phone", "type", "carrier", "trunk_id", "line_group",
 				"purpose", "in_use", "status", "expires_at", "created_at"},
 			WriteCols: []string{"tenant_id", "phone", "type", "carrier", "trunk_id", "line_group", "purpose",
 				"in_use", "status", "expires_at"},
 		},
 		"sip_credentials": {
-			TableName: "sip_credentials", Module: "线路SIP", PKColumn: "sip_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "sip_credentials", DisplayName: "SIP 凭证", Module: "线路SIP", PKColumn: "sip_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"sip_id", "tenant_id", "trunk_id", "username", "password", "domain", "proxy",
 				"registered", "last_register", "enabled", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "trunk_id", "username", "password", "domain", "proxy",
@@ -633,7 +634,7 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 4: 会话/对话 =====
 		"agent_sessions": {
-			TableName: "agent_sessions", Module: "会话对话", PKColumn: "session_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "agent_sessions", DisplayName: "对话会话", Module: "会话对话", PKColumn: "session_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"session_id", "tenant_id", "call_id", "scenario_id", "direction", "origin_number",
 				"destination", "line_group", "trunk_id", "status", "start_at", "end_at", "duration_ms", "hold_ms",
 				"silence_ms", "interrupt_count", "transferred_to", "transfer_reason", "intent_level", "final_intent",
@@ -645,12 +646,12 @@ func AllTableMetas() map[string]TableMeta {
 				"termination_reason", "asr_provider", "llm_provider", "tts_provider", "contact_id", "campaign_id"},
 		},
 		"agent_session_events": {
-			TableName: "agent_session_events", Module: "会话对话", PKColumn: "event_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "agent_session_events", DisplayName: "会话事件", Module: "会话对话", PKColumn: "event_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"event_id", "session_id", "tenant_id", "call_id", "seq", "event_type", "leg", "data", "created_at"},
 			WriteCols:  []string{"session_id", "tenant_id", "call_id", "seq", "event_type", "leg", "data"},
 		},
 		"call_logs": {
-			TableName: "call_logs", Module: "会话对话", PKColumn: "log_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "call_logs", DisplayName: "通话记录", Module: "会话对话", PKColumn: "log_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"log_id", "session_id", "tenant_id", "call_id", "seq", "leg", "direction",
 				"audio_text", "llm_reply", "tts_text", "skill_id", "intent", "confidence", "duration_ms",
 				"llm_latency_ms", "tts_latency_ms", "asr_latency_ms", "audio_url", "created_at"},
@@ -659,14 +660,14 @@ func AllTableMetas() map[string]TableMeta {
 				"tts_latency_ms", "asr_latency_ms", "audio_url"},
 		},
 		"asr_segments": {
-			TableName: "asr_segments", Module: "会话对话", PKColumn: "seg_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "asr_segments", DisplayName: "ASR 识别片段", Module: "会话对话", PKColumn: "seg_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"seg_id", "session_id", "seq", "leg", "start_ms", "end_ms", "text", "confidence",
 				"language", "is_final", "created_at"},
 			WriteCols: []string{"session_id", "seq", "leg", "start_ms", "end_ms", "text", "confidence",
 				"language", "is_final"},
 		},
 		"llm_messages": {
-			TableName: "llm_messages", Module: "会话对话", PKColumn: "msg_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "llm_messages", DisplayName: "LLM 消息", Module: "会话对话", PKColumn: "msg_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"msg_id", "session_id", "seq", "role", "skill_id", "prompt_tokens",
 				"completion_tokens", "total_tokens", "latency_ms", "model_name", "temperature", "content",
 				"tool_calls", "created_at"},
@@ -674,7 +675,7 @@ func AllTableMetas() map[string]TableMeta {
 				"total_tokens", "latency_ms", "model_name", "temperature", "content", "tool_calls"},
 		},
 		"intent_results": {
-			TableName: "intent_results", Module: "会话对话", PKColumn: "intent_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "intent_results", DisplayName: "意图识别", Module: "会话对话", PKColumn: "intent_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"intent_id", "session_id", "tenant_id", "call_id", "seq", "intent_label",
 				"confidence", "skill_id", "scenario_id", "llm_text", "extracted_entities", "action_taken",
 				"action_dest", "created_at"},
@@ -684,7 +685,7 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 5: 外呼任务/调度 =====
 		"campaigns": {
-			TableName: "campaigns", Module: "外呼任务", PKColumn: "campaign_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "campaigns", DisplayName: "呼叫任务", Module: "外呼任务", PKColumn: "campaign_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"campaign_id", "tenant_id", "name", "display_name", "scenario_id", "line_group",
 				"concurrent_limit", "caller_id", "caller_id_pool", "status", "priority", "total_count", "dialed_count",
 				"connected_count", "success_count", "failure_count", "answer_rate", "intent_a", "intent_b", "intent_c",
@@ -697,7 +698,7 @@ func AllTableMetas() map[string]TableMeta {
 				"finished_at", "created_by_user_id"},
 		},
 		"campaign_schedules": {
-			TableName: "campaign_schedules", Module: "外呼任务", PKColumn: "schedule_id", IDKind: IDKindString, TenantColumn: "",
+			TableName: "campaign_schedules", DisplayName: "任务调度", Module: "外呼任务", PKColumn: "schedule_id", IDKind: IDKindString, TenantColumn: "",
 			SelectCols: []string{"schedule_id", "campaign_id", "schedule_type", "scheduled_at", "cron_expression",
 				"retry_on_fail", "retry_max", "retry_interval_min", "window_start_hour", "window_end_hour",
 				"enabled", "last_run_at", "next_run_at", "created_at", "updated_at"},
@@ -706,14 +707,14 @@ func AllTableMetas() map[string]TableMeta {
 				"last_run_at", "next_run_at"},
 		},
 		"call_rules": {
-			TableName: "call_rules", Module: "外呼任务", PKColumn: "rule_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "call_rules", DisplayName: "呼叫规则", Module: "外呼任务", PKColumn: "rule_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"rule_id", "tenant_id", "campaign_id", "name", "retry_max", "retry_intervals_min",
 				"call_after_dnc", "call_blocked_hours", "timezone", "enabled", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "campaign_id", "name", "retry_max", "retry_intervals_min",
 				"call_after_dnc", "call_blocked_hours", "timezone", "enabled"},
 		},
 		"number_records": {
-			TableName: "number_records", Module: "外呼任务", PKColumn: "record_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "number_records", DisplayName: "号码记录", Module: "外呼任务", PKColumn: "record_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"record_id", "campaign_id", "phone", "name", "company", "title", "email", "ext_json",
 				"status", "attempt", "max_attempts", "last_dial_at", "next_dial_at", "last_result", "duration_ms",
 				"session_id", "intent_label", "call_back_needed", "created_at", "updated_at"},
@@ -722,7 +723,7 @@ func AllTableMetas() map[string]TableMeta {
 				"intent_label", "call_back_needed"},
 		},
 		"import_tasks": {
-			TableName: "import_tasks", Module: "外呼任务", PKColumn: "import_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "import_tasks", DisplayName: "导入任务", Module: "外呼任务", PKColumn: "import_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"import_id", "tenant_id", "campaign_id", "filename", "format", "total_rows",
 				"success_rows", "failed_rows", "status", "error_msg", "created_by", "created_at"},
 			WriteCols: []string{"tenant_id", "campaign_id", "filename", "format", "total_rows", "success_rows",
@@ -731,14 +732,14 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 6: 质量/Badcase =====
 		"boundary_events": {
-			TableName: "boundary_events", Module: "质量Badcase", PKColumn: "event_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "boundary_events", DisplayName: "边界事件", Module: "质量Badcase", PKColumn: "event_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"event_id", "session_id", "tenant_id", "call_id", "boundary_type", "severity",
 				"details", "action", "action_dest", "original_text", "safe_text", "rule_id", "created_at"},
 			WriteCols: []string{"session_id", "tenant_id", "call_id", "boundary_type", "severity", "details",
 				"action", "action_dest", "original_text", "safe_text", "rule_id"},
 		},
 		"badcases": {
-			TableName: "badcases", Module: "质量Badcase", PKColumn: "badcase_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "badcases", DisplayName: "Badcase", Module: "质量Badcase", PKColumn: "badcase_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"badcase_id", "session_id", "tenant_id", "call_id", "category", "severity",
 				"agent_reply", "customer_text", "expected_reply", "root_cause", "fix_suggestion", "fix_applied",
 				"status", "assignee_id", "reviewer_id", "reviewed_at", "closed_at", "created_at", "updated_at"},
@@ -747,26 +748,26 @@ func AllTableMetas() map[string]TableMeta {
 				"assignee_id", "reviewer_id", "reviewed_at", "closed_at"},
 		},
 		"badcase_comments": {
-			TableName: "badcase_comments", Module: "质量Badcase", PKColumn: "comment_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "badcase_comments", DisplayName: "Badcase 评论", Module: "质量Badcase", PKColumn: "comment_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"comment_id", "badcase_id", "user_id", "content", "kind", "created_at"},
 			WriteCols:  []string{"badcase_id", "user_id", "content", "kind"},
 		},
 
 		// ===== MODULE 7: 客户/线索 =====
 		"contacts": {
-			TableName: "contacts", Module: "客户线索", PKColumn: "contact_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "contacts", DisplayName: "客户", Module: "客户线索", PKColumn: "contact_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"contact_id", "tenant_id", "phone", "name", "company", "title", "email", "address",
 				"source", "source_ref", "tags", "interest", "last_contact_at", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "phone", "name", "company", "title", "email", "address", "source",
 				"source_ref", "tags", "interest", "last_contact_at"},
 		},
 		"contact_groups": {
-			TableName: "contact_groups", Module: "客户线索", PKColumn: "group_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "contact_groups", DisplayName: "客户分组", Module: "客户线索", PKColumn: "group_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"group_id", "tenant_id", "name", "description", "rule", "created_at", "updated_at"},
 			WriteCols:  []string{"tenant_id", "name", "description", "rule"},
 		},
 		"lead_records": {
-			TableName: "lead_records", Module: "客户线索", PKColumn: "lead_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "lead_records", DisplayName: "线索", Module: "客户线索", PKColumn: "lead_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"lead_id", "tenant_id", "session_id", "contact_id", "intent_label", "interest_level",
 				"contact_method", "product_mentioned", "price_range", "follow_up_needed", "follow_up_notes",
 				"status", "created_at", "updated_at"},
@@ -776,7 +777,7 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 8: Provider/模型 =====
 		"llm_models": {
-			TableName: "llm_models", Module: "模型Provider", PKColumn: "model_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "llm_models", DisplayName: "LLM 模型", Module: "模型Provider", PKColumn: "model_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"model_id", "tenant_id", "provider", "name", "display_name", "model_code",
 				"context_len", "cost_per_1k_tokens", "latency_ms_avg", "enabled", "capabilities",
 				"created_at", "updated_at"},
@@ -784,20 +785,20 @@ func AllTableMetas() map[string]TableMeta {
 				"cost_per_1k_tokens", "latency_ms_avg", "enabled", "capabilities"},
 		},
 		"asr_models": {
-			TableName: "asr_models", Module: "模型Provider", PKColumn: "model_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "asr_models", DisplayName: "ASR 模型", Module: "模型Provider", PKColumn: "model_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"model_id", "tenant_id", "provider", "name", "model_code", "languages",
 				"cost_per_1k_sec", "enabled", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "provider", "name", "model_code", "languages", "cost_per_1k_sec", "enabled"},
 		},
 		"tts_models": {
-			TableName: "tts_models", Module: "模型Provider", PKColumn: "model_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "tts_models", DisplayName: "TTS 模型", Module: "模型Provider", PKColumn: "model_id", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"model_id", "tenant_id", "provider", "name", "voice_code", "sample_rate", "codec",
 				"cost_per_1k_sec", "enabled", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "provider", "name", "voice_code", "sample_rate", "codec",
 				"cost_per_1k_sec", "enabled"},
 		},
 		"provider_credentials": {
-			TableName: "provider_credentials", Module: "模型Provider", PKColumn: "cred_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "provider_credentials", DisplayName: "供应商凭证", Module: "模型Provider", PKColumn: "cred_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"cred_id", "tenant_id", "provider", "api_key", "api_secret", "base_url",
 				"extra", "enabled", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "provider", "api_key", "api_secret", "base_url", "extra", "enabled"},
@@ -805,7 +806,7 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 9: 报表/计费/限流 =====
 		"hourly_stats": {
-			TableName: "hourly_stats", Module: "报表计费", PKColumn: "stat_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "hourly_stats", DisplayName: "小时统计", Module: "报表计费", PKColumn: "stat_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"stat_id", "tenant_id", "stat_hour", "sessions_total", "sessions_inbound",
 				"sessions_outbound", "sessions_connected", "sessions_transferred", "sessions_badcase",
 				"total_duration_ms", "avg_duration_ms", "connect_rate", "intent_a", "intent_b", "intent_c",
@@ -817,7 +818,7 @@ func AllTableMetas() map[string]TableMeta {
 				"boundary_triggers", "llm_tokens_total", "asr_seconds_total", "tts_seconds_total", "cost_total"},
 		},
 		"daily_stats": {
-			TableName: "daily_stats", Module: "报表计费", PKColumn: "stat_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "daily_stats", DisplayName: "日报", Module: "报表计费", PKColumn: "stat_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"stat_id", "tenant_id", "stat_date", "sessions_total", "sessions_inbound",
 				"sessions_outbound", "sessions_connected", "sessions_transferred", "sessions_badcase",
 				"total_duration_ms", "avg_duration_ms", "max_duration_ms", "connect_rate", "intent_a", "intent_b",
@@ -830,7 +831,7 @@ func AllTableMetas() map[string]TableMeta {
 				"llm_tokens_total", "asr_seconds_total", "tts_seconds_total", "cost_total"},
 		},
 		"funnel_stats": {
-			TableName: "funnel_stats", Module: "报表计费", PKColumn: "stat_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "funnel_stats", DisplayName: "漏斗统计", Module: "报表计费", PKColumn: "stat_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"stat_id", "tenant_id", "stat_period", "stat_value", "sessions_in", "intent_a",
 				"intent_b", "intent_c", "intent_d", "intent_e", "transferred", "ended_normal", "ended_hangup",
 				"intent_a_rate", "intent_b_rate", "intent_c_rate", "success_rate", "created_at"},
@@ -839,14 +840,14 @@ func AllTableMetas() map[string]TableMeta {
 				"intent_a_rate", "intent_b_rate", "intent_c_rate", "success_rate"},
 		},
 		"billing_records": {
-			TableName: "billing_records", Module: "报表计费", PKColumn: "bill_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "billing_records", DisplayName: "计费记录", Module: "报表计费", PKColumn: "bill_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"bill_id", "tenant_id", "session_id", "call_id", "service_type", "provider", "model",
 				"amount", "unit", "quantity", "unit_price", "currency", "bill_date", "created_at"},
 			WriteCols: []string{"tenant_id", "session_id", "call_id", "service_type", "provider", "model", "amount",
 				"unit", "quantity", "unit_price", "currency", "bill_date"},
 		},
 		"rate_limits": {
-			TableName: "rate_limits", Module: "报表计费", PKColumn: "limit_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "rate_limits", DisplayName: "限流", Module: "报表计费", PKColumn: "limit_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"limit_id", "tenant_id", "scope", "max_value", "time_window_sec", "current_value",
 				"reset_at", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "scope", "max_value", "time_window_sec", "current_value", "reset_at"},
@@ -854,19 +855,19 @@ func AllTableMetas() map[string]TableMeta {
 
 		// ===== MODULE 10: 系统/合规/Webhook/审计 =====
 		"dnc_records": {
-			TableName: "dnc_records", Module: "系统配置", PKColumn: "phone", IDKind: IDKindString, TenantColumn: "tenant_id",
+			TableName: "dnc_records", DisplayName: "DNC 名单", Module: "系统配置", PKColumn: "phone", IDKind: IDKindString, TenantColumn: "tenant_id",
 			SelectCols: []string{"phone", "tenant_id", "source", "reason", "added_by", "expires_at", "created_at"},
 			WriteCols:  []string{"tenant_id", "source", "reason", "added_by", "expires_at"},
 		},
 		"audit_logs": {
-			TableName: "audit_logs", Module: "系统配置", PKColumn: "audit_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "audit_logs", DisplayName: "审计日志", Module: "系统配置", PKColumn: "audit_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"audit_id", "user_id", "username", "tenant_id", "action", "target_type", "target_id",
 				"detail", "old_value", "new_value", "ip", "user_agent", "result", "error_msg", "created_at"},
 			WriteCols: []string{"user_id", "username", "tenant_id", "action", "target_type", "target_id", "detail",
 				"old_value", "new_value", "ip", "user_agent", "result", "error_msg"},
 		},
 		"webhooks": {
-			TableName: "webhooks", Module: "系统配置", PKColumn: "webhook_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			TableName: "webhooks", DisplayName: "Webhook", Module: "系统配置", PKColumn: "webhook_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"webhook_id", "tenant_id", "user_id", "name", "url", "secret", "events",
 				"retry_max", "retry_interval_sec", "timeout_sec", "enabled", "last_fired_at", "last_status",
 				"created_at", "updated_at"},
@@ -874,12 +875,12 @@ func AllTableMetas() map[string]TableMeta {
 				"retry_interval_sec", "timeout_sec", "enabled", "last_fired_at", "last_status"},
 		},
 		"feature_flags": {
-			TableName: "feature_flags", Module: "系统配置", PKColumn: "flag_id", IDKind: IDKindInt64, TenantColumn: "",
+			TableName: "feature_flags", DisplayName: "特性开关", Module: "系统配置", PKColumn: "flag_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"flag_id", "key", "name", "description", "scope", "rule", "enabled", "created_at", "updated_at"},
 			WriteCols:  []string{"key", "name", "description", "scope", "rule", "enabled"},
 		},
 		"configs": {
-			TableName: "configs", Module: "系统配置", PKColumn: "config_key", IDKind: IDKindString, TenantColumn: "",
+			TableName: "configs", DisplayName: "系统配置", Module: "系统配置", PKColumn: "config_key", IDKind: IDKindString, TenantColumn: "",
 			SelectCols: []string{"config_key", "config_value", "description", "category", "sensitive", "updated_at"},
 			WriteCols:  []string{"config_value", "description", "category", "sensitive"},
 		},

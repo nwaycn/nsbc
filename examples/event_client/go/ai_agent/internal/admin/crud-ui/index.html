@@ -3,302 +3,1702 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>NSBC Admin — DB CRUD Console</title>
+<title>NSBC AI 客服运营工作台</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.7/dist/cdn.min.js"></script>
-<!-- persist 插件容易加载失败, 我们用原生 localStorage 代替 -->
 <style>
   [x-cloak] { display: none !important; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .col-pk { background: #f0f9ff; font-weight: 600; }
-  .col-tenant { background: #fffbeb; }
-  pre.json-view { max-height: 400px; overflow: auto; font-size: 12px; }
-  .modal-backdrop { background: rgba(0,0,0,.45); backdrop-filter: blur(2px); }
+  .modal-backdrop { background: rgba(0,0,0,.5); backdrop-filter: blur(4px); }
+  .group-item { transition: all .15s ease; }
+  .group-item:hover { transform: translateX(2px); }
+  .nav-item { transition: all .15s ease; }
+  /* 滚动条美化 */
+  aside::-webkit-scrollbar { width: 6px; }
+  aside::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+  aside::-webkit-scrollbar-track { background: transparent; }
+  table tbody tr:hover td { background: #f8fafc; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; line-height: 18px; font-weight: 500; }
+  .field-label { font-size: 12px; font-weight: 500; color: #64748b; margin-bottom: 4px; display: block; }
+  .field-hint { font-size: 11px; color: #94a3b8; margin-top: 4px; }
+  input[type=range] { accent-color: #3b82f6; }
 </style>
 </head>
-<body class="bg-slate-50 text-slate-800">
+<body class="bg-slate-50 text-slate-800 antialiased">
 
 <!-- =============== 登录页 =============== -->
 <div x-data="login" x-init="checkToken()" x-show="!loggedIn" x-cloak
      class="min-h-screen flex items-center justify-center p-6 modal-backdrop">
-  <div class="bg-white rounded-2xl shadow-xl p-8 w-full max-w-md">
-    <div class="text-center mb-6">
-      <div class="inline-flex items-center gap-2 mb-2">
-        <div class="w-10 h-10 rounded-xl bg-blue-600 text-white grid place-items-center font-bold text-lg">N</div>
-        <h1 class="text-2xl font-bold">NSBC Admin</h1>
+  <div class="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-md border border-slate-100">
+    <div class="text-center mb-8">
+      <div class="inline-flex items-center gap-3 mb-3">
+        <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 text-white grid place-items-center font-bold text-xl shadow-lg shadow-blue-500/20">N</div>
+        <div class="text-left">
+          <h1 class="text-2xl font-bold text-slate-900">NSBC AI 客服</h1>
+          <p class="text-slate-500 text-xs mt-0.5">Next-gen SIP Bot Center · 运营工作台</p>
+        </div>
       </div>
-      <p class="text-slate-500 text-sm">DB CRUD Console · 51 Tables</p>
     </div>
     <form @submit.prevent="doLogin" class="space-y-4">
       <div>
-        <label class="text-sm font-medium text-slate-700 block mb-1">用户名</label>
-        <input x-model="username" class="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none" placeholder="admin">
+        <label class="text-sm font-medium text-slate-700 block mb-1">账号</label>
+        <input x-model="username" class="w-full border border-slate-300 rounded-lg px-3 py-2.5 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm" placeholder="admin">
       </div>
       <div>
         <label class="text-sm font-medium text-slate-700 block mb-1">密码</label>
-        <input x-model="password" type="password" class="w-full border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none" placeholder="admin123">
+        <input x-model="password" type="password" class="w-full border border-slate-300 rounded-lg px-3 py-2.5 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm" placeholder="••••••">
       </div>
-      <div x-show="error" x-text="error" class="text-red-600 text-sm bg-red-50 rounded-lg px-3 py-2"></div>
-      <button type="submit" :disabled="loading" class="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-medium rounded-lg py-2.5 transition">
-        <span x-show="!loading">登 录</span><span x-show="loading">登录中...</span>
+      <div x-show="error" x-text="error" class="text-red-600 text-sm bg-red-50 border border-red-100 rounded-lg px-3 py-2"></div>
+      <button type="submit" :disabled="loading" class="w-full bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:from-slate-300 disabled:to-slate-300 text-white font-medium rounded-lg py-2.5 transition shadow-lg shadow-blue-500/20">
+        <span x-show="!loading">登 录</span><span x-show="loading">验证中...</span>
       </button>
     </form>
+    <div class="mt-6 pt-5 border-t border-slate-100 text-center text-xs text-slate-400">
+      © NSBC Platform · v0.6
+    </div>
   </div>
 </div>
 
 <!-- =============== 主界面 =============== -->
-<div x-show="loggedIn" x-cloak class="min-h-screen" x-data="app" x-init="loadSchema()">
+<div x-show="loggedIn" x-cloak class="min-h-screen bg-slate-50" x-data="app" x-init="loadSchema()">
 
-  <!-- 顶部栏 -->
-  <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
-    <div class="max-w-7xl mx-auto px-4 py-3 flex items-center gap-4">
-      <div class="flex items-center gap-2">
-        <div class="w-8 h-8 rounded-lg bg-blue-600 text-white grid place-items-center font-bold text-sm">N</div>
-        <span class="font-bold">NSBC Admin</span>
-        <span class="text-slate-400 text-sm">DB Console</span>
+  <!-- ============ 顶部导航 ============ -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-40 shadow-sm">
+    <div class="max-w-[1400px] mx-auto px-5 h-14 flex items-center gap-6">
+      <!-- Logo + 品牌 -->
+      <div class="flex items-center gap-2.5 shrink-0">
+        <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 text-white grid place-items-center font-bold text-sm shadow-md shadow-blue-500/20">N</div>
+        <div class="leading-tight">
+          <div class="font-bold text-slate-900">NSBC AI 客服</div>
+          <div class="text-[10px] text-slate-400">运营工作台</div>
+        </div>
       </div>
+
+      <!-- 主导航 -->
+      <nav class="flex items-center gap-1 ml-2 text-sm">
+        <button class="nav-item px-3 py-1.5 rounded-md bg-blue-50 text-blue-700 font-medium">📊 工作台</button>
+        <button class="nav-item px-3 py-1.5 rounded-md text-slate-600 hover:bg-slate-100">🎯 场景管理</button>
+        <button class="nav-item px-3 py-1.5 rounded-md text-slate-600 hover:bg-slate-100">💬 话术技能</button>
+        <button class="nav-item px-3 py-1.5 rounded-md text-slate-600 hover:bg-slate-100">📚 知识库</button>
+        <button class="nav-item px-3 py-1.5 rounded-md text-slate-600 hover:bg-slate-100">🔌 线路中心</button>
+        <button class="nav-item px-3 py-1.5 rounded-md text-slate-600 hover:bg-slate-100">📞 呼叫任务</button>
+        <button class="nav-item px-3 py-1.5 rounded-md text-slate-600 hover:bg-slate-100">👂 对话观察</button>
+        <button class="nav-item px-3 py-1.5 rounded-md text-slate-600 hover:bg-slate-100">🛡️ 质量监控</button>
+      </nav>
+
       <div class="flex-1"></div>
-      <div x-text="userInfo" class="text-sm text-slate-600"></div>
-      <button @click="logout" class="text-sm px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100">退出</button>
+
+      <!-- 右侧状态 -->
+      <div class="flex items-center gap-3 shrink-0">
+        <span class="flex items-center gap-1.5 text-xs text-slate-500">
+          <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+          <span>SIP 已注册</span>
+        </span>
+        <div class="h-4 w-px bg-slate-200"></div>
+        <div class="flex items-center gap-2">
+          <div class="w-7 h-7 rounded-full bg-gradient-to-br from-blue-500 to-indigo-500 text-white grid place-items-center text-xs font-semibold">A</div>
+          <div class="text-xs leading-tight">
+            <div x-text="userInfo" class="text-slate-700 font-medium"></div>
+          </div>
+        </div>
+        <button @click="logout" class="text-xs text-slate-500 hover:text-red-600 px-2 py-1 rounded hover:bg-red-50">退出</button>
+      </div>
     </div>
   </header>
 
-  <div class="max-w-7xl mx-auto flex gap-0">
+  <div class="max-w-[1400px] mx-auto flex gap-0">
 
-    <!-- ===== 左侧: 表菜单侧边栏 ===== -->
-    <aside class="w-64 shrink-0 bg-white border-r border-slate-200 min-h-[calc(100vh-57px)] sticky top-[57px] overflow-y-auto">
+    <!-- ============ 左侧: 业务模块菜单 ============ -->
+    <aside class="w-60 shrink-0 sticky top-14 self-start max-h-[calc(100vh-56px)] overflow-y-auto border-r border-slate-200 bg-white">
       <div class="p-3">
-        <div class="text-xs font-semibold text-slate-400 uppercase tracking-wider px-2 mb-2">表菜单 · <span x-text="tables.length"></span></div>
 
-        <!-- 租户 ID 输入 -->
-        <div class="px-2 mb-3">
-          <label class="text-xs text-slate-500 block mb-1">租户 ID</label>
-          <input x-model="tenantId" class="w-full border border-slate-300 rounded-md px-2 py-1.5 text-sm focus:ring-2 focus:ring-blue-500 outline-none" placeholder="acme">
+        <!-- 租户选择 -->
+        <div class="mb-4 px-2 py-2.5 bg-gradient-to-r from-slate-50 to-blue-50/40 rounded-lg border border-slate-100">
+          <label class="text-xs font-semibold text-slate-500 block mb-1.5">🏢 当前租户</label>
+          <select x-model="tenantId" class="w-full border border-slate-200 rounded-md px-2.5 py-1.5 text-sm bg-white focus:ring-2 focus:ring-blue-500 outline-none">
+            <option value="acme">acme · Acme Corp</option>
+            <option value="demo">demo · 演示租户</option>
+          </select>
         </div>
 
-        <!-- 按 module 分组 -->
-        <template x-for="g in groupedTables" :key="g.module">
-          <div class="mb-3">
-            <div class="text-[11px] font-semibold text-slate-400 px-2 py-1 tracking-wide" x-text="g.module"></div>
-            <template x-for="t in g.tables" :key="t.name">
-              <button @click="selectedTable = t.name; onTableChange()"
-                      class="w-full text-left px-3 py-1.5 text-sm rounded-md flex items-center gap-2 transition"
-                      :class="selectedTable === t.name ? 'bg-blue-50 text-blue-700 font-medium' : 'hover:bg-slate-100 text-slate-700'">
-                <span class="truncate flex-1" x-text="t.name"></span>
-                <span x-show="t.is_tenant" class="text-[10px] bg-amber-100 text-amber-700 px-1.5 rounded">T</span>
-              </button>
-            </template>
-          </div>
-        </template>
-      </div>
-    </aside>
-
-    <!-- ===== 右侧: CRUD 主区域 ===== -->
-    <main class="flex-1 p-4 md:p-6 min-w-0 space-y-4">
-
-      <!-- 工具栏 -->
-      <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-4 flex items-center gap-3">
-        <div x-show="currentMeta" class="flex items-center gap-2">
-          <span class="font-semibold text-slate-800 text-lg" x-text="selectedTable"></span>
-          <span class="bg-blue-50 text-blue-700 px-2 py-0.5 rounded text-xs mono" x-text="currentMeta ? 'PK=' + currentMeta.pk_column : ''"></span>
-          <span x-show="currentMeta?.is_tenant" class="bg-amber-50 text-amber-700 px-2 py-0.5 rounded text-xs" x-text="currentMeta?.tenant_column ? 'tenant=' + currentMeta.tenant_column : ''"></span>
-        </div>
-        <div class="flex-1"></div>
-        <button @click="refreshList" :disabled="!selectedTable" class="px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 disabled:opacity-50 text-sm font-medium">🔄 刷新</button>
-        <button @click="openCreate" :disabled="!selectedTable || (currentMeta?.is_tenant && !tenantId)"
-                class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white text-sm font-medium">＋ 新建</button>
-      </div>
-
-    <!-- 错误/提示 -->
-    <div x-show="toast" x-transition class="rounded-lg px-4 py-2 text-sm"
-         :class="toastType==='error' ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-green-50 text-green-700 border border-green-200'"
-         x-text="toast"></div>
-
-    <!-- 表格 -->
-    <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-      <div x-show="!selectedTable" class="p-12 text-center text-slate-400">
-        <div class="text-5xl mb-3">🗄️</div>
-        <div class="text-lg">请从左侧菜单选择一张表开始 CRUD</div>
-      </div>
-
-      <div x-show="selectedTable && loading" class="p-8 text-center text-slate-400">加载中...</div>
-
-      <div x-show="selectedTable && !loading" class="overflow-x-auto">
-        <table class="w-full text-sm">
-          <thead class="bg-slate-50 border-b border-slate-200">
-            <tr>
-              <th class="text-left px-3 py-2 w-24 sticky left-0 bg-slate-50">操作</th>
-              <template x-for="col in displayCols" :key="col">
-                <th class="text-left px-3 py-2 font-medium text-slate-600 whitespace-nowrap"
-                    :class="{'col-pk': col === currentMeta?.pk_column, 'col-tenant': col === currentMeta?.tenant_column}"
-                    x-text="col"></th>
+        <!-- 模块分组菜单 -->
+        <div class="space-y-1">
+          <template x-for="g in groupedTables" :key="g.module">
+            <div class="mb-2">
+              <div class="text-[11px] font-semibold text-slate-500 px-2 py-1.5 uppercase tracking-wider" x-text="'📁 ' + g.module"></div>
+              <template x-for="t in g.tables" :key="t.name">
+                <button @click="selectedTable = t.name; onTableChange()"
+                        class="group-item w-full text-left px-2.5 py-1.5 text-sm rounded-md flex items-center gap-2 transition"
+                        :class="selectedTable === t.name ? 'bg-blue-50 text-blue-700 font-medium shadow-sm' : 'text-slate-600 hover:bg-slate-50'">
+                  <span class="truncate flex-1" x-text="t.display_name || t.name"></span>
+                  <span x-show="t.is_tenant" class="text-[9px] bg-amber-100 text-amber-600 px-1 rounded" title="租户级">租户</span>
+                  <span x-show="!t.is_tenant" class="text-[9px] bg-slate-100 text-slate-500 px-1 rounded" title="全局">全局</span>
+                </button>
               </template>
-            </tr>
-          </thead>
-          <tbody>
-            <tr x-show="page.items.length === 0">
-              <td :colspan="displayCols.length + 1" class="text-center text-slate-400 py-12">暂无数据</td>
-            </tr>
-            <template x-for="(row, i) in page.items" :key="row[currentMeta?.pk_column] || i">
-              <tr class="border-b border-slate-100 hover:bg-slate-50">
-                <td class="px-3 py-2 whitespace-nowrap sticky left-0 bg-white hover:bg-slate-50">
-                  <button @click="openGet(row)" class="text-blue-600 hover:underline mr-2">查看</button>
-                  <button @click="openEdit(row)" class="text-amber-600 hover:underline mr-2">编辑</button>
-                  <button @click="openPatch(row)" class="text-purple-600 hover:underline mr-2">补丁</button>
-                  <button @click="openDelete(row)" class="text-red-600 hover:underline">删除</button>
-                </td>
-                <template x-for="col in displayCols" :key="col + rowIdx(row, col)">
-                  <td class="px-3 py-2 whitespace-nowrap mono max-w-[220px] truncate"
-                      :class="{'col-pk': col === currentMeta?.pk_column, 'col-tenant': col === currentMeta?.tenant_column}"
-                      :title="fmtVal(row[col])"
-                      x-html="fmtVal(row[col])"></td>
-                </template>
-              </tr>
-            </template>
-          </tbody>
-        </table>
-      </div>
-
-      <!-- 分页 -->
-      <div x-show="selectedTable && page.total > page.page_size"
-           class="px-4 py-3 flex items-center justify-between border-t border-slate-200 bg-slate-50 text-sm">
-        <div class="text-slate-500">
-          共 <b x-text="page.total"></b> 条 · 第 <b x-text="page.page"></b> / <b x-text="totalPages"></b> 页
-        </div>
-        <div class="flex gap-2">
-          <button @click="gotoPage(page.page - 1)" :disabled="page.page <= 1"
-                  class="px-3 py-1 rounded border border-slate-300 hover:bg-white disabled:opacity-50">← 上一页</button>
-          <button @click="gotoPage(page.page + 1)" :disabled="page.page >= totalPages"
-                  class="px-3 py-1 rounded border border-slate-300 hover:bg-white disabled:opacity-50">下一页 →</button>
-        </div>
-      </div>
-    </div>
-  </main>
-  </div><!-- /flex 两栏 -->
-
-  <!-- =============== 弹窗: GET 详情 =============== -->
-  <div x-show="modal.type === 'get'" @click.self="closeModal" x-cloak
-       class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
-    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col">
-      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-        <h3 class="font-semibold">详情 — <span class="text-blue-600 mono" x-text="modal.table"></span></h3>
-        <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
-      </div>
-      <div class="p-5 overflow-auto">
-        <pre class="json-view bg-slate-900 text-green-300 p-4 rounded-lg mono"
-             x-text="JSON.stringify(modal.data, null, 2)"></pre>
-      </div>
-    </div>
-  </div>
-
-  <!-- =============== 弹窗: CREATE / EDIT =============== -->
-  <div x-show="modal.type === 'create' || modal.type === 'edit'" @click.self="closeModal" x-cloak
-       class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
-    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col">
-      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-        <h3 class="font-semibold">
-          <span x-show="modal.type === 'create'">新建</span>
-          <span x-show="modal.type === 'edit'">编辑</span>
-          <span class="text-blue-600 mono ml-2" x-text="modal.table"></span>
-        </h3>
-        <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
-      </div>
-      <div class="p-5 overflow-auto">
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <template x-for="col in modalCols" :key="col">
-            <div>
-              <label class="text-xs font-medium text-slate-600 block mb-1"
-                     :class="{'text-amber-700': col === currentMeta?.tenant_column, 'text-blue-700': col === currentMeta?.pk_column}">
-                <span x-text="col"></span>
-                <span x-show="col === currentMeta?.pk_column" class="ml-1 text-blue-500">(PK)</span>
-                <span x-show="col === currentMeta?.tenant_column" class="ml-1 text-amber-500">(auto)</span>
-              </label>
-              <textarea x-show="isJSON(modal.data[col])" x-model="modal.data[col]" rows="2"
-                        class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm mono"></textarea>
-              <input x-show="!isJSON(modal.data[col])" x-model="modal.data[col]"
-                     class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm">
             </div>
           </template>
         </div>
       </div>
-      <div class="px-5 py-4 border-t border-slate-200 flex gap-2 justify-end">
-        <button @click="closeModal" class="px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-sm">取消</button>
-        <button @click="saveModal" :disabled="modal.saving"
-                class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm">
-          <span x-show="modal.type === 'create'">创建</span>
-          <span x-show="modal.type === 'edit'">保存</span>
-        </button>
-      </div>
-    </div>
-  </div>
+    </aside>
 
-  <!-- =============== 弹窗: PATCH =============== -->
-  <div x-show="modal.type === 'patch'" @click.self="closeModal" x-cloak
-       class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
-    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col">
-      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-        <h3 class="font-semibold">PATCH 部分更新 — <span class="text-blue-600 mono" x-text="modal.table"></span></h3>
-        <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>
-      </div>
-      <div class="p-5 overflow-auto space-y-3">
-        <template x-for="col in modalCols" :key="col">
-          <div>
-            <label class="text-xs font-medium text-slate-600 block mb-1" x-text="col"></label>
-            <div class="flex gap-2 items-center">
-              <input type="checkbox" x-model="modal.patchSet[col]" class="w-4 h-4">
-              <input :disabled="!modal.patchSet[col]" x-model="modal.data[col]"
-                     class="flex-1 border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:opacity-40">
+    <!-- ============ 右侧主区域 ============ -->
+    <main class="flex-1 p-5 md:p-6 min-w-0 space-y-4">
+
+      <!-- 面包屑 + 业务卡片头部 -->
+      <div x-show="currentMeta" class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+          <div class="flex items-center gap-3">
+            <div class="w-10 h-10 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-500/80 text-white grid place-items-center font-bold shadow-sm"
+                 x-text="moduleIcon(currentMeta.module)"></div>
+            <div>
+              <div class="flex items-center gap-2">
+                <h2 class="text-lg font-semibold text-slate-900" x-text="currentMeta?.display_name || selectedTable"></h2>
+                <span class="text-[10px] text-slate-400 mono bg-slate-100 px-1.5 py-0.5 rounded" x-text="'/' + selectedTable"></span>
+              </div>
+              <div class="text-xs text-slate-500 mt-0.5 flex items-center gap-2">
+                <span class="text-slate-400" x-text="currentMeta?.module"></span>
+                <span class="text-slate-300">·</span>
+                <span>共 <b class="text-slate-700" x-text="page.total"></b> 条</span>
+              </div>
             </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <button @click="refreshList" :disabled="!selectedTable" class="px-3.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 disabled:opacity-50 text-sm text-slate-600 font-medium transition">🔄 刷新</button>
+            <button @click="openCreate" :disabled="!selectedTable || (currentMeta?.is_tenant && !tenantId)"
+                    class="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white text-sm font-medium transition shadow-sm">+ 新建</button>
+          </div>
+        </div>
+
+        <!-- 元信息行 -->
+        <div class="px-5 py-2.5 bg-slate-50/60 flex items-center gap-4 text-xs">
+          <span class="flex items-center gap-1.5 text-slate-500">
+            <span class="w-4 h-4 rounded bg-blue-100 text-blue-600 grid place-items-center text-[10px] font-mono">PK</span>
+            <span class="mono text-slate-700" x-text="currentMeta?.pk_column"></span>
+          </span>
+          <span x-show="currentMeta?.is_tenant" class="flex items-center gap-1.5 text-slate-500">
+            <span class="w-4 h-4 rounded bg-amber-100 text-amber-600 grid place-items-center text-[10px] font-mono">T</span>
+            <span class="mono text-slate-700" x-text="currentMeta?.tenant_column"></span>
+          </span>
+          <span class="flex items-center gap-1.5 text-slate-500">
+            <span class="w-4 h-4 rounded bg-slate-100 text-slate-500 grid place-items-center text-[10px]">C</span>
+            <span class="text-slate-700"><span x-text="currentMeta?.select_cols?.length"></span> 列</span>
+          </span>
+          <span class="flex items-center gap-1.5 text-slate-500">
+            <span class="w-4 h-4 rounded bg-emerald-100 text-emerald-600 grid place-items-center text-[10px]">W</span>
+            <span class="text-slate-700"><span x-text="currentMeta?.write_cols?.length"></span> 可写</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- 空状态 -->
+      <div x-show="!selectedTable" class="bg-white rounded-xl shadow-sm border border-slate-200 p-16 text-center">
+        <div class="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-br from-slate-100 to-blue-100 grid place-items-center text-3xl mb-4">🎯</div>
+        <div class="text-lg font-semibold text-slate-700 mb-1">开始配置你的 AI 客服</div>
+        <div class="text-sm text-slate-500 mb-6">从左侧选择一张表开始，或按业务流程快速上手</div>
+        <div class="flex flex-wrap gap-2 justify-center text-xs">
+          <button @click="selectedTable='scenarios'; onTableChange()" class="px-4 py-2 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 font-medium">🎯 对话场景</button>
+          <button @click="selectedTable='skills'; onTableChange()" class="px-4 py-2 rounded-lg bg-purple-50 text-purple-700 hover:bg-purple-100 font-medium">💬 话术技能</button>
+          <button @click="selectedTable='trunks'; onTableChange()" class="px-4 py-2 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-medium">🔌 SIP 线路</button>
+          <button @click="selectedTable='campaigns'; onTableChange()" class="px-4 py-2 rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 font-medium">📞 呼叫任务</button>
+        </div>
+      </div>
+
+      <!-- 提示 toast -->
+      <div x-show="toast" x-transition class="rounded-lg px-4 py-2.5 text-sm shadow-lg border"
+           :class="toastType==='error' ? 'bg-red-50 text-red-700 border-red-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'"
+           x-text="toast"></div>
+
+      <!-- ============================================================== -->
+      <!-- ============== 场景设计器 (selectedTable === 'scenarios') ===== -->
+      <!-- ============================================================== -->
+      <div x-show="selectedTable === 'scenarios'" class="space-y-4" x-data="sceneDesigner">
+
+        <!-- 场景列表 + 编辑器 双栏 -->
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="flex">
+
+            <!-- ===== 左栏: 场景列表 ===== -->
+            <div class="w-72 shrink-0 border-r border-slate-200 bg-slate-50/30">
+              <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-white">
+                <div class="flex items-center gap-2">
+                  <span class="text-base">🎯</span>
+                  <span class="font-semibold text-sm text-slate-800">对话场景</span>
+                  <span class="text-xs text-slate-400" x-text="scenes.length + ' 个'"></span>
+                </div>
+                <button @click="createScene" class="text-xs px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 font-medium">+ 新建</button>
+              </div>
+              <!-- 搜索 -->
+              <div class="px-3 py-2 border-b border-slate-100 bg-white">
+                <input x-model="sceneSearch" placeholder="🔍 搜索场景..." class="w-full text-xs border border-slate-200 rounded px-2 py-1.5 focus:ring-2 focus:ring-blue-500 outline-none">
+              </div>
+              <!-- 场景卡片列表 -->
+              <div class="overflow-y-auto" style="max-height: calc(100vh - 280px);">
+                <template x-for="s in filteredScenes" :key="s.scenario_id">
+                  <button @click="loadScene(s)"
+                          class="w-full text-left px-4 py-3 border-b border-slate-100 hover:bg-blue-50/40 transition"
+                          :class="activeScene?.scenario_id === s.scenario_id ? 'bg-blue-50/60 border-l-2 border-l-blue-600' : ''">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="min-w-0 flex-1">
+                        <div class="font-medium text-sm text-slate-800 truncate" x-text="s.display_name || s.name"></div>
+                        <div class="text-[11px] text-slate-400 truncate mt-0.5" x-text="s.description || '—'"></div>
+                      </div>
+                      <div class="shrink-0">
+                        <span x-show="s.enabled" class="tag bg-emerald-100 text-emerald-700">启用</span>
+                        <span x-show="!s.enabled" class="tag bg-slate-100 text-slate-500">停用</span>
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-2 mt-1.5 text-[10px] text-slate-400">
+                      <span class="bg-slate-100 px-1.5 py-0.5 rounded" x-text="'v' + (s.version || 1)"></span>
+                      <span x-text="s.kind || '客服'"></span>
+                      <span x-text="s.mode || '主叫'"></span>
+                    </div>
+                  </button>
+                </template>
+                <div x-show="filteredScenes.length === 0" class="p-8 text-center text-slate-400 text-xs">
+                  暂无场景 · 点右上角新建
+                </div>
+              </div>
+            </div>
+
+            <!-- ===== 右栏: 设计器 ===== -->
+            <div class="flex-1 min-w-0" x-show="activeScene">
+
+              <!-- 场景 Header -->
+              <div class="px-5 py-4 border-b border-slate-100 bg-gradient-to-r from-white to-blue-50/30">
+                <div class="flex items-center justify-between">
+                  <div>
+                    <div class="flex items-center gap-3">
+                      <input x-model="activeScene.display_name" class="text-lg font-semibold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-200 focus:border-blue-500 focus:outline-none px-1 -mx-1 rounded" placeholder="场景名称">
+                      <span class="tag bg-slate-100 text-slate-600 mono text-[10px]" x-text="activeScene.scenario_id"></span>
+                      <span x-show="activeScene.enabled" class="tag bg-emerald-100 text-emerald-700">● 已启用</span>
+                      <span x-show="!activeScene.enabled" class="tag bg-amber-100 text-amber-700">○ 已停用</span>
+                    </div>
+                    <input x-model="activeScene.description" class="mt-1 text-xs text-slate-500 bg-transparent border-none focus:outline-none w-full" placeholder="场景描述（可选）">
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button @click="duplicateScene" class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600">📋 复制</button>
+                    <button @click="showVersionHistory" class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600">📦 版本</button>
+                    <button @click="saveScene" :disabled="saving" class="text-xs px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-medium shadow-sm">
+                      <span x-show="!saving">💾 保存场景</span>
+                      <span x-show="saving">保存中...</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 导航 -->
+              <div class="px-5 border-b border-slate-100 bg-white flex items-center gap-1">
+                <button @click="activeTab = 'basic'" :class="activeTab==='basic' ? 'text-blue-700 border-b-2 border-blue-600 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">
+                  <span class="mr-1.5">📋</span>基本设置
+                </button>
+                <button @click="activeTab = 'flow'" :class="activeTab==='flow' ? 'text-blue-700 border-b-2 border-blue-600 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">
+                  <span class="mr-1.5">🎭</span>话术流程
+                  <span class="ml-1 text-[10px] bg-blue-100 text-blue-700 px-1.5 rounded">核心</span>
+                </button>
+                <button @click="activeTab = 'advanced'" :class="activeTab==='advanced' ? 'text-blue-700 border-b-2 border-blue-600 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">
+                  <span class="mr-1.5">⚙️</span>高级参数
+                </button>
+                <button @click="activeTab = 'versions'" :class="activeTab==='versions' ? 'text-blue-700 border-b-2 border-blue-600 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">
+                  <span class="mr-1.5">📦</span>版本历史
+                </button>
+              </div>
+
+              <!-- ====== Tab 1: 基本设置 ====== -->
+              <div x-show="activeTab === 'basic'" class="p-6 space-y-5">
+                <div class="grid grid-cols-2 gap-5">
+                  <div>
+                    <label class="field-label">业务类型</label>
+                    <select x-model="activeScene.kind" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="customer_service">🎧 智能客服</option>
+                      <option value="telemarketing">📞 智能外呼</option>
+                      <option value="collection">💰 催收提醒</option>
+                      <option value="survey">📋 满意度调查</option>
+                      <option value="welcome">👋 来电欢迎</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label">通话模式</label>
+                    <select x-model="activeScene.mode" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="inbound">被叫（客户呼入）</option>
+                      <option value="outbound">主叫（AI 外呼）</option>
+                      <option value="two_way">双向</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label">默认线路组</label>
+                    <select x-model="activeScene.default_line_group" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="">— 不指定（使用租户默认）</option>
+                      <template x-for="lg in lineGroups" :key="lg.group_id">
+                        <option :value="lg.group_id" x-text="lg.name"></option>
+                      </template>
+                    </select>
+                    <div class="field-hint">决定 AI 从哪条 SIP 线路呼出</div>
+                  </div>
+                  <div>
+                    <label class="field-label">关联知识库</label>
+                    <select x-model="activeScene.knowledge_base_id" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="">— 无（纯对话）</option>
+                      <template x-for="kb in knowledgeBases" :key="kb.kb_id">
+                        <option :value="kb.kb_id" x-text="kb.name"></option>
+                      </template>
+                    </select>
+                    <div class="field-hint">回答依据来源（RAG 检索增强）</div>
+                  </div>
+                </div>
+
+                <div class="pt-2 border-t border-slate-100">
+                  <label class="field-label">💬 开场问候 <span class="text-slate-400 font-normal">· 客户接通后 AI 说的第一句话</span></label>
+                  <textarea x-model="activeScene.greeting" rows="3"
+                    class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none font-normal"
+                    placeholder="例如：您好，这里是 Acme 智能客服，请问有什么可以帮您？"></textarea>
+                  <div class="flex items-center gap-3 mt-2 text-xs text-slate-500">
+                    <span>💡 支持变量：</span>
+                    <code class="bg-slate-100 px-1.5 py-0.5 rounded mono">{'{customer_name}'}</code>
+                    <code class="bg-slate-100 px-1.5 py-0.5 rounded mono">{'{date}'}</code>
+                    <code class="bg-slate-100 px-1.5 py-0.5 rounded mono">{'{time}'}</code>
+                  </div>
+                </div>
+
+                <div class="pt-2 border-t border-slate-100 grid grid-cols-2 gap-4">
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" x-model="activeScene.enabled" class="w-4 h-4 accent-blue-600 rounded">
+                    <span class="text-sm text-slate-700">启用此场景</span>
+                  </label>
+                  <div class="text-xs text-slate-400 self-center text-right">
+                    <span>创建: <span class="mono" x-text="activeScene.created_at"></span></span>
+                    <span class="mx-2">·</span>
+                    <span>更新: <span class="mono" x-text="activeScene.updated_at"></span></span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- ====== Tab 2: 话术流程（核心可视化） ====== -->
+              <div x-show="activeTab === 'flow'" class="p-6">
+
+                <!-- 流程节点条 -->
+                <div class="mb-5">
+                  <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">🎭 AI 对话流程编排</div>
+                  <div class="flex items-center gap-2 overflow-x-auto pb-2">
+                    <!-- 开场 -->
+                    <div class="shrink-0 w-48 bg-gradient-to-br from-emerald-50 to-emerald-100 border border-emerald-200 rounded-lg p-3">
+                      <div class="flex items-center gap-1.5 mb-1.5">
+                        <span class="text-sm">👋</span>
+                        <span class="text-xs font-semibold text-emerald-700">开场问候</span>
+                        <span class="ml-auto text-[9px] bg-emerald-200 text-emerald-700 px-1 rounded">START</span>
+                      </div>
+                      <div class="text-[11px] text-slate-600 line-clamp-2" x-text="activeScene.greeting || '点击「基本设置」编辑开场白'"></div>
+                    </div>
+
+                    <span class="text-slate-300 text-lg">→</span>
+
+                    <!-- 默认技能 -->
+                    <div class="shrink-0 w-48 bg-gradient-to-br from-blue-50 to-blue-100 border border-blue-200 rounded-lg p-3 cursor-pointer hover:shadow-md"
+                         @click="activeTab='basic'">
+                      <div class="flex items-center gap-1.5 mb-1.5">
+                        <span class="text-sm">🎯</span>
+                        <span class="text-xs font-semibold text-blue-700">默认技能</span>
+                      </div>
+                      <div class="text-[11px] text-slate-600" x-text="skillName(activeScene.default_skill_id) || '— 未设置 —'"></div>
+                    </div>
+
+                    <span class="text-slate-300 text-lg">→</span>
+
+                    <!-- 意图分支 -->
+                    <div class="shrink-0 w-48 bg-gradient-to-br from-purple-50 to-purple-100 border border-purple-200 rounded-lg p-3">
+                      <div class="flex items-center gap-1.5 mb-1.5">
+                        <span class="text-sm">🔀</span>
+                        <span class="text-xs font-semibold text-purple-700">意图路由</span>
+                      </div>
+                      <div class="text-[11px] text-slate-600" x-text="(activeScene.skills || '[]').length + ' 个分支'"></div>
+                    </div>
+
+                    <span class="text-slate-300 text-lg">→</span>
+
+                    <!-- 安全兜底 -->
+                    <div class="shrink-0 w-48 bg-gradient-to-br from-amber-50 to-amber-100 border border-amber-200 rounded-lg p-3">
+                      <div class="flex items-center gap-1.5 mb-1.5">
+                        <span class="text-sm">🛡️</span>
+                        <span class="text-xs font-semibold text-amber-700">安全兜底</span>
+                      </div>
+                      <div class="text-[11px] text-slate-600" x-text="activeScene.fallback_skill_id ? '已配置' : '默认安全兜底'"></div>
+                    </div>
+
+                    <span class="text-slate-300 text-lg">→</span>
+
+                    <!-- 结束 -->
+                    <div class="shrink-0 w-48 bg-gradient-to-br from-slate-50 to-slate-100 border border-slate-200 rounded-lg p-3">
+                      <div class="flex items-center gap-1.5 mb-1.5">
+                        <span class="text-sm">🏁</span>
+                        <span class="text-xs font-semibold text-slate-700">结束技能</span>
+                        <span class="ml-auto text-[9px] bg-slate-200 text-slate-600 px-1 rounded">END</span>
+                      </div>
+                      <div class="text-[11px] text-slate-600" x-text="skillName(activeScene.end_skill_id) || '默认结束语'"></div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 默认技能 + 兜底技能 选择 -->
+                <div class="grid grid-cols-2 gap-5 pt-4 border-t border-slate-100">
+                  <div>
+                    <label class="field-label">🎯 默认技能 (default_skill_id)</label>
+                    <select x-model="activeScene.default_skill_id" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="">— AI 自主决策 —</option>
+                      <template x-for="sk in skills" :key="sk.skill_id">
+                        <option :value="sk.skill_id" x-text="sk.display_name || sk.name"></option>
+                      </template>
+                    </select>
+                    <div class="field-hint">新对话默认激活的技能，可被意图识别覆盖</div>
+                  </div>
+                  <div>
+                    <label class="field-label">🛡️ 兜底技能 (fallback_skill_id)</label>
+                    <select x-model="activeScene.fallback_skill_id" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="">— 默认安全兜底 —</option>
+                      <template x-for="sk in skills" :key="sk.skill_id">
+                        <option :value="sk.skill_id" x-text="sk.display_name || sk.name"></option>
+                      </template>
+                    </select>
+                    <div class="field-hint">AI 无法回答或触发安全事件时使用</div>
+                  </div>
+                </div>
+
+                <!-- 意图分支技能列表 -->
+                <div class="pt-5 border-t border-slate-100">
+                  <div class="flex items-center justify-between mb-3">
+                    <div>
+                      <div class="text-sm font-semibold text-slate-800">🔀 意图分支技能</div>
+                      <div class="text-xs text-slate-500">当 AI 识别到特定意图时，切换到对应技能处理</div>
+                    </div>
+                    <button @click="addSkillBranch" class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600">+ 添加分支</button>
+                  </div>
+
+                  <div class="space-y-2">
+                    <template x-for="(sk, idx) in parseSkills()" :key="idx">
+                      <div class="flex items-center gap-3 bg-slate-50/60 border border-slate-100 rounded-lg px-3 py-2.5">
+                        <span class="w-5 h-5 rounded-full bg-blue-100 text-blue-700 grid place-items-center text-[10px] font-semibold shrink-0" x-text="idx + 1"></span>
+                        <span class="text-xs font-medium text-slate-700 flex-1" x-text="skillName(sk) || sk"></span>
+                        <button @click="removeSkillBranch(idx)" class="text-slate-300 hover:text-red-500 text-sm">×</button>
+                      </div>
+                    </template>
+                    <div x-show="parseSkills().length === 0" class="text-center py-8 text-xs text-slate-400 border-2 border-dashed border-slate-200 rounded-lg">
+                      暂无分支技能 · AI 将使用默认技能自主对话
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 安全可视化卡片 -->
+                <div class="pt-5 border-t border-slate-100">
+                  <div class="text-sm font-semibold text-slate-800 mb-3">🛡️ 安全约束</div>
+                  <div class="grid grid-cols-3 gap-3">
+                    <div class="border border-amber-200 bg-amber-50/40 rounded-lg p-3">
+                      <div class="text-xs font-semibold text-amber-700 mb-1">⚠️ 敏感词拦截</div>
+                      <div class="text-[11px] text-slate-600">对话中出现敏感词 → 触发兜底技能</div>
+                    </div>
+                    <div class="border border-red-200 bg-red-50/40 rounded-lg p-3">
+                      <div class="text-xs font-semibold text-red-700 mb-1">🚨 涉政/辱骂检测</div>
+                      <div class="text-[11px] text-slate-600">LLM 实时判断 → 标记 badcase</div>
+                    </div>
+                    <div class="border border-purple-200 bg-purple-50/40 rounded-lg p-3">
+                      <div class="text-xs font-semibold text-purple-700 mb-1">📞 转人工触发</div>
+                      <div class="text-[11px] text-slate-600">客户说「转人工」「投诉」→ 转接</div>
+                    </div>
+                  </div>
+                  <div class="mt-3 text-xs text-slate-500">
+                    安全规则的详细配置在 <b>boundary_events</b> 表（<span class="mono text-blue-600">质量Badcase</span> 模块）
+                  </div>
+                </div>
+              </div>
+
+              <!-- ====== Tab 3: 高级参数 ====== -->
+              <div x-show="activeTab === 'advanced'" class="p-6 space-y-6">
+                <div class="grid grid-cols-2 gap-5">
+                  <div>
+                    <label class="field-label">🔇 静音超时 (秒)</label>
+                    <input x-model.number="activeScene.silence_timeout_sec" type="number" min="5" max="300" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    <div class="field-hint">客户连续 N 秒未说话 → AI 触发兜底或挂机</div>
+                  </div>
+                  <div>
+                    <label class="field-label">🔄 最大对话轮次</label>
+                    <input x-model.number="activeScene.max_turns" type="number" min="1" max="200" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    <div class="field-hint">单通对话最多多少轮，超出自动结束</div>
+                  </div>
+                </div>
+
+                <div class="pt-4 border-t border-slate-100">
+                  <label class="field-label">🏁 结束技能 (end_skill_id)</label>
+                  <select x-model="activeScene.end_skill_id" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    <option value="">— 默认结束语 —</option>
+                    <template x-for="sk in skills" :key="sk.skill_id">
+                      <option :value="sk.skill_id" x-text="sk.display_name || sk.name"></option>
+                    </template>
+                  </select>
+                  <div class="field-hint">对话正常结束时 AI 说的最后一句话</div>
+                </div>
+
+                <div class="pt-4 border-t border-slate-100">
+                  <label class="field-label">🧠 安全配置 (safety_config) <span class="text-slate-400 font-normal">· JSON 高级模式</span></label>
+                  <textarea x-model="activeScene.safety_config" rows="5"
+                    class="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs font-mono focus:ring-2 focus:ring-blue-500 outline-none bg-slate-900 text-emerald-300"
+                    placeholder='{"block_profanity": true, "transfer_hotwords": ["转人工","投诉"]}'></textarea>
+                  <div class="field-hint">留空使用系统默认安全策略。格式错误时会提示</div>
+                </div>
+
+                <div class="pt-4 border-t border-slate-100">
+                  <label class="field-label">🔢 版本号</label>
+                  <input x-model.number="activeScene.version" type="number" min="1" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                  <div class="field-hint">保存后自动递增，用于版本历史追踪</div>
+                </div>
+              </div>
+
+              <!-- ====== Tab 4: 版本历史 ====== -->
+              <div x-show="activeTab === 'versions'" class="p-6">
+                <div class="text-sm text-slate-500 text-center py-10">
+                  📦 版本历史记录场景每次保存的快照 · 点击上方「📦 版本」查看详情
+                </div>
+              </div>
+            </div>
+
+            <!-- 未选中场景 -->
+            <div x-show="!activeScene" class="flex-1 p-12 text-center text-slate-400">
+              <div class="text-5xl mb-3">🎯</div>
+              <div class="text-lg mb-1">左侧选择一个场景开始设计</div>
+              <div class="text-sm">或点「+ 新建」创建第一个 AI 对话场景</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- ============== 话术技能设计器 (selectedTable === 'skills') ===== -->
+      <!-- ============================================================== -->
+      <div x-show="selectedTable === 'skills'" class="space-y-4" x-data="skillsDesigner">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="flex">
+
+            <!-- 左栏: 技能列表 -->
+            <div class="w-72 shrink-0 border-r border-slate-200 bg-slate-50/30">
+              <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-white">
+                <div class="flex items-center gap-2">
+                  <span class="text-base">💬</span>
+                  <span class="font-semibold text-sm text-slate-800">话术技能</span>
+                  <span class="text-xs text-slate-400" x-text="skills.length + ' 个'"></span>
+                </div>
+                <button @click="createSkill" class="text-xs px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 font-medium">+ 新建</button>
+              </div>
+              <div class="px-3 py-2 border-b border-slate-100 bg-white">
+                <input x-model="skillSearch" placeholder="🔍 搜索技能..." class="w-full text-xs border border-slate-200 rounded px-2 py-1.5 focus:ring-2 focus:ring-blue-500 outline-none">
+              </div>
+              <div class="overflow-y-auto" style="max-height: calc(100vh - 280px);">
+                <template x-for="s in filteredSkills" :key="s.skill_id">
+                  <button @click="loadSkill(s)"
+                          class="w-full text-left px-4 py-3 border-b border-slate-100 hover:bg-blue-50/40 transition"
+                          :class="activeSkill?.skill_id === s.skill_id ? 'bg-blue-50/60 border-l-2 border-l-blue-600' : ''">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="min-w-0 flex-1">
+                        <div class="font-medium text-sm text-slate-800 truncate" x-text="s.display_name || s.name"></div>
+                        <div class="text-[11px] text-slate-400 truncate mt-0.5" x-text="s.description || '—'"></div>
+                      </div>
+                      <div class="shrink-0">
+                        <span x-show="s.enabled" class="tag bg-emerald-100 text-emerald-700">启用</span>
+                        <span x-show="!s.enabled" class="tag bg-slate-100 text-slate-500">停用</span>
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-2 mt-1.5 text-[10px] text-slate-400">
+                      <span class="bg-slate-100 px-1.5 py-0.5 rounded" x-text="'v' + (s.version || 1)"></span>
+                      <span class="bg-purple-100 text-purple-600 px-1.5 py-0.5 rounded" x-text="s.category || '通用'"></span>
+                      <span x-show="s.confidence_threshold" class="bg-blue-100 text-blue-600 px-1.5 py-0.5 rounded" x-text="'置信' + Math.round((s.confidence_threshold || 0.7) * 100) + '%'"></span>
+                    </div>
+                  </button>
+                </template>
+                <div x-show="filteredSkills.length === 0" class="p-8 text-center text-slate-400 text-xs">暂无技能</div>
+              </div>
+            </div>
+
+            <!-- 右栏: 技能设计器 -->
+            <div class="flex-1 min-w-0" x-show="activeSkill">
+              <div class="px-5 py-4 border-b border-slate-100 bg-gradient-to-r from-white to-purple-50/30">
+                <div class="flex items-center justify-between">
+                  <div>
+                    <div class="flex items-center gap-3">
+                      <input x-model="activeSkill.display_name" class="text-lg font-semibold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-200 focus:border-blue-500 focus:outline-none px-1 -mx-1 rounded" placeholder="技能名称">
+                      <span class="tag bg-slate-100 text-slate-600 mono text-[10px]" x-text="activeSkill.skill_id"></span>
+                      <span x-show="activeSkill.enabled" class="tag bg-emerald-100 text-emerald-700">● 已启用</span>
+                      <span x-show="!activeSkill.enabled" class="tag bg-amber-100 text-amber-700">○ 已停用</span>
+                    </div>
+                    <input x-model="activeSkill.description" class="mt-1 text-xs text-slate-500 bg-transparent border-none focus:outline-none w-full" placeholder="技能描述（这个技能做什么）">
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button @click="duplicateSkill" class="text-xs px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600">📋 复制</button>
+                    <button @click="saveSkill" :disabled="saving" class="text-xs px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-medium shadow-sm">
+                      <span x-show="!saving">💾 保存技能</span><span x-show="saving">保存中...</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab -->
+              <div class="px-5 border-b border-slate-100 bg-white flex items-center gap-1">
+                <button @click="activeTab='prompt'" :class="activeTab==='prompt' ? 'text-purple-700 border-b-2 border-purple-600 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">🎭 角色设定</button>
+                <button @click="activeTab='triggers'" :class="activeTab==='triggers' ? 'text-purple-700 border-b-2 border-purple-600 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">🎯 触发词库</button>
+                <button @click="activeTab='flow'" :class="activeTab==='flow' ? 'text-purple-700 border-b-2 border-purple-600 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">🔀 对话控制</button>
+                <button @click="activeTab='advanced'" :class="activeTab==='advanced' ? 'text-purple-700 border-b-2 border-purple-600 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">⚙️ 高级参数</button>
+              </div>
+
+              <!-- Tab 1: 角色设定 -->
+              <div x-show="activeTab==='prompt'" class="p-6 space-y-5">
+                <div class="grid grid-cols-2 gap-5">
+                  <div>
+                    <label class="field-label">技能分类 (category)</label>
+                    <select x-model="activeSkill.category" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="general">🎧 通用对话</option>
+                      <option value="greeting">👋 开场问候</option>
+                      <option value="faq">❓ 常见问题</option>
+                      <option value="order">📦 订单/物流</option>
+                      <option value="refund">💳 退款售后</option>
+                      <option value="transfer">📞 转人工</option>
+                      <option value="farewell">🏁 结束告别</option>
+                      <option value="emergency">🚨 应急兜底</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label">优先级</label>
+                    <input x-model.number="activeSkill.priority" type="number" min="0" max="100" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    <div class="field-hint">数值越大越优先被匹配</div>
+                  </div>
+                </div>
+
+                <div class="border border-purple-200 bg-gradient-to-br from-purple-50/30 to-blue-50/30 rounded-xl p-5">
+                  <label class="field-label">🎭 System Prompt · AI 角色设定与行为指令</label>
+                  <textarea x-model="activeSkill.system_prompt" rows="10"
+                    class="w-full border border-purple-200 bg-white rounded-lg px-4 py-3 text-sm focus:ring-2 focus:ring-purple-500 outline-none font-mono leading-relaxed"
+                    placeholder="你是一个专业的客服助手...&#10;&#10;## 角色&#10;...&#10;&#10;## 回答风格&#10;..."></textarea>
+                  <div class="flex items-center gap-4 mt-3 text-xs text-slate-500">
+                    <span>💡 用 Markdown 组织：角色 / 职责 / 风格 / 禁区</span>
+                    <span>·</span>
+                    <span class="font-mono">{{customer_name}}</span>
+                    <span>等模板变量可用</span>
+                  </div>
+                </div>
+
+                <label class="flex items-center gap-2 cursor-pointer pt-2">
+                  <input type="checkbox" x-model="activeSkill.enabled" class="w-4 h-4 accent-purple-600 rounded">
+                  <span class="text-sm text-slate-700">启用此技能</span>
+                </label>
+              </div>
+
+              <!-- Tab 2: 触发词库 -->
+              <div x-show="activeTab==='triggers'" class="p-6 space-y-5">
+                <div>
+                  <label class="field-label">🎯 关键词触发 (trigger_words)</label>
+                  <div class="border border-slate-200 rounded-lg p-4 bg-slate-50/30">
+                    <div class="flex flex-wrap gap-2">
+                      <template x-for="(w, i) in parseTriggerWords()" :key="i">
+                        <span class="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-100 text-blue-700 rounded-full text-xs">
+                          <span x-text="w"></span>
+                          <button @click="removeTriggerWord(i)" class="text-blue-400 hover:text-blue-700 ml-1">×</button>
+                        </span>
+                      </template>
+                      <input x-model="newTriggerWord" @keydown.enter.prevent="addTriggerWord" placeholder="+ 添加触发词"
+                             class="px-2 py-1 border border-dashed border-slate-300 rounded-full text-xs focus:outline-none focus:border-blue-500 bg-transparent w-32">
+                    </div>
+                  </div>
+                  <div class="field-hint">客户说过这些词 → 激活此技能（支持多词 OR 匹配）</div>
+                </div>
+
+                <div>
+                  <label class="field-label">🔎 正则触发 (trigger_pattern)</label>
+                  <input x-model="activeSkill.trigger_pattern" placeholder="例如：我.{0,3}退.{0,3}款|我.{0,3}要.{0,3}投诉"
+                         class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-blue-500 outline-none">
+                  <div class="field-hint">高级模式：PREG 正则表达式，匹配客户原始语音转写文本</div>
+                </div>
+              </div>
+
+              <!-- Tab 3: 对话控制 -->
+              <div x-show="activeTab==='flow'" class="p-6 space-y-5">
+                <div class="border border-blue-200 bg-blue-50/30 rounded-lg p-4">
+                  <div class="flex items-center justify-between mb-3">
+                    <label class="text-sm font-semibold text-blue-800">🎯 置信度阈值</label>
+                    <span class="text-sm font-bold text-blue-700" x-text="Math.round((activeSkill.confidence_threshold || 0.7) * 100) + '%'"></span>
+                  </div>
+                  <input type="range" min="0" max="100" step="5" x-model.number="activeSkill.confidence_threshold"
+                         class="w-full" :style="'accent-color: #3b82f6;'">
+                  <div class="flex justify-between text-[10px] text-slate-400 mt-1">
+                    <span>宽松 · 易触发</span><span>70%</span><span>严格 · 需精准</span>
+                  </div>
+                  <div class="field-hint">AI 意图识别置信度低于此值 → 不切换到此技能</div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-5 pt-2">
+                  <div>
+                    <label class="field-label">🔀 溢出转技能 (transfer_to_skill_id)</label>
+                    <select x-model="activeSkill.transfer_to_skill_id" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="">— 不溢出 —</option>
+                      <template x-for="sk in otherSkills()" :key="sk.skill_id">
+                        <option :value="sk.skill_id" x-text="sk.display_name || sk.name"></option>
+                      </template>
+                    </select>
+                    <div class="field-hint">本技能连续 N 轮无法回答 → 溢出到下一个技能</div>
+                  </div>
+                  <div>
+                    <label class="field-label">📞 溢出转人工 (transfer_to)</label>
+                    <select x-model="activeSkill.transfer_to" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="">— 不转人工 —</option>
+                      <option value="agent">👤 真人客服</option>
+                      <option value="supervisor">👔 主管</option>
+                      <option value="voicemail">📮 语音信箱</option>
+                      <option value="hangup">🏁 直接挂断</option>
+                    </select>
+                    <div class="field-hint">触发溢出时的最终去向</div>
+                  </div>
+                </div>
+
+                <div>
+                  <label class="field-label">⏱️ 最大持续时长 (秒)</label>
+                  <input x-model.number="activeSkill.max_duration_sec" type="number" min="10" max="1800" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                  <div class="field-hint">技能最长执行时间，超时自动转入下一个节点</div>
+                </div>
+              </div>
+
+              <!-- Tab 4: 高级参数 -->
+              <div x-show="activeTab==='advanced'" class="p-6 space-y-5">
+                <div class="flex items-center gap-2 pt-2">
+                  <input type="checkbox" x-model="activeSkill.overflow_check_llm" class="w-4 h-4 accent-purple-600 rounded">
+                  <span class="text-sm text-slate-700">AI 溢出检测</span>
+                  <span class="text-xs text-slate-400">· 开启后 AI 会判断当前对话是否应该离开此技能</span>
+                </div>
+                <div class="pt-4 border-t border-slate-100">
+                  <label class="field-label">🔢 版本号</label>
+                  <input x-model.number="activeSkill.version" type="number" min="1" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                </div>
+                <div class="pt-4 border-t border-slate-100 text-xs text-slate-400">
+                  <div>创建: <span class="mono" x-text="activeSkill.created_at"></span></div>
+                  <div>更新: <span class="mono" x-text="activeSkill.updated_at"></span></div>
+                </div>
+              </div>
+            </div>
+
+            <div x-show="!activeSkill" class="flex-1 p-12 text-center text-slate-400">
+              <div class="text-5xl mb-3">💬</div>
+              <div class="text-lg mb-1">左侧选择一个技能开始设计</div>
+              <div class="text-sm">或点「+ 新建」创建第一个话术技能</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- ============== 安全约束设计器 (selectedTable === 'boundary_events') === -->
+      <!-- ============================================================== -->
+      <div x-show="selectedTable === 'boundary_events'" class="space-y-4" x-data="safetyDesigner">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="flex">
+
+            <!-- 左栏: 安全规则列表 -->
+            <div class="w-72 shrink-0 border-r border-slate-200 bg-slate-50/30">
+              <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-white">
+                <div class="flex items-center gap-2">
+                  <span class="text-base">🛡️</span>
+                  <span class="font-semibold text-sm text-slate-800">安全约束</span>
+                  <span class="text-xs text-slate-400" x-text="rules.length + ' 条'"></span>
+                </div>
+                <button @click="createRule" class="text-xs px-2 py-1 rounded bg-red-600 text-white hover:bg-red-700 font-medium">+ 新建</button>
+              </div>
+              <div class="px-3 py-2 border-b border-slate-100 bg-white text-[11px] text-slate-500">
+                💡 安全规则拦截危险对话内容，保护客户与系统
+              </div>
+              <div class="overflow-y-auto" style="max-height: calc(100vh - 340px);">
+                <template x-for="r in rules" :key="r.event_id">
+                  <button @click="loadRule(r)"
+                          class="w-full text-left px-4 py-2.5 border-b border-slate-100 hover:bg-red-50/30 transition"
+                          :class="activeRule?.event_id === r.event_id ? 'bg-red-50/50 border-l-2 border-l-red-500' : ''">
+                    <div class="flex items-center gap-2 mb-1">
+                      <span class="text-base" x-text="boundaryIcon(r.boundary_type)"></span>
+                      <span class="font-medium text-sm text-slate-800 flex-1 truncate" x-text="r.rule_id || '规则#' + r.event_id"></span>
+                    </div>
+                    <div class="flex items-center gap-2 text-[10px]">
+                      <span :class="severityBadgeClass(r.severity)" x-text="r.severity"></span>
+                      <span class="text-slate-400" x-text="r.boundary_type"></span>
+                      <span class="text-slate-400 truncate flex-1" x-text="r.action || '—'"></span>
+                    </div>
+                  </button>
+                </template>
+                <div x-show="rules.length === 0" class="p-8 text-center text-slate-400 text-xs">
+                  暂无安全规则 · 系统使用默认保护
+                </div>
+              </div>
+            </div>
+
+            <!-- 右栏: 安全规则设计器 -->
+            <div class="flex-1 min-w-0" x-show="activeRule">
+              <div class="px-5 py-4 border-b border-slate-100 bg-gradient-to-r from-white to-red-50/20">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-3">
+                    <span class="text-xl" x-text="boundaryIcon(activeRule.boundary_type)"></span>
+                    <div class="text-lg font-semibold text-slate-900" x-text="activeRule.rule_id || ('规则 #' + activeRule.event_id)"></div>
+                    <span :class="severityBadgeClass(activeRule.severity)" x-text="activeRule.severity"></span>
+                    <span class="tag bg-slate-100 text-slate-600 mono text-[10px]" x-text="activeRule.event_id"></span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button @click="saveRule" :disabled="saving" class="text-xs px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:bg-slate-300 text-white font-medium shadow-sm">
+                      <span x-show="!saving">💾 保存规则</span><span x-show="saving">保存中...</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab -->
+              <div class="px-5 border-b border-slate-100 bg-white flex items-center gap-1">
+                <button @click="activeTab='config'" :class="activeTab==='config' ? 'text-red-700 border-b-2 border-red-500 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">🛡️ 规则配置</button>
+                <button @click="activeTab='preview'" :class="activeTab==='preview' ? 'text-red-700 border-b-2 border-red-500 -mb-px' : 'text-slate-500 hover:text-slate-700'" class="px-4 py-2.5 text-sm font-medium transition">🔍 触发预览</button>
+              </div>
+
+              <!-- Tab 1: 规则配置 -->
+              <div x-show="activeTab==='config'" class="p-6 space-y-5">
+                <div class="grid grid-cols-2 gap-5">
+                  <div>
+                    <label class="field-label">📌 规则 ID (rule_id)</label>
+                    <input x-model="activeRule.rule_id" placeholder="profanity_v1" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none">
+                    <div class="field-hint">英文命名，唯一标识此规则</div>
+                  </div>
+                  <div>
+                    <label class="field-label">⚠️ 规则类型</label>
+                    <select x-model="activeRule.boundary_type" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none">
+                      <option value="profanity">🚫 敏感词/脏话</option>
+                      <option value="political">🏴 涉政/法律风险</option>
+                      <option value="harassment">😡 辱骂/攻击</option>
+                      <option value="fraud">💰 欺诈/诈骗</option>
+                      <option value="transfer">📞 转人工触发</option>
+                      <option value="complaint">📋 投诉关键词</option>
+                      <option value="info_leak">🔐 信息泄露风险</option>
+                      <option value="custom">📝 自定义规则</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="border-l-4 border-red-400 bg-red-50/30 rounded-r-lg p-4 space-y-4">
+                  <div class="grid grid-cols-2 gap-4">
+                    <div>
+                      <label class="field-label">🔥 严重度 (severity)</label>
+                      <select x-model="activeRule.severity" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none">
+                        <option value="info">ℹ️ 信息 · 仅记录</option>
+                        <option value="warning">⚠️ 警告 · 提示 AI</option>
+                        <option value="block">🚫 阻断 · 强制截断</option>
+                        <option value="critical">🛑 危急 · 挂断+告警</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="field-label">⚡ 触发后动作 (action)</label>
+                      <select x-model="activeRule.action" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none">
+                        <option value="log">📝 只记录日志</option>
+                        <option value="sanitize">✨ 脱敏替换</option>
+                        <option value="block">🚫 阻断回复</option>
+                        <option value="transfer">📞 转人工</option>
+                        <option value="hangup">🏁 直接挂断</option>
+                        <option value="alert">🚨 发送告警</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label class="field-label">🔑 触发关键词/模式 (details)</label>
+                  <textarea x-model="activeRule.details" rows="4"
+                    class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-red-500 outline-none"
+                    placeholder="脏话|fuck|sh*t|日你妈&#10;&#10;支持多词 OR 匹配, 用 | 分隔&#10;也支持正则: (?i)退.*?款|投诉|举报"></textarea>
+                  <div class="field-hint">客户原始文本命中此模式 → 触发规则</div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-4 pt-2">
+                  <div>
+                    <label class="field-label">💬 原始文本示例</label>
+                    <textarea x-model="activeRule.original_text" rows="3" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none" placeholder="客户说的话..."></textarea>
+                  </div>
+                  <div>
+                    <label class="field-label">✅ 安全替换文本</label>
+                    <textarea x-model="activeRule.safe_text" rows="3" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none" placeholder="脱敏后给 AI 看的内容..."></textarea>
+                  </div>
+                </div>
+
+                <div x-show="activeRule.action === 'transfer'" class="pt-4 border-t border-slate-100">
+                  <label class="field-label">📞 转人工目标 (action_dest)</label>
+                  <input x-model="activeRule.action_dest" placeholder="agent / supervisor / queue-xxx" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none">
+                </div>
+              </div>
+
+              <!-- Tab 2: 触发预览 -->
+              <div x-show="activeTab==='preview'" class="p-6">
+                <div class="text-center text-sm text-slate-500 py-6">
+                  🔍 输入模拟客户话术, 看这条规则会不会触发
+                </div>
+                <div class="max-w-lg mx-auto space-y-4">
+                  <textarea x-model="testText" rows="3" placeholder="例如：我要投诉你们..." class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none"></textarea>
+                  <button @click="testRule" class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm font-medium">🚀 测试触发</button>
+                  <div x-show="testResult" class="rounded-lg p-4 text-sm"
+                       :class="testResult.hit ? 'bg-red-50 border border-red-200 text-red-700' : 'bg-emerald-50 border border-emerald-200 text-emerald-700'">
+                    <div x-show="testResult.hit">🚨 <b>规则会触发！</b></div>
+                    <div x-show="!testResult.hit">✅ 安全 — 此规则不会命中</div>
+                    <div class="mt-1 text-xs opacity-70" x-text="testResult.msg"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div x-show="!activeRule" class="flex-1 p-12 text-center text-slate-400">
+              <div class="text-5xl mb-3">🛡️</div>
+              <div class="text-lg mb-1">左侧选择或新建一条安全规则</div>
+              <div class="text-sm">保护 AI 客服不出错</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- ============== 对话观察台 (selectedTable === 'agent_sessions') === -->
+      <!-- ============================================================== -->
+      <div x-show="selectedTable === 'agent_sessions'" class="space-y-4" x-data="observeDesigner">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="flex">
+            <!-- 左栏: 会话列表 -->
+            <div class="w-80 shrink-0 border-r border-slate-200 bg-slate-50/30">
+              <div class="px-4 py-3 border-b border-slate-100 bg-white">
+                <div class="flex items-center gap-2">
+                  <span class="text-base">👂</span>
+                  <span class="font-semibold text-sm text-slate-800">对话观察台</span>
+                  <span class="text-xs text-slate-400" x-text="sessions.length + ' 会话'"></span>
+                  <div class="flex-1"></div>
+                  <!-- SSE 实时状态 -->
+                  <div title="实时连接状态" class="flex items-center gap-1 text-[10px]">
+                    <span class="w-1.5 h-1.5 rounded-full" :class="sseConnected ? 'bg-emerald-500 animate-pulse' : 'bg-slate-300'"></span>
+                    <span :class="sseConnected ? 'text-emerald-600' : 'text-slate-400'" x-text="sseConnected ? 'LIVE' : '离线'"></span>
+                  </div>
+                  <button @click="loadAll" class="text-xs px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-600" title="手动刷新">🔄</button>
+                </div>
+                <div x-show="sseLastMsg" class="mt-1 text-[10px] text-slate-400 truncate mono" x-text="sseLastMsg"></div>
+              </div>
+              <div class="px-3 py-2 border-b border-slate-100 bg-white">
+                <div class="flex gap-1.5">
+                  <select x-model="filterStatus" class="text-xs border border-slate-200 rounded px-1.5 py-1 flex-1 bg-white">
+                    <option value="">全部状态</option>
+                    <option value="connected">通话中</option>
+                    <option value="completed">已完成</option>
+                    <option value="transferred">已转人工</option>
+                    <option value="failed">失败</option>
+                  </select>
+                </div>
+              </div>
+              <div class="overflow-y-auto" style="max-height: calc(100vh - 200px);">
+                <template x-for="s in filteredSessions" :key="s.session_id">
+                  <button @click="loadSession(s)"
+                          class="w-full text-left px-4 py-2.5 border-b border-slate-100 hover:bg-blue-50/30 transition"
+                          :class="activeSession?.session_id === s.session_id ? 'bg-blue-50/50 border-l-2 border-l-blue-500' : ''">
+                    <div class="flex items-center gap-2 mb-1">
+                      <span :class="statusDot(s.status)"></span>
+                      <span class="font-medium text-sm text-slate-800 truncate flex-1" x-text="s.origin_number || '—'"></span>
+                      <span class="text-[10px] text-slate-400" x-text="formatDuration(s.duration_ms)"></span>
+                    </div>
+                    <div class="flex items-center gap-2 text-[10px] text-slate-500">
+                      <span x-show="s.scenario_id" class="bg-purple-100 text-purple-600 px-1.5 py-0.5 rounded" x-text="s.scenario_id"></span>
+                      <span x-show="s.final_intent" class="bg-blue-100 text-blue-600 px-1.5 py-0.5 rounded" x-text="s.final_intent"></span>
+                      <span x-show="s.badcase" class="bg-red-100 text-red-600 px-1.5 py-0.5 rounded">BADCASE</span>
+                    </div>
+                    <div class="text-[10px] text-slate-400 mt-1 mono truncate" x-text="s.start_at || ''"></div>
+                  </button>
+                </template>
+                <div x-show="filteredSessions.length === 0" class="p-8 text-center text-slate-400 text-xs">
+                  暂无会话 · 启动 nsbcd 开始 AI 通话
+                </div>
+              </div>
+            </div>
+
+            <!-- 右栏: 时间轴观察 -->
+            <div class="flex-1 min-w-0" x-show="activeSession">
+              <div class="px-5 py-4 border-b border-slate-100 bg-gradient-to-r from-white to-indigo-50/30">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-3">
+                    <div>
+                      <div class="flex items-center gap-2">
+                        <span class="text-lg font-semibold" x-text="(activeSession.origin_number || '—') + ' → ' + (activeSession.destination || '—')"></span>
+                        <span :class="statusDot(activeSession.status)" class="ml-1"></span>
+                        <span class="text-xs" x-text="activeSession.status"></span>
+                      </div>
+                      <div class="text-xs text-slate-500 mt-0.5 flex items-center gap-3">
+                        <span class="mono" x-text="activeSession.session_id"></span>
+                        <span>·</span>
+                        <span x-text="activeSession.start_at"></span>
+                        <span x-show="activeSession.duration_ms" class="text-slate-400">· <span x-text="formatDuration(activeSession.duration_ms)"></span></span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-3 text-xs">
+                    <div class="px-3 py-1.5 bg-slate-50 rounded-lg border border-slate-200">
+                      <div class="text-[10px] text-slate-400">意图</div>
+                      <div class="font-semibold text-blue-700" x-text="activeSession.final_intent || '—'"></div>
+                    </div>
+                    <div class="px-3 py-1.5 bg-slate-50 rounded-lg border border-slate-200">
+                      <div class="text-[10px] text-slate-400">轮次</div>
+                      <div class="font-semibold text-slate-700" x-text="(events.filter(e => e.event_type === 'user_turn').length)"></div>
+                    </div>
+                    <div x-show="activeSession.badcase" class="px-3 py-1.5 bg-red-50 rounded-lg border border-red-200 text-red-600 font-semibold">BADCASE</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 时间轴 -->
+              <div class="p-6" style="max-height: calc(100vh - 280px); overflow-y: auto;">
+                <div x-show="events.length === 0" class="text-center text-slate-400 py-10 text-sm">
+                  暂无事件明细
+                </div>
+                <template x-for="(e, idx) in events" :key="idx">
+                  <!-- 客户说话 -->
+                  <div x-show="e.event_type === 'user_turn'" class="flex gap-3 mb-4">
+                    <div class="w-8 h-8 rounded-full bg-emerald-500 text-white grid place-items-center text-xs shrink-0">客</div>
+                    <div class="flex-1">
+                      <div class="bg-emerald-50 border border-emerald-200 rounded-2xl rounded-tl-sm px-4 py-2.5">
+                        <div class="text-xs text-emerald-700" x-text="e.data?.text || e.original_text || '—'"></div>
+                      </div>
+                      <div class="flex items-center gap-2 mt-1 text-[10px] text-slate-400">
+                        <span x-text="e.created_at || ''"></span>
+                        <span x-show="e.data?.intent" class="bg-blue-100 text-blue-700 px-1.5 rounded" x-text="'意图:' + e.data.intent"></span>
+                      </div>
+                    </div>
+                  </div>
+                  <!-- AI 说话 -->
+                  <div x-show="e.event_type === 'agent_reply'" class="flex gap-3 mb-4 flex-row-reverse">
+                    <div class="w-8 h-8 rounded-full bg-indigo-500 text-white grid place-items-center text-xs shrink-0">AI</div>
+                    <div class="flex-1">
+                      <div class="bg-indigo-50 border border-indigo-200 rounded-2xl rounded-tr-sm px-4 py-2.5">
+                        <div class="text-xs text-indigo-700" x-text="e.data?.text || e.safe_text || '—'"></div>
+                      </div>
+                      <div class="flex items-center gap-2 mt-1 text-[10px] text-slate-400 justify-end">
+                        <span x-text="e.created_at || ''"></span>
+                        <span x-show="e.data?.skill_id" class="bg-purple-100 text-purple-700 px-1.5 rounded" x-text="'技能:' + e.data.skill_id"></span>
+                      </div>
+                    </div>
+                  </div>
+                  <!-- 系统事件 -->
+                  <div x-show="['boundary_hit','transfer','silence'].includes(e.event_type)" class="flex gap-3 mb-3">
+                    <div class="w-8 h-8 rounded-full bg-amber-500 text-white grid place-items-center text-xs shrink-0">!</div>
+                    <div class="flex-1 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5 text-xs text-amber-700">
+                      <span class="font-semibold" x-text="e.event_type"></span>
+                      <span x-show="e.data?.action" class="ml-2" x-text="'→ ' + e.data.action"></span>
+                      <span x-show="e.details" class="ml-2 text-amber-600" x-text="e.details"></span>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+
+            <div x-show="!activeSession" class="flex-1 p-12 text-center text-slate-400">
+              <div class="text-5xl mb-3">👂</div>
+              <div class="text-lg mb-1">左侧选择一个会话实时观察</div>
+              <div class="text-sm">AI 正在说什么、客户怎么答、有没有触发安全</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- ============== 呼叫任务设计器 (selectedTable === 'campaigns') === -->
+      <!-- ============================================================== -->
+      <div x-show="selectedTable === 'campaigns'" class="space-y-4" x-data="campaignDesigner">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="flex">
+            <div class="w-72 shrink-0 border-r border-slate-200 bg-slate-50/30">
+              <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-white">
+                <div class="flex items-center gap-2">
+                  <span class="text-base">📞</span>
+                  <span class="font-semibold text-sm text-slate-800">呼叫任务</span>
+                  <span class="text-xs text-slate-400" x-text="campaigns.length + ' 个'"></span>
+                </div>
+                <button @click="createCampaign" class="text-xs px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 font-medium">+ 新建</button>
+              </div>
+              <div class="overflow-y-auto" style="max-height: calc(100vh - 200px);">
+                <template x-for="c in campaigns" :key="c.campaign_id">
+                  <button @click="loadCampaign(c)"
+                          class="w-full text-left px-4 py-3 border-b border-slate-100 hover:bg-blue-50/40 transition"
+                          :class="activeCampaign?.campaign_id === c.campaign_id ? 'bg-blue-50/60 border-l-2 border-l-blue-600' : ''">
+                    <div class="flex items-center gap-2 mb-1">
+                      <span :class="campaignStatusBadge(c.status)" x-text="c.status || 'draft'"></span>
+                      <span class="font-medium text-sm text-slate-800 truncate flex-1" x-text="c.display_name || c.name"></span>
+                    </div>
+                    <!-- 进度条 -->
+                    <div class="h-1.5 bg-slate-100 rounded-full overflow-hidden mb-1.5">
+                      <div class="h-full bg-gradient-to-r from-blue-500 to-indigo-500 rounded-full transition-all"
+                           :style="'width:' + campaignProgress(c) + '%'"></div>
+                    </div>
+                    <div class="flex items-center gap-2 text-[10px] text-slate-500">
+                      <span x-text="(c.dialed_count || 0) + '/' + (c.total_count || 0)"></span>
+                      <span>·</span>
+                      <span class="text-emerald-600" x-text="'接通 ' + (c.connected_count || 0)"></span>
+                      <span>·</span>
+                      <span class="text-blue-600" x-text="'并发 ' + (c.concurrent_limit || 1)"></span>
+                    </div>
+                  </button>
+                </template>
+                <div x-show="campaigns.length === 0" class="p-8 text-center text-slate-400 text-xs">暂无任务</div>
+              </div>
+            </div>
+
+            <div class="flex-1 min-w-0" x-show="activeCampaign">
+              <div class="px-5 py-4 border-b border-slate-100 bg-gradient-to-r from-white to-blue-50/30">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-3">
+                    <input x-model="activeCampaign.display_name" class="text-lg font-semibold bg-transparent border-b border-transparent hover:border-slate-200 focus:border-blue-500 focus:outline-none px-1 -mx-1 rounded" placeholder="任务名称">
+                    <span :class="campaignStatusBadge(activeCampaign.status)" x-text="activeCampaign.status || 'draft'"></span>
+                    <span class="tag bg-slate-100 text-slate-600 mono text-[10px]" x-text="activeCampaign.campaign_id"></span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button @click="saveCampaign" :disabled="saving" class="text-xs px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-medium">
+                      <span x-show="!saving">💾 保存</span><span x-show="saving">保存中...</span>
+                    </button>
+                    <button x-show="['draft','paused'].includes(activeCampaign.status)" @click="startCampaign" class="text-xs px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium">▶ 启动</button>
+                    <button x-show="activeCampaign.status === 'running'" @click="pauseCampaign" class="text-xs px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium">⏸ 暂停</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 指标卡片 -->
+              <div class="px-5 py-4 grid grid-cols-5 gap-3 bg-slate-50/30 border-b border-slate-100">
+                <div class="bg-white rounded-lg p-3 border border-slate-100">
+                  <div class="text-[10px] text-slate-400 mb-0.5">计划总数</div>
+                  <div class="text-lg font-bold text-slate-700" x-text="activeCampaign.total_count || 0"></div>
+                </div>
+                <div class="bg-white rounded-lg p-3 border border-slate-100">
+                  <div class="text-[10px] text-slate-400 mb-0.5">已拨出</div>
+                  <div class="text-lg font-bold text-blue-600" x-text="activeCampaign.dialed_count || 0"></div>
+                </div>
+                <div class="bg-white rounded-lg p-3 border border-slate-100">
+                  <div class="text-[10px] text-slate-400 mb-0.5">接通数</div>
+                  <div class="text-lg font-bold text-emerald-600" x-text="activeCampaign.connected_count || 0"></div>
+                </div>
+                <div class="bg-white rounded-lg p-3 border border-slate-100">
+                  <div class="text-[10px] text-slate-400 mb-0.5">成功率</div>
+                  <div class="text-lg font-bold text-purple-600" x-text="campaignSuccessRate(activeCampaign) + '%'"></div>
+                </div>
+                <div class="bg-white rounded-lg p-3 border border-slate-100">
+                  <div class="text-[10px] text-slate-400 mb-0.5">并发</div>
+                  <div class="text-lg font-bold text-slate-700" x-text="activeCampaign.concurrent_limit || 1"></div>
+                </div>
+              </div>
+
+              <!-- Tab -->
+              <div class="px-5 border-b border-slate-100 bg-white flex items-center gap-1">
+                <button @click="activeTab='basic'" :class="activeTab==='basic' ? 'text-blue-700 border-b-2 border-blue-600 -mb-px' : 'text-slate-500'" class="px-4 py-2.5 text-sm font-medium transition">📋 基本配置</button>
+                <button @click="activeTab='time'" :class="activeTab==='time' ? 'text-blue-700 border-b-2 border-blue-600 -mb-px' : 'text-slate-500'" class="px-4 py-2.5 text-sm font-medium transition">⏰ 时间窗口</button>
+                <button @click="activeTab='intents'" :class="activeTab==='intents' ? 'text-blue-700 border-b-2 border-blue-600 -mb-px' : 'text-slate-500'" class="px-4 py-2.5 text-sm font-medium transition">🎯 意图目标</button>
+              </div>
+
+              <div class="p-6 space-y-5" style="max-height: calc(100vh - 420px); overflow-y: auto;">
+                <div x-show="activeTab === 'basic'" class="grid grid-cols-2 gap-5">
+                  <div>
+                    <label class="field-label">🎯 对话场景 (scenario_id)</label>
+                    <select x-model="activeCampaign.scenario_id" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="">— 选一个场景 —</option>
+                      <template x-for="s in scenarios" :key="s.scenario_id">
+                        <option :value="s.scenario_id" x-text="s.display_name || s.name"></option>
+                      </template>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label">🔌 线路组 (line_group)</label>
+                    <select x-model="activeCampaign.line_group" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="">— 租户默认 —</option>
+                      <template x-for="lg in lineGroups" :key="lg.group_id">
+                        <option :value="lg.group_id" x-text="lg.name"></option>
+                      </template>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label">📈 并发上限</label>
+                    <input x-model.number="activeCampaign.concurrent_limit" type="number" min="1" max="500" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    <div class="field-hint">同时拨打的最大线路数</div>
+                  </div>
+                  <div>
+                    <label class="field-label">🆔 主叫号码 (caller_id)</label>
+                    <input x-model="activeCampaign.caller_id" placeholder="例如: 4001234567" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                  </div>
+                  <div>
+                    <label class="field-label">📞 号码池大小 (total_count)</label>
+                    <input x-model.number="activeCampaign.total_count" type="number" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                  </div>
+                  <div>
+                    <label class="field-label">⚙️ 语音信箱策略</label>
+                    <select x-model="activeCampaign.voicemail_strategy" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="skip">跳过语音信箱</option>
+                      <option value="treat_as_connect">当作已接通</option>
+                      <option value="hangup">立即挂断</option>
+                      <option value="play_message">留言播放</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div x-show="activeTab === 'time'" class="space-y-5">
+                  <div class="grid grid-cols-2 gap-5">
+                    <div>
+                      <label class="field-label">⏰ 开始时间 (time_window_start)</label>
+                      <input x-model="activeCampaign.time_window_start" placeholder="HH:mm 例如 09:00" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    </div>
+                    <div>
+                      <label class="field-label">⏰ 结束时间 (time_window_end)</label>
+                      <input x-model="activeCampaign.time_window_end" placeholder="HH:mm 例如 18:00" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    </div>
+                  </div>
+                  <div class="border border-slate-200 bg-slate-50/40 rounded-lg p-4">
+                    <div class="text-xs font-semibold text-slate-700 mb-2">📅 执行时段预览</div>
+                    <div class="flex gap-1.5">
+                      <template x-for="(d, i) in ['一','二','三','四','五','六','日']" :key="i">
+                        <div class="flex flex-col items-center">
+                          <div class="text-[10px] text-slate-400 mb-1" x-text="d"></div>
+                          <div class="w-10 h-14 rounded border border-slate-200 bg-blue-100/50 flex flex-col gap-0.5 p-0.5">
+                            <div class="h-2 rounded bg-blue-500" style="height:30%"></div>
+                          </div>
+                        </div>
+                      </template>
+                    </div>
+                    <div class="text-[10px] text-slate-400 mt-2">绿色时段：允许拨打时间窗口</div>
+                  </div>
+                </div>
+
+                <div x-show="activeTab === 'intents'" class="space-y-4">
+                  <div class="text-xs text-slate-500 mb-2">🎯 本次任务希望 AI 识别的意图标签，用于统计成功率</div>
+                  <div class="grid grid-cols-5 gap-3">
+                    <template x-for="(k, i) in ['intent_a','intent_b','intent_c','intent_d','intent_e']" :key="k">
+                      <div class="border border-slate-200 rounded-lg p-3 bg-slate-50/40">
+                        <div class="text-[10px] text-slate-400 mb-1.5" x-text="'意图 ' + (i+1)"></div>
+                        <input x-model="activeCampaign[k]" :placeholder="'intent_' + String.fromCharCode(97+i)"
+                               class="w-full border border-slate-200 rounded px-2 py-1 text-xs focus:ring-2 focus:ring-blue-500 outline-none">
+                      </div>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div x-show="!activeCampaign" class="flex-1 p-12 text-center text-slate-400">
+              <div class="text-5xl mb-3">📞</div>
+              <div class="text-lg mb-1">左侧选择或新建一个呼叫任务</div>
+              <div class="text-sm">配置线路、场景、并发、时间窗口后一键启动</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- ============== 客户线索 (selectedTable === 'contacts') === -->
+      <!-- ============================================================== -->
+      <div x-show="selectedTable === 'contacts'" class="space-y-4" x-data="contactDesigner">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="flex">
+            <div class="w-72 shrink-0 border-r border-slate-200 bg-slate-50/30">
+              <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-white">
+                <div class="flex items-center gap-2">
+                  <span class="text-base">👥</span>
+                  <span class="font-semibold text-sm text-slate-800">客户线索</span>
+                  <span class="text-xs text-slate-400" x-text="contacts.length + ' 条'"></span>
+                </div>
+                <button @click="createContact" class="text-xs px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 font-medium">+ 新建</button>
+              </div>
+              <div class="px-3 py-2 border-b border-slate-100 bg-white">
+                <input x-model="search" placeholder="🔍 姓名/电话/公司" class="w-full text-xs border border-slate-200 rounded px-2 py-1.5 focus:ring-2 focus:ring-blue-500 outline-none">
+              </div>
+              <div class="overflow-y-auto" style="max-height: calc(100vh - 200px);">
+                <template x-for="c in filteredContacts" :key="c.contact_id">
+                  <button @click="loadContact(c)"
+                          class="w-full text-left px-4 py-3 border-b border-slate-100 hover:bg-blue-50/40 transition"
+                          :class="activeContact?.contact_id === c.contact_id ? 'bg-blue-50/60 border-l-2 border-l-blue-600' : ''">
+                    <div class="flex items-center gap-3">
+                      <div class="w-9 h-9 rounded-full bg-gradient-to-br from-blue-400 to-indigo-500 text-white grid place-items-center text-sm font-semibold shrink-0"
+                           x-text="(c.name || c.phone || '?').slice(0,1)"></div>
+                      <div class="min-w-0 flex-1">
+                        <div class="font-medium text-sm text-slate-800 truncate" x-text="c.name || '未命名'"></div>
+                        <div class="text-[11px] text-slate-500 mono" x-text="c.phone || '—'"></div>
+                      </div>
+                      <span x-show="c.interest" class="text-[10px] bg-amber-100 text-amber-700 px-1.5 rounded shrink-0" x-text="c.interest"></span>
+                    </div>
+                    <div x-show="c.company" class="text-[10px] text-slate-400 mt-1.5 truncate" x-text="c.company"></div>
+                  </button>
+                </template>
+                <div x-show="filteredContacts.length === 0" class="p-8 text-center text-slate-400 text-xs">暂无客户</div>
+              </div>
+            </div>
+
+            <div class="flex-1 min-w-0" x-show="activeContact">
+              <!-- 客户头部卡片 -->
+              <div class="px-5 py-5 border-b border-slate-100 bg-gradient-to-r from-white via-blue-50/30 to-purple-50/30 flex items-center gap-5">
+                <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-blue-500 to-indigo-600 text-white grid place-items-center text-2xl font-bold shadow-lg shadow-blue-500/20"
+                     x-text="(activeContact.name || activeContact.phone || '?').slice(0,1)"></div>
+                <div class="flex-1">
+                  <div class="flex items-center gap-3">
+                    <input x-model="activeContact.name" class="text-xl font-bold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-200 focus:border-blue-500 focus:outline-none px-1 -mx-1 rounded" placeholder="姓名">
+                    <span class="tag bg-slate-100 text-slate-600" x-text="activeContact.source || '手动'"></span>
+                    <span x-show="activeContact.interest" class="tag bg-amber-100 text-amber-700" x-text="activeContact.interest"></span>
+                  </div>
+                  <div class="flex items-center gap-4 text-sm text-slate-500 mt-2">
+                    <span class="mono">📱 <span x-text="activeContact.phone || '—'"></span></span>
+                    <span x-show="activeContact.company">🏢 <span x-text="activeContact.company"></span></span>
+                    <span x-show="activeContact.title">💼 <span x-text="activeContact.title"></span></span>
+                  </div>
+                </div>
+                <button @click="saveContact" :disabled="saving" class="text-xs px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-medium">
+                  <span x-show="!saving">💾 保存</span><span x-show="saving">保存中...</span>
+                </button>
+              </div>
+
+              <div class="p-6 grid grid-cols-2 gap-5" style="max-height: calc(100vh - 280px); overflow-y: auto;">
+                <div>
+                  <label class="field-label">📧 邮箱</label>
+                  <input x-model="activeContact.email" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                </div>
+                <div>
+                  <label class="field-label">📍 地址</label>
+                  <input x-model="activeContact.address" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                </div>
+                <div>
+                  <label class="field-label">🏷️ 标签 (tags)</label>
+                  <input x-model="activeContact.tags" placeholder="VIP, 跟进中, 意向高" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                </div>
+                <div>
+                  <label class="field-label">⭐ 意向等级</label>
+                  <select x-model="activeContact.interest" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    <option value="">— 未评估 —</option>
+                    <option value="A">A级 · 高意向</option>
+                    <option value="B">B级 · 中等</option>
+                    <option value="C">C级 · 低意向</option>
+                    <option value="D">D级 · 拒绝</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label">来源</label>
+                  <select x-model="activeContact.source" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                    <option value="manual">手动录入</option>
+                    <option value="campaign">呼叫任务</option>
+                    <option value="website">官网表单</option>
+                    <option value="wechat">微信公众号</option>
+                    <option value="import">批量导入</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label">上次联系</label>
+                  <input x-model="activeContact.last_contact_at" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none mono">
+                </div>
+              </div>
+            </div>
+
+            <div x-show="!activeContact" class="flex-1 p-12 text-center text-slate-400">
+              <div class="text-5xl mb-3">👥</div>
+              <div class="text-lg mb-1">左侧选择或新建客户</div>
+              <div class="text-sm">管理你的销售线索数据库</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- ============== 知识库 (selectedTable === 'knowledge_bases') === -->
+      <!-- ============================================================== -->
+      <div x-show="selectedTable === 'knowledge_bases'" class="space-y-4" x-data="kbDesigner">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="flex">
+            <div class="w-72 shrink-0 border-r border-slate-200 bg-slate-50/30">
+              <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-white">
+                <div class="flex items-center gap-2">
+                  <span class="text-base">📚</span>
+                  <span class="font-semibold text-sm text-slate-800">知识库</span>
+                  <span class="text-xs text-slate-400" x-text="bases.length + ' 个'"></span>
+                </div>
+                <button @click="createKB" class="text-xs px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 font-medium">+ 新建</button>
+              </div>
+              <div class="overflow-y-auto" style="max-height: calc(100vh - 200px);">
+                <template x-for="kb in bases" :key="kb.kb_id">
+                  <button @click="loadKB(kb)"
+                          class="w-full text-left px-4 py-3 border-b border-slate-100 hover:bg-blue-50/40 transition"
+                          :class="activeKB?.kb_id === kb.kb_id ? 'bg-blue-50/60 border-l-2 border-l-blue-600' : ''">
+                    <div class="flex items-start gap-2">
+                      <span class="text-lg shrink-0">📚</span>
+                      <div class="min-w-0 flex-1">
+                        <div class="font-medium text-sm text-slate-800 truncate" x-text="kb.name"></div>
+                        <div class="text-[11px] text-slate-400 truncate mt-0.5" x-text="kb.description || '—'"></div>
+                      </div>
+                      <span x-show="kb.enabled" class="text-[10px] bg-emerald-100 text-emerald-700 px-1 rounded shrink-0">启用</span>
+                    </div>
+                    <div class="flex items-center gap-2 mt-1.5 text-[10px] text-slate-400">
+                      <span class="bg-slate-100 px-1.5 py-0.5 rounded" x-text="'📄 ' + (kb.doc_count || 0)"></span>
+                      <span class="bg-slate-100 px-1.5 py-0.5 rounded" x-text="'🧩 ' + (kb.chunk_count || 0)"></span>
+                      <span x-show="kb.index_status === 'indexed'" class="bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded">✅ 已索引</span>
+                      <span x-show="kb.index_status === 'indexing'" class="bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded">⏳ 索引中</span>
+                    </div>
+                  </button>
+                </template>
+                <div x-show="bases.length === 0" class="p-8 text-center text-slate-400 text-xs">暂无知识库</div>
+              </div>
+            </div>
+
+            <div class="flex-1 min-w-0" x-show="activeKB">
+              <div class="px-5 py-4 border-b border-slate-100 bg-gradient-to-r from-white to-emerald-50/30">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-3">
+                    <input x-model="activeKB.name" class="text-lg font-semibold bg-transparent border-b border-transparent hover:border-slate-200 focus:border-blue-500 focus:outline-none px-1 -mx-1 rounded" placeholder="知识库名称">
+                    <span x-show="activeKB.index_status === 'indexed'" class="tag bg-emerald-100 text-emerald-700">✅ 已索引</span>
+                    <span x-show="activeKB.index_status === 'indexing'" class="tag bg-amber-100 text-amber-700">⏳ 索引中</span>
+                    <span x-show="activeKB.index_status === 'pending'" class="tag bg-slate-100 text-slate-600">待索引</span>
+                    <span class="tag bg-slate-100 text-slate-600 mono text-[10px]" x-text="activeKB.kb_id"></span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button x-show="activeKB.index_status !== 'indexed'" @click="reindex" class="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium">🔄 重新索引</button>
+                    <button @click="saveKB" :disabled="saving" class="text-xs px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-medium">
+                      <span x-show="!saving">💾 保存</span><span x-show="saving">保存中...</span>
+                    </button>
+                  </div>
+                </div>
+                <input x-model="activeKB.description" class="mt-1 text-xs text-slate-500 bg-transparent border-none focus:outline-none w-full" placeholder="这个知识库涵盖什么内容...">
+              </div>
+
+              <div class="p-6 space-y-5" style="max-height: calc(100vh - 280px); overflow-y: auto;">
+                <!-- 指标 -->
+                <div class="grid grid-cols-4 gap-3">
+                  <div class="bg-white rounded-lg p-3 border border-slate-200 text-center">
+                    <div class="text-2xl font-bold text-slate-700" x-text="activeKB.doc_count || 0"></div>
+                    <div class="text-[10px] text-slate-400 mt-0.5">文档数</div>
+                  </div>
+                  <div class="bg-white rounded-lg p-3 border border-slate-200 text-center">
+                    <div class="text-2xl font-bold text-blue-600" x-text="activeKB.chunk_count || 0"></div>
+                    <div class="text-[10px] text-slate-400 mt-0.5">切片数</div>
+                  </div>
+                  <div class="bg-white rounded-lg p-3 border border-slate-200 text-center">
+                    <div class="text-2xl font-bold text-purple-600" x-text="activeKB.chunk_size || 500"></div>
+                    <div class="text-[10px] text-slate-400 mt-0.5">切片大小</div>
+                  </div>
+                  <div class="bg-white rounded-lg p-3 border border-slate-200 text-center">
+                    <div class="text-2xl font-bold text-slate-700" x-text="activeKB.chunk_overlap || 50"></div>
+                    <div class="text-[10px] text-slate-400 mt-0.5">重叠字数</div>
+                  </div>
+                </div>
+
+                <div class="border-t border-slate-100 pt-5 grid grid-cols-2 gap-5">
+                  <div>
+                    <label class="field-label">📂 分类</label>
+                    <select x-model="activeKB.category" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                      <option value="product">📦 产品手册</option>
+                      <option value="faq">❓ 常见问题</option>
+                      <option value="policy">📜 政策法规</option>
+                      <option value="knowledge">📚 通用知识</option>
+                      <option value="custom">🎨 自定义</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label">🤖 Embedding 模型</label>
+                    <input x-model="activeKB.embedding_model" placeholder="text-embedding-3-small / bge-m3" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                  </div>
+                </div>
+
+                <div class="border-t border-slate-100 pt-5">
+                  <label class="field-label">📄 已关联文档</label>
+                  <div class="border border-slate-200 rounded-lg divide-y divide-slate-100">
+                    <div x-show="docs.length === 0" class="p-6 text-center text-sm text-slate-400">暂无文档 · 上传文件或通过 API 添加</div>
+                    <template x-for="d in docs" :key="d.doc_id">
+                      <div class="px-4 py-2.5 flex items-center gap-3 text-sm">
+                        <span class="text-lg">📄</span>
+                        <div class="flex-1 min-w-0">
+                          <div class="font-medium text-slate-700 truncate" x-text="d.name || d.title"></div>
+                          <div class="text-[10px] text-slate-400" x-text="(d.chunk_count || 0) + ' 切片'"></div>
+                        </div>
+                        <span class="tag text-[10px]" :class="d.status === 'indexed' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'" x-text="d.status || 'pending'"></span>
+                      </div>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div x-show="!activeKB" class="flex-1 p-12 text-center text-slate-400">
+              <div class="text-5xl mb-3">📚</div>
+              <div class="text-lg mb-1">左侧选择或新建一个知识库</div>
+              <div class="text-sm">RAG 检索增强 · 让 AI 回答有依据</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- ================== 通用 CRUD 表格 (其他表) ==================== -->
+      <!-- ============================================================== -->
+      <div x-show="selectedTable && selectedTable !== 'scenarios' && selectedTable !== 'skills' && selectedTable !== 'boundary_events' && selectedTable !== 'agent_sessions' && selectedTable !== 'campaigns' && selectedTable !== 'contacts' && selectedTable !== 'knowledge_bases'" class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+        <div x-show="loading" class="p-10 text-center text-slate-400">
+          <div class="inline-block animate-spin text-2xl mb-2">⏳</div>
+          <div class="text-sm">加载数据中...</div>
+        </div>
+
+        <div x-show="!loading" class="overflow-x-auto">
+          <table class="w-full text-sm">
+            <thead class="bg-slate-50 border-b border-slate-200">
+              <tr>
+                <th class="text-left px-4 py-2.5 w-24 sticky left-0 bg-slate-50 font-medium text-slate-500">操作</th>
+                <template x-for="col in displayCols" :key="col">
+                  <th class="text-left px-4 py-2.5 font-medium text-slate-500 whitespace-nowrap" x-text="col"></th>
+                </template>
+              </tr>
+            </thead>
+            <tbody>
+              <tr x-show="page.items.length === 0">
+                <td :colspan="(displayCols?.length || 0) + 1" class="text-center py-16 text-slate-400">
+                  <div class="text-3xl mb-2">📭</div>
+                  <div class="text-sm">暂无数据 · 点击右上角「+ 新建」创建第一条记录</div>
+                </td>
+              </tr>
+              <template x-for="(row, i) in page.items" :key="row[currentMeta?.pk_column] || i">
+                <tr class="border-b border-slate-100 hover:bg-slate-50/70">
+                  <td class="px-4 py-2 sticky left-0 bg-white hover:bg-slate-50/70 whitespace-nowrap">
+                    <button @click="openGet(row)" class="text-blue-600 hover:text-blue-700 mr-2 text-xs">查看</button>
+                    <button @click="openEdit(row)" class="text-amber-600 hover:text-amber-700 mr-2 text-xs">编辑</button>
+                    <button @click="openPatch(row)" class="text-purple-600 hover:text-purple-700 mr-2 text-xs">补丁</button>
+                    <button @click="openDelete(row)" class="text-red-500 hover:text-red-600 text-xs">删除</button>
+                  </td>
+                  <template x-for="col in displayCols" :key="col + '_' + rowIdx(row, col)">
+                    <td class="px-4 py-2 text-slate-600 max-w-[240px] truncate" :title="fmtVal(row[col])"
+                        x-html="fmtVal(row[col])"></td>
+                  </template>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 分页 -->
+        <div x-show="page.total > page.page_size"
+             class="px-5 py-3 flex items-center justify-between border-t border-slate-100 bg-slate-50/50 text-xs">
+          <div class="text-slate-500">共 <b class="text-slate-700" x-text="page.total"></b> 条</div>
+          <div class="flex items-center gap-1">
+            <button @click="gotoPage(page.page - 1)" :disabled="page.page <= 1"
+                    class="px-2.5 py-1 rounded border border-slate-200 hover:bg-white disabled:opacity-40">←</button>
+            <span class="text-slate-500 px-2"><span class="text-blue-600 font-medium" x-text="page.page"></span> / <span x-text="totalPages"></span></span>
+            <button @click="gotoPage(page.page + 1)" :disabled="page.page >= totalPages"
+                    class="px-2.5 py-1 rounded border border-slate-200 hover:bg-white disabled:opacity-40">→</button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- =============== 弹窗: 查看详情 =============== -->
+<div x-show="modal.type === 'get'" @click.self="closeModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+  <div class="bg-white rounded-xl shadow-2xl w-full max-w-3xl max-h-[85vh] flex flex-col">
+    <div class="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+      <h3 class="font-semibold text-slate-900 flex items-center gap-2">
+        <span class="text-slate-400 text-sm">详情</span>
+        <span class="text-xs mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-600" x-text="modal.table"></span>
+      </h3>
+      <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-lg leading-none w-8 h-8 grid place-items-center rounded-full hover:bg-slate-100">×</button>
+    </div>
+    <div class="p-5 overflow-auto">
+      <div class="grid grid-cols-2 gap-4">
+        <template x-for="(val, key) in modal.data" :key="key">
+          <div class="col-span-1">
+            <div class="field-label" x-text="key"></div>
+            <div class="px-3 py-2 bg-slate-50 rounded-lg text-sm text-slate-700 border border-slate-100"
+                 x-text="typeof val === 'string' ? val : JSON.stringify(val)"></div>
           </div>
         </template>
       </div>
-      <div class="px-5 py-4 border-t border-slate-200 flex gap-2 justify-end">
-        <button @click="closeModal" class="px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-100 text-sm">取消</button>
-        <button @click="saveModal" :disabled="modal.saving"
-                class="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-sm">PATCH</button>
-      </div>
     </div>
   </div>
-
-  <!-- =============== 弹窗: DELETE =============== -->
-  <div x-show="modal.type === 'delete'" @click.self="closeModal" x-cloak
-       class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
-    <div class="bg-white rounded-xl shadow-2xl w-full max-w-md">
-      <div class="p-5">
-        <div class="text-red-600 text-4xl mb-3">⚠️</div>
-        <h3 class="font-semibold text-lg mb-2">确认删除</h3>
-        <p class="text-sm text-slate-600">
-          即将删除 <span class="mono text-blue-600" x-text="modal.table"></span> 表中
-          <span class="mono font-semibold" x-text="modal.pkVal"></span>，此操作不可恢复。
-        </p>
-      </div>
-      <div class="px-5 py-4 border-t border-slate-200 flex gap-2 justify-end bg-slate-50">
-        <button @click="closeModal" class="px-4 py-2 rounded-lg border border-slate-300 hover:bg-white text-sm">取消</button>
-        <button @click="saveModal" :disabled="modal.saving"
-                class="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-sm">确认删除</button>
-      </div>
-    </div>
-  </div>
-
 </div>
 
-<!-- =============== Alpine.js 逻辑 =============== -->
+<!-- =============== 弹窗: 新建/编辑 =============== -->
+<div x-show="modal.type === 'create' || modal.type === 'edit'" @click.self="closeModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+  <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col">
+    <div class="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+      <h3 class="font-semibold text-slate-900">
+        <span x-show="modal.type === 'create'">＋ 新建</span>
+        <span x-show="modal.type === 'edit'">✎ 编辑</span>
+        <span class="text-xs mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-600 ml-2" x-text="modal.table"></span>
+      </h3>
+      <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-lg leading-none w-8 h-8 grid place-items-center rounded-full hover:bg-slate-100">×</button>
+    </div>
+    <div class="p-5 overflow-auto space-y-3">
+      <template x-for="col in modalCols" :key="col">
+        <div>
+          <label class="field-label" x-text="col"></label>
+          <input x-model="modal.data[col]" :placeholder="col"
+                 class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">
+        </div>
+      </template>
+    </div>
+    <div class="px-5 py-3 border-t border-slate-100 flex justify-end gap-2 bg-slate-50/50">
+      <button @click="closeModal" class="px-4 py-1.5 rounded-lg border border-slate-200 hover:bg-white text-sm text-slate-600">取消</button>
+      <button @click="submitForm" :disabled="modal.saving"
+              class="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white text-sm font-medium shadow-sm">
+        <span x-show="modal.saving">保存中...</span><span x-show="!modal.saving">保存</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- =============== 弹窗: PATCH =============== -->
+<div x-show="modal.type === 'patch'" @click.self="closeModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+  <div class="bg-white rounded-xl shadow-2xl w-full max-w-xl max-h-[85vh] flex flex-col">
+    <div class="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+      <h3 class="font-semibold text-slate-900">🔧 补丁更新 <span class="text-xs text-slate-500 ml-2">只修改指定字段</span></h3>
+      <button @click="closeModal" class="text-slate-400 hover:text-slate-600 text-lg leading-none w-8 h-8 grid place-items-center rounded-full hover:bg-slate-100">×</button>
+    </div>
+    <div class="p-5 overflow-auto space-y-3">
+      <template x-for="col in modalCols" :key="'p_'+col">
+        <div>
+          <label class="field-label">
+            <input type="checkbox" x-model="modal.patchSet[col]" class="mr-1.5 accent-blue-600">
+            <span x-text="col"></span>
+          </label>
+          <input x-show="modal.patchSet[col]" x-model="modal.data[col]"
+                 class="w-full border border-slate-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                 :placeholder="'new ' + col">
+        </div>
+      </template>
+    </div>
+    <div class="px-5 py-3 border-t border-slate-100 flex justify-end gap-2 bg-slate-50/50">
+      <button @click="closeModal" class="px-4 py-1.5 rounded-lg border border-slate-200 hover:bg-white text-sm text-slate-600">取消</button>
+      <button @click="submitPatch" :disabled="modal.saving"
+              class="px-4 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:bg-slate-300 text-white text-sm font-medium shadow-sm">
+        <span x-show="modal.saving">应用中...</span><span x-show="!modal.saving">应用补丁</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- =============== 弹窗: 删除确认 =============== -->
+<div x-show="modal.type === 'delete'" @click.self="closeModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+  <div class="bg-white rounded-xl shadow-2xl w-full max-w-md">
+    <div class="px-6 py-5">
+      <div class="flex gap-4">
+        <div class="w-10 h-10 rounded-full bg-red-100 text-red-600 grid place-items-center text-xl shrink-0">⚠️</div>
+        <div>
+          <h3 class="font-semibold text-slate-900 mb-1">确认删除？</h3>
+          <p class="text-sm text-slate-500">此操作不可撤销。相关数据可能依赖此记录，请谨慎操作。</p>
+        </div>
+      </div>
+    </div>
+    <div class="px-6 py-3 border-t border-slate-100 flex justify-end gap-2 bg-slate-50/50">
+      <button @click="closeModal" class="px-4 py-1.5 rounded-lg border border-slate-200 hover:bg-white text-sm text-slate-600">取消</button>
+      <button @click="submitDelete" :disabled="modal.saving"
+              class="px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:bg-slate-300 text-white text-sm font-medium shadow-sm">
+        <span x-show="modal.saving">删除中...</span><span x-show="!modal.saving">确认删除</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<!-- ==================== JAVASCRIPT ============================= -->
+<!-- ============================================================ -->
 <script>
-// ---- 通用 fetch 包装 ----
 const API = {
-  base: window.location.origin,
+  base: window.location.origin + '',
   async req(method, path, body) {
     const token = localStorage.getItem('nsbc_token');
     const url = API.base + path;
-    const opts = {
-      method,
-      headers: { 'Content-Type': 'application/json' }
-    };
+    const opts = { method, headers: { 'Content-Type': 'application/json' } };
     if (token) opts.headers['Authorization'] = 'Bearer ' + token;
     if (body !== undefined) opts.body = JSON.stringify(body);
     const res = await fetch(url, opts);
-    let data;
-    try { data = await res.json(); } catch { data = null; }
+    let data; try { data = await res.json(); } catch { data = null; }
     if (!res.ok) {
       const err = (data && (data.error || data.message)) || ('HTTP ' + res.status);
       throw new Error(err);
@@ -307,14 +1707,10 @@ const API = {
   }
 };
 
-// ---- 登录 ----
+// ===== Alpine: login =====
 document.addEventListener('alpine:init', () => {
   Alpine.data('login', () => ({
-    username: 'admin',
-    password: 'admin123',
-    loading: false,
-    error: '',
-    // 用原生 localStorage 状态恢复, 不依赖 $persist 插件
+    username: 'admin', password: 'admin123', loading: false, error: '',
     loggedIn: localStorage.getItem('nsbc_token') !== '',
     userInfo: localStorage.getItem('nsbc_user') || '',
 
@@ -332,42 +1728,650 @@ document.addEventListener('alpine:init', () => {
         this.loggedIn = false;
       }
     },
-
     async doLogin() {
       this.loading = true; this.error = '';
       try {
-        const resp = await API.req('POST', '/admin/v1/auth/login', {
-          username: this.username, password: this.password
-        });
+        const resp = await API.req('POST', '/admin/v1/auth/login', { username: this.username, password: this.password });
         localStorage.setItem('nsbc_token', resp.access_token);
         const me = await API.req('GET', '/admin/v1/auth/me');
         this.userInfo = me.username + ' (' + me.role + ')';
         localStorage.setItem('nsbc_user', this.userInfo);
         this.loggedIn = true;
-      } catch (e) {
-        this.error = e.message;
-      } finally {
-        this.loading = false;
-      }
+      } catch (e) { this.error = e.message; }
+      finally { this.loading = false; }
     }
   }));
 
+  // ===== Alpine: sceneDesigner (对话场景专业设计器) =====
+  Alpine.data('sceneDesigner', () => ({
+    // state
+    scenes: [], activeScene: null, activeTab: 'basic', sceneSearch: '', saving: false,
+    skills: [], lineGroups: [], knowledgeBases: [],
+
+    // computed
+    get filteredScenes() {
+      if (!this.sceneSearch) return this.scenes;
+      const q = this.sceneSearch.toLowerCase();
+      return this.scenes.filter(s => (s.display_name || s.name || '').toLowerCase().includes(q));
+    },
+
+    // lifecycle — Alpine 首次看到这个组件时 (selectedTable === 'scenarios') 拉数据
+    init() {
+      if (!this.activeScene && this.scenes.length === 0) {
+        this.loadAll();
+      }
+    },
+
+    async loadAll() {
+      // 并行拉: scenes + skills + line_groups + knowledge_bases
+      const tid = document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme';
+      const tryList = async (name, route) => {
+        try {
+          const isGlobal = ['knowledge_documents','knowledge_chunks','knowledge_questions','line_groups','skills'].includes(name) === false;
+          // 简化: 场景/技能/线路组/知识库 全是租户级
+          const prefix = `/admin/v1/tenants/${tid}/db/${route}`;
+          const data = await API.req('GET', prefix + '?page=1&page_size=100');
+          return data.items || [];
+        } catch { return []; }
+      };
+
+      const [scenes, skills, lineGroups, kbs] = await Promise.all([
+        tryList('scenarios', 'scenarios'),
+        tryList('skills', 'skills'),
+        tryList('line_groups', 'line-groups'),
+        tryList('knowledge_bases', 'knowledge-bases'),
+      ]);
+
+      this.scenes = scenes;
+      this.skills = skills;
+      this.lineGroups = lineGroups;
+      this.knowledgeBases = kbs;
+      if (scenes.length > 0) this.activeScene = scenes[0];
+    },
+
+    skillName(id) {
+      if (!id) return '';
+      const s = this.skills.find(x => x.skill_id === id);
+      return s ? (s.display_name || s.name) : id;
+    },
+
+    parseSkills() {
+      if (!this.activeScene?.skills) return [];
+      try {
+        const arr = typeof this.activeScene.skills === 'string' ? JSON.parse(this.activeScene.skills) : this.activeScene.skills;
+        return Array.isArray(arr) ? arr : [];
+      } catch { return []; }
+    },
+
+    addSkillBranch() {
+      const branches = this.parseSkills();
+      branches.push(''); // 空占位，用户后续填 skill_id
+      this.activeScene.skills = JSON.stringify(branches);
+    },
+    removeSkillBranch(idx) {
+      const arr = this.parseSkills();
+      arr.splice(idx, 1);
+      this.activeScene.skills = JSON.stringify(arr);
+    },
+
+    loadScene(s) {
+      this.activeScene = s;
+      this.activeTab = 'basic';
+    },
+
+    async createScene() {
+      this.saving = true;
+      const tid = document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme';
+      const pk = 'scene-' + Date.now().toString(36);
+      const newScene = {
+        scenario_id: pk, tenant_id: tid,
+        name: '新场景_' + pk.slice(-4),
+        display_name: '新建对话场景',
+        description: '请填写场景描述',
+        kind: 'customer_service', mode: 'inbound', version: 1,
+        greeting: '您好，这里是智能客服，请问有什么可以帮您？',
+        skills: '[]', enabled: true,
+        silence_timeout_sec: 30, max_turns: 30,
+      };
+      try {
+        await API.req('POST', `/admin/v1/tenants/${tid}/db/scenarios`, newScene);
+        this.scenes.unshift(newScene);
+        this.activeScene = newScene;
+        this.activeTab = 'basic';
+        this.showToast('✓ 新场景已创建');
+      } catch (e) {
+        this.showToast(e.message, 'error');
+      }
+      this.saving = false;
+    },
+
+    async saveScene() {
+      this.saving = true;
+      const tid = document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme';
+      const pk = this.activeScene.scenario_id;
+      try {
+        // PUT 全量更新
+        await API.req('PUT', `/admin/v1/tenants/${tid}/db/scenarios/${pk}`, this.activeScene);
+        this.activeScene.version = (this.activeScene.version || 1) + 1;
+        this.showToast('✓ 场景已保存 (v' + this.activeScene.version + ')');
+      } catch (e) {
+        this.showToast(e.message, 'error');
+      }
+      this.saving = false;
+    },
+
+    async duplicateScene() {
+      if (!this.activeScene) return;
+      this.saving = true;
+      const tid = document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme';
+      const copy = JSON.parse(JSON.stringify(this.activeScene));
+      copy.scenario_id = 'scene-' + Date.now().toString(36);
+      copy.display_name = (copy.display_name || copy.name) + ' (副本)';
+      delete copy.created_at; delete copy.updated_at;
+      try {
+        await API.req('POST', `/admin/v1/tenants/${tid}/db/scenarios`, copy);
+        this.scenes.unshift(copy);
+        this.activeScene = copy;
+        this.showToast('✓ 场景已复制');
+      } catch (e) {
+        this.showToast(e.message, 'error');
+      }
+      this.saving = false;
+    },
+
+    showVersionHistory() {
+      this.showToast('📦 版本历史功能即将推出');
+    },
+
+    showToast(msg, type = 'ok') {
+      // 调用 app scope 的 toast
+      const app = document.querySelector('[x-data="app"]')?.__x?.getModel();
+      if (app) { app.showToast(msg, type); }
+    }
+  }));
+
+  // ===== Alpine: skillsDesigner (话术技能专业设计器) =====
+  Alpine.data('skillsDesigner', () => ({
+    skills: [], activeSkill: null, activeTab: 'prompt', skillSearch: '', saving: false,
+    newTriggerWord: '',
+
+    get filteredSkills() {
+      if (!this.skillSearch) return this.skills;
+      const q = this.skillSearch.toLowerCase();
+      return this.skills.filter(s => (s.display_name || s.name || '').toLowerCase().includes(q));
+    },
+
+    init() { if (this.skills.length === 0) this.loadAll(); },
+
+    async loadAll() {
+      const tid = this._tenantId();
+      const data = await API.req('GET', `/admin/v1/tenants/${tid}/db/skills?page=1&page_size=100`).catch(() => ({ items: [] }));
+      this.skills = data.items || [];
+      if (this.skills.length > 0) this.activeSkill = this.skills[0];
+    },
+
+    _tenantId() {
+      return document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme';
+    },
+
+    otherSkills() { return this.skills.filter(s => s.skill_id !== this.activeSkill?.skill_id); },
+
+    parseTriggerWords() {
+      const v = this.activeSkill?.trigger_words;
+      if (!v) return [];
+      try {
+        const arr = typeof v === 'string' ? JSON.parse(v) : v;
+        return Array.isArray(arr) ? arr : [];
+      } catch { return String(v).split(',').map(s => s.trim()).filter(Boolean); }
+    },
+    addTriggerWord() {
+      if (!this.newTriggerWord.trim()) return;
+      const arr = this.parseTriggerWords();
+      arr.push(this.newTriggerWord.trim());
+      this.activeSkill.trigger_words = JSON.stringify(arr);
+      this.newTriggerWord = '';
+    },
+    removeTriggerWord(i) {
+      const arr = this.parseTriggerWords();
+      arr.splice(i, 1);
+      this.activeSkill.trigger_words = JSON.stringify(arr);
+    },
+
+    loadSkill(s) { this.activeSkill = s; this.activeTab = 'prompt'; },
+
+    async createSkill() {
+      this.saving = true;
+      const tid = this._tenantId();
+      const pk = 'skill-' + Date.now().toString(36);
+      const n = {
+        skill_id: pk, tenant_id: tid, name: '新技能_' + pk.slice(-4),
+        display_name: '新建话术技能', description: '请填写技能描述',
+        category: 'general', system_prompt: '你是一个专业的助手，热情、礼貌、高效。\n\n## 角色\n...\n\n## 回答风格\n...',
+        trigger_words: '[]', confidence_threshold: 0.7, priority: 50,
+        enabled: true, version: 1, overflow_check_llm: false,
+      };
+      try {
+        await API.req('POST', `/admin/v1/tenants/${tid}/db/skills`, n);
+        this.skills.unshift(n); this.activeSkill = n; this.activeTab = 'prompt';
+        this.showToast('✓ 新技能已创建');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+
+    async saveSkill() {
+      this.saving = true;
+      const tid = this._tenantId();
+      try {
+        await API.req('PUT', `/admin/v1/tenants/${tid}/db/skills/${this.activeSkill.skill_id}`, this.activeSkill);
+        this.activeSkill.version = (this.activeSkill.version || 1) + 1;
+        this.showToast('✓ 技能已保存 (v' + this.activeSkill.version + ')');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+
+    async duplicateSkill() {
+      if (!this.activeSkill) return;
+      this.saving = true;
+      const tid = this._tenantId();
+      const copy = JSON.parse(JSON.stringify(this.activeSkill));
+      copy.skill_id = 'skill-' + Date.now().toString(36);
+      copy.display_name = (copy.display_name || copy.name) + ' (副本)';
+      delete copy.created_at; delete copy.updated_at;
+      try {
+        await API.req('POST', `/admin/v1/tenants/${tid}/db/skills`, copy);
+        this.skills.unshift(copy); this.activeSkill = copy;
+        this.showToast('✓ 技能已复制');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+
+    showToast(msg, type = 'ok') {
+      const app = document.querySelector('[x-data="app"]')?.__x?.getModel();
+      if (app) { app.showToast(msg, type); }
+    }
+  }));
+
+  // ===== Alpine: safetyDesigner (安全约束专业设计器) =====
+  Alpine.data('safetyDesigner', () => ({
+    rules: [], activeRule: null, activeTab: 'config', saving: false,
+    testText: '', testResult: null,
+
+    init() { if (this.rules.length === 0) this.loadAll(); },
+
+    async loadAll() {
+      const tid = document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme';
+      const data = await API.req('GET', `/admin/v1/tenants/${tid}/db/boundary-events?page=1&page_size=100`).catch(() => ({ items: [] }));
+      this.rules = data.items || [];
+      if (this.rules.length > 0) this.activeRule = this.rules[0];
+    },
+
+    boundaryIcon(t) {
+      const m = { profanity:'🚫', political:'🏴', harassment:'😡', fraud:'💰', transfer:'📞', complaint:'📋', info_leak:'🔐', custom:'📝' };
+      return m[t] || '🛡️';
+    },
+
+    severityBadgeClass(s) {
+      const m = { info:'bg-blue-100 text-blue-700', warning:'bg-amber-100 text-amber-700', block:'bg-red-100 text-red-700', critical:'bg-red-600 text-white' };
+      return m[s] || 'bg-slate-100 text-slate-600';
+    },
+
+    loadRule(r) { this.activeRule = r; this.activeTab = 'config'; this.testResult = null; },
+
+    async createRule() {
+      this.saving = true;
+      const tid = document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme';
+      const n = {
+        tenant_id: tid, rule_id: 'rule_' + Date.now().toString(36),
+        boundary_type: 'profanity', severity: 'warning', action: 'block',
+        details: '', action_dest: '', original_text: '', safe_text: '',
+      };
+      try {
+        const created = await API.req('POST', `/admin/v1/tenants/${tid}/db/boundary-events`, n);
+        this.rules.unshift(created || { ...n, event_id: created?.event_id || Date.now() });
+        this.activeRule = this.rules[0]; this.activeTab = 'config';
+        this.showToast('✓ 新安全规则已创建');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+
+    async saveRule() {
+      this.saving = true;
+      const tid = document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme';
+      try {
+        await API.req('PUT', `/admin/v1/tenants/${tid}/db/boundary-events/${this.activeRule.event_id}`, this.activeRule);
+        this.showToast('✓ 规则已保存');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+
+    testRule() {
+      if (!this.testText || !this.activeRule?.details) {
+        this.testResult = { hit: false, msg: '请填写测试文本和触发关键词' }; return;
+      }
+      const pattern = this.activeRule.details;
+      // 支持 | 分隔的多词 OR 匹配，也支持正则语法
+      let hit = false; let matched = '';
+      try {
+        // 先尝试当正则
+        const re = new RegExp(pattern, 'i');
+        if (re.test(this.testText)) { hit = true; matched = pattern; }
+      } catch {
+        // 退到简单 OR 匹配
+        const words = pattern.split('|').map(s => s.trim()).filter(Boolean);
+        for (const w of words) {
+          if (this.testText.toLowerCase().includes(w.toLowerCase())) { hit = true; matched = w; break; }
+        }
+      }
+      this.testResult = {
+        hit,
+        msg: hit
+          ? ('关键词 "' + matched + '" 命中 → 将执行 [' + (this.activeRule.action || 'log') + ']')
+          : '无关键词命中，规则不会触发'
+      };
+    },
+
+    showToast(msg, type = 'ok') {
+      const app = document.querySelector('[x-data="app"]')?.__x?.getModel();
+      if (app) { app.showToast(msg, type); }
+    }
+  }));
+
+  // ===== Alpine: observeDesigner (对话观察台 — 实时 SSE) =====
+  Alpine.data('observeDesigner', () => ({
+    sessions: [], activeSession: null, events: [], filterStatus: '',
+    es: null, sseConnected: false, sseLastMsg: '',
+
+    init() { this.loadAll(); this.connectSSE(); },
+
+    async loadAll() {
+      const tid = this._tid();
+      const [sess, evs] = await Promise.all([
+        API.req('GET', `/admin/v1/tenants/${tid}/db/agent-sessions?page=1&page_size=50`).catch(() => ({ items: [] })),
+        API.req('GET', `/admin/v1/tenants/${tid}/db/agent-session-events?page=1&page_size=200`).catch(() => ({ items: [] })),
+      ]);
+      this.sessions = sess.items || [];
+      this.events = evs.items || [];
+      if (this.sessions.length > 0 && !this.activeSession) this.loadSession(this.sessions[0]);
+    },
+
+    // === 实时 SSE 连接 ===
+    connectSSE() {
+      const app = document.querySelector('[x-data="app"]')?.__x?.getModel();
+      const token = localStorage.getItem('nsbc_token');
+      const tid = app?.tenantId || 'acme';
+      if (!token) return;
+
+      const url = `${window.location.origin}/admin/v1/stream/observe?tenant=${encodeURIComponent(tid)}&token=${encodeURIComponent(token)}`;
+      try {
+        this.es = new EventSource(url);
+      } catch { return; }
+
+      this.es.addEventListener('hello', (e) => {
+        const d = JSON.parse(e.data);
+        this.sseConnected = true;
+        this.sseLastMsg = '已连接 · 订阅者 ' + d.subscribe;
+        console.log('[observe] SSE hello', d);
+      });
+
+      // agent_session_events — 时间轴新事件
+      this.es.addEventListener('agent_session_events', (e) => {
+        const ev = JSON.parse(e.data);
+        this.sseLastMsg = ev.event_type + ' @ ' + (ev.session_id || '');
+        if (this.activeSession && ev.session_id === this.activeSession.session_id) {
+          this.events.push(ev.data);
+        }
+        // 同时更新左侧会话列表的 badcase / status / duration
+        if (ev.session_id) this._touchSession(ev.session_id);
+      });
+
+      // agent_sessions — 会话状态变更
+      this.es.addEventListener('agent_sessions', (e) => {
+        const ev = JSON.parse(e.data);
+        this.sseLastMsg = ev.action + ' ' + ev.session_id + ' → ' + (ev.data?.status || '');
+        this._updateSession(ev.data);
+        // 如果正在看这个 session, 可能需要刷新事件列表
+        if (this.activeSession?.session_id === ev.session_id) {
+          Object.assign(this.activeSession, ev.data);
+        }
+      });
+
+      this.es.onerror = () => {
+        this.sseConnected = false;
+        this.sseLastMsg = '连接断开 · 自动重连中...';
+      };
+      this.es.onopen = () => {
+        this.sseConnected = true;
+        this.sseLastMsg = '已连接';
+      };
+    },
+
+    _touchSession(sessionId) {
+      // 标记会话有新事件 (可选: 刷新会话列表)
+      const idx = this.sessions.findIndex(s => s.session_id === sessionId);
+      if (idx >= 0) {
+        // 移到最顶
+        const [s] = this.sessions.splice(idx, 1);
+        this.sessions.unshift(s);
+      }
+    },
+
+    _updateSession(data) {
+      if (!data?.session_id) return;
+      const idx = this.sessions.findIndex(s => s.session_id === data.session_id);
+      if (idx >= 0) {
+        Object.assign(this.sessions[idx], data);
+      } else {
+        this.sessions.unshift(data);
+      }
+    },
+
+    disconnectSSE() {
+      if (this.es) { this.es.close(); this.es = null; this.sseConnected = false; }
+    },
+
+    _tid() { return document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme'; },
+
+    get filteredSessions() {
+      if (!this.filterStatus) return this.sessions;
+      return this.sessions.filter(s => s.status === this.filterStatus);
+    },
+
+    async loadSession(s) {
+      this.activeSession = s;
+      const tid = this._tid();
+      try {
+        const evts = await API.req('GET', `/admin/v1/tenants/${tid}/db/agent-session-events?page=1&page_size=200`);
+        const all = evts.items || [];
+        this.events = all.filter(e => e.session_id === s.session_id);
+      } catch {}
+    },
+
+    statusDot(st) {
+      const m = { connected: 'inline-block w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse',
+                   completed: 'inline-block w-2.5 h-2.5 rounded-full bg-slate-300',
+                   transferred: 'inline-block w-2.5 h-2.5 rounded-full bg-amber-500',
+                   failed: 'inline-block w-2.5 h-2.5 rounded-full bg-red-500' };
+      return m[st] || m.completed;
+    },
+
+    formatDuration(ms) {
+      if (!ms) return '—';
+      const s = Math.round(ms / 1000);
+      if (s < 60) return s + 's';
+      const m = Math.floor(s / 60); const r = s % 60;
+      return m + 'm' + r + 's';
+    }
+  }));
+
+  // ===== Alpine: campaignDesigner (呼叫任务) =====
+  Alpine.data('campaignDesigner', () => ({
+    campaigns: [], activeCampaign: null, scenarios: [], lineGroups: [], activeTab: 'basic', saving: false,
+    init() { this.loadAll(); },
+    async loadAll() {
+      const tid = this._tid();
+      const [cs, ss, lgs] = await Promise.all([
+        API.req('GET', `/admin/v1/tenants/${tid}/db/campaigns?page=1&page_size=100`).catch(() => ({ items: [] })),
+        API.req('GET', `/admin/v1/tenants/${tid}/db/scenarios?page=1&page_size=50`).catch(() => ({ items: [] })),
+        API.req('GET', `/admin/v1/tenants/${tid}/db/line-groups?page=1&page_size=50`).catch(() => ({ items: [] })),
+      ]);
+      this.campaigns = cs.items || [];
+      this.scenarios = ss.items || [];
+      this.lineGroups = lgs.items || [];
+      if (this.campaigns.length > 0) this.activeCampaign = this.campaigns[0];
+    },
+    _tid() { return document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme'; },
+    loadCampaign(c) { this.activeCampaign = c; this.activeTab = 'basic'; },
+    campaignStatusBadge(s) {
+      const m = { draft: 'tag bg-slate-100 text-slate-600', paused: 'tag bg-amber-100 text-amber-700',
+                 running: 'tag bg-emerald-100 text-emerald-700', finished: 'tag bg-slate-100 text-slate-500',
+                 failed: 'tag bg-red-100 text-red-700' };
+      return m[s] || m.draft;
+    },
+    campaignProgress(c) {
+      if (!c.total_count) return 0;
+      return Math.min(100, Math.round((c.dialed_count || 0) / c.total_count * 100));
+    },
+    campaignSuccessRate(c) {
+      const dialed = c.dialed_count || 0; const ok = c.success_count || 0;
+      if (!dialed) return 0;
+      return Math.round(ok / dialed * 100);
+    },
+    async createCampaign() {
+      this.saving = true;
+      const tid = this._tid();
+      const n = { campaign_id: 'cp-' + Date.now().toString(36), tenant_id: tid,
+                  name: '新任务_' + Date.now().toString(36).slice(-4), display_name: '新建呼叫任务',
+                  concurrent_limit: 10, total_count: 0, status: 'draft', priority: 50 };
+      try {
+        await API.req('POST', `/admin/v1/tenants/${tid}/db/campaigns`, n);
+        this.campaigns.unshift(n); this.activeCampaign = n;
+        this.showToast('✓ 新任务已创建');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+    async saveCampaign() {
+      this.saving = true; const tid = this._tid();
+      try {
+        await API.req('PUT', `/admin/v1/tenants/${tid}/db/campaigns/${this.activeCampaign.campaign_id}`, this.activeCampaign);
+        this.showToast('✓ 已保存');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+    async startCampaign() {
+      this.activeCampaign.status = 'running'; await this.saveCampaign();
+    },
+    async pauseCampaign() {
+      this.activeCampaign.status = 'paused'; await this.saveCampaign();
+    },
+    showToast(msg, t='ok') {
+      const a = document.querySelector('[x-data="app"]')?.__x?.getModel(); if (a) a.showToast(msg, t);
+    }
+  }));
+
+  // ===== Alpine: contactDesigner (客户线索) =====
+  Alpine.data('contactDesigner', () => ({
+    contacts: [], activeContact: null, search: '', saving: false,
+    get filteredContacts() {
+      if (!this.search) return this.contacts;
+      const q = this.search.toLowerCase();
+      return this.contacts.filter(c =>
+        (c.name || '').toLowerCase().includes(q) ||
+        (c.phone || '').toLowerCase().includes(q) ||
+        (c.company || '').toLowerCase().includes(q));
+    },
+    init() { this.loadAll(); },
+    async loadAll() {
+      const tid = this._tid();
+      const d = await API.req('GET', `/admin/v1/tenants/${tid}/db/contacts?page=1&page_size=100`).catch(() => ({ items: [] }));
+      this.contacts = d.items || [];
+      if (this.contacts.length > 0) this.activeContact = this.contacts[0];
+    },
+    _tid() { return document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme'; },
+    loadContact(c) { this.activeContact = c; },
+    async createContact() {
+      this.saving = true; const tid = this._tid();
+      const n = { tenant_id: tid, name: '新客户', phone: '', source: 'manual' };
+      try {
+        const r = await API.req('POST', `/admin/v1/tenants/${tid}/db/contacts`, n);
+        this.contacts.unshift(r || { ...n, contact_id: r?.contact_id || Date.now() });
+        this.activeContact = this.contacts[0];
+        this.showToast('✓ 新客户已创建');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+    async saveContact() {
+      this.saving = true; const tid = this._tid();
+      try {
+        await API.req('PUT', `/admin/v1/tenants/${tid}/db/contacts/${this.activeContact.contact_id}`, this.activeContact);
+        this.showToast('✓ 已保存');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+    showToast(msg, t='ok') {
+      const a = document.querySelector('[x-data="app"]')?.__x?.getModel(); if (a) a.showToast(msg, t);
+    }
+  }));
+
+  // ===== Alpine: kbDesigner (知识库 RAG) =====
+  Alpine.data('kbDesigner', () => ({
+    bases: [], activeKB: null, docs: [], saving: false,
+    init() { this.loadAll(); },
+    async loadAll() {
+      const tid = this._tid();
+      const d = await API.req('GET', `/admin/v1/tenants/${tid}/db/knowledge-bases?page=1&page_size=100`).catch(() => ({ items: [] }));
+      this.bases = d.items || [];
+      if (this.bases.length > 0) this.loadKB(this.bases[0]);
+    },
+    _tid() { return document.querySelector('[x-data="app"]')?.__x?.getModel()?.tenantId || 'acme'; },
+    async loadKB(kb) {
+      this.activeKB = kb;
+      const tid = this._tid();
+      try {
+        const ds = await API.req('GET', `/admin/v1/tenants/${tid}/db/knowledge-documents?page=1&page_size=100`);
+        const all = ds.items || [];
+        this.docs = all.filter(d => d.kb_id === kb.kb_id);
+      } catch { this.docs = []; }
+    },
+    async createKB() {
+      this.saving = true; const tid = this._tid();
+      const n = { kb_id: 'kb-' + Date.now().toString(36), tenant_id: tid, name: '新建知识库',
+                  category: 'faq', embedding_model: 'text-embedding-3-small', chunk_size: 500, chunk_overlap: 50,
+                  index_status: 'pending', enabled: true };
+      try {
+        await API.req('POST', `/admin/v1/tenants/${tid}/db/knowledge-bases`, n);
+        this.bases.unshift(n); this.activeKB = n; this.docs = [];
+        this.showToast('✓ 新知识库已创建');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+    async saveKB() {
+      this.saving = true; const tid = this._tid();
+      try {
+        await API.req('PUT', `/admin/v1/tenants/${tid}/db/knowledge-bases/${this.activeKB.kb_id}`, this.activeKB);
+        this.showToast('✓ 已保存');
+      } catch (e) { this.showToast(e.message, 'error'); }
+      this.saving = false;
+    },
+    reindex() {
+      this.showToast('🔄 索引任务已提交（异步进行中）');
+      if (this.activeKB) { this.activeKB.index_status = 'indexing'; this.saveKB(); }
+    },
+    showToast(msg, t='ok') {
+      const a = document.querySelector('[x-data="app"]')?.__x?.getModel(); if (a) a.showToast(msg, t);
+    }
+  }));
+
+  // ===== Alpine: app =====
   Alpine.data('app', () => ({
     // state
-    tables: [],
-    selectedTable: '',
-    tenantId: 'acme',
-    loading: false,
+    tables: [], selectedTable: '', tenantId: 'acme', loading: false,
     userInfo: localStorage.getItem('nsbc_user') || '',
     page: { items: [], total: 0, page: 1, page_size: 20 },
     modal: { type: null, table: '', data: {}, patchSet: {}, saving: false, pkVal: null },
-    toast: '',
-    toastType: 'ok',
+    toast: '', toastType: 'ok',
     get loggedIn() { return !!localStorage.getItem('nsbc_token'); },
 
     // computed
-    get sortedTables() { return [...this.tables].sort((a,b) => a.name.localeCompare(b.name)); },
-    // 按 module 分组: [{module: '租户管理', tables: [...]}, ...]
     get groupedTables() {
       const groups = {};
       this.tables.forEach(t => {
@@ -375,18 +2379,15 @@ document.addEventListener('alpine:init', () => {
         if (!groups[m]) groups[m] = [];
         groups[m].push(t);
       });
-      // 组内按 name 排序, 组按第一个表名排序
       return Object.keys(groups).sort().map(m => ({
-        module: m,
-        tables: groups[m].sort((a,b) => a.name.localeCompare(b.name))
+        module: m, tables: groups[m].sort((a,b) => (a.display_name || a.name).localeCompare(b.display_name || b.name, 'zh'))
       }));
     },
     get currentMeta() { return this.tables.find(t => t.name === this.selectedTable); },
     get displayCols() {
       if (!this.currentMeta) return [];
       const cols = [...this.currentMeta.select_cols];
-      const pk = this.currentMeta.pk_column;
-      const tc = this.currentMeta.tenant_column;
+      const pk = this.currentMeta.pk_column; const tc = this.currentMeta.tenant_column;
       const ordered = [];
       if (tc) ordered.push(tc);
       if (pk !== tc) ordered.push(pk);
@@ -401,17 +2402,31 @@ document.addEventListener('alpine:init', () => {
     },
     get totalPages() { return Math.max(1, Math.ceil(this.page.total / this.page.page_size)); },
 
-    // init: 等 token 就绪再拉 schema (登录后再进来的场景)
+    // module icon for header
+    moduleIcon(m) {
+      const icons = {
+        '租户管理': '🏢', '话术技能': '💬', '线路SIP': '🔌', '会话对话': '🎭',
+        '外呼任务': '📞', '质量Badcase': '🛡️', '客户线索': '👥', '模型Provider': '🤖',
+        '报表计费': '📊', '系统配置': '⚙️', '其他': '📁'
+      };
+      return icons[m] || '📁';
+    },
+
+    // lifecycle
     async loadSchema() {
       for (let i = 0; i < 30 && !localStorage.getItem('nsbc_token'); i++) await new Promise(r => setTimeout(r, 100));
       if (!localStorage.getItem('nsbc_token')) return;
       try {
         const resp = await API.req('GET', '/admin/v1/db/schema');
         this.tables = resp.tables;
+        // 默认选中 scenarios
+        const firstBiz = ['scenarios', 'trunks', 'skills', 'campaigns'];
+        for (const n of firstBiz) {
+          if (this.tables.find(t => t.name === n)) { this.selectedTable = n; this.onTableChange(); break; }
+        }
       } catch (e) {
         if (e.message && e.message.includes('401')) {
-          localStorage.removeItem('nsbc_token');
-          localStorage.removeItem('nsbc_user');
+          localStorage.removeItem('nsbc_token'); localStorage.removeItem('nsbc_user');
           setTimeout(() => window.location.reload(), 500);
           return;
         }
@@ -419,12 +2434,8 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
-    onTableChange() {
-      this.page.page = 1;
-      this.closeModal();
-      this.refreshList();
-    },
-
+    // table ops
+    onTableChange() { this.page.page = 1; this.closeModal(); this.refreshList(); },
     tablePrefix() {
       const route = (this.currentMeta && this.currentMeta.route_path) || this.selectedTable.replace(/_/g, '-');
       return this.currentMeta?.is_tenant
@@ -436,145 +2447,91 @@ document.addEventListener('alpine:init', () => {
       if (!this.selectedTable) return;
       this.loading = true;
       try {
-        const data = await API.req('GET',
-          this.tablePrefix() + `?page=${this.page.page}&page_size=20`);
+        const data = await API.req('GET', this.tablePrefix() + `?page=${this.page.page}&page_size=20`);
         this.page = data;
-      } catch (e) {
-        this.showToast(e.message, 'error');
-      } finally {
-        this.loading = false;
-      }
+      } catch (e) { this.showToast(e.message, 'error'); }
+      finally { this.loading = false; }
+    },
+    gotoPage(p) { if (p < 1 || p > this.totalPages) return; this.page.page = p; this.refreshList(); },
+
+    // formatting
+    rowIdx(row, col) { return (row[this.currentMeta?.pk_column] || '') + '_' + col; },
+    fmtVal(v) {
+      if (v === null || v === undefined) return '<span class="text-slate-300">—</span>';
+      if (typeof v === 'boolean') return v ? '<span class="tag bg-emerald-100 text-emerald-700">✓</span>' : '<span class="tag bg-slate-100 text-slate-500">✗</span>';
+      if (typeof v === 'object') return '<span class="mono text-slate-500">{...}</span>';
+      const s = String(v);
+      if (s.length > 40) return '<span title="' + s + '">' + s.slice(0, 40) + '…</span>';
+      return s;
     },
 
-    gotoPage(p) {
-      if (p < 1 || p > this.totalPages) return;
-      this.page.page = p;
-      this.refreshList();
-    },
-
-    // ---- modal ops ----
+    // modal ops
+    closeModal() { this.modal.type = null; this.modal.data = {}; this.modal.patchSet = {}; this.modal.saving = false; this.modal.pkVal = null; },
     openCreate() {
       const pk = this.currentMeta.pk_column;
-      // IDKindString=0, IDKindInt64=1
-      const pkDefault = this.currentMeta.id_kind === 0
-        ? ('auto-' + Date.now() + '-' + Math.floor(Math.random()*1000))
-        : '';
+      const pkDefault = this.currentMeta.id_kind === 0 ? ('auto-' + Date.now()) : '';
       this.modal = { type: 'create', table: this.selectedTable, data: { [pk]: pkDefault }, patchSet: {}, saving: false };
     },
     async openGet(row) {
-      this.modal = { type: 'get', table: this.selectedTable, data: row, patchSet: {}, saving: false };
-      // 也调一次 GET 拿完整数据
+      this.modal = { type: 'get', table: this.selectedTable, data: row };
       try {
-        const pkVal = row[this.currentMeta.pk_column];
-        const full = await API.req('GET', this.tablePrefix() + '/' + pkVal);
+        const full = await API.req('GET', this.tablePrefix() + '/' + row[this.currentMeta.pk_column]);
         this.modal.data = full;
       } catch {}
     },
     openEdit(row) {
-      this.modal = { type: 'edit', table: this.selectedTable, data: JSON.parse(JSON.stringify(row)), patchSet: {}, saving: false, pkVal: row[this.currentMeta.pk_column] };
+      const pkVal = row[this.currentMeta.pk_column];
+      this.modal = { type: 'edit', table: this.selectedTable, data: JSON.parse(JSON.stringify(row)), patchSet: {}, saving: false, pkVal };
     },
     openPatch(row) {
-      const data = JSON.parse(JSON.stringify(row));
-      const pset = {};
-      this.currentMeta.write_cols.forEach(c => pset[c] = false);
-      this.modal = { type: 'patch', table: this.selectedTable, data, patchSet: pset, saving: false, pkVal: row[this.currentMeta.pk_column] };
+      const pkVal = row[this.currentMeta.pk_column];
+      const pset = {}; this.modalCols.forEach(c => pset[c] = false);
+      this.modal = { type: 'patch', table: this.selectedTable, data: JSON.parse(JSON.stringify(row)), patchSet: pset, saving: false, pkVal };
     },
     openDelete(row) {
-      this.modal = { type: 'delete', table: this.selectedTable, data: {}, patchSet: {}, saving: false, pkVal: row[this.currentMeta.pk_column] };
-    },
-    closeModal() {
-      this.modal.type = null;
+      const pkVal = row[this.currentMeta.pk_column];
+      this.modal = { type: 'delete', table: this.selectedTable, data: row, patchSet: {}, saving: false, pkVal };
     },
 
-    async saveModal() {
-      const m = this.modal;
-      m.saving = true;
+    // submit
+    async submitForm() {
+      this.modal.saving = true;
       try {
-        if (m.type === 'create') {
-          const body = this.cleanBody(m.data);
-          await API.req('POST', this.tablePrefix(), body);
-          this.showToast('创建成功');
-        } else if (m.type === 'edit') {
-          const body = this.cleanBody(m.data);
-          await API.req('PUT', this.tablePrefix() + '/' + m.pkVal, body);
-          this.showToast('更新成功');
-        } else if (m.type === 'patch') {
-          const patches = {};
-          Object.keys(m.patchSet).forEach(col => {
-            if (m.patchSet[col]) patches[col] = this.coerce(m.data[col]);
-          });
-          await API.req('PATCH', this.tablePrefix() + '/' + m.pkVal, patches);
-          this.showToast('PATCH 成功');
-        } else if (m.type === 'delete') {
-          await API.req('DELETE', this.tablePrefix() + '/' + m.pkVal);
-          this.showToast('删除成功');
+        if (this.modal.type === 'create') {
+          await API.req('POST', this.tablePrefix(), this.modal.data);
+          this.showToast('✓ 创建成功');
+        } else {
+          await API.req('PUT', this.tablePrefix() + '/' + this.modal.pkVal, this.modal.data);
+          this.showToast('✓ 更新成功');
         }
-        this.closeModal();
-        this.refreshList();
-      } catch (e) {
-        this.showToast(e.message, 'error');
-      } finally {
-        m.saving = false;
-      }
+        this.closeModal(); this.refreshList();
+      } catch (e) { this.showToast(e.message, 'error'); this.modal.saving = false; }
     },
-
-    // helpers
-    cleanBody(obj) {
-      // 过滤掉空值，让 JSON 里省略（列走 DB DEFAULT）
-      const out = {};
-      const pk = this.currentMeta?.pk_column;
-      const isInt64PK = this.currentMeta?.id_kind === 1;
-      Object.keys(obj).forEach(k => {
-        const v = obj[k];
-        if (v === undefined || v === null || v === '') return;
-        // INT64 PK 为 0 时不传（让后端 RETURNING 生成）
-        if (isInt64PK && k === pk && v === 0) return;
-        // Boolean: 空字符串转 false
-        out[k] = this.coerce(v);
-      });
-      return out;
-    },
-    coerce(v) {
-      if (typeof v !== 'string') return v;
-      // 尝试 JSON.parse（array/object/number/boolean）
+    async submitPatch() {
+      this.modal.saving = true;
+      const patches = {};
+      for (const k of Object.keys(this.modal.patchSet)) if (this.modal.patchSet[k]) patches[k] = this.modal.data[k];
       try {
-        if (v === 'true') return true;
-        if (v === 'false') return false;
-        if (/^-?\d+$/.test(v)) return parseInt(v, 10);
-        if (/^-?\d+\.\d+$/.test(v)) return parseFloat(v);
-        if (v.startsWith('[') || v.startsWith('{')) return JSON.parse(v);
-      } catch {}
-      return v;
+        await API.req('PATCH', this.tablePrefix() + '/' + this.modal.pkVal, patches);
+        this.showToast('✓ 补丁已应用');
+        this.closeModal(); this.refreshList();
+      } catch (e) { this.showToast(e.message, 'error'); this.modal.saving = false; }
     },
-    isJSON(v) {
-      if (v === null || v === undefined) return false;
-      if (Array.isArray(v)) return true;
-      if (typeof v === 'object') return true;
-      if (typeof v === 'string' && (v.startsWith('[') || v.startsWith('{'))) {
-        try { JSON.parse(v); return true; } catch { return false; }
-      }
-      return false;
+    async submitDelete() {
+      this.modal.saving = true;
+      try {
+        await API.req('DELETE', this.tablePrefix() + '/' + this.modal.pkVal);
+        this.showToast('✓ 已删除');
+        this.closeModal(); this.refreshList();
+      } catch (e) { this.showToast(e.message, 'error'); this.modal.saving = false; }
     },
-    fmtVal(v) {
-      if (v === null || v === undefined) return '<span class="text-slate-400 italic">null</span>';
-      if (typeof v === 'boolean') return v ? '<span class="text-green-600">true</span>' : '<span class="text-red-500">false</span>';
-      if (Array.isArray(v) || typeof v === 'object') {
-        const s = JSON.stringify(v);
-        return `<span class="text-purple-700" title="${s.replace(/"/g,'&quot;')}">${s.slice(0,60)}${s.length>60?'...':''}</span>`;
-      }
-      return String(v);
-    },
-    rowIdx(row, col) { return row[col] ?? ''; },
 
     showToast(msg, type = 'ok') {
-      this.toast = msg;
-      this.toastType = type;
-      setTimeout(() => { if (this.toast === msg) this.toast = ''; }, 4000);
+      this.toast = msg; this.toastType = type;
+      setTimeout(() => { if (this.toast === msg) this.toast = ''; }, 3500);
     },
-
     logout() {
-      localStorage.removeItem('nsbc_token');
-      localStorage.removeItem('nsbc_user');
+      localStorage.removeItem('nsbc_token'); localStorage.removeItem('nsbc_user');
       window.location.reload();
     }
   }));

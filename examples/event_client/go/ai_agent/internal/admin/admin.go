@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -73,12 +74,19 @@ type Services struct {
 
 func AuthMiddleware(svc *Services) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		var raw string
+		// 1) header Authorization: Bearer xxx (正常 fetch / ajax)
 		header := c.GetHeader("Authorization")
-		if !strings.HasPrefix(header, "Bearer ") {
+		if strings.HasPrefix(header, "Bearer ") {
+			raw = strings.TrimPrefix(header, "Bearer ")
+		} else {
+			// 2) query ?token=xxx (EventSource 不能带 header, 退到 query param)
+			raw = c.Query("token")
+		}
+		if raw == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing_token"})
 			return
 		}
-		raw := strings.TrimPrefix(header, "Bearer ")
 		claims, err := svc.Auth.ValidateToken(c.Request.Context(), raw)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
@@ -173,6 +181,7 @@ func NewRouter(svc *Services) *gin.Engine {
 					routePath := strings.ReplaceAll(name, "_", "-")
 					out = append(out, gin.H{
 						"name":          name,
+						"display_name":  m.DisplayName,
 						"route_path":    routePath,
 						"module":        m.Module,
 						"table_name":    m.TableName,
@@ -186,6 +195,15 @@ func NewRouter(svc *Services) *gin.Engine {
 				}
 				c.JSON(200, gin.H{"tables": out, "total": len(out)})
 			})
+
+			// === SSE — 对话观察台实时数据源 ===
+			bus := GlobalObserveBus()
+			if bus != nil {
+				protected.GET("/admin/v1/stream/observe", bus.SSEHandler)
+				slog.Info("SSE observe handler registered", "path", "/admin/v1/stream/observe")
+			} else {
+				slog.Warn("GlobalObserveBus is nil — SSE observe endpoint skipped")
+			}
 		}
 
 		// Auth self-service
