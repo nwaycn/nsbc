@@ -64,6 +64,9 @@ type Services struct {
 	SessionMgr      *session.SessionManager
 	HealthCheck     func(ctx context.Context) map[string]any
 	BadcaseRepo     interface{} // *pg.BadcaseRepo (用 interface{} 避免循环 import; 断言时再取)
+	// BadcaseAggregate — 聚合 top N 拦截类型。由 main.go 注入（pg.BadcaseRepo.AggregateByType 包装）。
+	// 用函数签名避免 admin 依赖 pg 包（循环 import）。返回 []map 保证 JSON 直出。
+	BadcaseAggregate func(ctx context.Context, tenantID string, since time.Duration) ([]map[string]any, error)
 	LLMChat         func(ctx context.Context, systemPrompt, userText string) (string, error)
 	PgPool          *pgxpool.Pool // 供 NewDBRoutes 注册 51 张表的 PG CRUD 路由
 }
@@ -530,10 +533,19 @@ func NewRouter(svc *Services) *gin.Engine {
 				if err != nil || since <= 0 || since > 7*24*time.Hour {
 					since = 24 * time.Hour
 				}
-				c.JSON(200, gin.H{
-					"items": []any{}, // aggregate 结果由 main.go 注入 *pg.BadcaseRepo 时替换
-					"since": sinceStr,
-				})
+				tid := c.Param("tenant_id")
+
+				if svc.BadcaseAggregate == nil {
+					c.JSON(200, gin.H{"items": []any{}, "since": sinceStr, "note": "badcase repo not configured"})
+					return
+				}
+				items, err := svc.BadcaseAggregate(c.Request.Context(), tid, since)
+				if err != nil {
+					slog.Warn("badcase aggregate failed", "tenant", tid, "err", err)
+					c.JSON(502, gin.H{"error": "aggregate failed: " + err.Error(), "items": []any{}})
+					return
+				}
+				c.JSON(200, gin.H{"items": items, "since": sinceStr, "count": len(items)})
 			})
 
 			// POST /badcases/suggest — LLM 生成改进建议

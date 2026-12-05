@@ -78,6 +78,9 @@ func main() {
 	asrDriver := flag.String("asr", "mock", "ASR driver: mock|nway|ollama")
 	asrAddr := flag.String("asr-addr", "localhost:8888", "ASR TCP/HTTP addr")
 	llmDriver := flag.String("llm", "mock", "LLM driver: mock|ollama|openai")
+	llmAddr := flag.String("llm-addr", "http://localhost:11434/api/chat", "LLM endpoint (ollama: /api/chat, openai: /v1/chat/completions)")
+	llmModel := flag.String("llm-model", "llama3.1:8b", "LLM model name (ollama/openai)")
+	llmAPIKey := flag.String("llm-api-key", "", "LLM API key (openai 需要, ollama 空)")
 	ttsDriver := flag.String("tts", "mock", "TTS driver: mock|nway|elevenlabs")
 	ttsAddr := flag.String("tts-addr", "localhost:9999", "TTS TCP/HTTP addr")
 	flag.Parse()
@@ -224,10 +227,18 @@ func main() {
 	// LLM
 	switch *llmDriver {
 	case "ollama":
-		slog.Info("LLM", "driver", "ollama")
+		slog.Info("LLM", "driver", "ollama", "endpoint", *llmAddr, "model", *llmModel)
+		ollama := provider.NewOllamaLLM(*llmAddr, *llmModel, *llmAPIKey)
 		pool2.Register(provider.ProviderConfig{
 			Name: "ollama-llm", Type: provider.ProviderLLM, Driver: "ollama",
-			Address: "http://localhost:11434", Priority: 1, Enabled: true,
+			Address: *llmAddr, Priority: 1, Enabled: true,
+		}, ollama)
+	case "openai":
+		// 预留 — 暂不实现，fallback 到 mock
+		slog.Warn("LLM", "driver", "openai not yet implemented, using mock")
+		pool2.Register(provider.ProviderConfig{
+			Name: "openai-llm", Type: provider.ProviderLLM, Driver: "openai",
+			Address: *llmAddr, Priority: 1, Enabled: true,
 		}, &mockLLM{})
 	default:
 		slog.Info("LLM", "driver", "mock")
@@ -319,6 +330,8 @@ func main() {
 	authSvc := auth.NewAuthService(jwtMgr, userRepo)
 	roleChecker := auth.NewRoleChecker()
 	badcaseRepo := pg.NewBadcaseRepo(pool)
+	sessionEventRepo := pg.NewSessionEventRepo(pool)
+	sessionRepo := pg.NewSessionRepo(pool)
 
 	svcs := &admin.Services{
 		Auth:          authSvc,
@@ -328,6 +341,24 @@ func main() {
 		SessionMgr:    sessMgr,
 		BadcaseRepo:   badcaseRepo,
 		PgPool:        pool, // 51 张表 PG CRUD 路由
+		// BadcaseAggregate — 包装 pg.BadcaseRepo.AggregateByType，返回 []map 供 admin.go JSON 直出
+		BadcaseAggregate: func(ctx context.Context, tenantID string, since time.Duration) ([]map[string]any, error) {
+			items, err := badcaseRepo.AggregateByType(ctx, tenantID, since)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]map[string]any, 0, len(items))
+			for _, it := range items {
+				out = append(out, map[string]any{
+					"boundary_type": it.BoundaryType,
+					"action":        it.Action,
+					"count":         it.Count,
+					"sample_text":   it.SampleText,
+					"sample_reason": it.SampleReason,
+				})
+			}
+			return out, nil
+		},
 		LLMChat: func(ctx context.Context, systemPrompt, userText string) (string, error) {
 			llm, err := pool2.GetLLM(ctx)
 			if err != nil {
@@ -525,6 +556,76 @@ func main() {
 						ActionDest:   rec.ActionDest,
 						OriginalText: rec.OriginalText,
 						SafeText:     rec.SafeText,
+					})
+				},
+
+				// --- Session DB events — 主动写 agent_session_events 表 ---
+				// 让观察台 SSE 不再只靠 DBPoller 兜底（3s 延迟），而是事件一发生就入表。
+				OnSessionEvent: func(ctx context.Context, sessID, tenantID, callID string, seq int64, eventType, leg string, data map[string]any) {
+					if sessionEventRepo == nil {
+						return
+					}
+					var legPtr *string
+					if leg != "" {
+						l := leg
+						legPtr = &l
+					}
+					_ = sessionEventRepo.Save(ctx, &pg.AgentSessionEvent{
+						SessionID: sessID,
+						TenantID:  tenantID,
+						CallID:    callID,
+						Seq:       seq,
+						EventType: eventType,
+						Leg:       legPtr,
+						Data:      data,
+					})
+				},
+
+				// --- agent_sessions 主表生命周期 ---
+				// Upsert: NewSession 创建后立即 INSERT，让 agent_sessions 有行（ON CONFLICT DO NOTHING）。
+				// Finish: Run defer 里 UPDATE 最终快照（duration / final_intent / status / badcase）。
+				// 观察台 DBPoller 靠 updated_at 字段增量取新行 —— repo.FinishSession 里会写 updated_at = NOW()。
+				OnSessionUpsert: func(ctx context.Context, sess *session.SessionContext) {
+					if sessionRepo == nil {
+						return
+					}
+					var scenarioPtr, destPtr, lineGrpPtr *string
+					if sess.ScenarioID != "" {
+						s := sess.ScenarioID
+						scenarioPtr = &s
+					}
+					if sess.Destination != "" {
+						d := sess.Destination
+						destPtr = &d
+					}
+					if sess.LineGroup != "" {
+						lg := sess.LineGroup
+						lineGrpPtr = &lg
+					}
+					_ = sessionRepo.UpsertSession(ctx, &pg.AgentSession{
+						SessionID:  sess.SessionID,
+						TenantID:   sess.TenantID,
+						CallID:     sess.CallID,
+						ScenarioID: scenarioPtr,
+						Direction:  sess.Direction,
+						Destination: destPtr,
+						LineGroup:  lineGrpPtr,
+						Status:     "listening",
+						StartAt:    sess.StartTime,
+					})
+				},
+				OnSessionFinish: func(ctx context.Context, sess *session.SessionContext, terminationReason string) {
+					if sessionRepo == nil {
+						return
+					}
+					_ = sessionRepo.FinishSession(ctx, sess.SessionID, pg.FinishFields{
+						StartAt:           sess.StartTime,
+						Status:            sess.State,
+						FinalIntent:       sess.CurrentSkill,
+						IntentLevel:       sess.IntentLevel,
+						Badcase:           sess.Badcase,
+						TerminationReason: terminationReason,
+						TransferredTo:     sess.TransferDest,
 					})
 				},
 			}

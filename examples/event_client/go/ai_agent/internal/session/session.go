@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"event_client/ai_agent/internal/boundary"
@@ -108,6 +109,22 @@ type SessionDeps struct {
 	// BoundaryResult 被拦截时 async 写 boundary_events 表
 	BadcaseCollector func(ctx context.Context, ev BoundaryEventRecord)
 
+	// --- 数据库事件回调（可选，nil 时跳过） ---
+	// 由 cmd/agent/main.go 注入 pg.SessionEventRepo.Save —— 让观察台 SSE 不再只靠 poller 兜底。
+	// eventType 取值参考 pg/schema.go agent_session_events.event_type 注释:
+	//   greeting_done | asr_done | llm_done | tts_start | tts_done | boundary_blocked | transfer_start | session_end
+	// leg 取值 A | B | SYS；seq 由 Session 内部原子递增；data 放诊断字段。
+	OnSessionEvent func(ctx context.Context, sessionID, tenantID, callID string, seq int64, eventType, leg string, data map[string]any)
+
+	// --- agent_sessions 主表生命周期写入（可选，nil 时跳过） ---
+	// Upsert — NewSession 刚创建时调。让 agent_sessions 有 row（ON CONFLICT DO NOTHING）。
+	// main.go 包装 pg.SessionRepo.UpsertSession，fire-and-forget。
+	OnSessionUpsert func(ctx context.Context, sess *SessionContext)
+
+	// Finish — Run() defer 里调。补全 final_intent / duration / status / badcase。
+	// sess 已经是最终状态（State=ended, EndTime 已设, CurrentSkill 就是 final_intent）。
+	OnSessionFinish func(ctx context.Context, sess *SessionContext, terminationReason string)
+
 	// --- 事件回调（可选） ---
 	OnBoundaryEvent  func(ctx *SessionContext, eventType, action, safeText string)
 	OnIntentChange   func(ctx *SessionContext, newSkill string, confidence float64)
@@ -150,6 +167,9 @@ type Session struct {
 	sentenceSilenceStart time.Time // 静音开始时间（用于 grace period）
 	ttsPlaying           bool      // TTS 正在播放中（barge-in 门控）
 	ttsMu                sync.Mutex // 保护 ttsPlaying
+
+	// --- DB 事件 seq 计数器（per-session，原子递增）---
+	seq atomic.Int64
 }
 
 // vadGracePeriod 静音后多少 ms 真正切句 flush（简易版 400ms）
@@ -171,6 +191,18 @@ func NewSession(ctx context.Context, sess *SessionContext, deps SessionDeps) *Se
 	}
 	sess.StartTime = time.Now()
 	sess.State = StateGreeting
+
+	// --- agent_sessions 主表 INSERT (fire-and-forget) ---
+	// main.go 没注入 OnSessionUpsert 则跳过。
+	if deps.OnSessionUpsert != nil {
+		go func() {
+			defer func() { _ = recover() }()
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel2()
+			deps.OnSessionUpsert(ctx2, sess)
+		}()
+	}
+
 	return s
 }
 
@@ -207,6 +239,7 @@ func (s *Session) Run() error {
 	defer func() {
 		s.mu.Lock()
 		s.Sess.EndTime = time.Now()
+		prevState := s.Sess.State // 先抓前一状态（transferring 时 termination_reason 是 transfer）
 		s.Sess.State = StateEnded
 		s.mu.Unlock()
 		// 最后一句也要 flush 掉（CALL_END 时用户可能刚说完）
@@ -216,6 +249,28 @@ func (s *Session) Run() error {
 		if s.deps.OnSessionEnd != nil {
 			s.deps.OnSessionEnd(s.Sess)
 		}
+
+		// DB: agent_session_events 流水
+		s.fireEvent("session_end", "SYS", map[string]any{
+			"duration_ms": s.Sess.EndTime.Sub(s.Sess.StartTime).Milliseconds(),
+			"badcase":     s.Sess.Badcase,
+		})
+
+		// DB: agent_sessions 主表 UPDATE（最终快照）
+		terminationReason := "normal"
+		if prevState == StateTransferring || s.Sess.TransferDest != "" {
+			terminationReason = "transfer"
+		}
+		if s.deps.OnSessionFinish != nil {
+			sessSnapshot := s.Sess // 捕获指针引用
+			go func() {
+				defer func() { _ = recover() }()
+				ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel2()
+				s.deps.OnSessionFinish(ctx2, sessSnapshot, terminationReason)
+			}()
+		}
+
 		s.cancel()
 	}()
 
@@ -353,6 +408,13 @@ func (s *Session) flushAndRecognize(reason string) {
 	}
 	slog.Info("ASR transcript", "call", s.Sess.CallID, "text", text)
 
+	// DB: asr_done
+	s.fireEvent("asr_done", "A", map[string]any{
+		"reason":    reason,
+		"pcm_bytes": len(pcm),
+		"text":      text,
+	})
+
 	// 设 State → Thinking
 	s.mu.Lock()
 	s.Sess.Transcript = text
@@ -436,6 +498,14 @@ func (s *Session) RunTurn(userText string) error {
 		return fmt.Errorf("llm chat: %w", err)
 	}
 
+	// DB: llm_done
+	s.fireEvent("llm_done", "SYS", map[string]any{
+		"skill":       skillID,
+		"confidence":  confidence,
+		"rag_used":    ragUsed,
+		"reply_len":   len(reply),
+	})
+
 	// --- Step 4: Boundary Check ---
 	// boundary.SessionContext 和 session.SessionContext 独立定义（避免循环依赖），做字段映射
 	bdSess := &boundary.SessionContext{
@@ -468,6 +538,22 @@ func (s *Session) RunTurn(userText string) error {
 		bdResult = s.deps.BoundaryChecker.Check(s.ctx, bdSess, bdReply, safetyCfg)
 		slog.Debug("boundary check", "call", s.Sess.CallID, "passed", bdResult.Passed,
 			"action", bdResult.Action, "safe_text", len(bdResult.SafeText))
+
+		// DB: boundary_blocked（被拦截时写）
+		if !bdResult.Passed {
+			bdType := ""
+			for _, ev := range bdResult.Events {
+				if ev.BoundaryType != "" {
+					bdType = ev.BoundaryType
+					break
+				}
+			}
+			s.fireEvent("boundary_blocked", "SYS", map[string]any{
+				"boundary_type": bdType,
+				"action":        bdResult.Action,
+				"safe_text":     bdResult.SafeText,
+			})
+		}
 
 		// 回调: 边界事件
 		if len(bdResult.Events) > 0 && s.deps.OnBoundaryEvent != nil {
@@ -599,6 +685,11 @@ func (s *Session) speak(text string) error {
 	s.Sess.State = StateSpeaking
 	s.mu.Unlock()
 
+	// DB: tts_start
+	s.fireEvent("tts_start", "B", map[string]any{
+		"text_len": len(text),
+	})
+
 	if s.deps.TTSSynthesize == nil {
 		return nil
 	}
@@ -611,6 +702,11 @@ func (s *Session) speak(text string) error {
 	case s.OutAudio <- audio:
 	case <-s.ctx.Done():
 	}
+
+	// DB: tts_done
+	s.fireEvent("tts_done", "B", map[string]any{
+		"audio_bytes": len(audio),
+	})
 	return nil
 }
 
@@ -620,10 +716,33 @@ func (s *Session) Transfer(dest string) error {
 	s.Sess.State = StateTransferring
 	s.Sess.TransferDest = dest
 	s.mu.Unlock()
+
+	// DB: transfer_start
+	s.fireEvent("transfer_start", "SYS", map[string]any{
+		"dest": dest,
+	})
+
 	if s.deps.TransferRequest != nil {
 		return s.deps.TransferRequest(s.ctx, s.Sess.CallID, dest)
 	}
 	return nil
+}
+
+// fireEvent — DB 事件回调辅助。nil callback 直接跳过。
+// 每次调用 seq++，保证 (session_id, seq) 唯一，对应 PG UNIQUE 约束。
+// 用独立 goroutine + context.Background()，避免 session ctx cancel 时阻塞。
+func (s *Session) fireEvent(eventType, leg string, data map[string]any) {
+	if s.deps.OnSessionEvent == nil {
+		return
+	}
+	seq := s.seq.Add(1)
+	sess := s.Sess // 捕获引用
+	go func() {
+		defer func() { _ = recover() }() // goroutine 内 panic 隔离
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		s.deps.OnSessionEvent(ctx, sess.SessionID, sess.TenantID, sess.CallID, seq, eventType, leg, data)
+	}()
 }
 
 // =============================================================================

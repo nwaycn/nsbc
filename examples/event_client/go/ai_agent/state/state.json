@@ -2,28 +2,33 @@
   "project": "nsbc-ai-agent-commercial",
   "mode": "implementation",
   "started_at": "2026-12-03T00:00:00Z",
-  "updated_at": "2026-12-04T13:35:00Z",
-  "overall_progress_pct": 85,
+  "updated_at": "2026-12-04T18:30:00Z",
+  "overall_progress_pct": 92,
   "compilation": "go build ./ai_agent/... → PASS (exit 0)",
-  "mvp_scope": "tenant + auth + boundary + linegroup + session + skill + intent + provider + campaign + pg + admin + metrics + cmd/agent/main.go + admin workspace + SSE observe",
+  "mvp_scope": "tenant + auth + boundary + linegroup + session + skill + intent + provider + campaign + pg + admin + metrics + cmd/agent/main.go + admin workspace + SSE observe + Session DB writer + Ollama LLM + Badcase aggregate + Grafana",
   "modules": [
-    {"name": "pg",             "path": "internal/pg/pg.go",                      "status": "completed",   "lines": 280, "notes": "DDL 全部 IF NOT EXISTS, pgx/v5 pool, pgvector extension"},
-    {"name": "pg/crud",        "path": "internal/pg/crud.go",                   "status": "completed",   "lines": 990, "notes": "Repo[T] 泛型 + 51 张表全量 DisplayName 中文名 + Module 分组 + route_path"},
-    {"name": "tenant",         "path": "internal/tenant/*.go",                   "status": "completed",   "lines": 500, "notes": "4 文件: models+config_store+tenant_manager+line_config, viper 热更新, atomic.Value"},
-    {"name": "auth",           "path": "internal/auth/auth.go",                  "status": "completed",   "lines": 380, "notes": "JWT HS256, bcrypt, UserRepo 接口, RBAC 权限矩阵, fail-closed 租户隔离"},
-    {"name": "boundary",       "path": "internal/boundary/*.go",                 "status": "completed",   "lines": 520, "notes": "4 文件: models+checker+trie+patterns, 六层防线完整实现, trie 热替换, default patterns"},
-    {"name": "linegroup",      "path": "internal/linegroup/linegroup.go",        "status": "completed",   "lines": 400, "notes": "CarrierRouter 运营商前缀路由 + LineGroupManager 信号量硬控 + PickRouteGroup"},
-    {"name": "session",        "path": "internal/session/session.go",            "status": "completed",   "lines": 280, "notes": "FSM 6 状态 + Run 主循环 + Listen/Speak/Transfer + SessionManager 多实例"},
-    {"name": "skill",          "path": "internal/skill/skill.go",                "status": "completed",   "lines": 200, "notes": "ScenarioConfig + SkillNode + Flow 简化版 + atomic.Value 热替换"},
-    {"name": "intent",         "path": "internal/intent/intent.go",              "status": "completed",   "lines": 150, "notes": "SkillRouter keyword+LLM fallback + CarrierIntent 号段识别"},
-    {"name": "provider",       "path": "internal/provider/provider.go",          "status": "completed",   "lines": 280, "notes": "ProviderPool 三类 Provider + gobreaker 熔断器 + priority/weight 选路"},
-    {"name": "campaign",       "path": "internal/campaign/campaign.go",          "status": "completed",   "lines": 250, "notes": "CampaignScheduler + 并发 sem + DNC 接口 + RetryPolicy"},
-    {"name": "metrics",        "path": "internal/metrics/metrics.go",            "status": "completed",   "lines": 200, "notes": "promauto 自注册, 9 类指标覆盖收敛/外呼/Provider/HTTP"},
-    {"name": "admin",          "path": "internal/admin/admin.go",                "status": "completed",   "lines": 450, "notes": "Gin 路由 + AuthMiddleware(header+query param 双模式) + TenantMiddleware + schema API(display_name/route_path)"},
-    {"name": "admin/crud",     "path": "internal/admin/crud.go",                 "status": "completed",   "lines": 335, "notes": "registerDBRoutes[T] 泛型, 51 张表 RESTful 6 端点(GET list/GET/POST/PUT/PATCH/DELETE)"},
-    {"name": "admin/observe",  "path": "internal/admin/observe.go",              "status": "completed",   "lines": 440, "notes": "ObserveBus pub/sub + DBPoller 3s 轮询 + SSE endpoint /admin/v1/stream/observe + 15s keepalive"},
-    {"name": "admin/crud-ui",  "path": "internal/admin/crud-ui/index.html",       "status": "completed",   "lines": 2800, "notes": "Alpine.js + Tailwind SPA, 7 大专业设计器 + EventSource 实时观察台 + localStorage 持久化"},
-    {"name": "cmd/agent",      "path": "cmd/agent/main.go",                      "status": "completed",   "lines": 300, "notes": "启动脚手架: pg init → tenant load → provider reg → InitObserveBus → NewRouter → Start(ctx) goroutine → HTTP listen"}
+    {"name": "pg",                  "path": "internal/pg/pg.go",                       "status": "completed",   "lines": 280,  "notes": "DDL 全部 IF NOT EXISTS, pgx/v5 pool, pgvector extension"},
+    {"name": "pg/crud",             "path": "internal/pg/crud.go",                    "status": "completed",   "lines": 990,  "notes": "Repo[T] 泛型 + 51 张表全量 DisplayName 中文名 + Module 分组 + route_path"},
+    {"name": "pg/session_repo",     "path": "internal/pg/session_repo.go",            "status": "completed",   "lines": 110,  "notes": "UpsertSession (INSERT ON CONFLICT) + FinishSession (UPDATE final snapshot) — agent_sessions 主表生命周期"},
+    {"name": "pg/session_event",    "path": "internal/pg/session_event_repo.go",      "status": "completed",   "lines": 65,   "notes": "agent_session_events 流水表 Save — 7 种事件打点 (asr_done/llm_done/tts_start/tts_done/boundary_blocked/transfer_start/session_end)"},
+    {"name": "tenant",              "path": "internal/tenant/*.go",                    "status": "completed",   "lines": 500,  "notes": "4 文件: models+config_store+tenant_manager+line_config, viper 热更新, atomic.Value"},
+    {"name": "auth",                "path": "internal/auth/auth.go",                   "status": "completed",   "lines": 380,  "notes": "JWT HS256, bcrypt, UserRepo 接口, RBAC 权限矩阵, fail-closed 租户隔离"},
+    {"name": "boundary",            "path": "internal/boundary/*.go",                  "status": "completed",   "lines": 520,  "notes": "4 文件: models+checker+trie+patterns, 六层防线完整实现, trie 热替换, default patterns"},
+    {"name": "linegroup",           "path": "internal/linegroup/linegroup.go",         "status": "completed",   "lines": 400,  "notes": "CarrierRouter 运营商前缀路由 + LineGroupManager 信号量硬控 + PickRouteGroup"},
+    {"name": "session",             "path": "internal/session/session.go",             "status": "completed",   "lines": 400,  "notes": "FSM 6 状态 + Run 主循环 VAD ticker + RunTurn 完整链路 (SkillRouter→SystemPrompt→LLM→Boundary→TTS/Transfer) + 回调注入 OnSessionEvent/Upsert/Finish"},
+    {"name": "skill",               "path": "internal/skill/skill.go",                 "status": "completed",   "lines": 200,  "notes": "ScenarioConfig + SkillNode + Flow 简化版 + atomic.Value 热替换"},
+    {"name": "intent",              "path": "internal/intent/intent.go",               "status": "completed",   "lines": 150,  "notes": "SkillRouter keyword+LLM fallback + CarrierIntent 号段识别"},
+    {"name": "provider",            "path": "internal/provider/provider.go",            "status": "completed",   "lines": 280,  "notes": "ProviderPool 三类 Provider + gobreaker 熔断器 + priority/weight 选路"},
+    {"name": "provider/nway",       "path": "internal/provider/nway_{asr,tts,codec}.go", "status": "completed",   "lines": 300,  "notes": "真实 TCP 协议驱动 — ASR PCM8k→重采样16k / TTS v2 协议 HEAD+DATA*+END + 重采样16k→8k"},
+    {"name": "provider/ollama",     "path": "internal/provider/ollama.go",             "status": "completed",   "lines": 165,  "notes": "纯 stdlib HTTP POST /api/chat, 完整 messages 历史 + temperature option + TCP dial 健康检查"},
+    {"name": "campaign",            "path": "internal/campaign/campaign.go",           "status": "completed",   "lines": 250,  "notes": "CampaignScheduler + 并发 sem + DNC 接口 + RetryPolicy + dialFn 真实 nsbc originate"},
+    {"name": "daemon/sse_gateway",   "path": "internal/daemon/sse_gateway.go",          "status": "completed",   "lines": 420,  "notes": "SSE 事件路由 + CALL_ANSWERED→Session 生命周期 + WS 音频双向 + 双重 AI_SESSION_OPENED 门控"},
+    {"name": "metrics",             "path": "internal/metrics/metrics.go",             "status": "completed",   "lines": 200,  "notes": "promauto 自注册, 9 类指标覆盖收敛/外呼/Provider/HTTP/熔断器"},
+    {"name": "admin",               "path": "internal/admin/admin.go",                 "status": "completed",   "lines": 520,  "notes": "Gin 路由 + AuthMiddleware(header+query param 双模式) + TenantMiddleware + BadcaseAggregate 真实现"},
+    {"name": "admin/crud",          "path": "internal/admin/crud.go",                  "status": "completed",   "lines": 335,  "notes": "registerDBRoutes[T] 泛型, 51 张表 RESTful 6 端点(GET list/GET/POST/PUT/PATCH/DELETE)"},
+    {"name": "admin/observe",       "path": "internal/admin/observe.go",               "status": "completed",   "lines": 440,  "notes": "ObserveBus pub/sub + DBPoller 双轨 (event_id / updated_at) + SSE endpoint /admin/v1/stream/observe + 15s keepalive"},
+    {"name": "admin/crud-ui",       "path": "internal/admin/crud-ui/index.html",        "status": "completed",   "lines": 2800, "notes": "Alpine.js + Tailwind SPA, 7 大专业设计器 + EventSource 实时观察台 + localStorage 持久化"},
+    {"name": "cmd/agent",           "path": "cmd/agent/main.go",                       "status": "completed",   "lines": 500,  "notes": "pg init → tenant load → provider reg (mock/nway/ollama) → session_repo 注入 → InitObserveBus → NewRouter → SSE gateway → HTTP listen"}
   ],
   "admin_workspace_designers": [
     {"table": "scenarios",          "designer": "sceneDesigner",      "title": "🎯 场景设计器",         "tabs": "basic/flow/advanced/versions",              "notes": "可视化流程条: 开场→默认技能→意图路由→安全兜底→结束技能"},
@@ -39,10 +44,20 @@
     "endpoint": "GET /admin/v1/stream/observe?tenant=xxx&token=xxx",
     "auth": "query param token (EventSource 不能带 Authorization header)",
     "events_pushed": ["hello", "agent_session_events", "agent_sessions"],
-    "poller": "3s interval, max 200 rows/cycle, seed MAX(event_id) on startup",
+    "poller": "3s interval, max 200 rows/cycle, 双轨: agent_session_events 走 MAX(event_id); agent_sessions 走 MAX(updated_at) epoch",
     "pubsub": "per-subscriber channel buffer 64, slow consumer drops oldest",
     "keepalive": "15s SSE comment frame ': keepalive\\n\\n'",
     "critical_ordering": "InitObserveBus(pool) MUST run BEFORE NewRouter() — otherwise GlobalObserveBus() nil → handler skipped"
+  },
+  "session_db_writer": {
+    "architecture": "回调注入模式 — session.Session 不 import pg, cmd/agent/main.go 统一组装",
+    "callbacks": [
+      {"name": "OnSessionUpsert",  "trigger": "NewSession() 后立即 fire-and-forget", "method": "sessionRepo.UpsertSession(INSERT ON CONFLICT DO NOTHING)", "table": "agent_sessions", "row": "status=listening, start_at=now"},
+      {"name": "OnSessionFinish",  "Run() defer 结束前 (先抓 prevState 再置 Ended)", "method": "sessionRepo.FinishSession(UPDATE)", "table": "agent_sessions", "row": "end_at, duration_ms, status=ended/transferred, final_intent=CurrentSkill, badcase, termination_reason, updated_at=NOW()"},
+      {"name": "OnSessionEvent",    "fireEvent() 每次调用 (asr_done/llm_done/tts_start/tts_done/boundary_blocked/transfer_start/session_end)", "method": "sessionEventRepo.Save", "table": "agent_session_events", "row": "(session_id, seq) 唯一, 每次 seq++ 原子"},
+      {"name": "BadcaseCollector", "BoundaryResult!Passed 时 async goroutine", "method": "badcaseRepo.SaveBoundaryEvent", "table": "boundary_events"}
+    ],
+    "safety": "goroutine 内 defer recover() + context.Background() + 2s timeout — session ctx cancel 不阻塞"
   },
   "deploy": {
     "remote_host": "10.0.0.80",
@@ -56,27 +71,34 @@
     "restart_script": "bash /tmp/restart.sh",
     "admin_url": "http://10.0.0.80:8080/",
     "admin_user": "admin",
-    "admin_pass": "admin123"
+    "admin_pass": "admin123",
+    "verify_sql": [
+      "SELECT * FROM agent_sessions ORDER BY start_at DESC LIMIT 10;",
+      "SELECT * FROM agent_session_events ORDER BY event_id DESC LIMIT 20;",
+      "SELECT boundary_type, COUNT(*) FROM boundary_events GROUP BY boundary_type ORDER BY COUNT DESC LIMIT 10;"
+    ]
   },
   "commits": [
     {"hash": "369827f", "msg": "feat(ai_agent): add admin DB console with generic CRUD for 51 tables", "files": 9, "insertions": 1987, "date": "2026-12-04"},
-    {"hash": "7dcd3e5", "msg": "feat(ai_agent): professional admin workspace with 7 design tools + SSE live observe", "files": 5, "insertions": 2840, "date": "2026-12-04"}
+    {"hash": "7dcd3e5", "msg": "feat(ai_agent): professional admin workspace with 7 design tools + SSE live observe", "files": 5, "insertions": 2840, "date": "2026-12-04"},
+    {"hash": "a3fc58d", "msg": "docs(ai_agent/state): update handoff and state after admin workspace + SSE delivery", "files": 3, "insertions": 252, "date": "2026-12-04"}
   ],
   "critical_pitfalls": [
     "InitObserveBus(pool) 必须在 NewRouter() 之前调用 — 否则 GlobalObserveBus() 返回 nil → SSE handler 跳过注册 (WARN log 可见)",
     "EventSource 不能设 Authorization header → AuthMiddleware 加了 ?token=xxx query param fallback",
     "Alpine 3 CDN 没有 $persist 内置 (Alpine 2 API) → 用原生 localStorage 代替",
     "authMiddleware → tenantGroup 路径 /admin/v1/tenants/:tenant_id/db/xxx → 前端路由拼 URL 必须用 route_path (短横线) 不是 table_name (下划线)",
-    "SSE DBPoller 不依赖谁写 agent_session_events — 只要 DB 有新行就能被观察台看到 (3s 延迟)"
+    "SSE DBPoller 双轨差异 — agent_session_events 用 event_id BIGSERIAL; agent_sessions 用 updated_at TIMESTAMPTZ epoch",
+    "agent_sessions 表必须有 updated_at 列 — observe.go DBPoller 靠它做增量识别, schema.go ALTER TABLE 已补 IF NOT EXISTS",
+    "OnSessionFinish 回调里 prevState 必须在 State=Ended 赋值前抓取 — 否则 termination_reason 判断 transfer 时永远 false",
+    "DB writer goroutine 必须加 defer recover() — repo 内部 panic 会炸 Session.Run 主循环",
+    "Provider/Ollama Ready() 用 TCP dial 代替完整 HTTP 请求 — 3s timeout 更轻量",
+    "badcaseRepo.AggregateByType 包装返回 []map[string]any — admin.Services.BadcaseAggregate 用函数字段避免 pg 循环依赖"
   ],
   "remaining_work": [
-    "1. 真实 Provider 实现 — 从简易版 main.go 搬 nasr-client/ntts-client TCP 协议到 NWayASR/NWayTTS 驱动",
-    "2. Session.RunTurn 完整串 SkillRouter + BoundaryChecker + LLM Chat + TTS — 目前只初始化",
-    "3. nsbc-web ai-request-dial 真实 HTTP 调用 — CampaignScheduler.dialFn 注入点",
-    "4. 真实 Session 写 DB — session.Session 当前不写 agent_session_events 表, 观察台靠 poller 兜底",
-    "5. Badcase 学习闭环 — 通话后 Badcase 标记 → 热词统计 → trigger_words 建议",
-    "6. 单元测试 — 每个包基础 UT",
-    "7. Grafana 看板配置 — Prometheus 指标对应的 Dashboard JSON"
+    "1. Badcase 学习闭环 — LLM 生成 trigger_words 建议 + Postgres INSERT 自动写 knowledge_chunks",
+    "2. 单元测试 — 每个包基础 UT (session/repo/provider)",
+    "3. OpenAI/DeepSeek LLM 驱动 — main.go case openai 预留, 暂 mock fallback"
   ],
   "dependencies": {
     "go_module": "event_client (examples/event_client/go/go.mod)",
@@ -96,6 +118,12 @@
       "AGENT_PG_DSN (default postgresql://localhost:5432/nsbc_agent?sslmode=disable)",
       "AGENT_JWT_SECRET (>=32 bytes, openssl rand -hex 32)",
       "nsbc-api-base / nsbc-api-token (SSE daemon mode)"
-    ]
+    ],
+    "external_ollama": {
+      "driver": "ollama.go 纯 stdlib net/http, 无 go.mod 新增依赖",
+      "protocol": "POST /api/chat 同步模式 (stream: false)",
+      "sample_rate_input": "ASR 8kHz 16bit PCM16_LE (NWayASR upsample 到 16kHz)",
+      "sample_rate_output": "TTS 8kHz 16bit PCM16_LE (NWayTTS 下采样 16k→8k, c 侧 format=1 固定 8kHz)"
+    }
   }
 }

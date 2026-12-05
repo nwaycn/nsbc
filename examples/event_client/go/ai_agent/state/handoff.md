@@ -294,13 +294,23 @@ commit 7dcd3e5 — professional admin workspace with 7 design tools + SSE live o
 | **route_path vs table_name** | `agent_session_events` (下划线) 不能直接拼 URL，后端路由注册用的是 `agent-session-events` (短横线) | schema API 加 `route_path: strings.ReplaceAll(name, "_", "-")` 字段，前端用它拼 URL |
 | **DB Poller 不依赖 Session 写表** | session.Session 当前不写 agent_session_events 表 → 观察台靠 3s poller 兜底，只要 DB 有新行就能推 | 这是**设计正确** — 不依赖谁在写 DB |
 | **AuthMiddleware 双路径** | header 正常 fetch/ajax 走 Authorization，EventSource 走 query param | 两者都支持，代码里先查 header，再 fallback query |
+| **agent_sessions 必须有 updated_at 列** | observe.go DBPoller 靠 `SELECT MAX(updated_at)` 做 agent_sessions 增量识别，旧 DB 没这列 → 永远走 fallback `NOW()` | schema.go 已补 `ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`；FinishSession UPDATE 时显式写 `updated_at = NOW()` |
+| **OnSessionFinish prevState 抓时机** | 先置 `State=Ended` 再抓 prevState → `termination_reason` 判断 transfer 时永远 false（prevState 已经是 Ended） | **在置 `s.Sess.State = StateEnded` 之前**先抓 `prevState := s.Sess.State` |
+| **DB writer goroutine 必须加 recover()** | fireEvent / OnSessionUpsert / OnSessionFinish 都是 goroutine + context.Background()，repo 内部 panic 会炸 Session.Run 主循环 | 每个 goroutine 加 `defer func() { _ = recover() }()` |
+| **Ollama Ready() 用 TCP dial** | HTTP GET /api/tags 健康检查 1s+ 延迟，而且 Ollama 没启动就会返回连接错误但信息不够准 | 用 3s timeout TCP dial 直接探活 host:port，比 HTTP 轻量 |
 
-### SSE 实时架构
+### SSE 实时架构（Session DB writer 已接入）
 
 ```
+Session.Run() / RunTurn() / speak() / Transfer()
+  ├── OnSessionUpsert   ──► agent_sessions (INSERT status=listening)
+  ├── fireEvent() ×7    ──► agent_session_events (流水: asr_done / llm_done / tts_start / tts_done / boundary_blocked / transfer_start / session_end)
+  └── OnSessionFinish   ──► agent_sessions (UPDATE final snapshot + updated_at=NOW())
+         │
+         ▼
 DB (PostgreSQL)
-  ├── agent_session_events  → pollEventTable(event_id > last_id, 3s, max 200 rows)
-  └── agent_sessions        → pollSessionTable(updated_at epoch > last, 3s)
+  ├── agent_session_events  → pollEventTable(event_id > last_id, 3s, max 200 rows)  ← event_id BIGSERIAL
+  └── agent_sessions        → pollSessionTable(updated_at epoch > last, 3s)          ← updated_at TIMESTAMPTZ ✓
          │
          ▼
   ObserveBus goroutine — broadcast() 带缓冲 channel 64, 消费者慢自动丢最旧
@@ -335,19 +345,40 @@ curl -N -m 5 "http://10.0.0.80:8080/admin/v1/stream/observe?token=..."
 #   data: {"status":"connected", "subscribe":1, ...}
 ```
 
-### Session 未写 DB 的现状
+### Session 写 DB 已实现（callback injection 模式）
 
-**重要**：`session.Session` 内部 `RunTurn()` 当前只调 LLM，**不写 `agent_session_events` 表**。观察台靠 DB Poller 兜底 — 只要 DB 有新行（谁写都行：未来 nsbcd / nsbc-web / 外部工具）就能被看到（最多 3s 延迟）。
+**已接入 4 条写入链路**，全部 fire-and-forget goroutine + `context.Background()` + 2s timeout + `defer recover()`：
 
-后续如果要让 Session 内部主动推事件，可以在 `RunTurn()` 关键节点调 `ObserveBus.Broadcast()` 直接推到 pub/sub，DB Poller 就不用等 3s 了。
+| 回调 | 触发点 | 写入表 | SQL 语义 |
+|------|--------|--------|----------|
+| `OnSessionUpsert` | `NewSession()` 后立即 | `agent_sessions` | `INSERT ... ON CONFLICT (session_id) DO NOTHING` — status=listening |
+| `OnSessionFinish` | `Run()` defer 结束前（先抓 prevState） | `agent_sessions` | `UPDATE ... SET end_at, duration_ms, status, final_intent, badcase, termination_reason, updated_at = NOW()` |
+| `OnSessionEvent`  | `fireEvent()` 每次调用 | `agent_session_events` | `INSERT ON CONFLICT (session_id, seq) DO NOTHING` — 7 种事件类型 × seq 原子递增 |
+| `BadcaseCollector` | `BoundaryResult!Passed` 时 | `boundary_events` | INSERT — 独立 goroutine（原有） |
 
-### 本次未做
+**解耦设计**：`session.Session` 不 import `pg` 包。所有 PG repo 都由 `cmd/agent/main.go` 组装，通过函数字段注入到 `SessionDeps`。这样 session 层可以在测试里用 stub repo 替换。
 
-- Session.RunTurn() 完整串 SkillRouter + BoundaryChecker + LLM + TTS（只初始化，没调用链）
-- 真实 Provider（nasr-client/ntts-client TCP 协议）
-- Badcase 闭环学习
-- Grafana 看板配置
-- 单元测试
+**关键约束**：agent_sessions 表必须有 `updated_at` TIMESTAMPTZ 列（`schema.go` ALTER TABLE 已补 IF NOT EXISTS）。`observe.go` DBPoller 靠它做增量识别——没这列永远走 fallback。
+
+### 本轮新增/修改文件
+
+| 文件 | 类型 | 量 | 说明 |
+|------|------|----|------|
+| `internal/pg/session_repo.go` | **新建** | +110 行 | `UpsertSession` + `FinishSession` + `FinishFields` — agent_sessions 主表生命周期 |
+| `internal/pg/session_event_repo.go` | **新建** | +65 行 | `Save` — agent_session_events 流水表写入 |
+| `internal/provider/ollama.go` | **新建** | +165 行 | 纯 stdlib HTTP POST `/api/chat`，完整 messages 历史 + temperature option + TCP dial 健康检查 |
+| `docs/grafana-dashboard.json` | **新建** | +250 行 | 9 类 Prometheus 指标的 Grafana 面板 JSON，直接 Import |
+| `internal/session/session.go` | 修改 | +119 行 | 新增 `OnSessionUpsert`/`OnSessionFinish` 回调字段 + `fireEvent` 辅助 + 7 个事件打点 + NewSession/Run defer 触发点 |
+| `cmd/agent/main.go` | 修改 | +105 行 | `sessionRepo`/`sessionEventRepo` 注入 + Ollama driver 接入 + 3 个新 LLM flags (`--llm-addr` `--llm-model` `--llm-api-key`) |
+| `internal/admin/admin.go` | 修改 | +20 行 | `GET /tenants/:tid/badcases` 从占位 → 真实调用 `BadcaseRepo.AggregateByType` |
+| `internal/pg/schema.go` | 修改 | +2 行 | agent_sessions 补 `updated_at TIMESTAMPTZ DEFAULT NOW()` + ALTER TABLE upgrade 分支 |
+
+### 剩余未做（本轮之后）
+
+- Badcase 学习闭环 — LLM 生成 trigger_words 建议 + Postgres INSERT 自动写 knowledge_chunks
+- 单元测试 — session / session_repo / ollama 基础 UT
+- OpenAI/DeepSeek LLM 驱动 — `main.go` case "openai" 预留（当前 mock fallback）
+- state.json / handoff.md 更新后提交 git commit
 
 
 所有代码**严格对应文档规格**——实现和文档一致，改文档时同步改代码。
