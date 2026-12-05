@@ -1644,12 +1644,13 @@ static void new_branch(char *out, size_t outsz)
              r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
 }
 
-/* 在本腿对话内构造请求（CANCEL/ACK/BYE/re-INVITE） */
+/* 在本腿对话内构造请求（CANCEL/ACK/BYE/re-INVITE/UPDATE/INFO/MESSAGE...） */
 static int build_dlg_req(b2b_core_t *co, b2b_leg_t *l,
                          sip_method_t method, long cseq,
                          const char *ruri, const char *to_with_tag,
                          const char *branch, const char *extra,
                          const char *body, size_t bodylen,
+                         const char *content_type,
                          char *out, size_t outsz)
 {
     const char *mn = "BYE";
@@ -1793,7 +1794,12 @@ static int build_dlg_req(b2b_core_t *co, b2b_leg_t *l,
     s.transport = tr; s.branch = branch; s.max_forwards = 70;
     s.user_agent = co->cfg.user_agent;
     s.extra = ex[0] ? ex : NULL; s.body = body; s.bodylen = bodylen;
-    s.content_type = bodylen ? "application/sdp" : NULL;
+    /* ★ content_type 由调用者显式传入：
+     *   re-INVITE/UPDATE(SDP) → "application/sdp"
+     *   INFO(Media Control XML) → 从原请求 SIP_H_CONTENT_TYPE 提取
+     *   MESSAGE → 从原请求提取（text/plain 等）
+     *   NULL → sip_build_request 按默认规则处理：bodylen>0 默认 application/sdp */
+    s.content_type = content_type;
     return sip_build_request(out, outsz, &s);
 }
 
@@ -2380,11 +2386,17 @@ static void call_aor_of(const b2b_call_t *c, int li, char *out, size_t outsz);
 static int build_dlg_req(b2b_core_t *co, b2b_leg_t *l,
                          sip_method_t method, long cseq, const char *ruri,
                          const char *to_with_tag, const char *branch,
-                         const char *extra, const char *body,
-                         size_t bodylen, char *out, size_t outsz);
+                         const char *extra, const char *body, size_t bodylen,
+                         const char *content_type,
+                         char *out, size_t outsz);
 static sip_txn_t *send_invite_b(b2b_call_t *c, int leg_idx,
                                 const char *body, size_t bodylen, int reinv,
                                 const char *extra /* History-Info 等额外头块，自带 CRLF */);
+/* RFC 3515 REFER 相关（定义在文件后部，cli_tu/b2b_server_tu 先用到） */
+static int b2b_send_refer_notify(b2b_call_t *c, int refer_leg,
+                                 int sipfrag_status,
+                                 const char *subscription_state);
+static int b2b_refer_invite_dest(b2b_call_t *call);
 
 /* RFC 4028：解析 Session-Expires 值，兼容两种存储形态——
  *   1) 协商后的完整头行 "Session-Expires: N;refresher=x\r\n"
@@ -3026,7 +3038,7 @@ static void send_ack_leg(b2b_call_t *c, int leg)
     char out[SIP_MAX_MSG];
     int n = build_dlg_req(co, l, SIP_M_ACK, l->cseq,
                           l->target[0] ? l->target : l->ruri, to, branch,
-                          NULL, NULL, 0, out, sizeof(out));
+                          NULL, NULL, 0, NULL, out, sizeof(out));
     if (n > 0) {
         /* 设本地发送端口：ACK 走对话已建立的路径，用 out_prof */
         struct sip_profile *op = c->out_prof ? c->out_prof : c->prof;
@@ -3053,7 +3065,7 @@ static void send_ack_non2xx(b2b_call_t *c, int leg)
     char out[SIP_MAX_MSG];
     int n = build_dlg_req(co, l, SIP_M_ACK, l->cseq,
                           l->target[0] ? l->target : l->ruri, to,
-                          l->last_branch, NULL, NULL, 0,
+                          l->last_branch, NULL, NULL, 0, NULL,
                           out, sizeof(out));
     if (n > 0) {
         /* 设本地发送端口：ACK 走对话已建立的路径，用 out_prof */
@@ -3689,6 +3701,27 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 /* ★ ringback：originate A 腿接通 → 只停 stop_on_answer=1 的
                  * (ringback)，playback/endless_playback 继续 */
                 pb_stop_by_flag(c, 1);
+                /* ★★★ RFC 3515 REFER blind transfer：INVITE dest 接通
+                 * sipfrag "200 OK" + Subscription-State: terminated reason=success
+                 * 注意：NOTIFY terminated 发在 refer_leg（UA 腿）dialog 上。
+                 * UA 腿已经 BYE 200 OK 了 → dlg 可能已空，尽力而为，发不出去 skip。
+                 * UA 收到 BYE 已知 dialog 结束，NOTIFY 只是额外告知 transfer 成功。 */
+                if (c->refer_dest[0]) {
+                    /* ★ C 已接通：把 relay 的 leg0 侧 peer 从 A 切到 C，
+                     *   sdp0=leg0.answer(C 的 answer)，sdp1=leg1 当前生效 SDP(B)。
+                     *   bridge_confirm 幂等：relay 已存在 → 只更新 peer/PT。 */
+                    const char *sdp1 = c->leg[1].answer_len
+                                     ? c->leg[1].answer : c->leg[1].offer;
+                    size_t len1 = c->leg[1].answer_len
+                                ? c->leg[1].answer_len : c->leg[1].offer_len;
+                    maybe_restart_media(c, a->answer, a->answer_len, sdp1, len1);
+                    int rc = b2b_send_refer_notify(c, c->refer_leg, 200,
+                                                   "terminated;reason=success");
+                    llog(LOG_INFO, "b2b",
+                         "REFER transfer SUCCESS: media re-bridged, NOTIFY rc=%d dest=%s callid=%s",
+                         rc, c->refer_dest, c->leg[0].callid);
+                    c->refer_dest[0] = '\0';  /* 清标记，幂等 */
+                }
                 send_ack_leg(c, 0);
                 call_unlock(c);
                 return;
@@ -3707,6 +3740,20 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             /* 401/407 超限、302 超限/重发失败、其他 3xx-6xx：bridge A 腿直接终止 */
             send_ack_non2xx(c, 0);
             a->state = LEG_TERMINATED;
+            /* ★★★ RFC 3515 REFER blind transfer：INVITE dest 失败
+             * sipfrag "4xx/5xx" + Subscription-State: terminated reason=failed
+             * transfer 失败 → B 腿保持通话，dest 尝试终止（但已结束）。 */
+            if (c->refer_dest[0]) {
+                /* C 拒绝：关掉为 C 建的 UAC dialog，B 腿保持通话 */
+                if (a->dlg && co->cfg.dlg) { dlg_close(co->cfg.dlg, a->dlg); }
+                a->dlg = NULL;
+                int rc = b2b_send_refer_notify(c, c->refer_leg, st,
+                                               "terminated;reason=failed");
+                llog(LOG_INFO, "b2b",
+                     "REFER transfer FAIL NOTIFY st=%d rc=%d dest=%s callid=%s",
+                     st, rc, c->refer_dest, c->leg[0].callid);
+                c->refer_dest[0] = '\0';  /* 清标记，幂等 */
+            }
             call_unlock(c);
             return;
         }
@@ -3717,6 +3764,18 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             b2b_forget_txn_locked(c, t);
             disarm_noanswer_timer(c);
             a->state = LEG_TERMINATED;
+            /* ★★★ RFC 3515 REFER blind transfer：INVITE dest 超时
+             * sipfrag "408 Request Timeout" + terminated reason=failed */
+            if (c->refer_dest[0]) {
+                if (a->dlg && co->cfg.dlg) { dlg_close(co->cfg.dlg, a->dlg); }
+                a->dlg = NULL;
+                int rc = b2b_send_refer_notify(c, c->refer_leg, 408,
+                                               "terminated;reason=failed");
+                llog(LOG_INFO, "b2b",
+                     "REFER transfer TIMEOUT NOTIFY rc=%d dest=%s callid=%s",
+                     rc, c->refer_dest, c->leg[0].callid);
+                c->refer_dest[0] = '\0';
+            }
             call_unlock(c);
             return;
         }
@@ -4698,6 +4757,31 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
              * 同时覆盖 BYE 入站转发 (hangup_by!=0) 和 API 挂断 (send_bye_leg 设 TERMINATING)。
              * 无论 2xx 还是非 2xx — 既然在发 BYE，通话就该结束。 */
             if (IS_BYE_OUT(0)) {
+                /* ★★★ RFC 3515 REFER blind transfer 特殊拦截 ★★★
+                 * call->refer_dest[0] 非空 → 这是 REFER transfer 的 UA 腿 BYE 响应，
+                 * 不要 call_destroy —— 重置 UA leg + INVITE dest(C)，
+                 * B 腿保持通话，C 接通后桥接 B ↔ C。
+                 * 正常 BYE（非 REFER 来源）走下面 call_destroy 路径。 */
+                if (c->refer_dest[0]) {
+                    llog(LOG_INFO, "b2b",
+                         "REFER transfer: UA leg BYE st=%d → reset + INVITE dest=%s",
+                         st, c->refer_dest);
+                    leg_txn_store(&c->leg[0].out_txn, NULL);  /* 先清 BYE txn 槽 */
+                    call_unlock(c);
+                    /* b2b_refer_invite_dest 内部自己拿 call lock + 跑 resolve + 发 INVITE */
+                    int rc = b2b_refer_invite_dest(c);
+                    if (rc != NSBC_OK) {
+                        llog(LOG_WARN, "b2b",
+                             "REFER transfer INVITE dest failed rc=%d → fallback call_destroy", rc);
+                        pthread_mutex_lock(&c->lock);
+                        c->leg[0].state = LEG_TERMINATED;
+                        c->leg[1].state = LEG_TERMINATED;
+                        c->refer_dest[0] = '\0';  /* 清 refer 标记防止循环 */
+                        call_unlock(c);
+                        call_destroy(c);
+                    }
+                    return;
+                }
                 llog(LOG_INFO, "b2b",
                      "BYE A-leg final st=%d hangup_by=%d → call_destroy callid=%s",
                      st, c->hangup_by, c->leg[0].callid);
@@ -4814,6 +4898,26 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
              * 若走 call_destroy，其 detach 看到的槽位已是 NULL，不会重复。 */
             b2b_forget_txn_locked(c, t);
             if (IS_BYE_OUT(0)) {
+                /* ★★★ RFC 3515 REFER blind transfer 特殊拦截（timeout 版本）
+                 * BYE UA timeout → UA 不响应，dialog 可能已死 → 但 dest INVITE 还是可以走，
+                 * 因为 UA 腿 leg 槽位里的 from/callid/to/target 都还在。 */
+                if (c->refer_dest[0]) {
+                    llog(LOG_INFO, "b2b",
+                         "REFER transfer: UA leg BYE TIMEOUT → reset + INVITE dest=%s",
+                         c->refer_dest);
+                    leg_txn_store(&c->leg[0].out_txn, NULL);
+                    call_unlock(c);
+                    int rc = b2b_refer_invite_dest(c);
+                    if (rc != NSBC_OK) {
+                        llog(LOG_WARN, "b2b",
+                             "REFER transfer INVITE dest failed rc=%d → fallback call_destroy", rc);
+                        pthread_mutex_lock(&c->lock);
+                        c->refer_dest[0] = '\0';
+                        call_unlock(c);
+                        call_destroy(c);
+                    }
+                    return;
+                }
                 llog(LOG_WARN, "b2b",
                      "BYE TIMEOUT: A leg no 200 OK, hangup_by=%d → force call_destroy callid=%s",
                      c->hangup_by, c->leg[0].callid);
@@ -5031,7 +5135,7 @@ static void send_cancel_req(b2b_call_t *c, int leg)
     int n = build_dlg_req(co, l, SIP_M_CANCEL, l->cseq,
                           l->target[0] ? l->target : l->ruri,
                           NULL /*To 无 tag 与 INVITE 同*/, branch,
-                          NULL, NULL, 0, out, sizeof(out));
+                          NULL, NULL, 0, NULL, out, sizeof(out));
     if (n <= 0)
         return;
     /* 设本地发送端口：与初始 INVITE 一致，用 out_prof */
@@ -5246,7 +5350,7 @@ static void send_bye_leg(b2b_call_t *c, int leg)
     char out[SIP_MAX_MSG];
     int n = build_dlg_req(co, l, SIP_M_BYE, cs,
                           l->target[0] ? l->target : l->ruri, to, branch,
-                          NULL, NULL, 0, out, sizeof(out));
+                          NULL, NULL, 0, NULL, out, sizeof(out));
     if (n <= 0) {
         llog(LOG_WARN, "b2b", "★BYE build_dlg_req FAIL leg=%d n=%d", leg, n);
         return;
@@ -7063,6 +7167,7 @@ static void handle_indialog_invite(b2b_call_t *c, int leg, sip_txn_t *t,
         int n = build_dlg_req(co, o, SIP_M_INVITE, cs,
                               o->target[0] ? o->target : o->ruri, to,
                               branch, NULL, fwd_sdp, fwd_sdp_len,
+                              "application/sdp",
                               out, sizeof(out));
         if (n > 0) {
             /* 设本地发送端口：对话已建立，用 out_prof 端口 */
@@ -7566,8 +7671,9 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
 
         char extra[512];
         extra[0] = '\0';
-        if (m->body.len)
-            snprintf(extra, sizeof(extra), "Content-Type: application/sdp\r\n");
+        /* ★ 不再在 extra 里写 Content-Type —— build_dlg_req 通过 content_type 参数统一处理，
+         * 避免 sip_build_request 自动追加导致头重复（之前 re-INVITE/UPDATE/INFO/MESSAGE
+         * 全部存在这个 bug，INFO 最明显因为 XML body 被错误套了 application/sdp）。 */
 
         char branch[40];
         new_branch(branch, sizeof(branch));
@@ -7583,6 +7689,7 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                               extra[0] ? extra : NULL,
                               m->body.len ? m->body.p : NULL,
                               m->body.len,
+                              m->body.len ? "application/sdp" : NULL,
                               out, sizeof(out));
         if (n > 0) {
             leg_txn_store(&o->out_txn, txn_client_new(
@@ -7687,20 +7794,85 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
              is_attended ? "attended" : "blind",
              leg, refer_to, cid->value.p);
 
-        /* 1. 先对 REFER 发起腿回 202 Accepted（RFC 3515 要求必须立刻响应） */
-        respond_txn(co, t, 202, NULL, NULL, NULL, 0);
+        /* === 状态存储（后续 INVITE dest / NOTIFY terminated 要用） === */
+        c->refer_leg = leg;  /* 发起 REFER 的腿——NOTIFY 发在这条 dialog 上 */
+        snprintf(c->refer_dest, sizeof(c->refer_dest), "%s", refer_to);
 
-        /* 2. b2b_transfer_call 内部持锁 + b2b_send_refer + 重建桥（异步）。
-         *    blind 模式传 replaces=NULL，attended 模式传解析好的 Replaces 串。 */
+        /* ★ 快照 A 的 dialog 标识：BYE A 后 leg[ua] 会被重置给 C，
+         * 最终 NOTIFY(terminated) 必须仍按原 A 的 dialog 标识发出。 */
+        snprintf(c->refer_ua_callid, sizeof(c->refer_ua_callid), "%s", l->callid);
+        snprintf(c->refer_ua_uri, sizeof(c->refer_ua_uri), "%s",
+                 l->target[0] ? l->target : l->ruri);
         {
-            int rc = b2b_transfer_call(
-                c, other, refer_to,
-                is_attended ? CCF_XFER_CONSULTED : CCF_XFER_BLIND,
-                NULL,
-                is_attended ? replaces : NULL);
+            int ua_is_uas = (l->dlg && l->dlg->dir == DLG_UAS);
+            if (ua_is_uas) {
+                /* UAS：本地 From = INVITE To + loc_tag；对端 To = From URI + rem_tag */
+                snprintf(c->refer_ua_from, sizeof(c->refer_ua_from), "%s;tag=%s",
+                         l->to, l->loc_tag);
+                char from_uri[B2B_HDR_MAX];
+                strip_tag_str(from_uri, sizeof(from_uri), l->from);
+                snprintf(c->refer_ua_to, sizeof(c->refer_ua_to), "%s;tag=%s",
+                         from_uri, l->rem_tag[0] ? l->rem_tag : "-");
+            } else {
+                snprintf(c->refer_ua_from, sizeof(c->refer_ua_from), "%s", l->from);
+                snprintf(c->refer_ua_to, sizeof(c->refer_ua_to), "%s;tag=%s",
+                         l->to, l->rem_tag[0] ? l->rem_tag : "-");
+            }
+        }
+        c->refer_ua_dst = l->dst;
+        c->refer_ua_proto = l->proto;
+        c->refer_ua_reliable = l->reliable;
+        c->refer_ua_cseq = l->cseq;
+
+        /* === RFC 3515 202 Accepted + Subscription-State: active ===
+         * 202 响应通知 UA 订阅已建立，后续 NOTIFY 会经 sipfrag 传递结果。
+         * 之前只裸回 202 没 Subscription-State → UA 不知道订阅状态。 */
+        {
+            char extra[64];
+            snprintf(extra, sizeof(extra),
+                     "Subscription-State: active;expires=3600\r\n");
+            respond_txn(co, t, 202, extra, NULL, NULL, 0);
+        }
+
+        /* === 立即发 NOTIFY sipfrag "100 Trying" + active ===
+         * RFC 3515 §2.4.5：接受 REFER 后必须发 NOTIFY 告知 transfer 进展。
+         * 之前完全缺失 → UA 收不到任何状态，只有最终 BYE 或什么都没有。 */
+        {
+            int rc = b2b_send_refer_notify(c, leg, 100,
+                                           "active;expires=3600");
             if (rc != NSBC_OK) {
                 llog(LOG_WARN, "b2b",
-                     "REFER transfer failed rc=%d kind=%d callid=%s",
+                     "REFER NOTIFY active failed rc=%d leg=%d", rc, leg);
+                /* NOTIFY 失败不阻止 transfer 继续——这是可选状态通告 */
+            }
+        }
+
+        /* === 执行 transfer ===
+         * blind 模式：给 dest(refer_to) 发 INVITE（不是给 B 腿发 REFER！）
+         *   - INVITE 接通 → NOTIFY 200 OK terminated reason=success → BYE UA
+         *   - INVITE 失败 → NOTIFY 4xx/5xx terminated reason=failed → 保持通话
+         * attended 模式：暂不做，回 501。Replaces 头的完整接续逻辑需要重建
+         *   第三个 dialog，改动面大，先跳过。 */
+        {
+            int rc = NSBC_OK;
+            if (is_attended) {
+                /* attended transfer 暂不支持 → NOTIFY failed + 保持通话 */
+                llog(LOG_WARN, "b2b",
+                     "REFER attended transfer not yet supported callid=%s",
+                     cid->value.p);
+                b2b_send_refer_notify(c, leg, 501,
+                                      "terminated;reason=failed");
+                rc = NSBC_NOTSUP;
+            } else {
+                /* blind transfer —— 给 dest 发 INVITE */
+                rc = b2b_transfer_call(c, other, refer_to,
+                                       CCF_XFER_BLIND, NULL, NULL);
+            }
+            if (rc != NSBC_OK) {
+                /* 未进入 BYE→INVITE dest 流程：清标记，避免后续 BYE 误触发 transfer */
+                c->refer_dest[0] = '\0';
+                llog(LOG_WARN, "b2b",
+                     "REFER transfer fail rc=%d kind=%d callid=%s",
                      rc, is_attended, cid->value.p);
             }
         }
@@ -7769,12 +7941,10 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             l->offer_len = m->body.len;
         }
 
-        /* 构建 extra：透传 Content-Type (UPDATE 可能带 SDP) */
+        /* 构建 extra：UPDATE 可能带 SDP body，但 Content-Type 统一由 content_type 参数处理 */
         char extra[512];
         extra[0] = '\0';
-        if (m->body.len) {
-            snprintf(extra, sizeof(extra), "Content-Type: application/sdp\r\n");
-        }
+        /* ★ 不再在 extra 里写 Content-Type —— 交给 build_dlg_req */
 
         /* 转发 UPDATE 到对端 leg */
         if (!sip_upd_begin(&o->guard)) {
@@ -7802,6 +7972,7 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                               extra[0] ? extra : NULL,
                               m->body.len ? m->body.p : NULL,
                               m->body.len,
+                              m->body.len ? "application/sdp" : NULL,
                               out, sizeof(out));
         if (n > 0) {
             leg_txn_store(&o->out_txn, txn_client_new(
@@ -7940,7 +8111,7 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         char out[SIP_MAX_MSG * 2];
         int n = build_dlg_req(co, o, SIP_M_PRACK, cs,
                               ruri, to, branch,
-                              extra[0] ? extra : NULL, NULL, 0,
+                              extra[0] ? extra : NULL, NULL, 0, NULL,
                               out, sizeof(out));
         if (n > 0) {
             leg_txn_store(&o->out_txn, txn_client_new(
@@ -8002,19 +8173,20 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         leg_txn_store(&l->srv_txn, t);
         txn_set_ud(t, c);
 
-        /* 构建 extra：透传 Content-Type + Content-Length（如有 body） */
+        /* 构建 extra：Content-Type/Content-Length 不再放 extra —— content_type 参数处理，
+         * 避免 sip_build_request 重复追加（原代码 extra + s.content_type 写了两份）。
+         * MESSAGE 的 body Content-Type 可能是 text/plain、application/json 等，从原请求提取。 */
+        const char *msg_ct = NULL;
+        char msg_ct_buf[128];
+        msg_ct_buf[0] = '\0';
         char extra[512];
         extra[0] = '\0';
         if (m->body.len && m->body.p) {
             sip_hdr_t *ct = sip_hdr_get(m, SIP_H_CONTENT_TYPE);
-            if (ct && ct->value.p && ct->value.len) {
-                int n = snprintf(extra, sizeof(extra), "Content-Type: %.*s\r\n",
-                                 (int)ct->value.len, ct->value.p);
-                if (n > 0 && (size_t)n < sizeof(extra)) {
-                    int cl = snprintf(extra + n, sizeof(extra) - (size_t)n,
-                                      "Content-Length: %zu\r\n", m->body.len);
-                    if (cl > 0) n += cl;
-                }
+            if (ct && ct->value.p && ct->value.len && ct->value.len < sizeof(msg_ct_buf)) {
+                memcpy(msg_ct_buf, ct->value.p, ct->value.len);
+                msg_ct_buf[ct->value.len] = '\0';
+                msg_ct = msg_ct_buf;
             }
         }
 
@@ -8043,6 +8215,7 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                               extra[0] ? extra : NULL,
                               m->body.len ? m->body.p : NULL,
                               m->body.len,
+                              msg_ct,
                               out, sizeof(out));
         if (n > 0) {
             leg_txn_store(&o->out_txn, txn_client_new(
@@ -8133,19 +8306,22 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         leg_txn_store(&l->srv_txn, t);
         txn_set_ud(t, c);
 
-        /* 构建 extra：透传 Content-Type/Content-Length（如有 body） */
+        /* ★ INFO 转发：从原请求 SIP_H_CONTENT_TYPE 提取 body 类型透传给 build_dlg_req，
+         *   不再在 extra 里重复写 Content-Type/Content-Length —— sip_build_request 会用
+         *   s.content_type 自动写 Content-Type、用 bodylen 自动写 Content-Length。
+         *   之前 extra + s.content_type 写了两份头 → 客户端收到 2 个同名 Content-Type
+         *   → 回 400 Bad Content-Length。 */
+        const char *info_ct = NULL;
+        char info_ct_buf[128];
+        info_ct_buf[0] = '\0';
         char extra[512];
         extra[0] = '\0';
         if (m->body.len && m->body.p) {
             sip_hdr_t *ct = sip_hdr_get(m, SIP_H_CONTENT_TYPE);
-            if (ct && ct->value.p && ct->value.len) {
-                int n = snprintf(extra, sizeof(extra), "Content-Type: %.*s\r\n",
-                                 (int)ct->value.len, ct->value.p);
-                if (n > 0 && (size_t)n < sizeof(extra)) {
-                    int cl = snprintf(extra + n, sizeof(extra) - (size_t)n,
-                                      "Content-Length: %zu\r\n", m->body.len);
-                    if (cl > 0) n += cl;
-                }
+            if (ct && ct->value.p && ct->value.len && ct->value.len < sizeof(info_ct_buf)) {
+                memcpy(info_ct_buf, ct->value.p, ct->value.len);
+                info_ct_buf[ct->value.len] = '\0';
+                info_ct = info_ct_buf;
             }
         }
 
@@ -8174,6 +8350,7 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                               extra[0] ? extra : NULL,
                               m->body.len ? m->body.p : NULL,
                               m->body.len,
+                              info_ct,
                               out, sizeof(out));
         if (n > 0) {
             leg_txn_store(&o->out_txn, txn_client_new(
@@ -8237,18 +8414,19 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         txn_set_ud(t, c);
 
         /* 透传 Content-Type + Content-Length（PUBLISH 带 application/pidf+xml） */
+        /* ★ 通用转发路径（未知 dialog 内方法）：同样从原请求提取 Content-Type，
+         *   不再在 extra 里重复写 Content-Type/Content-Length */
+        const char *fwd_ct = NULL;
+        char fwd_ct_buf[128];
+        fwd_ct_buf[0] = '\0';
         char extra[512];
         extra[0] = '\0';
         if (m->body.len && m->body.p) {
             sip_hdr_t *ct = sip_hdr_get(m, SIP_H_CONTENT_TYPE);
-            if (ct && ct->value.p && ct->value.len) {
-                int n = snprintf(extra, sizeof(extra), "Content-Type: %.*s\r\n",
-                                 (int)ct->value.len, ct->value.p);
-                if (n > 0 && (size_t)n < sizeof(extra)) {
-                    int cl = snprintf(extra + n, sizeof(extra) - (size_t)n,
-                                      "Content-Length: %zu\r\n", m->body.len);
-                    if (cl > 0) n += cl;
-                }
+            if (ct && ct->value.p && ct->value.len && ct->value.len < sizeof(fwd_ct_buf)) {
+                memcpy(fwd_ct_buf, ct->value.p, ct->value.len);
+                fwd_ct_buf[ct->value.len] = '\0';
+                fwd_ct = fwd_ct_buf;
             }
         }
 
@@ -8277,6 +8455,7 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                               extra[0] ? extra : NULL,
                               m->body.len ? m->body.p : NULL,
                               m->body.len,
+                              fwd_ct,
                               out, sizeof(out));
         if (n > 0) {
             leg_txn_store(&o->out_txn, txn_client_new(
@@ -8340,19 +8519,19 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         leg_txn_store(&l->srv_txn, t);
         txn_set_ud(t, c);
 
-        /* 透传 Content-Type + Content-Length（SUBSCRIBE/NOTIFY 带 application/sipxml） */
+        /* ★ SUBSCRIBE/NOTIFY/PUBLISH 通用转发：从原请求提取 Content-Type，
+         *   不再在 extra 里重复写 Content-Type/Content-Length */
+        const char *sub_ct = NULL;
+        char sub_ct_buf[128];
+        sub_ct_buf[0] = '\0';
         char extra[512];
         extra[0] = '\0';
         if (m->body.len && m->body.p) {
             sip_hdr_t *ct = sip_hdr_get(m, SIP_H_CONTENT_TYPE);
-            if (ct && ct->value.p && ct->value.len) {
-                int n = snprintf(extra, sizeof(extra), "Content-Type: %.*s\r\n",
-                                 (int)ct->value.len, ct->value.p);
-                if (n > 0 && (size_t)n < sizeof(extra)) {
-                    int cl = snprintf(extra + n, sizeof(extra) - (size_t)n,
-                                      "Content-Length: %zu\r\n", m->body.len);
-                    if (cl > 0) n += cl;
-                }
+            if (ct && ct->value.p && ct->value.len && ct->value.len < sizeof(sub_ct_buf)) {
+                memcpy(sub_ct_buf, ct->value.p, ct->value.len);
+                sub_ct_buf[ct->value.len] = '\0';
+                sub_ct = sub_ct_buf;
             }
         }
 
@@ -8381,6 +8560,7 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                               extra[0] ? extra : NULL,
                               m->body.len ? m->body.p : NULL,
                               m->body.len,
+                              sub_ct,
                               out, sizeof(out));
         if (n > 0) {
             leg_txn_store(&o->out_txn, txn_client_new(
@@ -11216,7 +11396,9 @@ static int send_reinvite_leg(b2b_call_t *c, int leg,
              l->to, l->rem_tag[0] ? l->rem_tag : "-");
     char out[SIP_MAX_MSG * 2];
     int n = build_dlg_req(co, l, SIP_M_INVITE, cseq, ruri, to_with_tag,
-                          branch, NULL, body, bodylen, out, sizeof(out));
+                          branch, NULL, body, bodylen,
+                          bodylen ? "application/sdp" : NULL,
+                          out, sizeof(out));
     if (n < 0) return NSBC_ERR;
     snprintf(l->last_branch, sizeof(l->last_branch), "%s", branch);
     sip_txn_t *t = txn_client_new(co->cfg.txn, TXN_ICT, branch, strlen(branch),
@@ -11355,62 +11537,133 @@ int b2b_hold_call(b2b_call_t *call, int b_leg, int hold,
     return last_rc;
 }
 
-/* P1 helper：向指定腿发 REFER（blind/attended transfer 共用，Refer-To 头由调用方
- * 拼进 extra；attended 时额外带 Replaces 头）。
- * 调用方必须已持有 call->lock + 确认 leg 非 dead + state=CONFIRMED。 */
-static int b2b_send_refer(b2b_call_t *c, int leg,
-                          const char *refer_to, const char *replaces)
+/* ====== RFC 3515 REFER NOTIFY (event=refer, subscription-state=active/terminated) ======
+ *
+ * 每发出一次 NOTIFY 就推进一次 REFER 订阅状态：
+ *   1) 入站 REFER 接受 → NOTIFY sipfrag "100 Trying" + active
+ *   2) INVITE dest 振铃 → NOTIFY sipfrag "180 Ringing" + active（可选，简化实现跳过）
+ *   3) INVITE dest 接通 → NOTIFY sipfrag "200 OK" + terminated reason=success → 后 BYE UA
+ *      INVITE dest 失败 → NOTIFY sipfrag "4xx/5xx" + terminated reason=failed → 保持通话
+ *
+ * sipfrag body 格式："SIP/2.0 <code> <reason>\r\n"（RFC 3515 §2.4.5）。
+ * Subscription-State 值："active;expires=3600" 或 "terminated;reason=success/failed"。
+ * NOTIFY 走 refer_leg（UA 腿）的 dialog 上下文，新 CSeq，新 branch（NICT）。
+ */
+static int b2b_send_refer_notify(b2b_call_t *c, int refer_leg,
+                                  int sipfrag_status,
+                                  const char *subscription_state)
 {
+    if (!c || refer_leg < 0 || refer_leg > 1) return NSBC_INVAL;
+    if (!subscription_state || !subscription_state[0]) return NSBC_INVAL;
     b2b_core_t *co = c->core;
-    b2b_leg_t *l = &c->leg[leg];
-    if (!l->dlg || l->state != LEG_CONFIRMED) return NSBC_NOENT;
-    /* ★ local:ai (local_media) 模式 A-腿直接 200 OK，不走标准 B2BUA INVITE→200→dialog confirmed→BYE 清 inv_txn 流程，
-     * inv_txn 永远残留。此函数入口已确认 leg.state=CONFIRMED，inv_txn 是 stale 指针，安全清掉即可。 */
-    if (l->inv_txn) {
-        llog(LOG_INFO, "b2b", "REFER leg=%d clearing stale inv_txn (local_media/ai passthrough)", leg);
-        leg_txn_store(&l->inv_txn, NULL);
-    }
-    /* extra 头块：Refer-To + Replaces（可选） */
-    char extra[512];
-    size_t used = 0;
-    /* refer_to 可能是纯号码 ("1007") 或完整 SIP URI ("sip:1007@host")。
-     * 若已经带 sip: 前缀则直接用，否则补 sip: — 避免双 sip: 前缀导致
-     * 下游 INVITE 变成 sip:sip:user@host 被解析成 user="sip"。 */
-    int n;
-    if (refer_to && strncmp(refer_to, "sip:", 4) == 0) {
-        n = snprintf(extra, sizeof(extra), "Refer-To: <%s>\r\n", refer_to);
-    } else {
-        n = snprintf(extra, sizeof(extra), "Refer-To: <sip:%s>\r\n", refer_to);
-    }
-    if (n > 0 && (size_t)n < sizeof(extra)) used = (size_t)n;
-    if (replaces && replaces[0]) {
-        int m = snprintf(extra + used, sizeof(extra) - used,
-                         "Replaces: %s\r\n", replaces);
-        if (m > 0 && (size_t)m < sizeof(extra) - used) used += (size_t)m;
-    }
-    extra[used] = '\0';
+    b2b_leg_t *l = &c->leg[refer_leg];
+
+    /* 1) sipfrag body："SIP/2.0 <code> <reason>\r\n"（RFC 3515 §2.4.5） */
+    char sipfrag[64];
+    const char *reason = sip_reason_phrase(sipfrag_status);
+    if (!reason || !reason[0] || strcmp(reason, "Unknown") == 0)
+        reason = (sipfrag_status >= 200 && sipfrag_status < 300)
+                 ? "OK" : (sipfrag_status >= 400 ? "Failure" : "Trying");
+    int sf_len = snprintf(sipfrag, sizeof(sipfrag),
+                          "SIP/2.0 %d %s\r\n", sipfrag_status, reason);
+    if (sf_len <= 0) return NSBC_ERR;
+
+    /* 2) Event: refer + Subscription-State */
+    char extra[256];
+    int used = snprintf(extra, sizeof(extra),
+                        "Event: refer\r\n"
+                        "Subscription-State: %s\r\n",
+                        subscription_state);
+    if (used <= 0 || (size_t)used >= sizeof(extra)) return NSBC_ERR;
 
     char branch[40];
     new_branch(branch, sizeof(branch));
-    long cseq = ++l->cseq;
-    char ruri[DLG_URI_MAX];
-    snprintf(ruri, sizeof(ruri), "%s", l->target[0] ? l->target : l->ruri);
-    char to_with_tag[DLG_URI_MAX + DLG_TAG_MAX + 16];
-    snprintf(to_with_tag, sizeof(to_with_tag), "%s;tag=%s",
-             l->to, l->rem_tag[0] ? l->rem_tag : "-");
     char out[SIP_MAX_MSG * 2];
-    int rn = build_dlg_req(co, l, SIP_M_REFER, cseq, ruri, to_with_tag,
-                           branch, extra, NULL, 0, out, sizeof(out));
-    if (rn < 0) return NSBC_ERR;
-    snprintf(l->last_branch, sizeof(l->last_branch), "%s", branch);
-    sip_txn_t *t = txn_client_new(co->cfg.txn, TXN_NICT, branch, strlen(branch),
-                                  SIP_M_REFER, &l->dst, l->reliable,
-                                  out, (size_t)rn, cli_tu, c, now_ms());
-    if (!t) return NSBC_ERR;
-    /* 存 refer_txn 让 cli_tu 能匹配 REFER 响应做自动 BYE；
-     * Blind transfer 通常双腿同时 REFER，第一腿存这里就够（响应里 legs 已标） */
-    if (!c->refer_txn) leg_txn_store(&c->refer_txn, t);
-    (void)t;
+    int n = 0;
+    sip_txn_t *t = NULL;
+
+    if (c->refer_ua_callid[0] && c->refer_ua_uri[0]) {
+        /* ★ 首选：用 REFER 接受时快照的 A dialog 标识构造 NOTIFY。
+         *   BYE A 后 leg[refer_leg] 已被重置给 C，l->dlg/from/dst 均不再属于 A，
+         *   不能再走 build_dlg_req，否则会把 NOTIFY 发到 C 的 dialog 上。 */
+        struct sip_profile *op = c->out_prof ? c->out_prof : c->prof;
+        int is_ext = (op && op->name[0] && strcasecmp(op->name, "external") == 0);
+        const char *adv_host = co->cfg.local_host;
+        if (is_ext) {
+            const char *pe = (op->external_sip_ip[0]) ? op->external_sip_ip
+                                                      : co->cfg.external_sip_ip;
+            if (pe && pe[0]) adv_host = pe;
+        }
+        int adv_port = (c->prof && c->prof->sip_udp_port)
+                       ? c->prof->sip_udp_port : co->cfg.local_udp_port;
+        const char *tr = c->refer_ua_proto == SIP_TR_TCP ? "TCP"
+                        : c->refer_ua_proto == SIP_TR_TLS ? "TLS"
+                        : c->refer_ua_proto == SIP_TR_WSS ? "WSS"
+                        : c->refer_ua_proto == SIP_TR_WS  ? "WS" : "UDP";
+        char contact_buf[128];
+        snprintf(contact_buf, sizeof(contact_buf), "<sip:%s:%d>",
+                 adv_host, adv_port);
+
+        sip_req_spec_t s;
+        memset(&s, 0, sizeof(s));
+        s.method = "NOTIFY";
+        s.ruri = c->refer_ua_uri;
+        s.from = c->refer_ua_from;
+        s.to = c->refer_ua_to;
+        s.contact = contact_buf;
+        s.callid = c->refer_ua_callid;
+        s.cseq = ++c->refer_ua_cseq;
+        s.via_host = adv_host;
+        s.via_port = adv_port;
+        s.transport = tr;
+        s.branch = branch;
+        s.max_forwards = 70;
+        s.user_agent = co->cfg.user_agent;
+        s.extra = extra;
+        s.body = sipfrag;
+        s.bodylen = (size_t)sf_len;
+        s.content_type = "application/sipfrag";
+        n = sip_build_request(out, sizeof(out), &s);
+        if (n > 0) {
+            t = txn_client_new(co->cfg.txn, TXN_NICT, branch, strlen(branch),
+                               SIP_M_NOTIFY, &c->refer_ua_dst,
+                               c->refer_ua_reliable, out, (size_t)n,
+                               cli_tu, c, now_ms());
+        }
+    } else {
+        /* 无快照（异常路径）：退回当前 dialog 内构造 */
+        if (!l->dlg) return NSBC_NOENT;
+        long cs = ++l->cseq;
+        char to_with_tag[DLG_URI_MAX + DLG_TAG_MAX + 16];
+        snprintf(to_with_tag, sizeof(to_with_tag), "%s;tag=%s",
+                 l->to, l->rem_tag[0] ? l->rem_tag : "-");
+        char ruri[DLG_URI_MAX];
+        snprintf(ruri, sizeof(ruri), "%s", l->target[0] ? l->target : l->ruri);
+        n = build_dlg_req(co, l, SIP_M_NOTIFY, cs, ruri, to_with_tag,
+                          branch, extra, sipfrag, (size_t)sf_len,
+                          "application/sipfrag", out, sizeof(out));
+        if (n > 0) {
+            t = txn_client_new(co->cfg.txn, TXN_NICT, branch, strlen(branch),
+                               SIP_M_NOTIFY, &l->dst, l->reliable,
+                               out, (size_t)n, cli_tu, c, now_ms());
+        }
+    }
+
+    if (n <= 0 || !t) {
+        llog(LOG_WARN, "b2b",
+             "REFER NOTIFY build/send failed: leg=%d status=%d n=%d cid=%s",
+             refer_leg, sipfrag_status, n, c->leg[0].callid);
+        return NSBC_ERR;
+    }
+
+    /* ★ 不把 NOTIFY 事务存进 leg->out_txn：cli_tu 的 out_txn 分支会把
+     * NOTIFY 响应当成 BYE 终态处理（可能误拆话）。
+     * 改存 call->refer_txn：该槽在 call_destroy 时 leg_txn_detach（L1300），
+     * 且事务终结回调里会 leg_txn_drop（L606），可保证 ud 指向的 call 不被悬垂引用。 */
+    leg_txn_store(&c->refer_txn, t);
+    llog(LOG_INFO, "b2b",
+         "REFER NOTIFY sent: sipfrag=%d substate='%s' leg=%d cid=%s",
+         sipfrag_status, subscription_state, refer_leg, c->leg[0].callid);
     return NSBC_OK;
 }
 
@@ -11418,6 +11671,7 @@ int b2b_transfer_call(b2b_call_t *call, int b_leg, const char *dest,
                       int kind, b2b_call_t *consult_call,
                       const char *replaces_hdr)
 {
+    (void)consult_call;
     if (!call || !dest) return NSBC_INVAL;
     if (b_leg < -1 || b_leg > 1) return NSBC_INVAL;
     if (kind != CCF_XFER_BLIND && kind != CCF_XFER_CONSULTED) return NSBC_INVAL;
@@ -11433,62 +11687,214 @@ int b2b_transfer_call(b2b_call_t *call, int b_leg, const char *dest,
     pthread_mutex_lock(&call->lock);
     if (call->dead) { pthread_mutex_unlock(&call->lock); return NSBC_NOENT; }
 
-    /* Blind transfer：向 B-腿发 REFER（refer A→B→dest），同时向 A-腿发 BYE。
-     * b_leg=-1：双腿同时，b_leg=1：仅 B 腿，b_leg=0：仅 A 腿（REFER 给 A）。
-     * Consulted transfer（attended）：REFER 带 Replaces 头指向 consultation
-     * dialog（A hold + 拨 C → A 确认接通 → REFER 让 B 和 C 对话）。 */
+    /* ★ RFC 3515 Blind transfer 正确流程（不是给 B 腿发 REFER！）：
+     *
+     *   UA(A) ──REFER Refer-To: C──→ NSBC
+     *   NSBC ──202 Subscription-State: active──→ UA(A)   [已在入站处理里做]
+     *   NSBC ──NOTIFY sipfrag 100 Trying──→ UA(A)       [已在入站处理里做]
+     *   NSBC ──BYE──→ UA(A)                              [本函数做]
+     *   UA(A) ──200 OK──→ NSBC                            [cli_tu 触发后续]
+     *   NSBC 重置 leg[UA] → resolve C → send_invite_b 建新 dialog
+     *   C 接通 → 桥接 B ↔ C → NOTIFY sipfrag 200 OK terminated reason=success
+     *   C 失败 → NOTIFY sipfrag 4xx/5xx terminated reason=failed → B 保持通话
+     *
+     * 为什么 BYE UA 先于 INVITE dest？
+     *   UA 发 REFER 时说"请帮我转到 C"，接受后 UA 侧 dialog 就该结束。
+     *   UA 收到 BYE → 200 OK → leg[UA].dlg=NULL → 可以安全重置 leg 发 INVITE C。
+     *   旧代码给 B 腿发 REFER + BYE 全腿清理是错的：B 腿还在通话中，不能
+     *   被 REFER（B 是 passthrough/AI/本地模块，可能不支持 REFER），更不能 BYE
+     *   清理后重新拨号——通话会断。正确做法是 BYE UA，B 保持，NSBC 自己建 C dialog。 */
     int rc = NSBC_OK;
     if (kind == CCF_XFER_BLIND) {
-        /* Blind transfer：优先给 A-腿（用户侧 leg[0]）发 REFER。
-         * 原因：passthrough/AI 模式下 B-腿（leg[1]）可能 dlg=NULL 或非 CONFIRMED
-         * （llog L9090: !l->dlg || state != LEG_CONFIRMED → NSBC_NOENT=-6）。
-         * 原版先试 B-腿，失败后 rc=-6 导致 A-腿根本不被尝试（rc==NSBC_OK 条件不满足）。
-         * 修复：先 A 后 B，只要有一条腿成功就算 OK，B 腿失败只打 warning。 */
-        int any_ok = 0;
-        if (b_leg == -1 || b_leg == 0) {
-            int lr = b2b_send_refer(call, 0, dest, NULL);
-            if (lr == NSBC_OK) { any_ok = 1; }
-            else if (b_leg != -1) rc = lr;  /* 指定只 A 腿时失败才算失败 */
+        /* 发起 REFER 的腿（UA 腿）——入站处理已存到 call->refer_leg */
+        int ua_leg = call->refer_leg;
+        b2b_leg_t *ul = &call->leg[ua_leg];
+
+        /* UA 腿必须有 dialog 才能 BYE */
+        if (!ul->dlg || (ul->state != LEG_CONFIRMED && ul->state != LEG_EARLY)) {
+            pthread_mutex_unlock(&call->lock);
+            llog(LOG_WARN, "b2b",
+                 "REFER blind transfer abort: ua_leg=%d no dlg state=%d",
+                 ua_leg, ul->state);
+            /* 异步发 NOTIFY failed（当前无有效 dialog 可能也发不出去，尽力而为） */
+            b2b_send_refer_notify(call, ua_leg, 481,
+                                  "terminated;reason=failed");
+            return NSBC_NOENT;
         }
-        if (b_leg == -1 || b_leg == 1) {
-            int lr = b2b_send_refer(call, 1, dest, NULL);
-            if (lr == NSBC_OK) { any_ok = 1; }
-            else {
-                llog(LOG_WARN, "b2b",
-                     "transfer B-leg refer rc=%d (expected in passthrough/AI mode)", lr);
-                if (b_leg == 1) rc = lr;  /* 指定只 B 腿时失败才算失败 */
-            }
+
+        llog(LOG_INFO, "b2b",
+             "REFER blind transfer → BYE ua_leg=%d, will INVITE dest=%s after 200 OK",
+             ua_leg, call->refer_dest);
+
+        /* 解锁后发 BYE —— send_bye_leg 内部可能拿 call lock（构造 dialog 内 BYE），
+         * 这里必须先解锁，否则死锁。send_bye_leg 返回 void，成功标志是
+         * 该腿 out_txn 槽被填充（txn_client_new 成功才存）。 */
+        pthread_mutex_unlock(&call->lock);
+        send_bye_leg(call, ua_leg);
+        pthread_mutex_lock(&call->lock);
+
+        if (!call->leg[ua_leg].out_txn) {
+            pthread_mutex_unlock(&call->lock);
+            llog(LOG_WARN, "b2b",
+                 "REFER blind transfer BYE ua_leg=%d failed (txn not created)",
+                 ua_leg);
+            b2b_send_refer_notify(call, ua_leg, 500,
+                                  "terminated;reason=failed");
+            return NSBC_ERR;
         }
-        if (b_leg == -1) {
-            /* 双腿自动：只要有一条腿 OK 就算 OK */
-            rc = any_ok ? NSBC_OK : NSBC_NOENT;
-        }
-        /* ★ Blind transfer 成功后，主动向所有有 dialog 的腿发 BYE 清理旧 dialog。
-         * 否则 MicroSIP 会同时维护 "A→dest 新 dialog" 和 "A→nsbc 旧 dialog" →
-         * 用户挂断要挂两次。RFC 3515 虽然规定 UAC 负责 dialog 清理，但
-         * passthrough/AI 模式下 nsbc 作为 dialog owner 主动清理最可靠。 */
-        if (rc == NSBC_OK) {
-            for (int li = 0; li < 2; li++) {
-                b2b_leg_t *lg = &call->leg[li];
-                if (lg->dlg && lg->state == LEG_CONFIRMED) {
-                    llog(LOG_INFO, "b2b", "transfer OK → send_bye_leg leg=%d cleanup old dialog", li);
-                    pthread_mutex_unlock(&call->lock);
-                    send_bye_leg(call, li);
-                    pthread_mutex_lock(&call->lock);
-                }
-            }
-        }
+
+        /* ★ INVITE dest 在 BYE 200 OK 终态回调（cli_tu 识别 "refer 进行中"）里触发。
+         * call->refer_dest 已在入站处理里存好，call->refer_leg 也存好了。
+         * cli_tu 里检测到 call->refer_dest[0] 非空 + BYE UA 终态 → resolve + send_invite_b。 */
     } else {
-        /* CONSULTED：Replaces 头已经由调用方（REFER 入站）从 SIP 消息里解析好。
-         * 格式：call-id=xxx;from-tag=xxx;to-tag=xxx（RFC 3891） */
-        const char *rp = (replaces_hdr && replaces_hdr[0]) ? replaces_hdr : NULL;
-        int lr = b2b_send_refer(call, b_leg == 0 ? 0 : 1, dest, rp);
-        rc = lr == NSBC_OK ? NSBC_OK : lr;
-        (void)consult_call; /* 暂不用——replaces 字符串直接走 b2b_send_refer */
+        /* CONSULTED transfer —— 暂不支持（attended 需要重建第三 dialog + Replaces 完整
+         *   接续逻辑，改动面大）。REFER 入站处已对 attended 发了 NOTIFY failed。
+         *   这里只做参数校验，直接返回 NOTSUP。 */
+        llog(LOG_WARN, "b2b",
+             "REFER consulted transfer not implemented (stub)");
+        rc = NSBC_NOTSUP;
     }
 
     pthread_mutex_unlock(&call->lock);
     return rc;
+}
+
+/* ====== RFC 3515 REFER blind transfer：BYE UA 后的 dest INVITE ======
+ *
+ * 方案：重置 UA 腿（refer_leg）为 leg_idx=0 → 填 dest(C) 信息 → send_invite_b(call, 0)
+ *
+ * 为什么这样可行？
+ *   send_invite_b 里 a=&c->leg[0]（From 主叫），b=&c->leg[leg_idx]（目的地）。
+ *   leg_idx=0 时 a==b（都指向 leg[0]），但如果我们在调 send_invite_b 之前：
+ *     1) leg[0].from = leg[1].from（B 腿的主叫宣告——transfer 后主叫不变）
+ *     2) leg[0].target/ruri/dst = dest(C) 的 IP/URI
+ *     3) leg[0].to = dest(C) 的号码
+ *   那 send_invite_b(call, 0, ...) 就会给 dest(C) 发正确的初始 INVITE！
+ *
+ * 桥接：cli_tu 里 t == leg[0].inv_txn 的 200 OK 回调检测到
+ * call->refer_dest 非空 → maybe_restart_media(leg0.answer, leg1.answer)
+ * 把 relay 的 leg0 侧 peer 切到 C（bridge_confirm 幂等，只更新 peer/PT）。
+ * 失败/超时 → 通知 UA terminated failed，B 腿继续通话。
+ */
+static int b2b_refer_invite_dest(b2b_call_t *call)
+{
+    if (!call || !call->refer_dest[0]) return NSBC_INVAL;
+    b2b_core_t *co = call->core;
+
+    /* 1) 先解锁做 resolve（b2b_resolve_dst 内部跑拨号规则/选 trunk） */
+    nsbc_sa_t dest;
+    memset(&dest, 0, sizeof(dest));
+    char out_ruri[DLG_URI_MAX + 8];
+    char out_to[B2B_HDR_MAX + 8];
+    b2b_resolve_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
+    int rc = b2b_resolve_dst(co, call->refer_dest, strlen(call->refer_dest),
+                             &dest, out_ruri, sizeof(out_ruri),
+                             out_to, sizeof(out_to), &meta);
+    if (rc != NSBC_OK) {
+        llog(LOG_WARN, "b2b",
+             "REFER resolve dest failed rc=%d dest=%s callid=%s",
+             rc, call->refer_dest, call->leg[0].callid);
+        pthread_mutex_lock(&call->lock);
+        b2b_send_refer_notify(call, call->refer_leg, 404,
+                               "terminated;reason=failed");
+        pthread_mutex_unlock(&call->lock);
+        return rc;
+    }
+
+    /* 2) 持锁重置 UA 腿为 dest(C) 的初始状态，然后直接 send_invite_b
+     *    （send_invite_b 假定调用方已持 call 锁，与 handle_new_invite 一致） */
+    pthread_mutex_lock(&call->lock);
+    if (call->dead) { pthread_mutex_unlock(&call->lock); return NSBC_NOENT; }
+
+    int ua_leg = call->refer_leg;   /* 发起 REFER 的腿（UA，已 BYE） */
+    if (ua_leg != 0) {
+        /* send_invite_b 的 a=&leg[0] 固定取主叫侧 SDP/会话参数；本实现只支持
+         * UA 在 leg[0] 的常见场景，其余直接失败并通知 UA。 */
+        pthread_mutex_unlock(&call->lock);
+        llog(LOG_WARN, "b2b",
+             "REFER transfer unsupported ua_leg=%d (only leg 0 supported)", ua_leg);
+        b2b_send_refer_notify(call, ua_leg, 501,
+                              "terminated;reason=failed");
+        return NSBC_NOTSUP;
+    }
+
+    b2b_leg_t *ul = &call->leg[ua_leg];  /* 重置成 C 的 leg */
+    b2b_leg_t *bl = &call->leg[ua_leg ^ 1];  /* B 腿（保持通话） */
+
+    /* 2a) 清理 UA 腿旧状态（dlg 走正式 close，避免泄漏） */
+    if (ul->dlg && co->cfg.dlg) dlg_close(co->cfg.dlg, ul->dlg);
+    ul->dlg = NULL;
+    leg_txn_store(&ul->inv_txn, NULL);
+    leg_txn_store(&ul->srv_txn, NULL);
+    leg_txn_store(&ul->out_txn, NULL);
+    leg_txn_store(&ul->cancel_txn, NULL);
+    ul->reinv = 0;
+    ul->nroutes = 0;
+    ul->state = LEG_CALLING;
+    ul->rem_tag[0] = '\0';   /* 清旧 dialog 对端 tag */
+    ul->peer_tag[0] = '\0';
+
+    /* 2b) 目的地（C）信息 */
+    ul->dst = dest;
+    ul->proto = meta.proto;
+    ul->reliable = meta.reliable;
+    snprintf(ul->target, sizeof(ul->target), "%s", out_ruri);
+    snprintf(ul->ruri, sizeof(ul->ruri), "%s", out_ruri);
+    snprintf(ul->to, sizeof(ul->to), "%s", out_to[0] ? out_to : out_ruri);
+
+    /* 2c) 主叫身份沿用 B 腿的 From（含其本地 tag）——transfer 后 C 看到的主叫 */
+    snprintf(ul->from, sizeof(ul->from), "%s",
+             bl->from[0] ? bl->from : "sip:nsbc@nsbc.local");
+    snprintf(ul->loc_tag, sizeof(ul->loc_tag), "%s", bl->loc_tag);
+    ul->cseq = 1;
+
+    /* 2d) SDP offer 用 B 腿当前生效的 answer（否则 fallback 到 offer）。
+     *     拷到本地栈缓冲后写入 leg.offer 供媒体视图/后续重桥使用。 */
+    char xfer_sdp[B2B_SDP_MAX];
+    size_t xfer_len = 0;
+    if (bl->answer_len > 0 && bl->answer_len <= B2B_SDP_MAX) {
+        memcpy(xfer_sdp, bl->answer, bl->answer_len);
+        xfer_len = bl->answer_len;
+    } else if (bl->offer_len > 0 && bl->offer_len <= B2B_SDP_MAX) {
+        memcpy(xfer_sdp, bl->offer, bl->offer_len);
+        xfer_len = bl->offer_len;
+    }
+    if (xfer_len) {
+        memcpy(ul->offer, xfer_sdp, xfer_len);
+        ul->offer_len = xfer_len;
+    } else {
+        ul->offer_len = 0;
+    }
+
+    /* 2e) 先建 UAC dialog（cli_tu 的 leg[0].inv_txn 分支只用 on_response 更新） */
+    if (co->cfg.dlg && ul->callid[0]) {
+        ul->dlg = dlg_uac_new(co->cfg.dlg, ul->callid, strlen(ul->callid),
+                              ul->loc_tag, strlen(ul->loc_tag),
+                              ul->target, ul->cseq, SIP_M_INVITE);
+    }
+
+    char ruri_log[DLG_URI_MAX + 8];
+    snprintf(ruri_log, sizeof(ruri_log), "%s", out_ruri);
+
+    /* 3) 发 INVITE 到 dest(C)：成功后 txn 存 leg[0].inv_txn，
+     *    由 cli_tu 的 t==leg[0].inv_txn 分支处理终态（2xx 重桥 + NOTIFY）。 */
+    sip_txn_t *itx = send_invite_b(call, ua_leg, xfer_sdp, xfer_len, 0, NULL);
+    if (itx) leg_txn_store(&ul->inv_txn, itx);
+    pthread_mutex_unlock(&call->lock);
+
+    if (!itx) {
+        llog(LOG_WARN, "b2b",
+             "REFER transfer send_invite_b failed dest=%s", call->refer_dest);
+        b2b_send_refer_notify(call, ua_leg, 500,
+                               "terminated;reason=failed");
+        return NSBC_ERR;
+    }
+
+    llog(LOG_INFO, "b2b",
+         "REFER blind transfer → INVITE dest=%s ruri=%s leg=%d callid=%s",
+         call->refer_dest, ruri_log, ua_leg, call->leg[0].callid);
+    return NSBC_OK;
 }
 
 /* bridge_ctrl op 常量（与 media/bridge 模块对齐，P1 移到 bridge.h） */
@@ -11571,14 +11977,10 @@ int b2b_send_message(b2b_call_t *call, int leg,
         return NSBC_AGAIN; /* guard 忙，稍后重试 */
     }
 
-    /* 构造 body：默认 Content-Type: text/plain */
+    /* ★ 构造请求：Content-Type 用 content_type 参数统一处理，
+     *   extra 只放其他需要透传的头（如果有的话） */
     char extra[128];
     extra[0] = '\0';
-    if (body_len) {
-        snprintf(extra, sizeof(extra),
-                 "Content-Type: text/plain\r\n"
-                 "Content-Length: %zu\r\n", body_len);
-    }
 
     /* 构造请求 */
     char branch[40];
@@ -11594,6 +11996,7 @@ int b2b_send_message(b2b_call_t *call, int leg,
                           ruri, to, branch,
                           extra[0] ? extra : NULL,
                           body_len ? body : NULL, body_len,
+                          body_len ? "text/plain" : NULL,
                           out, sizeof(out));
     if (n <= 0) {
         sip_upd_end(&src->guard);
@@ -11873,7 +12276,7 @@ static void sess_timer_refresh_cb(uint64_t cb_now, void *arg)
             char req[4096];
             int n = build_dlg_req(co, me, SIP_M_INVITE, cs,
                                   me->target[0] ? me->target : me->ruri, to,
-                                  branch, extra, NULL, 0,
+                                  branch, extra, NULL, 0, NULL,
                                   req, sizeof(req));
             if (n > 0) {
                 t = txn_client_new(co->cfg.txn, TXN_ICT, branch,

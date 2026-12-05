@@ -22,6 +22,7 @@
 #include "sip_dialog.h"
 #include "sip_digest.h"
 #include "sip_msg.h"
+#include "sip_refer.h"    /* REFER_TARGET_MAX / refer_state_t 等 */
 #include "sip_sess_timer.h"
 #include "sip_txn.h"
 #include "sip_transport.h"
@@ -304,6 +305,27 @@ struct b2b_call {
     char rec_path[CDR_REC_MAX];
     void *rec[2];
     sip_txn_t *refer_txn;
+    /* === RFC 3515 REFER blind transfer 状态机 ===
+     * 入站 REFER → 202 + NOTIFY active → BYE UA leg → UA 200 OK →
+     * 重置 leg[UA] + INVITE dest → C 接通桥接 B↔C + NOTIFY terminated
+     *
+     * refer_leg  = 发起 REFER 的腿（UA 腿，NOTIFY 发在此 dialog 上）
+     * refer_dest = Refer-To 解析出的目标号码（INVITE 用）
+     * ★ 不用独立 refer_inv_txn —— 重置 UA 腿后直接用 leg[UA].inv_txn
+     * 发 INVITE dest，cli_tu 的 leg[0].inv_txn 分支里 bridge_confirm
+     * 会自动桥接 leg[0](C) ↔ leg[1](B)。 */
+    int refer_leg;
+    char refer_dest[REFER_TARGET_MAX];
+    /* REFER 订阅方（UA）dialog 标识快照：BYE UA 后 leg 会被重置给 C，
+     * 最终 NOTIFY(terminated) 必须仍按原 A 的 dialog 标识发出，故提前快照。 */
+    char refer_ua_callid[DLG_CALLID_MAX];
+    char refer_ua_uri[B2B_HDR_MAX];    /* NOTIFY R-URI = A 的 Contact */
+    char refer_ua_from[B2B_HDR_MAX];   /* NSBC 本地 From（含 loc_tag） */
+    char refer_ua_to[B2B_HDR_MAX];     /* A 的 To（含 A 的 From tag = rem_tag） */
+    nsbc_sa_t refer_ua_dst;            /* A 的发送地址 */
+    sip_tr_proto_t refer_ua_proto;
+    int refer_ua_reliable;
+    long refer_ua_cseq;                /* NOTIFY 自有 CSeq（不动 leg[].cseq） */
     /* re-INVITE hold/unhold 标志：bitmask，bit0=leg0 hold，bit1=leg1 hold。
      * 入站 re-INVITE 带 c=0.0.0.0 / a=sendonly 时置位，对端腿 hold 也置位。 */
     uint8_t hold_legs;
