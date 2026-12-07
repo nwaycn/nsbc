@@ -1571,6 +1571,17 @@ static void tok_to_tag(const sip_msg_t *m, char *dst, size_t cap)
     copy_tok(dst, cap, h->u.addr.tag);
 }
 
+/* ★ UAC 腿：响应的 To tag = 对端 UAS 的 dialog local tag，即 rem_tag / peer_tag。
+ * 早期误用响应 From tag（= 本端 loc_tag）→ rem_tag == loc_tag →
+ * 之后所有对话内请求（INFO/MESSAGE/re-INVITE 等）To 头带错 tag → 对端回 481。
+ * 暂态响应可能没有 To tag（100 Trying），此时保留 rem_tag 原值。 */
+static void uac_set_remote_tag(const sip_msg_t *m, b2b_leg_t *l)
+{
+    tok_to_tag(m, l->peer_tag, DLG_TAG_MAX);
+    if (l->peer_tag[0])
+        snprintf(l->rem_tag, sizeof(l->rem_tag), "%s", l->peer_tag);
+}
+
 /* 从 From header URI 提取主叫 user part → call->orig_number
  * e.g. From: "Alice" <sip:1000@nsbc.local>;tag=abc → "1000"
  * 用于呼叫表/CDR 显示真实主叫（之前错用 R-URI user = 被叫）。 */
@@ -3634,8 +3645,8 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
     }
 
     llog(LOG_INFO, "b2b",
-         "cli_tu: ev=%d cid=%s s0=%d s1=%d hangup_by=%d t=%p L0_out=%p L1_out=%p L0_inv=%p L1_inv=%p",
-         ev, c->leg[0].callid,
+         "cli_tu: ev=%d st=%d cid=%s s0=%d s1=%d hangup_by=%d t=%p L0_out=%p L1_out=%p L0_inv=%p L1_inv=%p",
+         ev, m ? m->status : 0, c->leg[0].callid,
          c->leg[0].state, c->leg[1].state, c->hangup_by,
          (void *)t,
          (void *)c->leg[0].out_txn, (void *)c->leg[1].out_txn,
@@ -3648,8 +3659,11 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         if (ua < 0 || ua > 1) ua = 0;
 
         if (ev == TXN_EV_PROVISIONAL && m && m->status < 200) {
-            tok_from_tag(m, c->xfer_rem_tag, sizeof(c->xfer_rem_tag));
+            /* C 腿是 UAC：To tag 才是对端 tag，同样不能取 From tag */
             tok_to_tag(m, c->xfer_peer_tag, sizeof(c->xfer_peer_tag));
+            if (c->xfer_peer_tag[0])
+                snprintf(c->xfer_rem_tag, sizeof(c->xfer_rem_tag), "%s",
+                         c->xfer_peer_tag);
             if (c->xfer_dlg && co->cfg.dlg) {
                 dlg_uac_on_response(co->cfg.dlg, m);
                 /* 200 OK 的 Contact 是后续 ACK/请求的 R-URI */
@@ -3669,8 +3683,11 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
 
         if (ev == TXN_EV_FINAL && m) {
             int st = m->status;
-            tok_from_tag(m, c->xfer_rem_tag, sizeof(c->xfer_rem_tag));
+            /* C 腿是 UAC：To tag 才是对端 tag（adopt 后作为 leg.rem_tag） */
             tok_to_tag(m, c->xfer_peer_tag, sizeof(c->xfer_peer_tag));
+            if (c->xfer_peer_tag[0])
+                snprintf(c->xfer_rem_tag, sizeof(c->xfer_rem_tag), "%s",
+                         c->xfer_peer_tag);
             if (c->xfer_dlg && co->cfg.dlg) {
                 dlg_uac_on_response(co->cfg.dlg, m);
                 if (c->xfer_dlg->target[0])
@@ -3775,16 +3792,14 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
     if (t == c->leg[0].inv_txn) {
         b2b_leg_t *a = &c->leg[0];
         if (ev == TXN_EV_PROVISIONAL && m && m->status < 200) {
-            tok_from_tag(m, a->rem_tag, DLG_TAG_MAX);
-            tok_to_tag(m, a->peer_tag, DLG_TAG_MAX);
+            uac_set_remote_tag(m, a);
             dlg_uac_on_response(co->cfg.dlg, m);
             a->state = LEG_EARLY;
             call_unlock(c);
             return;
         }
         if (ev == TXN_EV_FINAL && m) {
-            tok_from_tag(m, a->rem_tag, DLG_TAG_MAX);
-            tok_to_tag(m, a->peer_tag, DLG_TAG_MAX);
+            uac_set_remote_tag(m, a);
             dlg_uac_on_response(co->cfg.dlg, m);
             if (a->dlg) {
                 /* REQ-SIP-RURI-001: dlg->target 可能是 "xxx" <sip:...> name-addr 格式。
@@ -3859,8 +3874,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
     if (t == c->leg[1].inv_txn) {
         int reinv = c->leg[1].reinv;
         if (ev == TXN_EV_PROVISIONAL && m && m->status < 200) {
-            tok_from_tag(m, c->leg[1].rem_tag, DLG_TAG_MAX);
-            tok_to_tag(m, c->leg[1].peer_tag, DLG_TAG_MAX);
+            uac_set_remote_tag(m, &c->leg[1]);
             dlg_uac_on_response(co->cfg.dlg, m);
             c->leg[1].state = LEG_EARLY;
 
@@ -4064,8 +4078,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                      c->leg[1].rem_tag[0] ? c->leg[1].rem_tag : "(no-rem)",
                      c->leg[1].peer_tag[0] ? c->leg[1].peer_tag : "(no-peer)");
             }
-            tok_from_tag(m, c->leg[1].rem_tag, DLG_TAG_MAX);
-            tok_to_tag(m, c->leg[1].peer_tag, DLG_TAG_MAX);
+            uac_set_remote_tag(m, &c->leg[1]);
             {
                 char mftag[DLG_TAG_MAX] = "(no-from-tag)";
                 char mttag[DLG_TAG_MAX] = "(no-to-tag)";
@@ -4611,8 +4624,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                      st, reinv, b->auth_attempts, c->rt_name[0] ? c->rt_name : "(empty)",
                      b2b_rt(co));
             }
-            tok_from_tag(m, c->leg[1].rem_tag, DLG_TAG_MAX);
-            tok_to_tag(m, c->leg[1].peer_tag, DLG_TAG_MAX);
+            uac_set_remote_tag(m, &c->leg[1]);
             send_ack_non2xx(c, 1);
             /* REQ-SIP-DIV-001 P0：302/380 自动重定向（非 re-INVITE 场景） */
             if (!reinv && (st == 302 || st == 380) &&
@@ -7641,14 +7653,15 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         llog(LOG_INFO, "b2b",
              "★BYE_PREP leg=%d leg_state=%d other_state=%d dead=0",
              leg, c->leg[leg].state, c->leg[leg ^ 1].state);
-        /* 存储 BYE 入站 NIST 事务 → call_destroy 时 detach_txn 会 force_terminate。
-         * 旧代码不存，BYE NIST 靠 Timer J (64*T1=32s) 自然 cb_dead→t_remove_hash，
-         * 压测 60 通 → 60 条残留，10s 后仍有 21 条未到期。
-         * 用 leg_txn_replace 原子覆盖，理由同 CANCEL 分支。 */
-        leg_txn_replace(&c->leg[leg].srv_txn, t);
-        /* P1-2：同理绑定 ud/tu，Timer J 终结时释放槽位引用 */
-        txn_set_ud(t, c);
-        txn_set_tu(t, b2b_server_tu);
+        /* ★ BYE 入站 NIST 不挂到 leg->srv_txn，也不绑定 ud/tu：
+         *  1) 一旦挂上，call_destroy 的 leg_txn_detach 会 force_terminate，
+         *     事务立刻从 hash 摘除 → 主叫重传 BYE 被当成新请求，走
+         *     "call 已不存在" 分支拿到 481，永远等不到 200 → 主叫挂不断。
+         *  2) 不绑定 ud/tu，Timer J 到期 cb_dead 时不会回调到已释放的 call，
+         *     没有悬垂指针（server_create_locked 已把 tu 置 NULL）。
+         * 事务层对 BYE NIST 的 COMPLETED 重传会重放缓存的 200 OK
+         * （见 sip_txn.c NIST replay 分支），Timer J 默认 2s 足够吸收 UDP 重传，
+         * 之后由事务层自行回收，无需 call_destroy 兜底。 */
         c->leg[leg].state = LEG_TERMINATING;
         /* ★ 记录谁发起的挂断：leg=0→A腿(主叫)发BYE，leg=1→B腿(被叫)发BYE */
         c->hangup_by = leg + 1;

@@ -981,8 +981,12 @@ int txn_server_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
          * 内网 UDP 压测几乎无丢包（InErrors=0），replay 无意义。
          * 生产如果真要应对丢包，应靠 UDS 应用层可靠性，不靠 txn 重放。
          * RFC 3261 §17.1.1 也没强制 NIST 重传响应。 */
-        if (t->kind == TXN_NIST && t->state >= TXN_NIST_COMPLETED) {
-            /* NIST 已 COMPLETED：吸收 retrans，完全不 replay */
+        if (t->kind == TXN_NIST && t->state >= TXN_NIST_COMPLETED &&
+            t->method != SIP_M_BYE) {
+            /* NIST 已 COMPLETED：吸收 retrans，完全不 replay。
+             * ★ 例外 BYE：主叫重传 BYE 只可能是没收到我们的 200 OK，
+             * RFC 3261 §17.2.2 要求重发缓存响应；否则主叫会一直重传到超时，
+             * 表现为"呼叫挂不断"。BYE 幂等，重放 200 无副作用。 */
             __atomic_add_fetch(&m->rin, 1, __ATOMIC_RELAXED);
             pthread_mutex_unlock(&s->lock);
         } else {

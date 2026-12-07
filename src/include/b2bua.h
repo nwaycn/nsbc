@@ -86,10 +86,11 @@ typedef struct b2b_leg {
     char loc_tag[DLG_TAG_MAX];
     char rem_tag[DLG_TAG_MAX];
     /* peer_tag = 对端 dialog local tag（200 OK / 终响应的 To 头 tag）。
-     * 与 rem_tag（dialog remote tag = 200 OK From 头 tag）严格区分：
+     * rem_tag 与 peer_tag 语义一致：都是对端 dialog local tag。
      *   - rem_tag 给 BYE/INFO/MESSAGE/UPDATE 等 dialog 内请求的 To 头 tag 用
-     *   - peer_tag 只给 ACK 用（ACK 确认的是 INVITE 的 200 OK/终响应，To tag 必须
-     *     等于那个响应的 To 头 tag = 对端 UAS 的 local tag）
+     *   - peer_tag 给 ACK 用（ACK 确认的是 INVITE 的 200 OK/终响应）
+     * ★ UAC 腿必须用响应 To tag 赋值，绝不能用响应 From tag（那是本端 loc_tag，
+     *   否则 rem_tag == loc_tag → 对话内请求 To 头错 tag → 对端 481）。
      * Bug 历史：之前 ACK 也错用 rem_tag → SIP.js 检查 ACK To tag ≠ dialog local tag →
      * 不认 ACK → Timer H 触发 200 OK 重传（死循环）。 */
     char peer_tag[DLG_TAG_MAX];
