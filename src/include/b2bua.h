@@ -305,15 +305,15 @@ struct b2b_call {
     char rec_path[CDR_REC_MAX];
     void *rec[2];
     sip_txn_t *refer_txn;
-    /* === RFC 3515 REFER blind transfer 状态机 ===
-     * 入站 REFER → 202 + NOTIFY active → BYE UA leg → UA 200 OK →
-     * 重置 leg[UA] + INVITE dest → C 接通桥接 B↔C + NOTIFY terminated
+    /* === RFC 3515 REFER 转接状态 ===
+     * 盲转：入站 REFER → 202 + NOTIFY active → 用 xfer 临时事务 INVITE dest(C)
+     *       → C 200 → ACK → NOTIFY terminated(success) → BYE UA → adopt。
+     * 咨询转：Replaces 命中 consult call → 把其 C 腿 dialog 吸附进 xfer → 同一收尾。
      *
      * refer_leg  = 发起 REFER 的腿（UA 腿，NOTIFY 发在此 dialog 上）
      * refer_dest = Refer-To 解析出的目标号码（INVITE 用）
-     * ★ 不用独立 refer_inv_txn —— 重置 UA 腿后直接用 leg[UA].inv_txn
-     * 发 INVITE dest，cli_tu 的 leg[0].inv_txn 分支里 bridge_confirm
-     * 会自动桥接 leg[0](C) ↔ leg[1](B)。 */
+     * xfer 独立槽位保存 C 的 dialog 标识；A 的 dialog 在 adopt 前始终存活，
+     * 因此 NOTIFY 能在订阅 dialog 内送达（RFC 3515 语义）。 */
     int refer_leg;
     char refer_dest[REFER_TARGET_MAX];
     /* REFER 订阅方（UA）dialog 标识快照：BYE UA 后 leg 会被重置给 C，
@@ -326,9 +326,55 @@ struct b2b_call {
     sip_tr_proto_t refer_ua_proto;
     int refer_ua_reliable;
     long refer_ua_cseq;                /* NOTIFY 自有 CSeq（不动 leg[].cseq） */
+
+    /* === RFC 3515 转接临时 C 腿（xfer）===
+     * 盲转：A 发 REFER → 先用独立 xfer 事务 INVITE C（A 的 dialog 保持存活，
+     *        保证 NOTIFY 200 可在订阅 dialog 内送达）→ NOTIFY → BYE A → adopt。
+     * 咨询转：Replaces 命中另一个 consult call，把其 C 腿 dialog 吸附进 xfer。
+     * 只存 dialog 标识；C 的 answer SDP 直接写入 leg[xfer_ua_leg].answer 复用，
+     * 不新增 SDP 缓冲（slab 尺寸敏感）。
+     *
+     * xfer_active       = 1 表示转接进行中（防并发 REFER / 拦截 BYE 终态）
+     * xfer_bye_pending  = 1 表示已向 UA 发 BYE，等终响应后 adopt
+     * xfer_answer_ready = 1 表示 C 已 200，answer 已写入 leg[ua].answer
+     */
+    uint8_t xfer_active;
+    uint8_t xfer_bye_pending;
+    uint8_t xfer_answer_ready;
+    uint8_t xfer_norefersub;           /* RFC 4488：不建订阅、不发 NOTIFY */
+    int     xfer_ua_leg;               /* 发起 REFER 的 UA 腿 */
+    sip_dialog_t *xfer_dlg;
+    sip_txn_t    *xfer_inv_txn;
+    nsbc_sa_t     xfer_dst;
+    sip_tr_proto_t xfer_proto;
+    int           xfer_reliable;
+    long          xfer_cseq;
+    char xfer_callid[DLG_CALLID_MAX];
+    char xfer_from[B2B_HDR_MAX];
+    char xfer_to[B2B_HDR_MAX];
+    char xfer_ruri[B2B_HDR_MAX];
+    char xfer_target[B2B_HDR_MAX];
+    char xfer_loc_tag[DLG_TAG_MAX];
+    char xfer_rem_tag[DLG_TAG_MAX];
+    char xfer_peer_tag[DLG_TAG_MAX];
+    char xfer_last_branch[40];
+    int  xfer_last_prov;               /* provisional 去重（RFC3261 §17.1.1） */
+
+    /* REFER 原始信息（RFC 3515/3891/3892/4488） */
+    char    refer_to_uri[REFER_TARGET_MAX]; /* 完整 Refer-To（含 ? 参数） */
+    char    refer_referred_by[B2B_HDR_MAX]; /* RFC 3892 原样转发到新 INVITE */
+    uint8_t refer_has_replaces;
+    char    refer_repl_cid[DLG_CALLID_MAX];
+    char    refer_repl_from_tag[DLG_TAG_MAX];
+    char    refer_repl_to_tag[DLG_TAG_MAX];
+    uint8_t refer_early_only;
+
     /* re-INVITE hold/unhold 标志：bitmask，bit0=leg0 hold，bit1=leg1 hold。
      * 入站 re-INVITE 带 c=0.0.0.0 / a=sendonly 时置位，对端腿 hold 也置位。 */
     uint8_t hold_legs;
+    /* 每条腿最近一次收到的 offer 方向（0=none,1=sendrecv,2=sendonly,
+     * 3=recvonly,4=inactive）：回 answer 时按 RFC 3264 求补方向。 */
+    uint8_t offer_dir[2];
     /* Emergency URN call flag (RFC 6881 / ETSI TS 183 041): set when the
      * inbound INVITE R-URI is urn:service:sos.* — written into the CDR
      * emergency bit by b2b_emit_cdr(END). */
