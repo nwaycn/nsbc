@@ -2575,7 +2575,22 @@ static void respond_a(b2b_call_t *c, int status, const char *body,
 {
     b2b_core_t *co = c->core;
     b2b_leg_t *a = &c->leg[0];
-    sip_txn_t *t = a->srv_txn ? a->srv_txn : a->inv_txn;
+    /* ★ Timer H 误挂断修复（层1）：srv_txn 是 re-INVITE/MESSAGE/INFO 的
+     * 延迟响应槽，正常情况下处理完即为 NULL；但它也可能残留一条已
+     * CONFIRMED 的旧 IST（Timer G/H 已停、无法再被 ACK 确认）。若无条件
+     * 优先选它，respond_a 会把 200 OK 重发到旧事务上，事务层据此重新
+     * arm Timer G/H，等不到新 ACK 就 32s 后强制 BYE 挂断（日志实证：
+     * absorb_ack skip state=11 want=COMPLETED → Timer H IST timeout）。
+     * 这里只在 srv_txn 确实是仍需应答的 IST（PROCEEDING/COMPLETED）
+     * 时才用它，否则回落到首 INVITE 的 inv_txn。 */
+    sip_txn_t *t = NULL;
+    if (a->srv_txn && txn_kind(a->srv_txn) == TXN_IST) {
+        txn_state_t sst = txn_state(a->srv_txn);
+        if (sst == TXN_IST_PROCEEDING || sst == TXN_IST_COMPLETED)
+            t = a->srv_txn;
+    }
+    if (!t)
+        t = a->inv_txn;
     llog(LOG_INFO, "b2b", "respond_a: st=%d bodylen=%zu a.srv_txn=%p a.inv_txn=%p → t=%p reinv=%d a_final=%d",
          status, bodylen, a->srv_txn, a->inv_txn, t, c->leg[1].reinv, c->a_final);
     if (!t)
@@ -4462,11 +4477,30 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 } else {
                     sip_upd_end(&c->leg[1].guard);
                     c->leg[1].reinv = 0;
-                    if (c->leg[0].srv_txn) {
-                        /* A 发起的 re-INVITE：应答给 A */
-                        respond_a(c, st, c->leg[1].answer,
-                                  c->leg[1].answer_len);
-                        leg_txn_store(&c->leg[0].srv_txn, NULL);
+                    /* ★ 根因修复（层2）：只有 A 真的发起过 re-INVITE、且
+                     * 该请求的 IST 仍待应答时，才把 B 腿的 200 OK 转发给 A。
+                     * NSBC 自己为 NAT 刷新/媒体重协商发的 re-INVITE（非 A
+                     * 触发，handle_indialog_invite 未执行）不会设置 srv_txn；
+                     * 此时 srv_txn 可能仍是首 INVITE 的旧 IST（已 CONFIRMED）。
+                     * 旧代码只判非 NULL 就调 respond_a，会把 200 OK 重发到旧
+                     * 事务上 → Timer H 重新计时 → 32s 无 ACK 强制 BYE。 */
+                    sip_txn_t *ast = c->leg[0].srv_txn;
+                    if (ast && txn_kind(ast) == TXN_IST) {
+                        txn_state_t ast_state = txn_state(ast);
+                        /* A 的 re-INVITE 此刻应仍处 PROCEEDING（尚未回任何
+                         * 响应）。COMPLETED/CONFIRMED 说明这是已经应答过的
+                         * 旧事务，绝对不能再重发 200 OK。 */
+                        if (ast_state == TXN_IST_PROCEEDING) {
+                            respond_a(c, st, c->leg[1].answer,
+                                      c->leg[1].answer_len);
+                            leg_txn_store(&c->leg[0].srv_txn, NULL);
+                        } else {
+                            llog(LOG_INFO, "b2b",
+                                 "reinv 200 OK not forwarded to A: stale "
+                                 "srv_txn state=%d (NSBC-originated refresh) "
+                                 "callid=%s",
+                                 (int)ast_state, c->leg[0].callid);
+                        }
                     }
                 }
                 call_unlock(c);
