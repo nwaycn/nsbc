@@ -98,6 +98,12 @@ typedef struct b2b_leg {
     int nroutes;
     long cseq;
     int reinv;
+    /* re-INVITE 是否由对端（peer leg）的入向请求转发的：
+     * 1 = 本腿的 re-INVITE 源自另一条腿收到的 re-INVITE（必须把 200 OK
+     *     经 respond_a 回给发起方）；0 = NSBC 本地发起（session timer /
+     *     NAT 刷新 / hold），200 OK 绝不能回给 A 侧旧事务，否则会把
+     *     Timer H 重新 arm 到残留 IST 上，32s 后强制 BYE 挂断。 */
+    int reinv_from_peer;
     char last_branch[40];
     /* IMS Service-Route（RFC 3608）：resolve_cb 从 loc_binding_t 填入，
      * send_invite_b 出站时 prepend 到 Route 头链。值形如 "<sip:tenant_realm;lr>" */

@@ -1981,6 +1981,11 @@ static sip_txn_t *send_invite_b(b2b_call_t *c, int leg_idx,
     b2b_core_t *co = c->core;
     b2b_leg_t *a = &c->leg[0];
     b2b_leg_t *b = &c->leg[leg_idx];
+    /* 本地发起的 re-INVITE（session timer / NAT 刷新 / hold）默认不是对端
+     * 请求转发；只有 handle_indialog_invite 转发入向 re-INVITE 时才显式
+     * 置 1。200 OK 回填 A 侧时据此判定，避免把 200 OK 重发到残留 IST。 */
+    if (reinv)
+        b->reinv_from_peer = 0;
     char branch[40];
     new_branch(branch, sizeof(branch));
 
@@ -3151,6 +3156,7 @@ static void b2b_queue_requeue(b2b_call_t *c, int cause)
     leg_txn_store(&b->out_txn, NULL);
     b->state = LEG_IDLE;
     b->reinv = 0;
+    b->reinv_from_peer = 0;
     b->auth_attempts = 0;
     b->last_prov_status = 0;
     b->rem_tag[0] = '\0';
@@ -4477,30 +4483,24 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 } else {
                     sip_upd_end(&c->leg[1].guard);
                     c->leg[1].reinv = 0;
-                    /* ★ 根因修复（层2）：只有 A 真的发起过 re-INVITE、且
-                     * 该请求的 IST 仍待应答时，才把 B 腿的 200 OK 转发给 A。
-                     * NSBC 自己为 NAT 刷新/媒体重协商发的 re-INVITE（非 A
-                     * 触发，handle_indialog_invite 未执行）不会设置 srv_txn；
-                     * 此时 srv_txn 可能仍是首 INVITE 的旧 IST（已 CONFIRMED）。
-                     * 旧代码只判非 NULL 就调 respond_a，会把 200 OK 重发到旧
-                     * 事务上 → Timer H 重新计时 → 32s 无 ACK 强制 BYE。 */
-                    sip_txn_t *ast = c->leg[0].srv_txn;
-                    if (ast && txn_kind(ast) == TXN_IST) {
-                        txn_state_t ast_state = txn_state(ast);
-                        /* A 的 re-INVITE 此刻应仍处 PROCEEDING（尚未回任何
-                         * 响应）。COMPLETED/CONFIRMED 说明这是已经应答过的
-                         * 旧事务，绝对不能再重发 200 OK。 */
-                        if (ast_state == TXN_IST_PROCEEDING) {
-                            respond_a(c, st, c->leg[1].answer,
-                                      c->leg[1].answer_len);
-                            leg_txn_store(&c->leg[0].srv_txn, NULL);
-                        } else {
-                            llog(LOG_INFO, "b2b",
-                                 "reinv 200 OK not forwarded to A: stale "
-                                 "srv_txn state=%d (NSBC-originated refresh) "
-                                 "callid=%s",
-                                 (int)ast_state, c->leg[0].callid);
-                        }
+                    /* ★ 根因修复：只有「A 发起的 re-INVITE 被转发到 B」这条
+                     * 路径才把 B 的 200 OK 回给 A。判据用显式标志
+                     * reinv_from_peer（handle_indialog_invite 置位），不再靠
+                     * leg[0].srv_txn 猜——该槽位可能残留早已结束的旧事务
+                     * （日志实证：INFO 中继的 client txn 指针 15 分钟后仍在），
+                     * 一旦把 200 OK 重发到残留 IST 上，事务层会重新 arm
+                     * Timer G/H，等不到 ACK 就 32s 后强制 BYE，表现为
+                     * 「通话 15 分 32 秒必挂」（session timer 900s 刷新 + 32s）。 */
+                    if (c->leg[1].reinv_from_peer) {
+                        c->leg[1].reinv_from_peer = 0;
+                        respond_a(c, st, c->leg[1].answer,
+                                  c->leg[1].answer_len);
+                        leg_txn_store(&c->leg[0].srv_txn, NULL);
+                    } else {
+                        llog(LOG_INFO, "b2b",
+                             "reinv 200 OK not forwarded to A: locally "
+                             "originated refresh (srv_txn=%p) callid=%s",
+                             (void *)c->leg[0].srv_txn, c->leg[0].callid);
                     }
                 }
                 call_unlock(c);
@@ -4812,10 +4812,14 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 call_unlock(c);
                 return;
             }
+            int b_reinv_peer = c->leg[1].reinv_from_peer;
             sip_upd_end(&c->leg[1].guard);
             c->leg[1].reinv = 0;
+            c->leg[1].reinv_from_peer = 0;
             leg_txn_store(&c->leg[1].inv_txn, NULL);
-            if (c->leg[0].srv_txn) {
+            /* 仅当 re-INVITE 源自 A 才把失败响应回给 A；本地刷新失败
+             * 不能往残留 srv_txn 上写响应。 */
+            if (b_reinv_peer && c->leg[0].srv_txn) {
                 respond_a(c, st, NULL, 0);
                 leg_txn_store(&c->leg[0].srv_txn, NULL);
             }
@@ -4838,10 +4842,12 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                  c->leg[0].callid);
             disarm_noanswer_timer(c); /* 防御：若 Timer B 先触发，清 ring timer */
             if (reinv) {
+                int b_reinv_peer = c->leg[1].reinv_from_peer;
                 sip_upd_end(&c->leg[1].guard);
                 c->leg[1].reinv = 0;
+                c->leg[1].reinv_from_peer = 0;
                 leg_txn_store(&c->leg[1].inv_txn, NULL);
-                if (c->leg[0].srv_txn) {
+                if (b_reinv_peer && c->leg[0].srv_txn) {
                     respond_a(c, 408, NULL, 0);
                     leg_txn_store(&c->leg[0].srv_txn, NULL);
                 }
@@ -4996,6 +5002,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 }
                 leg_txn_store(&c->leg[1].srv_txn, NULL);
                 c->leg[0].reinv = 0;
+                c->leg[0].reinv_from_peer = 0;
             }
             /* 双腿 guard 释放：srv_txn 有无都要放（reinv 路径上面已放
              * 过，但 sip_upd_end 幂等；API 发起 MESSAGE/INFO 无 srv_txn，
@@ -5051,6 +5058,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             sip_upd_end(&c->leg[0].guard);
             sip_upd_end(&c->leg[1].guard);
             c->leg[0].reinv = 0;
+            c->leg[0].reinv_from_peer = 0;
             leg_txn_store(&c->leg[0].inv_txn, NULL);
         }
         leg_txn_store(&c->leg[0].out_txn, NULL);
@@ -7271,6 +7279,9 @@ static void handle_indialog_invite(b2b_call_t *c, int leg, sip_txn_t *t,
         }
         leg_txn_store(&o->inv_txn,
                       send_invite_b(c, 1, fwd_sdp, fwd_sdp_len, 1, NULL));
+        /* ★ 标记：这条 re-INVITE 源自 A 的入向 re-INVITE，B 的 200 OK
+         * 必须经 respond_a 回给 A 的 IST（而不是 NSBC 本地刷新）。 */
+        o->reinv_from_peer = 1;
     } else {
         /* B→A：朝 A 对话目标发 re-INVITE（A 腿 ICT） */
         char branch[40];
@@ -7339,6 +7350,7 @@ static void handle_indialog_invite(b2b_call_t *c, int leg, sip_txn_t *t,
         sip_upd_end(&o->guard);
         leg_txn_store(&l->srv_txn, NULL);
         o->reinv = 0;
+        o->reinv_from_peer = 0;
         respond_txn(co, t, 500, NULL, NULL, NULL, 0);
     }
 }
@@ -7597,6 +7609,7 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             if (c->leg[other].reinv) {
                 send_cancel_req(c, other);
                 c->leg[other].reinv = 0;
+                c->leg[other].reinv_from_peer = 0;
             }
             call_unlock(c);
             call_put(c);
@@ -11582,6 +11595,7 @@ static int send_reinvite_leg(b2b_call_t *c, int leg,
         if (!t) return NSBC_ERR;
         leg_txn_store(&l->inv_txn, t);
         l->reinv = 1;
+        l->reinv_from_peer = 0;   /* 本地 hold/resume 刷新，非对端请求 */
         return NSBC_OK;
     }
 
@@ -11607,6 +11621,7 @@ static int send_reinvite_leg(b2b_call_t *c, int leg,
     if (!t) return NSBC_ERR;
     leg_txn_store(&l->inv_txn, t);
     l->reinv = 1;
+    l->reinv_from_peer = 0;   /* 本地 hold/resume 刷新，非对端请求 */
     return NSBC_OK;
 }
 
