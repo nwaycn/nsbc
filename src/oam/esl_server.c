@@ -101,6 +101,12 @@ static int conn_flush(esl_conn_t *c)
 static void conn_close(esl_conn_t *c)
 {
     if (!c) return;
+    /* ★ P0-3 RACE-FIX: 先摘 reactor slot，再释放连接对象。
+     * 同一 epoll batch 可能对同一 fd 同时派发 IN+HUP；若不清 slots[fd]，
+     * 第二个事件会拿到已 free 的 arg 再次进入回调 → UAF。
+     * reactor_del 会先置 slots[fd].cb/arg=NULL，后续 dispatch 直接跳过。 */
+    if (g_reactor)
+        reactor_del((reactor_t *)g_reactor, c->fd);
     pthread_mutex_lock(&g_conn_lock);
     esl_conn_t **pp = &g_conn_head;
     while (*pp && *pp != c) pp = &(*pp)->next;
@@ -605,6 +611,9 @@ void esl_stop(void)
     esl_conn_t *c = g_conn_head;
     while (c) {
         esl_conn_t *next = c->next;
+        /* ★ P0-3 RACE-FIX: 释放前逐条摘 reactor slot，防止残留事件派发到已释放连接 */
+        if (g_reactor)
+            reactor_del((reactor_t *)g_reactor, c->fd);
         close(c->fd);
         free(c);
         c = next;

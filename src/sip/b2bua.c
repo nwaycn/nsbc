@@ -3119,8 +3119,14 @@ static void send_ack_leg(b2b_call_t *c, int leg)
     snprintf(to, sizeof(to), "%s;tag=%s", l->to, ack_tag);
     char branch[40];
     new_branch(branch, sizeof(branch));
+    /* ★ P1 RFC 3261 §13.2.2.4：2xx ACK 的 CSeq 必须等于 INVITE 的 CSeq。
+     * PRACK/UPDATE 会递增 l->cseq，直接用它会让对端视为无效 ACK 并重传 200。
+     * 优先从 INVITE 客户端事务快照取，事务已清槽时才回退 l->cseq。 */
+    long ack_cseq = l->cseq;
+    if (l->inv_txn)
+        (void)txn_branch_cseq(l->inv_txn, NULL, 0, &ack_cseq);
     char out[SIP_MAX_MSG];
-    int n = build_dlg_req(co, l, SIP_M_ACK, l->cseq,
+    int n = build_dlg_req(co, l, SIP_M_ACK, ack_cseq,
                           l->target[0] ? l->target : l->ruri, to, branch,
                           NULL, NULL, 0, NULL, out, sizeof(out));
     if (n > 0) {
@@ -4529,8 +4535,16 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                  * 移到外层后 buf 生命周期覆盖整个 200 OK answer 处理块。 */
                 char buf[B2B_SDP_MAX]; buf[0] = '\0';
                 if (m->body.len && m->body.len > B2B_SDP_MAX) {
+                    /* ★ P1 RFC 3261 §13.2.2.4 / §15：B 已回 200 OK，必须先 ACK，
+                     * 再发 BYE 收尾。原实现直接 destroy → B 按 Timer H 重传 200
+                     * 约 32s，形成僵尸对话（WebRTC 大 SDP 即可触发）。 */
+                    send_ack_leg(c, 1);
+                    c->leg[1].state = LEG_CONFIRMED;
+                    send_bye_leg(c, 1);
                     finish_with_a_response(c, 488, NULL, 0);
+                    /* ★ P0-1：解锁后再销毁，避免持 call 锁取分片锁 */
                     call_unlock(c);
+                    call_destroy(c);
                     return;
                 }
                 /* answer_hook 多槽链：各模块依次改写
@@ -5168,6 +5182,10 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                         c->redirect_count--; /* 失败不计数 */
                         b->state = LEG_TERMINATED;
                         finish_with_a_response(c, st, NULL, 0);
+                        /* ★ P0-1：解锁后再销毁 */
+                        call_unlock(c);
+                        call_destroy(c);
+                        return;
                     } else {
                         llog(LOG_INFO, "b2b", "302 redirected count=%d target=%s",
                              c->redirect_count, new_target);
@@ -5196,7 +5214,9 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     uds_send_session(sess);
                 }
                 finish_with_a_response(c, st, NULL, 0);
+                /* ★ P0-1：解锁后再销毁，避免持 call 锁取分片锁 */
                 call_unlock(c);
+                call_destroy(c);
                 return;
             }
             int b_reinv_peer = c->leg[1].reinv_from_peer;
@@ -5244,6 +5264,10 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     b2b_queue_requeue(c, 408);
                 } else {
                     finish_with_a_response(c, 408, NULL, 0);
+                    /* ★ P0-1：解锁后再销毁 */
+                    call_unlock(c);
+                    call_destroy(c);
+                    return;
                 }
             }
         }
@@ -5663,8 +5687,10 @@ static void finish_with_a_response(b2b_call_t *c, int status,
     send_cancel_req(c, 1);
     c->leg[1].state = LEG_TERMINATED;
     add_atomic(&c->core->failed, 1);
-    /* ACK 到非 2xx 由 A 侧 IST 吸收；对象立即回收，重传由事务缓存应答 */
-    call_destroy(c);
+    /* ★ P0-1 死锁修复：此处不销毁对象。调用方仍持有 call_lock，
+     * call_destroy → tbl_unlink 会去取分片锁，与 OAM b2b_dump_calls
+     * （先分片锁再 call_lock）形成 ABBA 死锁。
+     * 统一约定：本函数只做状态迁移，由调用方 call_unlock 后再 call_destroy。 */
 }
 
 /* 在指定腿发 CANCEL（B 腿在轮 INVITE） */

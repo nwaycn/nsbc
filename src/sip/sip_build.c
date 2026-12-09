@@ -152,6 +152,10 @@ int sip_build_response(char *buf, size_t cap, const sip_msg_t *req,
      * SIP.js 把它当 dialog remote tag 存进 rem_tag → rem_tag == loc_tag 污染。 */
     copy_req_to_with_tag(&b, req, to_tag);  /* 响应 From */
     sipb_copy_hdr(&b, req, SIP_H_FROM);     /* 响应 To */
+    /* ★ P1 RFC 3261 §12.1.2 / §12.2.1：对话建立响应（2xx/101-199）必须
+     * 原样复制请求的 Record-Route，否则 UAC 的 dialog route set 为空，
+     * 后续 in-dialog 请求绕过代理链。 */
+    sipb_copy_hdr(&b, req, SIP_H_RECORD_ROUTE);
     sipb_copy_hdr(&b, req, SIP_H_CALL_ID);
     sipb_copy_hdr(&b, req, SIP_H_CSEQ);
     if (contact)

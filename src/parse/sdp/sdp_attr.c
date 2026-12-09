@@ -117,7 +117,10 @@ nsbc_rc_t sdp_parse_rtpmap_val(const sip_tok_t *v, int *pt,
     const char *sl1 = e;
     while (sl1 < end && *sl1 != '/')
         ++sl1;
-    if (sl1 == e)
+    /* ★ P1 修复：rtpmap 必须含 '/' + clock rate。原实现缺少 '/' 时
+     * sl1==end，rate->p = end+1、rate->len 下溢为 SIZE_MAX，后续按巨大长度
+     * 解析 → 越界读。 */
+    if (sl1 == e || sl1 >= end)
         return NSBC_ERR;
     enc->p = e;
     enc->len = (size_t)(sl1 - e);
