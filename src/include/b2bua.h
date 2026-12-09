@@ -128,6 +128,7 @@ typedef struct b2b_leg {
     /* 100rel (RFC 3262) 可靠临时响应 */
     unsigned    local_rseq;     /* 本 leg 发的 reliable 1xx 的 RSeq（0=无 pending） */
     unsigned    peer_rseq;      /* 对端 leg 原始 RSeq（收到的 reliable 1xx） */
+    unsigned    last_pracked_rseq; /* 最近一次已收到 PRACK 的 RSeq（幂等/去重用） */
 
     /* Provisional 去重 guard（RFC 3261 §17.1.1：UDP 上对端会重传 provisional，
      * txn ICT 在 PROCEEDING 状态下每收到一个 provisional 都回调 TU——B2BUA 不能
@@ -201,6 +202,22 @@ struct b2b_call {
      * （RFC 3261 §17.1.1.3），收到终响应 / Timer B 后在 cli_tu 释放并
      * 决定是否销毁呼叫。 */
     sip_txn_t *cancel_wait_inv;
+    /* CANCEL 时刻的旧 INVITE 对话上下文快照：队列重派后 leg 槽位已被新
+     * INVITE 覆盖，终响应 ACK 必须用旧 to/from/target/dst 构造，
+     * 不能读写当前 leg 的 tag/target，否则污染新呼叫。 */
+    char      cancel_snap_to[B2B_HDR_MAX];
+    char      cancel_snap_from[B2B_HDR_MAX];
+    char      cancel_snap_target[B2B_HDR_MAX];
+    char      cancel_snap_callid[DLG_CALLID_MAX];
+    char      cancel_snap_rem_tag[DLG_TAG_MAX];
+    char      cancel_snap_loc_tag[DLG_TAG_MAX];
+    nsbc_sa_t cancel_snap_dst;
+    uint8_t   cancel_snap_leg;
+    uint8_t   cancel_snap_proto;
+    uint8_t   cancel_snap_valid;
+    /* NSBC 自己发出的 PRACK 客户端事务（RFC 3262）：不能复用 out_txn，
+     * 该槽位同时用于 BYE/CANCEL/转发的 INFO/MESSAGE。 */
+    sip_txn_t *prack_txn;
     /* REQ-ORIGINATE-005：originate 呼出通话时长上限 timer。
      * 仅 originate 创建的 call 会 arm 这个节点（co->cfg.originate_caller_timeout_ms > 0）。
      * call_destroy catch-all 里 disarm。 */
