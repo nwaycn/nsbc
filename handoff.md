@@ -445,3 +445,92 @@ curl localhost:9090/metrics | grep nsbc_worker_threads
 - Makefile 零改动。
 - Timer callback：**零代码改动**（设计决策见 Timer callback 多 reactor 章节）。
 - Makefile 零改动（`SRCS_CORE = $(shell find src -name '*.c')` 自动发现）。
+
+---
+
+# SIP CANCEL / 100rel / 非 2xx ACK 修复交接（2026-12-09）
+
+提交：`c2eefce` — Fix SIP CANCEL branch, 100rel PRACK and non-2xx ACK
+（5 文件：`src/sip/b2bua.c`、`src/sip/sip_build.c`、`src/sip/sip_txn.c`、
+`src/include/sip_txn.h`、`src/include/b2bua.h`）
+
+## 背景
+
+1010 → 1009 实网抓包复现三类问题（客户端已临时兼容）：
+
+1. CANCEL 的 top Via branch 与 INVITE 不同 → 对端 481，INVITE 事务悬挂、180 持续重传；
+2. INVITE 声明 `Supported: 100rel`，但对 `180 + Require:100rel + RSeq` 从不发 PRACK；
+3. CANCEL 后对 486/487 不发 ACK → 对端 Timer G/H 重传约 32s。
+
+## 根因与修复
+
+### 1) CANCEL 复用 INVITE 事务 branch / CSeq（RFC 3261 §9.1）
+
+- 根因：`send_cancel_req()` 无条件 `new_branch()`，CSeq 取 `l->cseq`（可能被 PRACK 递增）。
+- 修复：新增 `txn_branch_cseq()`，从 INVITE 客户端事务首请求逐字节取 top Via
+  `branch=` 与 CSeq number；初始/本地 re-INVITE 取 `inv_txn`，对端转发的 re-INVITE
+  取 `out_txn`（`txn_method(out_txn)==SIP_M_INVITE`）；re-INVITE 的 CANCEL 补 To tag。
+- 位置：`b2bua.c` `txn_branch_cseq()`、`send_cancel_req()`。
+
+### 2) 100rel 按 profile 声明并实现 PRACK（RFC 3262）
+
+- 根因：`sip_build_request()` 默认 Supported 硬编码 `100rel`；UAC 侧收到
+  `Require:100rel` 的 1xx 没有 PRACK 逻辑。
+- 修复：
+  - `sip_build.c` 默认 Supported 去掉 `100rel`；
+  - `send_invite_b()` 按 profile `enable_prack`（含 dialplan force 三态）显式设置
+    `s.supported`，未开启时不声明 100rel；
+  - 收到 B 腿可靠 1xx 时由 NSBC 自己发 PRACK（`RAck: <RSeq> <INVITE CSeq> INVITE`），
+    同 RSeq 重传直接吸收；仅当 A 的 INVITE 声明 `Supported:100rel` 才向 A 转发
+    可靠 1xx（注入 `RSeq/Require:100rel` 并启动重传定时器）；
+  - A 的 PRACK 命中本侧 `local_rseq` 时只回 200 收口，不再向 B 转发第二个 PRACK；
+  - `leg[1].out_txn` 的 PRACK 终响应单独收口，不落入 BYE/re-INVITE 收尾。
+- 位置：`send_prack_b()`、provisional 100rel 分流、`b2b_server_tu()` PRACK 分支、
+  `respond_a()` 的 RSeq 注入（既有）。
+
+### 3) 非 2xx 终响应必须 ACK（RFC 3261 §17.1.1.3）
+
+- 根因：ACK 取 `l->last_branch`/`l->cseq`，PRACK 递增 CSeq 后 ACK 匹配不上事务；
+  且 ring_noanswer / 队列重排会先 `call_destroy`，事务被 detach 后 487 无人 ACK。
+- 修复：
+  - `send_ack_non2xx(c, leg, t)` 改为直接用触发响应的事务取 branch/CSeq；
+  - CANCEL 后旧 INVITE 事务转入新增字段 `cancel_wait_inv`，在 486/487 或 Timer B 后
+    先 ACK 再销毁呼叫（2xx 竞态则 ACK + BYE）；`call_destroy`/`b2b_forget_txn` 负责 detach；
+  - 401/407/302 重试或重定向前补 ACK；2xx 超大 SDP 的 ACK 改走 `send_ack_leg()`。
+- 位置：`send_ack_non2xx()`、`cli_tu()` 的 `cancel_wait_inv` 分支、`noanswer_cb()`、
+  `b2b_queue_requeue()`、`uac_invite_handle_challenge()`、`uac_invite_follow_redirect()`。
+
+## 未验证 / 风险
+
+- 本机未编译、未运行单测（按约定）；尚未部署远端 10.0.0.80。
+- A 腿 PRACK 现只在本腿收口（NSBC 已自行 PRACK B），需回归 hold/unhold、REFER 转接。
+- `enable_prack=false` 时：不应声明 100rel；意外 PRACK 回 481（降级路径）。
+
+## 远端验收清单（10.0.0.80）
+
+1. CANCEL 与对应 INVITE 的 top Via branch、CSeq number 完全一致（抓包直接比对）；
+2. `Require:100rel` 的 180/183 后立即出现 PRACK，`RAck` 的 RSeq/CSeq/method 正确；
+3. 486/487 后立即出现 ACK（同 INVITE branch/CSeq），无 32s 级重传；
+4. 全流程无重复 180、无重复 486；
+5. profile 关闭 100rel：INVITE 不声明 100rel，不触发 PRACK 流程。
+
+## 代码审计（第二轮，2026-12-09）
+
+提交：`1a1a73d` — Address review findings for CANCEL, PRACK and non-2xx ACK
+
+审计发现并已修复 8 项：
+
+1. A 腿 PRACK 一律本地收口（pending/last-acked 回 200，其余 481），不再把
+   NSBC 自己的 RSeq 原样转发给 B（B 只会回 481）；
+2. CANCEL 时快照旧 INVITE 的 to/from/target/callid/tag/dst，终响应 ACK 用
+   快照构造，不再污染队列重派后的新腿；
+3. `b2b_queue_requeue` 不再无条件转移 inv_txn，仅 ring_noanswer 的
+   “已发 CANCEL 未收终响应”路径进入 `cancel_wait_inv`；
+4. `inv_supports_100rel` 同时识别 `Supported` 与 `Require: 100rel`；
+5. PRACK 使用独立事务槽 `prack_txn`，不再与 BYE/CANCEL/转发请求共用 out_txn；
+6. 删除 PRACK 转发路径后，guard 泄漏问题一并消失；
+7. CANCEL 后 2xx 竞态的 ACK 使用 INVITE 事务 CSeq（不再被 PRACK 递增影响）；
+8. 401/407 ACK 前先 `uac_set_remote_tag`，保证 To tag 与响应一致。
+
+新增字段：`b2b_leg_t.last_pracked_rseq`；`b2b_call.cancel_snap_*`、
+`b2b_call.prack_txn`。仍未本机编译/远端验证。
