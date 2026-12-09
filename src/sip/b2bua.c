@@ -4495,7 +4495,12 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                         c->leg[1].reinv_from_peer = 0;
                         respond_a(c, st, c->leg[1].answer,
                                   c->leg[1].answer_len);
-                        leg_txn_store(&c->leg[0].srv_txn, NULL);
+                        /* ★ 不要在这里清 srv_txn！respond_a 已在 re-INVITE 的
+                         * IST 上发出 200 OK 并 arm Timer G/H，必须等 A 的
+                         * 2xx ACK 到达后由对话层 txn_ist_absorb_ack() 解除；
+                         * 提前清空会让 ACK 吸收回落到首 INVITE 的 inv_txn
+                         * （早已 CONFIRMED），re-INVITE IST 的 Timer H 无人
+                         * 解除，32s 后触发 BYE（15 分 32 秒必挂的根因）。 */
                     } else {
                         llog(LOG_INFO, "b2b",
                              "reinv 200 OK not forwarded to A: locally "
@@ -9120,9 +9125,24 @@ void b2b_on_rx(void *ud, sip_tr_proto_t proto, const nsbc_sa_t *src,
                         /* 首 INVITE 的 server txn 在 inv_txn（srv_txn 是
                          * re-INVITE/MESSAGE/INFO 的延迟响应槽），与
                          * respond_a 相同的 fallback 顺序。 */
-                        sip_txn_t *it = c->leg[0].srv_txn
-                                      ? c->leg[0].srv_txn
-                                      : c->leg[0].inv_txn;
+                        /* ★ 优先吸收「仍处 COMPLETED、等着 ACK」的 IST：
+                         * re-INVITE 应答后 srv_txn 保留着该 IST，A 的 ACK
+                         * 若 branch 不匹配（TXN_STATELESS 走到这里）必须靠
+                         * 它来 disarm Timer H；只有 srv_txn 不可用时才回落到
+                         * 首 INVITE 的 inv_txn。 */
+                        sip_txn_t *it = NULL;
+                        if (c->leg[0].srv_txn &&
+                            txn_kind(c->leg[0].srv_txn) == TXN_IST &&
+                            txn_state(c->leg[0].srv_txn) == TXN_IST_COMPLETED) {
+                            it = c->leg[0].srv_txn;
+                        } else if (c->leg[0].inv_txn &&
+                                   txn_kind(c->leg[0].inv_txn) == TXN_IST &&
+                                   txn_state(c->leg[0].inv_txn) == TXN_IST_COMPLETED) {
+                            it = c->leg[0].inv_txn;
+                        } else {
+                            it = c->leg[0].srv_txn ? c->leg[0].srv_txn
+                                                   : c->leg[0].inv_txn;
+                        }
                         if (c->dead || !it ||
                             c->a_final < 200 || c->a_final >= 300) {
                             llog(LOG_WARN, "b2b",
@@ -9142,6 +9162,10 @@ void b2b_on_rx(void *ud, sip_tr_proto_t proto, const nsbc_sa_t *src,
                                      "Timer H callid=%s",
                                      c->leg[0].callid);
                             }
+                            /* 吸收完成（成功或强制解除）后清槽，避免残留
+                             * 指针在后续 re-INVITE 中被误用 */
+                            if (it && it == c->leg[0].srv_txn)
+                                leg_txn_store(&c->leg[0].srv_txn, NULL);
                             c->leg[0].state = LEG_CONFIRMED;
                             media_bug_notify_answer(c);   /* 幂等兜底路径 */
                             /* ★ ringback：A 腿 ACK 双腿 CONFIRMED → 只停 stop_on_answer=1 的
