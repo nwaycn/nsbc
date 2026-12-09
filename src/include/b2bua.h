@@ -188,6 +188,14 @@ struct b2b_call {
     int hangup_by;
     uint32_t dump_mark;
     tw_node_t noanswer_node;
+    /* 100rel reliable 1xx 重传（RFC 3262 §3）：向 A 发出带 RSeq 的 1xx 后，
+     * 按 T1 指数退避（上限 T2）重传，直到收到 PRACK 或进入终态。
+     * body 复用 early_answer/early_answer_len（仅 rel1xx_has_body=1 时）。 */
+    tw_node_t rel1xx_node;
+    uint32_t rel1xx_ms;          /* 当前退避间隔 ms */
+    uint16_t rel1xx_status;      /* 最近一次发出的 reliable 1xx 状态码 */
+    uint8_t  rel1xx_active;
+    uint8_t  rel1xx_has_body;
     /* REQ-ORIGINATE-005：originate 呼出通话时长上限 timer。
      * 仅 originate 创建的 call 会 arm 这个节点（co->cfg.originate_caller_timeout_ms > 0）。
      * call_destroy catch-all 里 disarm。 */

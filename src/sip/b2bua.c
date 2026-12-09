@@ -165,6 +165,9 @@ static size_t b2b_hdr_append(char *buf, size_t cap, size_t io,
 }
 
 static void disarm_noanswer_timer(b2b_call_t *c); /* 前置声明 */
+/* 100rel reliable 1xx 重传定时器（RFC 3262 §3） */
+static void arm_rel1xx_timer(b2b_call_t *c, int status, int has_body);
+static void disarm_rel1xx_timer(b2b_call_t *c);
 static void arm_call_limit_timer(b2b_call_t *c);
 static void disarm_call_limit_timer(b2b_call_t *c);
 /* REQ-DP-TIMEOUT-001：sched_hangup timer 三函数 + 决策链 */
@@ -1262,6 +1265,7 @@ static void call_destroy(b2b_call_t *c)
         __sync_fetch_and_sub(&c->prof->active_calls, 1u);
     }
     disarm_noanswer_timer(c); /* catch-all：所有终止路径最终走到这里 */
+    disarm_rel1xx_timer(c);   /* 100rel reliable 1xx 重传定时器 */
     disarm_call_limit_timer(c); /* REQ-ORIGINATE-005：通话时长上限 timer */
     disarm_sched_hangup_timer(c); /* REQ-DP-TIMEOUT-001：应用层硬上限 timer */
     disarm_ws_lost_timer(c);      /* WebRTC 断线宽限：call 结束时取消，避免回调悬垂 */
@@ -3180,6 +3184,61 @@ static void b2b_queue_requeue(b2b_call_t *c, int cause)
 /*   - 2xx 应答 / 4xx/5xx/6xx 任何响应 / A 腿 CANCEL / call_destroy → disarm */
 /*   - disarm 在 call_destroy 里 catch-all，保证零悬挂回调             */
 /* ------------------------------------------------------------------ */
+/* ---- 100rel reliable 1xx 重传（RFC 3262 §3） ----
+ * UAS 侧（NSBC → A）发出带 RSeq 的 1xx 后必须持续重传，直到收到 PRACK。
+ * 退避：T1 起步，每次翻倍，上限 T2（与 SIP 事务定时器一致）。 */
+#define B2B_REL1XX_T1_MS 500u
+#define B2B_REL1XX_T2_MS 4000u
+
+static void rel1xx_cb(uint64_t now_ms, void *arg)
+{
+    b2b_call_t *c = arg;
+    if (!c)
+        return;
+    b2b_core_t *co = c->core;
+    call_lock(c);
+    if (c->dead || !c->rel1xx_active || c->a_final >= 200 ||
+        c->leg[0].local_rseq == 0 || c->leg[0].srv_txn) {
+        c->rel1xx_active = 0;
+        call_unlock(c);
+        return;
+    }
+    /* 用同一 status + 同一 SDP 重发：respond_a 注入的 RSeq 不变，
+     * A 会视为同一 reliable 1xx 的重传（RFC 3262 §3）。 */
+    respond_a(c, c->rel1xx_status,
+              (c->rel1xx_has_body && c->early_answer_len)
+                  ? c->early_answer : NULL,
+              c->rel1xx_has_body ? c->early_answer_len : 0);
+    c->rel1xx_ms = (c->rel1xx_ms >= B2B_REL1XX_T2_MS / 2)
+                       ? B2B_REL1XX_T2_MS : c->rel1xx_ms * 2;
+    if (tw_add(co->cfg.tw, &c->rel1xx_node, now_ms + c->rel1xx_ms,
+               rel1xx_cb, c) != NSBC_OK)
+        c->rel1xx_active = 0;
+    call_unlock(c);
+}
+
+static void arm_rel1xx_timer(b2b_call_t *c, int status, int has_body)
+{
+    b2b_core_t *co = c->core;
+    if (!co->cfg.tw)
+        return;
+    c->rel1xx_status = (uint16_t)status;
+    c->rel1xx_has_body = has_body ? 1 : 0;
+    c->rel1xx_ms = B2B_REL1XX_T1_MS;
+    c->rel1xx_active = 1;
+    tw_del(co->cfg.tw, &c->rel1xx_node);
+    if (tw_add(co->cfg.tw, &c->rel1xx_node, now_ms() + c->rel1xx_ms,
+               rel1xx_cb, c) != NSBC_OK)
+        c->rel1xx_active = 0;
+}
+
+static void disarm_rel1xx_timer(b2b_call_t *c)
+{
+    if (c->core && c->core->cfg.tw)
+        tw_del(c->core->cfg.tw, &c->rel1xx_node);
+    c->rel1xx_active = 0;
+}
+
 static void noanswer_cb(uint64_t now_ms, void *arg)
 {
     (void)now_ms;
@@ -3923,7 +3982,23 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             if (is_reliable && c->prof && !c->prof->enable_prack)
                 is_reliable = 0;
             if (is_reliable) {
-                b_peer_rseq = (unsigned)atol(rseq_hdr->value.p);
+                /* RSeq 值不是 NUL 结尾的 slice，先拷贝再解析，避免越界读 */
+                char rsb[16];
+                size_t rsl = rseq_hdr->value.len;
+                if (rsl >= sizeof(rsb))
+                    rsl = sizeof(rsb) - 1;
+                memcpy(rsb, rseq_hdr->value.p, rsl);
+                rsb[rsl] = '\0';
+                b_peer_rseq = (unsigned)strtoul(rsb, NULL, 10);
+                if (b_peer_rseq != 0 && b_peer_rseq == c->leg[1].peer_rseq &&
+                    c->leg[0].local_rseq != 0) {
+                    /* B 重传同一 reliable 1xx（RSeq 未变）：我方向 A 的重传
+                     * 由 rel1xx 定时器负责，这里直接吸收，不能自增 local_rseq
+                     * 再转一次（否则 A 收到多个不同 RSeq → 多次 PRACK，
+                     * 第二次 RAck 已无法映射回 B 的原始 RSeq）。 */
+                    call_unlock(c);
+                    return;
+                }
                 c->leg[1].peer_rseq = b_peer_rseq;
                 /* A-leg 生成新 RSeq：简单自增（1, 2, 3...） */
                 c->leg[0].local_rseq = (c->leg[0].local_rseq ? c->leg[0].local_rseq : 0) + 1;
@@ -3975,6 +4050,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                          * （pre_answer / ringback / playback / queue），不再
                          * 因"媒体被锚定"自动接管。 */
                         int fwd_done = 0;
+                        int rel_has_body = 0;
                         if (m->body.len > B2B_SDP_MAX) {
                             /* 超长 SDP 无法安全改写：宁可只透传状态，也不能
                              * 把落地 c=/m= 原样泄给 A */
@@ -4004,6 +4080,11 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                                          "early media %d 需转码，降级本地 183 "
                                          "callid=%s", m->status,
                                          c->leg[0].callid);
+                                    /* 本地 183 是 NSBC 自己生成的 answer，不能
+                                     * 带 100rel：否则 A 会 PRACK 一条从未转发
+                                     * 给 B 的临时响应，RAck 无法映射。 */
+                                    c->leg[0].local_rseq = 0;
+                                    c->leg[1].peer_rseq = 0;
                                     if (b2b_send_preanswer_183(c) != 1) {
                                         respond_a(c, m->status, NULL, 0);
                                     }
@@ -4020,6 +4101,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                                     }
                                     c->early_183_ms = now_ms();
                                     fwd_done = 1;
+                                    rel_has_body = 1;
                                     llog(LOG_INFO, "b2b",
                                          "early media passthrough: %d w/ SDP "
                                          "%zuB callid=%s", m->status, el,
@@ -4040,6 +4122,11 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                                       m->body.p ? m->body.p : NULL,
                                       m->body.len);
                         c->leg[1].last_prov_status = m->status;
+                        /* RFC 3262 §3：已向 A 发出带 RSeq 的 reliable 1xx，
+                         * 必须持续重传直到收到 PRACK（本地 183 已清零
+                         * local_rseq，不会被 arm）。 */
+                        if (is_reliable && c->leg[0].local_rseq != 0)
+                            arm_rel1xx_timer(c, (int)m->status, rel_has_body);
                         /* P0 PBX：Ring NoAnswer 超时器 arm（首次 180/183 才 arm） */
                         if (arm_noanswer_timer(c) != NSBC_OK) {
                             call_unlock(c);
@@ -4120,6 +4207,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             }
             dlg_uac_on_response(co->cfg.dlg, m);
             disarm_noanswer_timer(c); /* 任何终态都 disarm ring timer */
+            disarm_rel1xx_timer(c);   /* 终态后不再重传 reliable 1xx */
             c->leg[1].last_prov_status = 0; /* 终态后重置去重标记 */
             if (c->leg[1].dlg) {
                 /* b 已在外层声明 */
@@ -8270,9 +8358,11 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     acked_a_rseq == l->local_rseq && b_peer_rseq != 0) {
                     snprintf(extra, sizeof(extra), "RAck: %u %ld %s\r\n",
                              b_peer_rseq, a_cseq, method_str[0] ? method_str : "INVITE");
-                    /* PRACK 已确认 pending reliable 1xx → 清零 pending 状态 */
+                    /* PRACK 已确认 pending reliable 1xx → 清零 pending 状态，
+                     * 并停止向 A 重传该 1xx（RFC 3262 §3） */
                     l->local_rseq = 0;
                     o->peer_rseq = 0;
+                    disarm_rel1xx_timer(c);
                 } else {
                     /* 透传（可能是重传的 PRACK） */
                     snprintf(extra, sizeof(extra), "RAck: %s\r\n", rbuf);
@@ -8280,13 +8370,9 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             }
         }
 
-        /* ★ 先回 A-leg PRACK 200 OK（RFC 3262：收到即回，不等下游） */
-        respond_txn(co, t, 200, NULL, NULL, NULL, 0);
-
         /* 转发 PRACK 到对端 leg（early dialog） */
         if (!sip_upd_begin(&o->guard)) {
             sip_upd_end(&l->guard);
-            leg_txn_store(&l->srv_txn, NULL);
             call_unlock(c);
             call_put(c);
             respond_txn(co, t, 491, NULL, NULL, NULL, 0);
@@ -8317,8 +8403,12 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         if (!o->out_txn) {
             sip_upd_end(&l->guard);
             sip_upd_end(&o->guard);
-            leg_txn_store(&l->srv_txn, NULL);
             respond_txn(co, t, 500, NULL, NULL, NULL, 0);
+        } else {
+            /* ★ 只有转发成功才回 A 腿 PRACK 200 OK。同一 NIST 只能有一个
+             * 终态响应，之前"先回 200 再回 491/500"是非法双终态。
+             * 也不能清 l->srv_txn —— 那是 INVITE 的 IST，respond_a 还要用。 */
+            respond_txn(co, t, 200, NULL, NULL, NULL, 0);
         }
         call_unlock(c);
         call_put(c);
