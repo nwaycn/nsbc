@@ -196,6 +196,11 @@ struct b2b_call {
     uint16_t rel1xx_status;      /* 最近一次发出的 reliable 1xx 状态码 */
     uint8_t  rel1xx_active;
     uint8_t  rel1xx_has_body;
+    /* CANCEL 已发出、但 INVITE 客户端事务尚未收到终响应：leg 槽位可能已
+     * 让位给新派发（队列重排）或呼叫已无主叫。仍需对其 486/487 回 ACK
+     * （RFC 3261 §17.1.1.3），收到终响应 / Timer B 后在 cli_tu 释放并
+     * 决定是否销毁呼叫。 */
+    sip_txn_t *cancel_wait_inv;
     /* REQ-ORIGINATE-005：originate 呼出通话时长上限 timer。
      * 仅 originate 创建的 call 会 arm 这个节点（co->cfg.originate_caller_timeout_ms > 0）。
      * call_destroy catch-all 里 disarm。 */

@@ -223,7 +223,9 @@ int sip_build_request(char *buf, size_t cap, const sip_req_spec_t *s)
     if (s->supported && s->supported[0]) {
         sipb_catf(&b, "Supported: %s\r\n", s->supported);
     } else {
-        sipb_cat(&b, "Supported: replaces, 100rel, precondition, gruu, path, outbound, sec-agree, timer, answermode, eventlist\r\n");
+        /* 默认不声明 100rel：PRACK 能力必须由上层按 profile 显式设置
+         * s->supported（RFC 3262；未实现 PRACK 时声明会让对端发可靠 1xx）。 */
+        sipb_cat(&b, "Supported: replaces, precondition, gruu, path, outbound, sec-agree, timer, answermode, eventlist\r\n");
     }
     /* ---- REQ-IMS：Allow 头通告本 B2BUA 支持的方法 ----
      * RFC 3261 §20.5 — 运营商 IMS/SSF 网关要求 Allow 头做兼容性判断；
