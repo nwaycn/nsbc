@@ -6,6 +6,10 @@ db
 logs
 tls
 build
+# Vue3 前端：node_modules 由镜像内 npm ci 安装；web/static/ui2 是构建产物，
+# 不入版本库也不进构建上下文（镜像构建期由 webui 阶段生成）
+web/ui2/node_modules
+web/static/ui2
 deploy/docker/compose.yml
 **/._*
 **/.DS_Store

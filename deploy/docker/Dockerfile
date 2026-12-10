@@ -36,7 +36,24 @@ WORKDIR /build/web
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --release --locked
 
-# ---------- Stage 2: 运行时 ----------
+# ---------- Stage 2: 构建 Vue3 前端（web/ui2 -> web/static/ui2） ----------
+# 为什么需要这一段：web/static/ui2/ 是 vite 的构建产物，已加入 .gitignore 不入库，
+# 而 nsbc-web 边车是运行期从磁盘读 static/（不是 compile-time embed），
+# 所以镜像里必须有实体文件，只能在镜像构建期生成。
+FROM node:20-bookworm-slim AS webui
+
+WORKDIR /build/web/ui2
+# 依赖层单独缓存：package-lock.json 变化才重装依赖
+COPY web/ui2/package.json web/ui2/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm ci --no-audit --no-fund
+
+COPY web/ui2/ ./
+# vite outDir=../static/ui2 => 产物落在 /build/web/static/ui2
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm run build
+
+# ---------- Stage 3: 运行时 ----------
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -61,6 +78,8 @@ COPY --from=builder /build/mod          /opt/nsbc/mod
 COPY --from=builder /build/conf         /opt/nsbc/conf
 COPY --from=builder /build/web/target/release/nsbc-web /opt/nsbc/web/nsbc-web
 COPY --from=builder /build/web/static                   /opt/nsbc/web/static
+# Vue3 前端产物（不入库，在镜像构建期由 webui 阶段生成）
+COPY --from=webui    /build/web/static/ui2               /opt/nsbc/web/static/ui2
 COPY deploy/docker/entrypoint.sh        /opt/nsbc/entrypoint.sh
 
 RUN chmod +x /opt/nsbc/entrypoint.sh /opt/nsbc/nsbcd /opt/nsbc/nsbc_cli \
