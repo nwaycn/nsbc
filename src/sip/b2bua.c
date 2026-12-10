@@ -1563,6 +1563,22 @@ static void route_block(const b2b_leg_t *l, char *out, size_t outsz)
     }
 }
 
+/* 字符串字段拷贝。源/目标可能来自同一结构（GCC 的 -Wrestrict 会把
+ * snprintf(dst,"%s",src) 误报为潜在重叠并以 -Werror 失败），统一用
+ * memmove 并显式截断。 */
+static void b2b_str_copy(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0)
+        return;
+    if (!src)
+        src = "";
+    size_t n = strlen(src);
+    if (n >= cap)
+        n = cap - 1;
+    memmove(dst, src, n);
+    dst[n] = '\0';
+}
+
 /* REQ-SIP-DIALOG-TAG-001：dialog remote tag = 对端 From 头的 tag。
  * INVITE 进来（UAS）→ 取 INVITE From 的 tag；
  * 200 OK 回来（UAC）→ 取 200 OK From 的 tag（即 UAS 的 From）。 */
@@ -1597,7 +1613,7 @@ static void uac_set_remote_tag(const sip_msg_t *m, b2b_leg_t *l)
 {
     tok_to_tag(m, l->peer_tag, DLG_TAG_MAX);
     if (l->peer_tag[0])
-        snprintf(l->rem_tag, sizeof(l->rem_tag), "%s", l->peer_tag);
+        b2b_str_copy(l->rem_tag, sizeof(l->rem_tag), l->peer_tag);
 }
 
 /* 从 From header URI 提取主叫 user part → call->orig_number
@@ -3231,16 +3247,16 @@ static int txn_branch_cseq(const sip_txn_t *t, char *branch,
 static void cancel_wait_snapshot(b2b_call_t *c, int leg)
 {
     b2b_leg_t *l = &c->leg[leg];
-    snprintf(c->cancel_snap_to, sizeof(c->cancel_snap_to), "%s", l->to);
-    snprintf(c->cancel_snap_from, sizeof(c->cancel_snap_from), "%s", l->from);
-    snprintf(c->cancel_snap_target, sizeof(c->cancel_snap_target), "%s",
-             l->target[0] ? l->target : l->ruri);
-    snprintf(c->cancel_snap_callid, sizeof(c->cancel_snap_callid), "%s",
-             l->callid);
-    snprintf(c->cancel_snap_rem_tag, sizeof(c->cancel_snap_rem_tag), "%s",
-             l->rem_tag);
-    snprintf(c->cancel_snap_loc_tag, sizeof(c->cancel_snap_loc_tag), "%s",
-             l->loc_tag);
+    b2b_str_copy(c->cancel_snap_to, sizeof(c->cancel_snap_to), l->to);
+    b2b_str_copy(c->cancel_snap_from, sizeof(c->cancel_snap_from), l->from);
+    b2b_str_copy(c->cancel_snap_target, sizeof(c->cancel_snap_target),
+                 l->target[0] ? l->target : l->ruri);
+    b2b_str_copy(c->cancel_snap_callid, sizeof(c->cancel_snap_callid),
+                 l->callid);
+    b2b_str_copy(c->cancel_snap_rem_tag, sizeof(c->cancel_snap_rem_tag),
+                 l->rem_tag);
+    b2b_str_copy(c->cancel_snap_loc_tag, sizeof(c->cancel_snap_loc_tag),
+                 l->loc_tag);
     c->cancel_snap_dst = l->dst;
     c->cancel_snap_proto = (uint8_t)l->proto;
     c->cancel_snap_leg = (uint8_t)leg;
@@ -3260,12 +3276,12 @@ static void send_ack_from_snapshot(b2b_call_t *c, const sip_txn_t *t,
         return;
     /* 仅替换对话相关字段；dlg 保留以复用 out_prof/Via host/Route 选择 */
     b2b_leg_t tmp = c->leg[leg];
-    snprintf(tmp.to, sizeof(tmp.to), "%s", c->cancel_snap_to);
-    snprintf(tmp.from, sizeof(tmp.from), "%s", c->cancel_snap_from);
-    snprintf(tmp.target, sizeof(tmp.target), "%s", c->cancel_snap_target);
-    snprintf(tmp.callid, sizeof(tmp.callid), "%s", c->cancel_snap_callid);
-    snprintf(tmp.rem_tag, sizeof(tmp.rem_tag), "%s", c->cancel_snap_rem_tag);
-    snprintf(tmp.loc_tag, sizeof(tmp.loc_tag), "%s", c->cancel_snap_loc_tag);
+    b2b_str_copy(tmp.to, sizeof(tmp.to), c->cancel_snap_to);
+    b2b_str_copy(tmp.from, sizeof(tmp.from), c->cancel_snap_from);
+    b2b_str_copy(tmp.target, sizeof(tmp.target), c->cancel_snap_target);
+    b2b_str_copy(tmp.callid, sizeof(tmp.callid), c->cancel_snap_callid);
+    b2b_str_copy(tmp.rem_tag, sizeof(tmp.rem_tag), c->cancel_snap_rem_tag);
+    b2b_str_copy(tmp.loc_tag, sizeof(tmp.loc_tag), c->cancel_snap_loc_tag);
     tmp.dst = c->cancel_snap_dst;
     tmp.proto = (sip_tr_proto_t)c->cancel_snap_proto;
 
