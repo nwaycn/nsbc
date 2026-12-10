@@ -6154,7 +6154,15 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
         for (int side = 0; side < 2; ++side) {
             if (!need_dtls_on_side[side])
                 continue; /* 明文侧跳过，不建 DTLS server */
-            if (e->dtls[side]) continue;
+            /*  已存在的 DTLS server 同样算“可用”：re-INVITE/会话刷新时
+             *  dtls[side] 通常早已由首 INVITE 建好，这里直接 continue 会让
+             *  any_dtls_ok 保持 0 → 误判“无可用终结器”降级 BYPASS →
+             *  发给 WebRTC 的 offer 退回明文 SDP → 浏览器回 488 →
+             *  905s 左右会话刷新失败、双方挂断（15 分 11 秒问题）。 */
+            if (e->dtls[side]) {
+                any_dtls_ok = 1;
+                continue;
+            }
             dtls_server_t *ds = NULL;
             if (dtls_server_create(e->relay->fd_rtp[side], DTLS_ROLE_SERVER,
                                    &dc, &ds) == NSBC_OK) {
