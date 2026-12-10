@@ -6190,6 +6190,17 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
                 e->relay = NULL;
             }
             e->mode = MB_BYPASS;
+            /*  降级后必须立即按 BYPASS 返回原始 SDP。
+             *  原实现只改 e->mode 继续往下走：b_ws 时下方 “ICE/DTLS 注入”
+             *  会解引用 e->dtls[1]（此处必为 NULL）→ snprintf("%s", dcp->…)
+             *  段错误。re-INVITE/会话刷新（Session-Expires=1800 → 900s 刷新）
+             *  走进该分支必崩，表现为“15 分钟后通话被挂断 + nsbcd core dump”。 */
+            mode = MB_BYPASS;
+            if (inlen >= outsz)
+                return NSBC_NOSPC;
+            memcpy(out, in, inlen);
+            out[inlen] = '\0';
+            return (int)inlen;
         }
     }
     /*  RACE-FIX: dtls 创建 + node 赋值 + admit_ssrc 全部完成后，
@@ -6281,7 +6292,11 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
     /* ICE/DTLS 凭证注入（仅 SRTP_RELAY + B=WebRTC 时执行）。
      * 关键：必须 per-section 注入——每个 m= 段都要有一套相同的凭证。
      * 用 b_ws 而非 e->dtls[1]（Phase C 后 dtls[] 与端点类型解耦）。 */
-    if (b_ws) {
+    if (b_ws && !e->dtls[1])
+        llog(LOG_WARN, "dtls",
+             "offer_hook: b_ws but dtls[1]==NULL — skip ICE/DTLS inject call=%p",
+             call);
+    if (b_ws && e->dtls[1]) {
             const dtls_cfg_t *dcp =
                 dtls_server_cfg((const dtls_server_t *)e->dtls[1]);
             char ice_extra[352];
@@ -6786,7 +6801,11 @@ int bridge_answer_hook(void *call, const char *in, size_t inlen,
      * 与 offer_hook 注释同理）。
      * 同样必须 per-section 注入——每个 m= 段都要有一套相同的凭证。
      * 用 e->a_ws 而非 e->dtls[0]（Phase C 后 dtls[] 与端点类型解耦）。 */
-    if (e->a_ws) {
+    if (e->a_ws && !e->dtls[0])
+        llog(LOG_WARN, "dtls",
+             "answer_hook: a_ws but dtls[0]==NULL — skip ICE/DTLS inject call=%p",
+             call);
+    if (e->a_ws && e->dtls[0]) {
         const dtls_cfg_t *dcp =
             dtls_server_cfg((const dtls_server_t *)e->dtls[0]);
         char ice_extra[352];
