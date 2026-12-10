@@ -4636,6 +4636,14 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 }
                 c->leg[1].state = LEG_CONFIRMED;
                 media_bug_notify_answer(c);   /* ops.on_answer 生命周期接通 */
+                /* 主叫 IP 有成功通话 → security 进入信任窗口，高话务/偶发
+                 * 认证失败不再触发 auto-ban（防止办公 NAT 被频率阈值误封） */
+                {
+                    char ok_ip[INET6_ADDRSTRLEN] = "";
+                    sa_ip_str(&c->leg[0].dst, ok_ip, sizeof(ok_ip));
+                    if (ok_ip[0])
+                        b2b_guard_notify(ok_ip, B2B_GUARD_CALL_OK);
+                }
 
                 /* === HA P1: ACTIVE → REPL_DIALOG publish（INVITE 建立对话锚点） ===
                  * v3 payload：在 v2 call 状态机基础上，追加 profile 查找名 + relay 端口

@@ -960,6 +960,7 @@ typedef enum {
     B2B_GUARD_AUTH_OK,           /* REGISTER 认证成功（清零 fail/ratelimit 计数） */
     B2B_GUARD_INVITE_FAIL,       /* 被动：INVITE/REGISTER 事务层分配失败（slab 满/NOMEM/NOSPC） */
     B2B_GUARD_INVITE_COUNT,      /* 主动：新 INVITE 到达 txn 层之前计数（per-IP 频率） */
+    B2B_GUARD_CALL_OK,           /* INVITE 200 OK 接通：近期有成功通话 → 信任窗口内不 auto-ban */
 } b2b_guard_evt_t;
 typedef int (*b2b_guard_fn)(const char *src_ip, b2b_guard_evt_t evt, void *ud);
 int  b2b_guard_hook_add(b2b_guard_fn fn, void *ud);

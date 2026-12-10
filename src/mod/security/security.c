@@ -1568,6 +1568,7 @@ typedef struct ban_ent {
     uint64_t win_start;      /* 计数窗口起点（mono ms） */
     uint64_t ban_until;      /* 封禁到期时刻（mono ms） */
     uint64_t last_act;       /* 最近活动（满表驱逐用） */
+    uint64_t last_ok;        /* 最近一次成功注册/成功通话（信任窗口起点） */
     int  strikes;            /* 累计封禁次数（递进封禁） */
     int  ban_reason;         /* 当前 ban_until 触发原因（位掩码） */
     struct ban_ent *next;
@@ -1575,6 +1576,10 @@ typedef struct ban_ent {
 
 #define BAN_HASH_BUCKETS 256   /* 2 的幂（与 hash 掩码对齐） */
 #define BAN_MAX_ENTRIES  4096
+/* 成功活动（REGISTER 认证通过 / 通话接通）后的信任窗口：窗口内该 IP 的
+ * auto-ban 计数只清零、不封禁 —— 办公 NAT 高话务、大量合法注册不会被
+ * 频率阈值误杀；真正的攻击者不会有成功注册/接通。手动封禁不受影响。 */
+#define BAN_TRUST_AFTER_OK_MS 300000u   /* 300s */
 
 static pthread_mutex_t g_ban_lock = PTHREAD_MUTEX_INITIALIZER;
 static ban_ent_t *g_ban_tab[BAN_HASH_BUCKETS];
@@ -1685,6 +1690,14 @@ static int ban_note_fail(const char *ip)
     if (now - e->win_start > (uint64_t)g_cfg.authfail_window_s * 1000) {
         e->win_start = now; e->fails = 0;
     }
+    /* 信任窗口：近期成功注册/通话过 → 视为正常客户，不封禁（见
+     * BAN_TRUST_AFTER_OK_MS 注释；攻击者不会有成功活动） */
+    if (now - e->last_ok < BAN_TRUST_AFTER_OK_MS) {
+        e->fails = 0;
+        e->win_start = now;
+        pthread_mutex_unlock(&g_ban_lock);
+        return 0;
+    }
     if (++e->fails >= g_cfg.authfail_threshold) {
         e->strikes++;
         e->ban_until = now + (uint64_t)ban_duration_for_strikes(g_cfg.ban_duration_s, e->strikes, (uint32_t)g_cfg.ban_duration_max_s) * 1000;
@@ -1726,6 +1739,12 @@ static int ban_note_reg_req(const char *ip)
     if (e->ban_until > now) { pthread_mutex_unlock(&g_ban_lock); return 0; }
     if (now - e->win_start > (uint64_t)window_s * 1000) {
         e->win_start = now; e->reqs = 0;
+    }
+    if (now - e->last_ok < BAN_TRUST_AFTER_OK_MS) {
+        e->reqs = 0;
+        e->win_start = now;
+        pthread_mutex_unlock(&g_ban_lock);
+        return 0;
     }
     if (++e->reqs >= regs_thr) {
         e->strikes++;
@@ -1920,6 +1939,12 @@ static int ban_note_inv_count(const char *ip)
     if (now - e->win_start > (uint64_t)window_s * 1000) {
         e->win_start = now; e->inv_count = 0;
     }
+    if (now - e->last_ok < BAN_TRUST_AFTER_OK_MS) {
+        e->inv_count = 0;
+        e->win_start = now;
+        pthread_mutex_unlock(&g_ban_lock);
+        return 0;
+    }
     if (++e->inv_count >= thr) {
         e->strikes++;
         e->ban_until = now + (uint64_t)ban_duration_for_strikes(g_cfg.ban_duration_s, e->strikes, (uint32_t)g_cfg.ban_duration_max_s) * 1000;
@@ -1930,7 +1955,8 @@ static int ban_note_inv_count(const char *ip)
     return banned_now;
 }
 
-/* 成功清零：auth OK 后清除该 IP 的 fails/reqs/inv_req/inv_count 计数。
+/* 成功清零：auth OK 后清除该 IP 的 fails/reqs/inv_req/inv_count 计数，
+ * 并记录 last_ok —— 进入信任窗口，后续频率/失败计数不再触发封禁。
  * 正常用户偶尔输错密码不会被封死。 */
 static void ban_clear_counts(const char *ip)
 {
@@ -1944,6 +1970,25 @@ static void ban_clear_counts(const char *ip)
         e->inv_count = 0;
         e->win_start = now;
         e->last_act = now;
+        e->last_ok = now;
+    }
+    pthread_mutex_unlock(&g_ban_lock);
+}
+
+/* 成功通话上报（CALL_OK）：记录 last_ok。若该 IP 尚无计数条目则无需建项——
+ * 没有条目就不可能有计数、更不会被频控阈值封禁。 */
+static void ban_note_success(const char *ip)
+{
+    uint64_t now = nsbc_now_ms();
+    pthread_mutex_lock(&g_ban_lock);
+    ban_ent_t *e = ban_find_locked(ip);
+    if (e && e->ban_until <= now) {
+        e->fails = 0;
+        e->reqs = 0;
+        e->inv_count = 0;
+        e->win_start = now;
+        e->last_act = now;
+        e->last_ok = now;
     }
     pthread_mutex_unlock(&g_ban_lock);
 }
@@ -2277,6 +2322,12 @@ static int sec_guard_cb(const char *src_ip, b2b_guard_evt_t evt, void *ud)
 
     if (evt == B2B_GUARD_AUTH_OK) {
         if (g_cfg.auto_ban) ban_clear_counts(src_ip);
+        return NSBC_OK;
+    }
+
+    if (evt == B2B_GUARD_CALL_OK) {
+        /* 通话接通：进入信任窗口，之后的高话务/偶发失败不再 auto-ban */
+        if (g_cfg.auto_ban) ban_note_success(src_ip);
         return NSBC_OK;
     }
 
