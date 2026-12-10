@@ -3102,12 +3102,27 @@ static int sdp_inject_per_section(const char *in, size_t inlen,
     const char *end = in + inlen;
     int has_section = 0;
     int section_rejected = 0;  /* 当前 m= 段是否被拒（port=0） */
+    int ice_lite_done = 0;     /* 会话级 a=ice-lite 是否已补 */
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
         const char *line_end = eol ? eol : end;
         size_t llen = (size_t)(line_end - p);
 
         if (llen >= 2 && p[0] == 'm' && p[1] == '=') {
+            /*  首个 m= 行之前补会话级 a=ice-lite（RFC 8445 §2.5：ICE-Lite
+             *  必须在 SDP 中声明）。NSBC 只发 host candidate、不主动发起
+             *  connectivity check，是标准 ICE-Lite 角色；不声明会让部分
+             *  full-ICE 实现按对等 full agent 处理。输入已带则跳过。 */
+            if (!ice_lite_done) {
+                ice_lite_done = 1;
+                static const char ICE_LITE_LINE[] = "a=ice-lite\r\n";
+                if (!memmem(in, inlen, "a=ice-lite", 10)) {
+                    if (used + sizeof(ICE_LITE_LINE) - 1 >= outsz)
+                        return NSBC_NOSPC;
+                    memcpy(out + used, ICE_LITE_LINE, sizeof(ICE_LITE_LINE) - 1);
+                    used += sizeof(ICE_LITE_LINE) - 1;
+                }
+            }
             /* 新媒体段开始——先把上一段的注入块写出去（如果有且未拒绝） */
             if (has_section && !section_rejected) {
                 if (used + inject_len >= outsz) return NSBC_NOSPC;
@@ -3356,6 +3371,14 @@ static int sdp_build_webrtc_answer(
                 int dl = snprintf(dir_line, sizeof(dir_line), "a=sendrecv\r\n");
                 if (dl > 0 && used + (size_t)dl < outsz) {
                     memcpy(out + used, dir_line, (size_t)dl); used += (size_t)dl;
+                }
+                /*  会话级 a=ice-lite（RFC 8445 §2.5）：NSBC 只提供 host
+                 *  candidate 并被动应答 Binding Request，属标准 ICE-Lite。 */
+                static const char ICE_LITE_LINE[] = "a=ice-lite\r\n";
+                if (!memmem(in, inlen, "a=ice-lite", 10) &&
+                    used + sizeof(ICE_LITE_LINE) - 1 < outsz) {
+                    memcpy(out + used, ICE_LITE_LINE, sizeof(ICE_LITE_LINE) - 1);
+                    used += sizeof(ICE_LITE_LINE) - 1;
                 }
                 if (bpos > 0 && (size_t)bpos < outsz - used) {
                     memcpy(out + used, bundle_line, (size_t)bpos);
