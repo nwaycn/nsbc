@@ -16,13 +16,57 @@ const { ElMessage, ElMessageBox } = ElementPlus;
 window.ElMessage = ElMessage;
 window.ElMessageBox = ElMessageBox;
 
-// ===== 暗色模式 — Linear 风标配 =====
-window.isDark = localStorage.getItem('nsbc_theme') === 'dark';
-window.toggleTheme = function () {
-  var next = window.isDark ? 'light' : 'dark';
-  localStorage.setItem('nsbc_theme', next);
-  location.reload();
+// ===== 主题（system / light / dark 三态）=====
+var THEME_KEY = 'nsbc_theme';
+var THEME_MODES = ['system', 'light', 'dark'];
+
+function readThemeMode() {
+  var v = null;
+  try { v = localStorage.getItem(THEME_KEY); } catch (e) {}
+  return THEME_MODES.indexOf(v) >= 0 ? v : 'system';
+}
+function prefersDark() {
+  try {
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  } catch (e) { return false; }
+}
+function resolveDark(mode) {
+  if (mode === 'dark') return true;
+  if (mode === 'light') return false;
+  return prefersDark();
+}
+function paintTheme(mode) {
+  try {
+    if (resolveDark(mode)) document.documentElement.dataset.theme = 'dark';
+    else document.documentElement.removeAttribute('data-theme');
+  } catch (e) {}
+}
+window.themeMode = readThemeMode();
+window.isDark = resolveDark(window.themeMode);
+window.setTheme = function (mode) {
+  if (THEME_MODES.indexOf(mode) < 0) return;
+  window.themeMode = mode;
+  try { localStorage.setItem(THEME_KEY, mode); } catch (e) {}
+  paintTheme(mode);
+  window.isDark = resolveDark(mode);
+  if (typeof window.__nsbcThemeChanged === 'function') window.__nsbcThemeChanged(mode, window.isDark);
 };
+window.toggleTheme = function () {
+  window.setTheme(window.isDark ? 'light' : 'dark');
+};
+// system 模式下系统主题变化实时跟随（无需刷新）
+(function () {
+  if (!window.matchMedia) return;
+  var mq = window.matchMedia('(prefers-color-scheme: dark)');
+  var onChange = function () {
+    if (window.themeMode !== 'system') return;
+    paintTheme('system');
+    window.isDark = resolveDark('system');
+    if (typeof window.__nsbcThemeChanged === 'function') window.__nsbcThemeChanged('system', window.isDark);
+  };
+  if (mq.addEventListener) mq.addEventListener('change', onChange);
+  else if (mq.addListener) mq.addListener(onChange);
+})();
 
 // ===== Step-up（L2 二次授权）=====
 // 后端 rbac 对 L2 操作要求 X-Nsbc-Step-Up（60s JWT）；入口 POST /auth/step-up 需重输密码。
@@ -228,7 +272,7 @@ const TimeRangeEditor = {
     <div class="struct-editor">
       <div class="struct-header">
         <span class="font-semibold">{{ t('Time Rules') }} ({{ rows.length }})</span>
-        <span class="text-gray-400 text-[11px]">days: 1-5 / 1,3,5 / 0-6</span>
+        <span class="text-gray-400 text-[11px]">{{ t('days: 1-5 / 1,3,5 / 0-6') }}</span>
       </div>
       <div v-if="!rows.length" class="px-3 py-6 text-center text-gray-400 text-sm">{{ t('No time rules') }}</div>
       <div v-for="(row, idx) in rows" :key="idx" class="struct-row">
@@ -261,14 +305,14 @@ const QueueMembersEditor = {
     <div class="struct-editor">
       <div class="struct-header">
         <span class="font-semibold">{{ t('Queue Members') }} ({{ rows.length }})</span>
-        <span class="text-gray-400 text-[11px]">extension / weight(1-100) / enabled</span>
+        <span class="text-gray-400 text-[11px]">{{ t('extension / weight(1-100) / enabled') }}</span>
       </div>
       <div v-if="!rows.length" class="px-3 py-6 text-center text-gray-400 text-sm">{{ t('No members') }}</div>
       <div v-for="(row, idx) in rows" :key="idx" class="struct-row">
-        <input v-model="row.extension" placeholder="Extension" class="w-32">
-        <input v-model.number="row.weight" type="number" min="1" max="100" placeholder="Weight" class="w-20">
+        <input v-model="row.extension" :placeholder="t('Extension')" class="w-32">
+        <input v-model.number="row.weight" type="number" min="1" max="100" :placeholder="t('Weight')" class="w-20">
         <label class="flex items-center gap-1 text-xs">
-          <input type="checkbox" v-model="row.enabled"> Enable
+          <input type="checkbox" v-model="row.enabled"> {{ t('Enable') }}
         </label>
         <i class="fa-solid fa-trash struct-del ml-auto" @click="rows.splice(idx,1)"></i>
       </div>
@@ -309,8 +353,8 @@ const IvrTreeEditor = {
         <!-- 节点头 -->
         <div class="px-3 py-2 bg-slate-50 flex items-center gap-2 border-b">
           <i class="fa-solid fa-branch text-blue-600"></i>
-          <input v-model="node.name" class="w-32 text-sm font-mono" placeholder="node_name">
-          <input v-model="node.prompt" class="flex-1 text-sm" placeholder="prompt audio (e.g. welcome.wav)">
+          <input v-model="node.name" class="w-32 text-sm font-mono" :placeholder="t('node_name')">
+          <input v-model="node.prompt" class="flex-1 text-sm" :placeholder="t('prompt audio (e.g. welcome.wav)')">
           <i v-if="nodes.length > 1" class="fa-solid fa-trash text-red-500 cursor-pointer hover:text-red-700"
              @click="nodes.splice(ni,1)"></i>
         </div>
@@ -348,9 +392,9 @@ const IvrTreeEditor = {
               <option value="http_query">{{ t('http_query') }}</option>
             </select>
             <input v-model="ch.arg" class="flex-1 text-sm"
-                   :placeholder="ch.act==='submenu' ? 'target node name (e.g. sales)' :
-                                ch.act==='transfer' ? 'target ext/queue (e.g. 1000)' :
-                                ch.act==='play' ? 'audio file path' :
+                   :placeholder="ch.act==='submenu' ? t('target node name (e.g. sales)') :
+                                ch.act==='transfer' ? t('target ext/queue (e.g. 1000)') :
+                                ch.act==='play' ? t('audio file path') :
                                 ch.act==='http_query' ? 'URL' : ''">
             <i class="fa-solid fa-trash text-gray-300 hover:text-red-500 cursor-pointer text-xs ml-1"
                @click="node.choices.splice(ci,1)"></i>
@@ -371,7 +415,7 @@ const IvrTreeEditor = {
                 <option value="transfer">{{ t('transfer') }}</option>
                 <option value="play">{{ t('play') }}</option>
               </select>
-              <input v-model="node.timeout_action.arg" class="flex-1" placeholder="target or audio">
+              <input v-model="node.timeout_action.arg" class="flex-1" :placeholder="t('target or audio')">
             </div>
           </div>
           <div class="flex-1">
@@ -382,7 +426,7 @@ const IvrTreeEditor = {
                 <option value="transfer">{{ t('transfer') }}</option>
                 <option value="play">{{ t('play') }}</option>
               </select>
-              <input v-model="node.invalid_action.arg" class="flex-1" placeholder="target or audio">
+              <input v-model="node.invalid_action.arg" class="flex-1" :placeholder="t('target or audio')">
             </div>
           </div>
         </div>
@@ -518,7 +562,7 @@ const DialplanActionEditor = {
         <div class="text-[11px] text-gray-500 font-semibold pt-0.5">{{ t('─ Number Rewrite ─') }}</div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">{{ t('clip forced CLIP') }}</span>
-          <input v-model="action.clip" placeholder="e.g. 1234567890">
+          <input v-model="action.clip" :placeholder="t('e.g. 1234567890')">
         </div>
         <div class="struct-row">
           <label class="inline-flex items-center gap-1.5">
@@ -541,7 +585,7 @@ const DialplanActionEditor = {
         </div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">{{ t('sip_from_uri URI part') }}</span>
-          <input v-model="action.sip_from_uri" placeholder="e.g. sip:user@domain">
+          <input v-model="action.sip_from_uri" :placeholder="t('e.g. sip:user@domain')">
           <span class="hint">{{ t('component') }}</span>
         </div>
         <div class="struct-row">
@@ -557,7 +601,7 @@ const DialplanActionEditor = {
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">sip_invite_from_params</span>
           <input v-model="action.sip_invite_from_params" :placeholder="t('e.g. transport=tls')">
-          <span class="hint">From params</span>
+          <span class="hint">{{ t('From params') }}</span>
         </div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">orig_caller_id_number</span>
@@ -571,36 +615,36 @@ const DialplanActionEditor = {
         </div>
 
         <!-- To / R-URI / Contact -->
-        <div class="text-[11px] text-gray-500 font-semibold pt-2">─ To / R-URI / Contact ─</div>
+        <div class="text-[11px] text-gray-500 font-semibold pt-2">{{ t('─ To / R-URI / Contact ─') }}</div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">{{ t('sip_invite_to_uri To override') }}</span>
-          <input v-model="action.sip_invite_to_uri" placeholder="e.g. sip:user@domain">
+          <input v-model="action.sip_invite_to_uri" :placeholder="t('e.g. sip:user@domain')">
         </div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">sip_invite_to_params</span>
-          <input v-model="action.sip_invite_to_params" placeholder="e.g. transport=ws">
-          <span class="hint">To params</span>
+          <input v-model="action.sip_invite_to_params" :placeholder="t('e.g. transport=ws')">
+          <span class="hint">{{ t('To params') }}</span>
         </div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">sip_invite_req_uri R-URI</span>
-          <input v-model="action.sip_invite_req_uri" placeholder="e.g. sip:user@domain">
+          <input v-model="action.sip_invite_req_uri" :placeholder="t('e.g. sip:user@domain')">
         </div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">sip_invite_tel_params</span>
-          <input v-model="action.sip_invite_tel_params" placeholder="tel: URI params">
+          <input v-model="action.sip_invite_tel_params" :placeholder="t('tel: URI params')">
           <span class="hint">{{ t('tel: append') }}</span>
         </div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">sip_invite_contact_params</span>
-          <input v-model="action.sip_invite_contact_params" placeholder="e.g. transport=ws;ob">
-          <span class="hint">Contact params</span>
+          <input v-model="action.sip_invite_contact_params" :placeholder="t('e.g. transport=ws;ob')">
+          <span class="hint">{{ t('Contact params') }}</span>
         </div>
 
         <!-- Domain override -->
-        <div class="text-[11px] text-gray-500 font-semibold pt-2">─ Domain override ─</div>
+        <div class="text-[11px] text-gray-500 font-semibold pt-2">{{ t('─ Domain override ─') }}</div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">{{ t('sip_invite_domain Forced domain') }}</span>
-          <input v-model="action.sip_invite_domain" placeholder="e.g. nsbc.local">
+          <input v-model="action.sip_invite_domain" :placeholder="t('e.g. nsbc.local')">
           <span class="hint">{{ t('global host replace') }}</span>
         </div>
 
@@ -608,14 +652,14 @@ const DialplanActionEditor = {
         <div class="text-[11px] text-gray-500 font-semibold pt-2">{{ t('─ Extra SIP Headers (injected into extra block) ─') }}</div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">sip_invite_pid_params</span>
-          <input v-model="action.sip_invite_pid_params" placeholder="e.g. P-Asserted-Identity: <sip:...>
+          <input v-model="action.sip_invite_pid_params" :placeholder="t('e.g. P-Asserted-Identity: <sip:...>')"
           <span class="hint">{{ t('full header line or shorthand') }}</span>
         </div>
         <div class="struct-row flex-wrap items-start">
           <span class="struct-label w-40 shrink-0 self-stretch">{{ t('sip_invite_params multi-block') }}</span>
           <div class="flex-1 min-w-0">
             <textarea v-model="action.sip_invite_params" rows="4"
-              placeholder="One full header per line (core joins with \r\n), e.g.:&#10;P-Access-Network-Info: E-UTRAN-TDD; utran-cell-id-3gpp=0001001&#10;P-Called-Party-ID: <sip:+8613900139000@ims.mnc001.mcc460.3gppnetwork.org>&#10;Privacy: id"
+              placeholder="每行一个完整头（core 用 \r\n)连接），例如:&#10;P-Access-Network-Info: E-UTRAN-TDD; utran-cell-id-3gpp=0001001&#10;P-Called-Party-ID: <sip:+8613900139000@ims.mnc001.mcc460.3gppnetwork.org>&#10;Privacy: id"
               class="w-full text-xs"></textarea>
             <div class="flex items-center gap-2 mt-1">
               <span class="text-[11px] text-gray-400">{{ t('Quick insert:') }}</span>
@@ -747,7 +791,7 @@ const AppChainEditor = {
       <div class="px-3 py-3 bg-white space-y-2">
         <!-- 添加Action -->
         <div class="flex items-center gap-2">
-          <el-select v-model="nextApp" placeholder="Select app to add..." style="flex:1" size="small" filterable>
+          <el-select v-model="nextApp" :placeholder="t('Select app to add...')" style="flex:1" size="small" filterable>
             <el-option-group v-for="g in appGroups" :key="g.label" :label="g.label">
               <el-option v-for="a in g.apps" :key="a.name" :value="a.name" :label="a.name + ' — ' + a.desc">
                 <div class="flex justify-between items-center w-full">
@@ -1094,9 +1138,26 @@ const app = createApp({
     const clientIp = ref('---');
     const route = ref(location.hash.replace('#', '') || '/realtime');
 
-    // ===== 暗色模式 — 从 window 全局引一份到 setup scope，让模板能引用 =====
-    const isDark = window.isDark;
-    const toggleTheme = window.toggleTheme;
+    // ===== 主题（三态 system/light/dark）— 从 window 全局引一份到 setup scope =====
+    const themeMode = ref(window.themeMode);
+    const isDark = ref(window.isDark);
+    const userPopRef = ref(null);
+    window.__nsbcThemeChanged = function (mode, dark) {
+      themeMode.value = mode;
+      isDark.value = dark;
+    };
+    function setTheme(mode) { window.setTheme(mode); }
+    function onThemeCommand(cmd) {
+      if (cmd !== themeMode.value) setTheme(cmd);
+    }
+    function onLangCommand(cmd) {
+      if (cmd !== window.getLang()) window.setLang(cmd);
+    }
+    function closeUserMenu() {
+      try { if (userPopRef.value && userPopRef.value.hide) userPopRef.value.hide(); } catch (e) {}
+    }
+    function onUserMenuOpen() {}
+    function onUserMenuClose() {}
 
     // ===== 多Tenant全局Status =====
     const tenantId = ref(parseInt(localStorage.getItem('nsbc_tenant_id') || '1', 10) || 1);
@@ -1207,6 +1268,8 @@ const app = createApp({
 
     // ===== Change Password =====
     const showPwdDialog = ref(false);
+    function openChangePassword() { closeUserMenu(); showPwdDialog.value = true; }
+    function doLogout() { closeUserMenu(); logout(); }
     const pwdLoading = ref(false);
     const pwdFormRef = ref(null);
     const pwdForm = reactive({
@@ -1367,7 +1430,8 @@ const app = createApp({
              setup, onSetupBackendChange, submitSetup,
              tenantId, tenantOptions, tenantLoading, changeTenant, fetchTenants,
              showPwdDialog, pwdLoading, pwdFormRef, pwdForm, pwdRules, submitChangePassword,
-             isDark, toggleTheme };
+             themeMode, isDark, setTheme, onThemeCommand, onLangCommand,
+             userPopRef, onUserMenuOpen, onUserMenuClose, openChangePassword, doLogout };
   },
 });
 
@@ -1392,13 +1456,13 @@ function crudTable(entity, path, columns, formSchema, asyncLoaders = null) {
         <div class="flex items-center justify-between">
           <h2 class="text-lg font-semibold text-slate-800"><i class="${entity.icon} mr-2 text-blue-600"></i>${entity.label}</h2>
           <div class="flex items-center gap-2">
-            <el-select v-if="hasBoolColumn" v-model="filterEnabled" placeholder="All" size="small" style="width:110px" clearable>
-              <el-option label="All" value=""></el-option>
-              <el-option label="Enabled" value="true"></el-option>
-              <el-option label="Disabled" value="false"></el-option>
+            <el-select v-if="hasBoolColumn" v-model="filterEnabled" :placeholder="t('All (filter)')" size="small" style="width:110px" clearable>
+              <el-option :label="t('All (filter)')" value=""></el-option>
+              <el-option :label="t('Enabled')" value="true"></el-option>
+              <el-option :label="t('Disabled')" value="false"></el-option>
             </el-select>
             <el-button type="primary" size="small" @click="openCreate">
-              <el-icon><Plus /></el-icon>New
+              <el-icon><Plus /></el-icon>{{ t('New') }}
             </el-button>
           </div>
         </div>
@@ -1439,16 +1503,16 @@ function crudTable(entity, path, columns, formSchema, asyncLoaders = null) {
               <span v-else class="text-slate-700">{{ row[c.key] != null && row[c.key] !== '' ? row[c.key] : '-' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="Actions" width="180" align="center" fixed="right">
+          <el-table-column :label="t('Actions')" width="180" align="center" fixed="right">
             <template #default="{ row }">
               <div style="display:flex; gap:4px; justify-content:center; align-items:center; flex-wrap:nowrap;">
                 <el-button link type="primary" size="small" @click="openEdit(row)">
-                  <el-icon><Edit /></el-icon>Edit
+                  <el-icon><Edit /></el-icon>{{ t('Edit') }}
                 </el-button>
-                <el-popconfirm title="Delete this record?" @confirm="del(row.id)">
+                <el-popconfirm :title="t('Delete this record?')" @confirm="del(row.id)">
                   <template #reference>
                     <el-button link type="danger" size="small">
-                      <el-icon><Delete /></el-icon>Delete
+                      <el-icon><Delete /></el-icon>{{ t('Delete') }}
                     </el-button>
                   </template>
                 </el-popconfirm>
@@ -1468,27 +1532,27 @@ function crudTable(entity, path, columns, formSchema, asyncLoaders = null) {
           ></el-pagination>
         </div>
 
-        <el-dialog v-model="showModal" :title="editingId ? 'Edit' : 'Create New'" width="720px" destroy-on-close>
+        <el-dialog v-model="showModal" :title="editingId ? t('Edit') : t('Create New')" width="720px" destroy-on-close>
           <el-form tag="div" :model="form" label-position="top">
             <el-form-item v-for="f in formSchema" :key="f.key" :label="f.label">
               <template v-if="f.type === 'select'">
-                <el-select v-model="form[f.key]" placeholder="Please select" style="width:100%" clearable>
+                <el-select v-model="form[f.key]" :placeholder="t('Please select')" style="width:100%" clearable>
                   <el-option v-for="o in f.options" :key="o.value" :label="o.label" :value="o.value"></el-option>
                 </el-select>
               </template>
               <template v-else-if="f.type === 'async-select'">
-                <el-select v-model="form[f.key]" placeholder="Loading options..." style="width:100%" clearable :loading="asyncLoading[f.key]">
+                <el-select v-model="form[f.key]" :placeholder="t('Loading options...')" style="width:100%" clearable :loading="asyncLoading[f.key]">
                   <el-option v-for="o in asyncOptions[f.key]" :key="o.value" :label="o.label" :value="o.value"></el-option>
                 </el-select>
               </template>
               <el-input-number v-else-if="f.type === 'number'" v-model="form[f.key]" :controls="false" style="width:100%"></el-input-number>
-              <el-switch v-else-if="f.type === 'bool'" v-model="form[f.key]" active-text="ON" inactive-text="OFF"></el-switch>
+              <el-switch v-else-if="f.type === 'bool'" v-model="form[f.key]" :active-text="t('ON')" :inactive-text="t('OFF')"></el-switch>
               <template v-else-if="f.type === 'json'">
                 <div class="w-full">
                   <div class="flex justify-between items-center mb-1">
                     <span class="text-xs text-slate-500">{{ t('Structured data (click to toggle Raw JSON)') }}</span>
                     <el-button link size="small" type="primary" @click="rawMode[f.key] = !rawMode[f.key]">
-                      {{ rawMode[f.key] ? t('Structured') : 'Raw JSON' }}
+                      {{ rawMode[f.key] ? t('Structured') : t('Raw JSON') }}
                     </el-button>
                   </div>
                   <el-input v-if="rawMode[f.key]" v-model="form[f.key]" type="textarea" :rows="6"
@@ -1500,7 +1564,7 @@ function crudTable(entity, path, columns, formSchema, asyncLoaders = null) {
                   <ivr-options-editor v-else-if="f.editor === 'ivr-options'"  v-model="form[f.key]"></ivr-options-editor>
                   <ha-node-list-editor v-else-if="f.editor === 'ha-node-list'"  v-model="form[f.key]"></ha-node-list-editor>
                   <el-input v-else v-model="form[f.key]" type="textarea" :rows="6" resize="none"
-                    placeholder='Enter JSON string'></el-input>
+                    :placeholder="t('Enter JSON string')"></el-input>
                 </div>
               </template>
               <el-input v-else-if="f.type === 'textarea'" v-model="form[f.key]" type="textarea" :rows="3" resize="vertical"></el-input>
@@ -1650,7 +1714,7 @@ function livePanel(title, icon, columns, apiPath, opts = {}) {
           <div class="flex items-center gap-2 text-xs text-gray-500">
             <span v-if="loading"><i class="fa-solid fa-spinner fa-spin"></i>{{ t(' Loading...') }}</span>
             <span v-else-if="error" class="text-red-500">⚠ {{ error }}</span>
-            <span v-else>✓ Refreshed {{ lastUpdated }}</span>
+            <span v-else>✓ {{ t('Refreshed') }} {{ lastUpdated }}</span>
             <button @click="load" class="px-2 py-1 border rounded hover:bg-gray-50">{{ t('Refresh') }}</button>
           </div>
         </div>

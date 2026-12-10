@@ -21,9 +21,9 @@ app.component('ext-key-created-dialog', {
         {{ data?.raw_key }}
       </div>
       <div style="margin-top:16px;color:#71717a">
-        ID: <b>{{ data?.id }}</b> &nbsp;|&nbsp;
-        Scope: <b>{{ data?.scope }}</b> &nbsp;|&nbsp;
-        Label: <b>{{ data?.label }}</b>
+        {{ t('ID') }}: <b>{{ data?.id }}</b> &nbsp;|&nbsp;
+        {{ t('Scope') }}: <b>{{ data?.scope }}</b> &nbsp;|&nbsp;
+        {{ t('Label') }}: <b>{{ data?.label }}</b>
       </div>
       <template #footer>
         <el-button type="primary" @click="$emit('close')">我已保存，关闭</el-button>
@@ -54,9 +54,9 @@ app.component('ext-keys', {
       </div>
 
       <el-table :data="rows" v-loading="loading" stripe style="width:100%">
-        <el-table-column prop="id" label="ID" width="70"/>
+        <el-table-column prop="id" :label="t('ID')" width="70"/>
         <el-table-column prop="label" label="标签 (Label)" min-width="160"/>
-        <el-table-column prop="scope" label="Scope" width="110">
+        <el-table-column prop="scope" :label="t('Scope')" width="110">
           <template #default="{row}">
             <el-tag :type="scopeColor(row.scope)" size="small">{{ row.scope }}</el-tag>
           </template>
@@ -86,7 +86,7 @@ app.component('ext-keys', {
           <el-form-item label="标签">
             <el-input v-model="form.label" placeholder="如: Acme Call Center CRM" maxlength="128"/>
           </el-form-item>
-          <el-form-item label="Scope">
+          <el-form-item :label="t('Scope')">
             <el-select v-model="form.scope" style="width:100%">
               <el-option value="readonly" label="🔍 readonly — 只允许 GET 监控接口"/>
               <el-option value="readwrite" label="📞 readwrite — 允许控制接口 (originate/hangup) + SSE 事件"/>
@@ -203,7 +203,7 @@ app.component('ext-webhooks', {
       </el-alert>
 
       <el-table :data="rows" v-loading="loading" stripe style="width:100%">
-        <el-table-column prop="id" label="ID" width="70"/>
+        <el-table-column prop="id" :label="t('ID')" width="70"/>
         <el-table-column prop="url" label="回调 URL" min-width="280"/>
         <el-table-column prop="events_filter" label="事件过滤" min-width="200"/>
         <el-table-column label="状态" width="90">
@@ -332,7 +332,7 @@ app.component('ext-api-guide', {
 
           <h3 class="font-bold mt-4 mb-2">📋 Scope 分级</h3>
           <el-table :data="docs?.scopes || []" size="small" stripe style="margin-bottom:20px">
-            <el-table-column prop="scope" label="Scope" width="120"/>
+            <el-table-column prop="scope" :label="t('Scope')" width="120"/>
             <el-table-column prop="can" label="能做什么"/>
             <el-table-column prop="example" label="适用场景" width="260"/>
           </el-table>
@@ -406,7 +406,7 @@ app.component('ext-api-guide', {
           <h3 class="font-bold mt-6 mb-2">⚡ 快速启用三步法</h3>
 
           <div class="bg-white border rounded-lg p-4 mb-3">
-            <div class="font-bold text-blue-600 mb-2">Step 1 — nsbc.yaml（两台各改 4–5 行）</div>
+            <div class="font-bold text-blue-600 mb-2">{{ t('Step 1') }} — nsbc.yaml（两台各改 4–5 行）</div>
             <div class="text-xs text-gray-500 mb-2">最简原则：<code>heartbeat_ms</code> / <code>failover_ms</code> 不用写 — 默认值够用。</div>
             <pre class="bg-gray-900 text-green-400 p-3 rounded text-xs overflow-x-auto">
 # node-a (主节点 10.0.0.80)
@@ -424,7 +424,7 @@ ha:
           </div>
 
           <div class="bg-white border rounded-lg p-4 mb-3">
-            <div class="font-bold text-blue-600 mb-2">Step 2 — 防火墙开端口（两台都要）</div>
+            <div class="font-bold text-blue-600 mb-2">{{ t('Step 2') }} — 防火墙开端口（两台都要）</div>
             <pre class="bg-gray-900 text-green-400 p-3 rounded text-xs overflow-x-auto">
 firewall-cmd --permanent --add-port=5060/udp   # SIP
 firewall-cmd --permanent --add-port=5070/udp   # HA 心跳
@@ -434,7 +434,7 @@ firewall-cmd --reload
           </div>
 
           <div class="bg-white border rounded-lg p-4 mb-3">
-            <div class="font-bold text-blue-600 mb-2">Step 3 — keepalived VIP 漂移（可选但强烈推荐）</div>
+            <div class="font-bold text-blue-600 mb-2">{{ t('Step 3') }} — keepalived VIP 漂移（可选但强烈推荐）</div>
             <pre class="bg-gray-900 text-green-400 p-3 rounded text-xs overflow-x-auto">
 # node-a (MASTER) / node-b (BACKUP) — 唯一区别是 state + priority
 global_defs { router_id NSBC_HA }
@@ -473,10 +473,10 @@ vrrp_instance VI_1 {
           <h3 class="font-bold mt-6 mb-2">🚦 信令门控一览表</h3>
           <el-table :data="signalGate" size="small" stripe>
             <el-table-column prop="path" label="路径" width="160"/>
-            <el-table-column label="ACTIVE" width="100">
+            <el-table-column :label="t('ACTIVE')" width="100">
               <template #default="{row}"><el-tag type="success" size="small">✅ {{ row.active }}</el-tag></template>
             </el-table-column>
-            <el-table-column label="STANDBY" width="140">
+            <el-table-column :label="t('STANDBY')" width="140">
               <template #default="{row}"><el-tag :type="row.standbyOk?'success':'danger'" size="small">{{ row.standbyOk?'✅ ✅ 但跳过 reg_push':'❌ '+row.standby }}</el-tag></template>
             </el-table-column>
           </el-table>

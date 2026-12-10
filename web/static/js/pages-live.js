@@ -46,7 +46,7 @@ app.component('realtime', {
         <h2 class="text-lg font-semibold"><i class="fa-solid fa-gauge-high"></i>{{ t(' Realtime Overview') }}</h2>
         <div class="flex items-center gap-2">
           <button @click="showOrigDlg = true" class="px-3 py-1.5 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded shadow-sm">
-            <i class="fa-solid fa-phone-plus mr-1"></i> Originate test
+            <i class="fa-solid fa-phone-plus mr-1"></i> {{ t('Originate test') }}
           </button>
           <span class="text-xs text-gray-500">{{ t('Last updated:') }} {{ lastUpdated }}</span>
         </div>
@@ -82,16 +82,16 @@ app.component('realtime', {
           <div class="p-5 space-y-4">
             <div>
               <label class="field-label">{{ t('Destination / call-url') }}</label>
-              <input v-model="origForm.call_url" class="field-input" placeholder="e.g. sip:1001@nsbc.local">
+              <input v-model="origForm.call_url" class="field-input" :placeholder="t('e.g. sip:1001@nsbc.local')">
             </div>
             <div class="grid grid-cols-2 gap-3">
               <div>
                 <label class="field-label">{{ t('Caller ID Override') }}</label>
-                <input v-model="origForm.caller_id" class="field-input" placeholder="e.g. 1001 or empty">
+                <input v-model="origForm.caller_id" class="field-input" :placeholder="t('e.g. 1001 or empty')">
               </div>
               <div>
                 <label class="field-label">{{ t('CallerDisplay name') }}</label>
-                <input v-model="origForm.caller_name" class="field-input" placeholder="e.g. Alice or empty">
+                <input v-model="origForm.caller_name" class="field-input" :placeholder="t('e.g. Alice or empty')">
               </div>
             </div>
             <div>
@@ -158,7 +158,7 @@ app.component('realtime', {
         origMsg.value = r.status || 'originate-dispatched';
         origOk.value = true;
       } catch (e) {
-        origMsg.value = e.message || 'Originate failed';
+        origMsg.value = e.message || t('Originate failed');
         origOk.value = false;
       }
       origLoading.value = false;
@@ -221,15 +221,15 @@ function stateBadge(v) {
   if (!v) return '<span class="text-gray-400">-</span>';
   const s = String(v).toLowerCase();
   const map = {
-    calling:    ['bg-blue-100 text-blue-700',    '💬 Calling'],
-    ringing:    ['bg-yellow-100 text-yellow-700','🔔 Ringing'],
-    early:      ['bg-amber-100 text-amber-700',  '📢 Early'],
-    confirmed:  ['bg-green-100 text-green-700',  '✅ Confirmed'],
-    active:     ['bg-green-100 text-green-700',  '✅ Active'],
-    held:       ['bg-purple-100 text-purple-700','⏸ Held'],
-    terminated: ['bg-red-100 text-red-700',      '❌ Terminated'],
-    failed:     ['bg-red-100 text-red-700',      '❌ Failed'],
-    ended:      ['bg-gray-100 text-gray-600',    '⏹ Ended'],
+    calling:    ['bg-blue-100 text-blue-700',    '💬 ' + t('Calling')],
+    ringing:    ['bg-yellow-100 text-yellow-700','🔔 ' + t('Ringing')],
+    early:      ['bg-amber-100 text-amber-700',  '📢 ' + t('Early')],
+    confirmed:  ['bg-green-100 text-green-700',  '✅ ' + t('Confirmed')],
+    active:     ['bg-green-100 text-green-700',  '✅ ' + t('Active')],
+    held:       ['bg-purple-100 text-purple-700','⏸ ' + t('Held')],
+    terminated: ['bg-red-100 text-red-700',      '❌ ' + t('Terminated')],
+    failed:     ['bg-red-100 text-red-700',      '❌ ' + t('Failed')],
+    ended:      ['bg-gray-100 text-gray-600',    '⏹ ' + t('Ended')],
   };
   const [cls, label] = map[s] || ['bg-gray-100 text-gray-600', v];
   return `<span class="inline-block px-2 py-0.5 rounded text-xs font-medium ${cls}">${label}</span>`;
@@ -238,9 +238,9 @@ function stateBadge(v) {
 // ===== 在途Call =====
 app.component('channels-live', livePanel(t('Live channels'), 'fa-solid fa-phone-volume',
   [
-    { key: 'a_call_id',    label: 'A-Leg Call-ID' },
+    { key: 'a_call_id',    label: t('A-Leg Call-ID') },
     { key: 'a_state',      label: t('A-State'), fmt: stateBadge },
-    { key: 'b_call_id',    label: 'B-Leg Call-ID' },
+    { key: 'b_call_id',    label: t('B-Leg Call-ID') },
     { key: 'b_state',      label: t('B-State'), fmt: stateBadge },
     { key: 'caller',       label: t('Caller') },
     { key: 'callee',       label: t('Callee') },
@@ -250,9 +250,9 @@ app.component('channels-live', livePanel(t('Live channels'), 'fa-solid fa-phone-
     { key: 'codec_a',      label: t('A-Codec') },
     { key: 'codec_b',      label: t('B-Codec') },
     { key: 'from_ip',      label: t('Source IP') },
-    { key: 'a_peer_ip',    label: 'A-RTP' },
-    { key: 'b_peer_ip',    label: 'B-RTP' },
-    { key: 'mos_x1000',    label: 'MOS', fmt: fmtMos },
+    { key: 'a_peer_ip',    label: t('A-RTP') },
+    { key: 'b_peer_ip',    label: t('B-RTP') },
+    { key: 'mos_x1000',    label: t('MOS'), fmt: fmtMos },
     { key: 'rtp_loss_pct', label: '丢包', fmt: fmtLoss },
     { key: 'rtp_jitter_ms',label: '抖动(ms)' },
   ], '/channels', {
@@ -267,9 +267,9 @@ app.component('channels-live', livePanel(t('Live channels'), 'fa-solid fa-phone-
       return [
         `<button data-act="hangup" data-call-id="${id}" class="px-2 py-1 text-xs text-red-600 border border-red-300 rounded hover:bg-red-50 hover:text-red-800"><i class="fa-solid fa-phone-slash"></i> ${t('Hang up')}</button>`,
         `<button data-act="snapshot" data-call-id="${id}" class="px-2 py-1 text-xs text-blue-600 border border-blue-300 rounded hover:bg-blue-50 hover:text-blue-800"><i class="fa-solid fa-camera"></i> ${t('Snapshot')}</button>`,
-        `<button data-act="play" data-call-id="${id}" class="px-2 py-1 text-xs text-green-600 border border-green-300 rounded hover:bg-green-50 hover:text-green-800"><i class="fa-solid fa-play"></i> Play</button>`,
-        `<button data-act="stop" data-call-id="${id}" class="px-2 py-1 text-xs text-amber-600 border border-amber-300 rounded hover:bg-amber-50 hover:text-amber-800"><i class="fa-solid fa-stop"></i> Stop</button>`,
-        `<button data-act="status" data-call-id="${id}" class="px-2 py-1 text-xs text-slate-600 border border-slate-300 rounded hover:bg-slate-50 hover:text-slate-800"><i class="fa-solid fa-circle-info"></i> Status</button>`,
+        `<button data-act="play" data-call-id="${id}" class="px-2 py-1 text-xs text-green-600 border border-green-300 rounded hover:bg-green-50 hover:text-green-800"><i class="fa-solid fa-play"></i> ${t('Play')}</button>`,
+        `<button data-act="stop" data-call-id="${id}" class="px-2 py-1 text-xs text-amber-600 border border-amber-300 rounded hover:bg-amber-50 hover:text-amber-800"><i class="fa-solid fa-stop"></i> ${t('Stop')}</button>`,
+        `<button data-act="status" data-call-id="${id}" class="px-2 py-1 text-xs text-slate-600 border border-slate-300 rounded hover:bg-slate-50 hover:text-slate-800"><i class="fa-solid fa-circle-info"></i> ${t('Status')}</button>`,
       ].join(' ');
     },
   }));
@@ -322,7 +322,7 @@ app.component('cdrs-live', {
         <input v-model="q.callee" @keyup.enter="currentPage=1; load()"
           :placeholder="t('Callee')" class="px-2 py-1 border rounded w-28">
         <input v-model="q.call_id" @keyup.enter="currentPage=1; load()"
-          placeholder="Call-ID" class="px-2 py-1 border rounded w-40">
+          :placeholder="t('Call-ID')" class="px-2 py-1 border rounded w-40">
         <input v-model="q.from_ip" @keyup.enter="currentPage=1; load()"
           :placeholder="t('Source IP')" class="px-2 py-1 border rounded w-32">
         <select v-model="q.disposition" @change="currentPage=1; load()" class="px-2 py-1 border rounded">
@@ -333,10 +333,10 @@ app.component('cdrs-live', {
           <option value="noanswer">{{ t('No Answer') }}</option>
         </select>
         <span class="flex items-center gap-1">
-          <input type="number" v-model.number="q.duration_min" placeholder="min" class="px-2 py-1 border rounded w-16 text-center">
+          <input type="number" v-model.number="q.duration_min" :placeholder="t('min')" class="px-2 py-1 border rounded w-16 text-center">
           <span class="text-gray-400">s</span>
           <span class="text-gray-300">-</span>
-          <input type="number" v-model.number="q.duration_max" placeholder="max" class="px-2 py-1 border rounded w-16 text-center">
+          <input type="number" v-model.number="q.duration_max" :placeholder="t('max')" class="px-2 py-1 border rounded w-16 text-center">
           <span class="text-gray-400">s</span>
         </span>
         <select v-model="sortBy" @change="currentPage=1; load()" class="px-2 py-1 border rounded">
@@ -371,7 +371,7 @@ app.component('cdrs-live', {
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Source IP') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('A-Codec') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('B-Codec') }}</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">Call-ID</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Call-ID') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Start time') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Answer time') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Ringing time') }}</th>
@@ -415,7 +415,7 @@ app.component('cdrs-live', {
               <template v-if="row.is_malicious">
                 <span class="inline-flex items-center gap-1 px-2 py-0.5 bg-red-100 text-red-700 rounded-full text-[10px] font-medium">
                   <i class="fa-solid fa-triangle-exclamation"></i>
-                  {{ row.threat_reason || 'malicious' }}
+                  {{ row.threat_reason || t('malicious') }}
                 </span>
               </template>
               <template v-else>
@@ -647,7 +647,7 @@ app.component('registrations-live', {
   template: `
     <div>
       <div class="flex items-center justify-between mb-4">
-        <h2 class="text-lg font-semibold"><i class="fa-solid fa-user-check"></i> Registration status
+        <h2 class="text-lg font-semibold"><i class="fa-solid fa-user-check"></i> {{ t('Registration status') }}
           <span v-if="total" class="text-sm text-gray-500">
             ({{ shown }} <span v-if="total > shown"> · {{ total }} {{ t('registration endpoints') }}</span>)
           </span>
@@ -681,12 +681,12 @@ app.component('registrations-live', {
       <table v-else class="live-table w-full text-sm border-collapse">
         <thead><tr class="bg-gray-50 border-b">
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Extension') }}</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">AoR</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('AoR') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">Contact（原始）</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">NAT</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">Received</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">Public contact</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">Transport</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('NAT') }}</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Received') }}</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Public contact') }}</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Transport') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Registered') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Remaining') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Status') }}</th>
@@ -698,7 +698,7 @@ app.component('registrations-live', {
             <td class="px-3 py-2 font-mono text-xs text-gray-500 truncate max-w-[240px]" :title="row.contact">{{ row.contact || '-' }}</td>
             <!-- NAT 标记 -->
             <td class="px-3 py-2 text-xs">
-              <span v-if="row.nat_detected" class="inline-block px-1.5 py-0.5 rounded text-white bg-amber-500 font-semibold">NAT</span>
+              <span v-if="row.nat_detected" class="inline-block px-1.5 py-0.5 rounded text-white bg-amber-500 font-semibold">{{ t('NAT') }}</span>
               <span v-else-if="row.received_ip && row.received_ip.length" class="text-green-600 font-medium">无</span>
               <span v-else class="text-gray-400">-</span>
             </td>
@@ -845,7 +845,7 @@ app.component('rates-live', crudTable(
   [
     { key: 'prefix',          label: t('Prefix'),              type: 'text',   required: true, placeholder: 'e.g. 86, 8610, 44' },
     { key: 'name',            label: t('Name'),                type: 'text',   default: '' },
-    { key: 'price_per_min_uc',label: t('Rate/min (µ)'),       type: 'number', default: 0, help: 'Micro-units per minute (1e-6 CNY)' },
+    { key: 'price_per_min_uc',label: t('Rate/min (µ)'),       type: 'number', default: 0, help: t('Micro-units per minute (1e-6 CNY)') },
     { key: 'connect_fee_uc',  label: t('Connect fee (µ)'),     type: 'number', default: 0 },
     { key: 'bill_inc_s',      label: t('Billing block (s)'),   type: 'select', default: 60,
       options: [
@@ -854,8 +854,8 @@ app.component('rates-live', crudTable(
         { value: 180, label: t('Per 3 minutes') },
         { value: 300, label: t('Per 5 minutes') },
       ],
-      help: 'Per-call billing granularity' },
-    { key: 'min_bill_s',      label: t('Min bill (s)'),       type: 'number', default: 60, help: 'Minimum billing seconds per call (≥ bill_inc_s)' },
+      help: t('Per-call billing granularity') },
+    { key: 'min_bill_s',      label: t('Min bill (s)'),       type: 'number', default: 60, help: t('Minimum billing seconds per call (≥ bill_inc_s)') },
     { key: 'enabled',         label: t('Enable'),              type: 'bool',   default: true },
   ],
 ));
@@ -871,8 +871,8 @@ app.component('balances-live', crudTable(
     { key: 'description',     label: t('Description') },
   ],
   [
-    { key: 'account_key',     label: t('Account Key'),     type: 'text',   required: true, help: 'Unique account identifier (e.g. tenant-001)' },
-    { key: 'balance_uc',      label: t('Opening balance (µ)'), type: 'number', default: 0, help: 'Initial credit in micro-units (1e-6 CNY)' },
+    { key: 'account_key',     label: t('Account Key'),     type: 'text',   required: true, help: t('Unique account identifier (e.g. tenant-001)') },
+    { key: 'balance_uc',      label: t('Opening balance (µ)'), type: 'number', default: 0, help: t('Initial credit in micro-units (1e-6 CNY)') },
     { key: 'credit_limit_uc', label: t('Credit limit (µ)'),   type: 'number', default: 0 },
     { key: 'description',     label: t('Description'),       type: 'textarea' },
   ],
@@ -910,10 +910,10 @@ app.component('transcode-live', {
       <table v-else class="live-table w-full text-sm border-collapse">
         <thead><tr class="bg-gray-50 border-b">
           <th class="px-3 py-2 text-left font-medium text-gray-600">#</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">Call Key</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Call Key') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Mode') }}</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">A-RTP</th>
-          <th class="px-3 py-2 text-left font-medium text-gray-600">B-RTP</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('A-RTP') }}</th>
+          <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('B-RTP') }}</th>
           <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Forwarded pkts') }}</th>
           <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Dropped pkts') }}</th>
         </tr></thead>
@@ -1005,7 +1005,7 @@ app.component('billing-page', {
         <div class="bg-white rounded-lg border border-gray-200 p-4 md:col-span-2">
           <div class="flex items-center justify-between">
             <div>
-              <h2 class="text-lg font-semibold"><i class="fa-solid fa-chart-line text-blue-600"></i> Billing</h2>
+              <h2 class="text-lg font-semibold"><i class="fa-solid fa-chart-line text-blue-600"></i> {{ t('Billing') }}</h2>
               <p class="text-xs text-gray-500 mt-1">Phase 2 · L4v2+L4v3 tick · L5 OVERDRAWN kill</p>
             </div>
             <label class="flex items-center gap-3 cursor-pointer select-none">
@@ -1084,13 +1084,13 @@ app.component('billing-page', {
         </div>
         <table v-else class="live-table w-full text-sm border-collapse">
           <thead><tr class="bg-gray-50 border-b">
-            <th class="px-3 py-2 text-left font-medium text-gray-600">ID</th>
-            <th class="px-3 py-2 text-left font-medium text-gray-600">Call-ID</th>
+            <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('ID') }}</th>
+            <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Call-ID') }}</th>
             <th class="px-3 py-2 text-left font-medium text-gray-600">账户</th>
-            <th class="px-3 py-2 text-right font-medium text-gray-600">Billsec</th>
-            <th class="px-3 py-2 text-right font-medium text-gray-600">Reserved (元)</th>
-            <th class="px-3 py-2 text-left font-medium text-gray-600">Called</th>
-            <th class="px-3 py-2 text-right font-medium text-gray-600">Trunk</th>
+            <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Billsec') }}</th>
+            <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Reserved') }} (元)</th>
+            <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Called') }}</th>
+            <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Trunk') }}</th>
           </tr></thead>
           <tbody>
             <tr v-for="(row, idx) in pagedResvRows" :key="idx" class="border-b hover:bg-blue-50/50">

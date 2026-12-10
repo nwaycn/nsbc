@@ -9,19 +9,19 @@ app.component('tenants', crudTable(
   { label: t('Tenant（SIP Realm）'), icon: 'fa-solid fa-building' },
   '/tenants',
   [
-    { key: 'id', label: 'ID', type: 'text' },
-    { key: 'tenant_name', label: 'SIP Realm', type: 'text' },
+    { key: 'id', label: t('ID'), type: 'text' },
+    { key: 'tenant_name', label: t('SIP Realm'), type: 'text' },
     { key: 'enabled', label: t('Status'), type: 'bool' },
   ],
   [
     { key: 'tenant_name', label: t('SIP Realm (Tenant name)'), type: 'text',
-      help: 'SIP Auth Realm / Tenant unique id, default nsbc.local。Incoming call INVITE 的 From 域或ExtensionRegister realm 必须与此Value一致。如 "nsbc.local"、"acme.com"' },
+      help: t('SIP Auth Realm / Tenant unique id, default nsbc.local。Incoming call INVITE 的 From 域或ExtensionRegister realm 必须与此Value一致。如 "nsbc.local"、"acme.com"') },
     { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
     { key: 'description', label: t('Notes'), type: 'textarea' },
     { key: 'match_domain', label: t('Incoming call From domain match'), type: 'text',
-      placeholder: 'acme.com', help: t('Incoming call From domain matches → tenant (optional; empty = match by tenant_name/realm only)') },
+      placeholder: t('acme.com'), help: t('Incoming call From domain matches → tenant (optional; empty = match by tenant_name/realm only)') },
     { key: 'match_did_prefix', label: t('Incoming call DID Number Prefix'), type: 'text',
-      placeholder: '+86101234', help: t('Incoming callNumber starts with this prefix → tenant (optional)') },
+      placeholder: t('+86101234'), help: t('Incoming callNumber starts with this prefix → tenant (optional)') },
     { key: 'match_trunk', label: t('Incoming callTrunk Name match'), type: 'text',
       placeholder: t('Carrier A'), help: t('Incoming callCalls using this trunk → tenant (optional)') },
   ],
@@ -40,7 +40,7 @@ app.component('extensions', crudTable(
   ],
   [
     { key: 'tenant_id', label: t('Tenant'), type: 'async-select',
-      help: 'Owner tenant (list auto-filtered by current tenant)' },
+      help: t('Owner tenant (list auto-filtered by current tenant)') },
     { key: 'extension', label: t('Extension'), type: 'text' },
     { key: 'ext_type', label: t('Type'), type: 'select',
       options: [{value:'internal', label:t('Internal Extension (SIP Register)')},
@@ -52,11 +52,11 @@ app.component('extensions', crudTable(
     { key: 'description', label: t('Notes'), type: 'textarea' },
     // 外部ExtensionConfig（ext_type=external 时有效）
     { key: 'external_number', label: t('External Number (E.164, e.g. +8613800138000)'), type: 'text',
-      placeholder: '+8613800138000', help: t('Real outbound number') },
+      placeholder: t('+8613800138000'), help: t('Real outbound number') },
     { key: 'trunk_name', label: t('Outbound Trunk'), type: 'text',
-      placeholder: '运营商IMS', help: t('走哪个 trunk 外呼（Web Trunk管理里的名字）') },
+      placeholder: t('运营商IMS'), help: t('走哪个 trunk 外呼（Web Trunk管理里的名字）') },
     { key: 'display_number', label: t('Caller显示号码（Caller ID）'), type: 'text',
-      placeholder: '+861012345678', help: t('对端看到的Incoming号码（空=用 trunk Default）') },
+      placeholder: t('+861012345678'), help: t('对端看到的Incoming号码（空=用 trunk Default）') },
   ],
   // asyncLoaders：动态下拉数据源
   {
@@ -105,25 +105,25 @@ app.component('trunks', crudTable(
   ],
   [
     { key: 'tenant_id', label: t('Tenant'), type: 'async-select',
-      help: 'Owner tenant (list auto-filtered by current tenant)' },
+      help: t('Owner tenant (list auto-filtered by current tenant)') },
     { key: 'name', label: t('Name'), type: 'text' },
     { key: 'gateway_name', label: t('所属Gateway'), type: 'async-select',
-      help: '从「Gateway」面Config的组（可留空，表示该Trunk不属任何组）' },
-    { key: 'profile_name', label: 'SIP Profile', type: 'async-select', default: 'external',
-      help: '从「SIP Profile」面Config（internal=Default, external=公网, local=回环）' },
+      help: t('从「Gateway」面Config的组（可留空，表示该Trunk不属任何组）') },
+    { key: 'profile_name', label: t('SIP Profile'), type: 'async-select', default: 'external',
+      help: t('从「SIP Profile」面Config（internal=Default, external=公网, local=回环）') },
     { key: 'kind', label: t('TrunkType'), type: 'select', options: [
-      { value: 'static_peer', label: 'static_peer (静态对端)' },
+      { value: 'static_peer', label: t('static_peer (静态对端)') },
       { value: 'register',    label: t('register (Register型)') },
-      { value: 'auth_out',    label: 'auth_out (出局鉴权)' },
+      { value: 'auth_out',    label: t('auth_out (出局鉴权)') },
     ]},
     { key: 'proto', label: '协议', type: 'select', options: [
-      { value: 0, label: 'UDP (0)' }, { value: 1, label: 'TCP (1)' }, { value: 2, label: 'TLS (2)' },
+      { value: 0, label: t('UDP (0)') }, { value: 1, label: t('TCP (1)') }, { value: 2, label: t('TLS (2)') },
     ]},
     { key: 'host', label: '主机地址', type: 'text' },
     { key: 'port', label: t('Port'), type: 'number', default: 5060 },
     { key: 'auth_user', label: '鉴权用户名', type: 'text' },
     { key: 'password', label: t('鉴权Password'), type: 'text', editor: 'password' },
-    { key: 'realm', label: 'Realm', type: 'text' },
+    { key: 'realm', label: t('Realm'), type: 'text' },
     { key: 'codec_set', label: '可用编码（逗号分隔）', type: 'text',
       default: 'PCMA,PCMU' },
     { key: 'weight', label: t('Weight'), type: 'number', default: 10 },
@@ -131,35 +131,35 @@ app.component('trunks', crudTable(
     { key: 'max_channels', label: t('最大并发（硬性d花板）'), type: 'number', default: 0 },
     { key: 'per_number_max_channels', label: '单号码最大并发', type: 'number', default: 0 },
     { key: 'caller_id_pool', label: '号码池（逗号分隔）', type: 'textarea',
-      placeholder: '8613800000000,8613800000001,8613800000002' },
+      placeholder: t('8613800000000,8613800000001,8613800000002') },
     { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
     { key: 'description', label: t('Notes'), type: 'textarea' },
-    { key: 'from_user', label: '[FS] From User（空=auth_user）', type: 'text', default: '' },
-    { key: 'from_domain', label: 'From Domain（空=走回退链 realm→proxy→host）', type: 'text', default: '' },
-    { key: 'proxy', label: '出局代理（空=同 host）', type: 'text', default: '' },
+    { key: 'from_user', label: t('[FS] From User（空=auth_user）'), type: 'text', default: '' },
+    { key: 'from_domain', label: t('From Domain（空=走回退链 realm→proxy→host）'), type: 'text', default: '' },
+    { key: 'proxy', label: t('出局代理（空=同 host）'), type: 'text', default: '' },
     { key: 'register_proxy', label: t('Register专用代理（空=同 proxy）'), type: 'text', default: '' },
     { key: 'expire_seconds', label: t('RegisterExpires（s）'), type: 'number', default: 3600 },
     { key: 'retry_seconds', label: t('退避基数（s，0=FS 语义不重试）'), type: 'number', default: 5 },
-    { key: 'caller_id_in_from', label: 'caller_id_in_from（=1 只替换 From user part）', type: 'bool', default: false },
+    { key: 'caller_id_in_from', label: t('caller_id_in_from（=1 只替换 From user part）'), type: 'bool', default: false },
     { key: 'contact_params', label: t('Contact 额外Parameters（如 transport=udp）'), type: 'text', default: '' },
-    { key: 'extension_in_contact', label: 'extension_in_contact（=1 把 inbound_extension 放入 Contact）', type: 'bool', default: false },
-    { key: 'ping_seconds', label: 'OPTIONS 健康探测间隔（0=关闭）', type: 'number', default: 0 },
+    { key: 'extension_in_contact', label: t('extension_in_contact（=1 把 inbound_extension 放入 Contact）'), type: 'bool', default: false },
+    { key: 'ping_seconds', label: t('OPTIONS 健康探测间隔（0=关闭）'), type: 'number', default: 0 },
     { key: 'inbound_extension', label: t('入站 DID 映射Target（如 2001）'), type: 'text', default: '' },
     { key: 'cid_type', label: t('CID Type（预留 rpid 等）'), type: 'text', default: '' },
-    { key: 'rfc5626_enabled', label: 'RFC 5626 Outbound（预留）', type: 'bool', default: false },
-    { key: 'reg_id', label: 'reg-id（RFC 5626 预留）', type: 'text', default: '' },
-    { key: 'peer_ip', label: 'peer_ip 白名单（CIDR 逗号分隔，auth_out 用）', type: 'textarea', default: '' },
+    { key: 'rfc5626_enabled', label: t('RFC 5626 Outbound（预留）'), type: 'bool', default: false },
+    { key: 'reg_id', label: t('reg-id（RFC 5626 预留）'), type: 'text', default: '' },
+    { key: 'peer_ip', label: t('peer_ip 白名单（CIDR 逗号分隔，auth_out 用）'), type: 'textarea', default: '' },
     { key: 'ims_enabled', label: t('运营商 IMS Trunk（自动注入 PAI/PPID/PCPI 头）'), type: 'bool', default: false },
-    { key: 'ims_domain', label: 'IMS 根域（如 ims.mnc001.mcc460.3gppnetwork.org）', type: 'text', default: '',
-      placeholder: 'ims.mnc001.mcc460.3gppnetwork.org',
-      help: '必填：开启 IMS 后，PAI/PPID/PCPI 会用 {auth_user}@{ims_domain} 拼 SIP URI' },
+    { key: 'ims_domain', label: t('IMS 根域（如 ims.mnc001.mcc460.3gppnetwork.org）'), type: 'text', default: '',
+      placeholder: t('ims.mnc001.mcc460.3gppnetwork.org'),
+      help: t('必填：开启 IMS 后，PAI/PPID/PCPI 会用 {auth_user}@{ims_domain} 拼 SIP URI') },
     { key: 'ims_auto_pani', label: t('自动注入 P-Access-Network-Info（Default E-UTRAN-TDD）'), type: 'bool', default: false },
     { key: 'ims_pani_value', label: t('自定义 PANI Value（空=E-UTRAN-TDD）'), type: 'text', default: '',
-      placeholder: 'E-UTRAN-TDD; utran-cell-id-3gpp=0001001' },
-    { key: 'ims_auto_privacy', label: '自动注入 Privacy: id（CLIR，对端 From 匿名）', type: 'bool', default: false },
-    { key: 'custom_headers', label: '自定义 SIP 头（出站 INVITE）', type: 'textarea', default: '',
-      placeholder: 'MyID=${callid}\r\nX-Biz-Caller=${caller}\r\nX-Biz-Callee=${callee}',
-      help: '每行一，必须带 \\r\\n 结尾。可用变量：${callid} ${caller} ${callee} ${from_user} ${to_user} ${from_ip} ${to_ip}' },
+      placeholder: t('E-UTRAN-TDD; utran-cell-id-3gpp=0001001') },
+    { key: 'ims_auto_privacy', label: t('自动注入 Privacy: id（CLIR，对端 From 匿名）'), type: 'bool', default: false },
+    { key: 'custom_headers', label: t('自定义 SIP 头（出站 INVITE）'), type: 'textarea', default: '',
+      placeholder: t('MyID=${callid}\r\nX-Biz-Caller=${caller}\r\nX-Biz-Callee=${callee}'),
+      help: t('每行一，必须带 \\r\\n 结尾。可用变量：${callid} ${caller} ${callee} ${from_user} ${to_user} ${from_ip} ${to_ip}') },
   ],
   // asyncLoaders：动态下拉数据源
   {
@@ -200,11 +200,11 @@ app.component('route-groups', crudTable(
   ],
   [
     { key: 'name', label: t('Name'), type: 'text' },
-    { key: 'strategy', label: '选路策略', type: 'select', options: [
-      { value: 'priority', label: 'priority (主备优先)' },
-      { value: 'weight',   label: 'weight (加权散列)' },
-      { value: 'least_busy', label: 'least_busy (最闲优先)' },
-      { value: 'ring',     label: 'ring (轮询)' },
+    { key: 'strategy', label: t('选路策略'), type: 'select', options: [
+      { value: 'priority', label: t('priority (主备优先)') },
+      { value: 'weight',   label: t('weight (加权散列)') },
+      { value: 'least_busy', label: t('least_busy (最闲优先)') },
+      { value: 'ring',     label: t('ring (轮询)') },
     ], default: 'priority' },
     { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
     { key: 'description', label: t('Notes'), type: 'textarea' },
@@ -220,7 +220,7 @@ app.component('dialplan-rules', {
         <h2 class="text-lg font-semibold text-slate-800"><i class="fa-solid fa-code-branch mr-2 text-blue-600"></i>{{ t('Dialplan Rules') }}</h2>
         <div class="flex items-center gap-2">
           <el-button size="small" @click="reloadRules">
-            <el-icon><Refresh /></el-icon>Reload 到 C 侧
+            <el-icon><Refresh /></el-icon>{{ t('Reload 到 C 侧') }}
           </el-button>
           <el-button type="primary" size="small" @click="openCreate">
             <el-icon><Plus /></el-icon>新建
@@ -230,21 +230,21 @@ app.component('dialplan-rules', {
 
       <!-- Profile Tab 分区（= FreeSWITCH context） -->
       <el-tabs v-model="activeProfile" type="border-card">
-        <el-tab-pane label="📥 Internal (SIP → internal)" name="internal">
+        <el-tab-pane :label="t('📥 Internal (SIP → internal)')" name="internal">
           <el-table :data="pagedItems" border stripe size="default" style="width:100%">
             <el-table-column type="index" label="#" width="55" align="center"></el-table-column>
-            <el-table-column prop="tenant_id" label="Tenant" width="80" align="center">
+            <el-table-column prop="tenant_id" :label="t('Tenant')" width="80" align="center">
               <template #default="{ row }"><el-tag size="small" effect="plain">T{{ row.tenant_id || 1 }}</el-tag></template>
             </el-table-column>
-            <el-table-column prop="name" label="Name" min-width="140"></el-table-column>
-            <el-table-column prop="match_expr" label="Match Expression" min-width="140">
+            <el-table-column prop="name" :label="t('Name')" min-width="140"></el-table-column>
+            <el-table-column prop="match_expr" :label="t('Match Expression')" min-width="140">
               <template #default="{ row }"><code class="text-xs bg-slate-100 px-1 rounded">{{ row.match_expr }}</code></template>
             </el-table-column>
-            <el-table-column prop="target" label="Target" min-width="160"></el-table-column>
+            <el-table-column prop="target" :label="t('Target')" min-width="160"></el-table-column>
             <el-table-column prop="rec_action" label="录音" width="90" align="center">
               <template #default="{ row }">
-                <el-tag v-if="row.rec_action === 1" type="danger" effect="light" size="small" round>Start</el-tag>
-                <el-tag v-else-if="row.rec_action === 2" type="warning" effect="light" size="small" round>Stop</el-tag>
+                <el-tag v-if="row.rec_action === 1" type="danger" effect="light" size="small" round>{{ t('Start') }}</el-tag>
+                <el-tag v-else-if="row.rec_action === 2" type="warning" effect="light" size="small" round>{{ t('Stop') }}</el-tag>
                 <span v-else class="text-slate-400 text-xs">—</span>
               </template>
             </el-table-column>
@@ -260,23 +260,23 @@ app.component('dialplan-rules', {
                 <span v-else class="text-slate-400 text-xs">全局</span>
               </template>
             </el-table-column>
-            <el-table-column prop="prio" label="Priority" width="80" align="center"></el-table-column>
+            <el-table-column prop="prio" :label="t('Priority')" width="80" align="center"></el-table-column>
             <el-table-column prop="src_ip_cidr" label="IP 准入 CIDR" min-width="180">
               <template #default="{ row }">
                 <code class="text-xs" :class="row.src_ip_cidr === '0.0.0.0/0' ? 'text-amber-600' : 'text-slate-500'">{{ row.src_ip_cidr }}</code>
               </template>
             </el-table-column>
-            <el-table-column prop="enabled" label="Enabled" width="80" align="center">
+            <el-table-column prop="enabled" :label="t('Enabled')" width="80" align="center">
               <template #default="{ row }">
                 <el-tag :type="row.enabled ? 'success' : 'info'" effect="light" size="small" round>
                   {{ row.enabled ? t('Enable') : t('Disable') }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="Actions" width="150" align="center" fixed="right">
+            <el-table-column :label="t('Actions')" width="150" align="center" fixed="right">
               <template #default="{ row }">
                 <el-button link type="primary" size="small" @click="openEdit(row)">{{ t('Edit') }}</el-button>
-                <el-popconfirm title="Delete this rule?" @confirm="del(row.id)">
+                <el-popconfirm :title="t('Delete this rule?')" @confirm="del(row.id)">
                   <template #reference><el-button link type="danger" size="small">{{ t('Delete') }}</el-button></template>
                 </el-popconfirm>
               </template>
@@ -288,21 +288,21 @@ app.component('dialplan-rules', {
           </div>
         </el-tab-pane>
 
-        <el-tab-pane label="📤 External (Gateway/Trunk → internal)" name="external">
+        <el-tab-pane :label="t('📤 External (Gateway/Trunk → internal)')" name="external">
           <el-table :data="pagedItems" border stripe size="default" style="width:100%">
             <el-table-column type="index" label="#" width="55" align="center"></el-table-column>
-            <el-table-column prop="tenant_id" label="Tenant" width="80" align="center">
+            <el-table-column prop="tenant_id" :label="t('Tenant')" width="80" align="center">
               <template #default="{ row }"><el-tag size="small" effect="plain">T{{ row.tenant_id || 1 }}</el-tag></template>
             </el-table-column>
-            <el-table-column prop="name" label="Name" min-width="140"></el-table-column>
-            <el-table-column prop="match_expr" label="Match Expression" min-width="140">
+            <el-table-column prop="name" :label="t('Name')" min-width="140"></el-table-column>
+            <el-table-column prop="match_expr" :label="t('Match Expression')" min-width="140">
               <template #default="{ row }"><code class="text-xs bg-slate-100 px-1 rounded">{{ row.match_expr }}</code></template>
             </el-table-column>
-            <el-table-column prop="target" label="Target" min-width="160"></el-table-column>
+            <el-table-column prop="target" :label="t('Target')" min-width="160"></el-table-column>
             <el-table-column prop="rec_action" label="录音" width="90" align="center">
               <template #default="{ row }">
-                <el-tag v-if="row.rec_action === 1" type="danger" effect="light" size="small" round>Start</el-tag>
-                <el-tag v-else-if="row.rec_action === 2" type="warning" effect="light" size="small" round>Stop</el-tag>
+                <el-tag v-if="row.rec_action === 1" type="danger" effect="light" size="small" round>{{ t('Start') }}</el-tag>
+                <el-tag v-else-if="row.rec_action === 2" type="warning" effect="light" size="small" round>{{ t('Stop') }}</el-tag>
                 <span v-else class="text-slate-400 text-xs">—</span>
               </template>
             </el-table-column>
@@ -318,23 +318,23 @@ app.component('dialplan-rules', {
                 <span v-else class="text-slate-400 text-xs">全局</span>
               </template>
             </el-table-column>
-            <el-table-column prop="prio" label="Priority" width="80" align="center"></el-table-column>
+            <el-table-column prop="prio" :label="t('Priority')" width="80" align="center"></el-table-column>
             <el-table-column prop="src_ip_cidr" label="IP 准入 CIDR" min-width="180">
               <template #default="{ row }">
                 <code class="text-xs" :class="row.src_ip_cidr === '0.0.0.0/0' ? 'text-amber-600' : 'text-slate-500'">{{ row.src_ip_cidr }}</code>
               </template>
             </el-table-column>
-            <el-table-column prop="enabled" label="Enabled" width="80" align="center">
+            <el-table-column prop="enabled" :label="t('Enabled')" width="80" align="center">
               <template #default="{ row }">
                 <el-tag :type="row.enabled ? 'success' : 'info'" effect="light" size="small" round>
                   {{ row.enabled ? t('Enable') : t('Disable') }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="Actions" width="150" align="center" fixed="right">
+            <el-table-column :label="t('Actions')" width="150" align="center" fixed="right">
               <template #default="{ row }">
                 <el-button link type="primary" size="small" @click="openEdit(row)">{{ t('Edit') }}</el-button>
-                <el-popconfirm title="Delete this rule?" @confirm="del(row.id)">
+                <el-popconfirm :title="t('Delete this rule?')" @confirm="del(row.id)">
                   <template #reference><el-button link type="danger" size="small">{{ t('Delete') }}</el-button></template>
                 </el-popconfirm>
               </template>
@@ -348,9 +348,9 @@ app.component('dialplan-rules', {
       </el-tabs>
 
       <!-- 新建/Edit弹窗 -->
-      <el-dialog v-model="showModal" :title="editingId ? 'Edit Dialplan Rule' : 'New Dialplan Rule'" width="900px" destroy-on-close>
+      <el-dialog v-model="showModal" :title="editingId ? t('Edit Dialplan Rule') : t('New Dialplan Rule')" width="900px" destroy-on-close>
         <el-form tag="div" :model="form" label-position="top">
-          <el-form-item label="所属Tenant">
+          <el-form-item :label="t('所属Tenant')">
             <el-select v-model="form.tenant_id" style="width:100%" filterable>
               <el-option v-for="t in tenantOptions" :key="t.id" :value="t.id"
                 :label="'T' + t.id + ' — ' + t.tenant_name + (t.enabled ? '' : ' (停用)')">
@@ -358,29 +358,29 @@ app.component('dialplan-rules', {
             </el-select>
             <div class="text-xs text-slate-400 mt-1">{{ t('跨Tenant规则互相隔离，Default选 T1 (default)') }}</div>
           </el-form-item>
-          <el-form-item label="Rule Name" required><el-input v-model="form.name" placeholder="例：DID 51350820 → 内部 alice"></el-input></el-form-item>
-          <el-form-item label="所属 Profile（= FreeSWITCH context）">
+          <el-form-item :label="t('Rule Name')" required><el-input v-model="form.name" placeholder="例：DID 51350820 → 内部 alice"></el-input></el-form-item>
+          <el-form-item :label="t('所属 Profile（= FreeSWITCH context）')">
             <el-select v-model="form.profile_name" style="width:100%" @change="onProfileChange">
-              <el-option value="internal" label="internal (SIP → internal)"></el-option>
-              <el-option value="external" label="external (Gateway/Trunk → internal)"></el-option>
+              <el-option value="internal" :label="t('internal (SIP → internal)')"></el-option>
+              <el-option value="external" :label="t('external (Gateway/Trunk → internal)')"></el-option>
             </el-select>
-            <div class="text-xs text-slate-400 mt-1">internal = default.xml；external = public.xml，两个 context 规则完全隔离</div>
+            <div class="text-xs text-slate-400 mt-1">{{ t('internal = default.xml；external = public.xml，两个 context 规则完全隔离') }}</div>
           </el-form-item>
-          <el-form-item :label="'源 IP 准入 CIDR（多网段逗号分隔）' + (form.profile_name === 'external' ? ' — 外部Gateway请填运营商 IP' : ' — 默认 0.0.0.0/0 放行，生产建议按规则收紧')">
+          <el-form-item :label="'源 IP 准入 CIDR（多网段逗号分隔）' + (form.profile_name === 'external' ? t(' — 外部Gateway请填运营商 IP') : t(' — 默认 0.0.0.0/0 放行，生产建议按规则收紧')">
             <el-input v-model="form.src_ip_cidr" placeholder="0.0.0.0/0 或 10.0.0.0/8,192.168.0.0/16 等"></el-input>
           </el-form-item>
-          <el-form-item label="CalleeMatch Expression">
+          <el-form-item :label="t('CalleeMatch Expression')">
             <div class="flex gap-2 items-start w-full">
               <el-input v-model="form.match_expr" placeholder="正则 / 通配符：^1[01]\d{2}$ / 100[0-9] / 51350820" style="flex:1"></el-input>
               <el-button @click="validateMatchExpr" :type="matchValid === null ? 'info' : (matchValid ? 'success' : 'danger')">{{ t('Validate Expression') }}</el-button>
             </div>
             <div v-if="matchValid !== null" class="mt-1 text-xs" :class="matchValid ? 'text-green-600' : 'text-red-500'">
               <span v-if="matchValid">{{ t('✓ Match Expression合法（可用正则语法）') }}</span>
-              <span v-else>✗ Match Expression有问题：{{ matchError }}</span>
+              <span v-else>{{ t('✗ Match Expression有问题：') }}{{ matchError }}</span>
             </div>
             <div v-if="matchValid" class="mt-1 text-xs text-slate-500">
               <div class="flex gap-2 items-center mt-1">
-                <span>Test Number：</span>
+                <span>{{ t('Test Number：') }}</span>
                 <el-input v-model="matchTestNum" size="small" style="width:160px" placeholder="如 11001"></el-input>
                 <el-tag v-if="matchTestResult !== null" :type="matchTestResult ? 'success' : 'info'" size="small">
                   {{ matchTestResult ? t('✓ 能Match') : t('✗ 不Match') }}
@@ -388,53 +388,53 @@ app.component('dialplan-rules', {
               </div>
             </div>
           </el-form-item>
-          <el-form-item label="Caller Match (optional)"><el-input v-model="form.caller_match" placeholder="e.g. caller_id_number=^6202 ; empty = match any"></el-input></el-form-item>
+          <el-form-item :label="t('Caller Match (optional)')"><el-input v-model="form.caller_match" :placeholder="t('e.g. caller_id_number=^6202 ; empty = match any')"></el-input></el-form-item>
           <div class="grid grid-cols-2 gap-4">
-            <el-form-item label="同 Profile 内Priority（小Value优先）">
+            <el-form-item :label="t('同 Profile 内Priority（小Value优先）')">
               <el-input-number v-model="form.prio" :controls="false" style="width:100%"></el-input-number>
             </el-form-item>
             <el-form-item label="去前导位数（strip）">
               <el-input-number v-model="form.strip" :controls="false" style="width:100%"></el-input-number>
             </el-form-item>
           </div>
-          <el-form-item label="Callee覆盖（dst_override）">
+          <el-form-item :label="t('Callee覆盖（dst_override）')">
             <el-input v-model="form.dst_override"
                       placeholder="空=strip 结果；可用 $1 $2 或 \${1} \${2}；如 888$2"
                       clearable>
             </el-input>
             <div class="text-xs text-slate-400 mt-1">
-              当Callee变换不是简单"去前导"时用这个；正则捕获组两种语法都支持：
+              {{ t('当Callee变换不是简单"去前导"时用这个；正则捕获组两种语法都支持：') }}
               <code class="bg-slate-100 px-1 rounded">$1</code>
               <code class="bg-slate-100 px-1 rounded mx-1">$2</code>
               <span class="mx-1">或</span>
               <code class="bg-slate-100 px-1 rounded">\${1}</code>
               <code class="bg-slate-100 px-1 rounded mx-1">\${2}</code>。
-              Priority：<b>dst_override</b> > strip > add_prefix。
+              {{ t('Priority：') }}<b>dst_override</b> > strip > add_prefix。
             </div>
           </el-form-item>
-          <el-form-item label="Target资源（只管路由）">
+          <el-form-item :label="t('Target资源（只管路由）')">
             <el-select v-model="form.target" filterable allow-create default-first-option
-              placeholder="Select target..." style="width:100%" clearable>
-              <el-option-group v-if="gatewayOptions.length" label="— GATEWAY —">
+              :placeholder="t('Select target...')" style="width:100%" clearable>
+              <el-option-group v-if="gatewayOptions.length" :label="t('— GATEWAY —')">
                 <el-option v-for="o in gatewayOptions" :key="o.value" :value="o.value" :label="o.label"></el-option>
               </el-option-group>
-              <el-option-group v-if="trunkOptions.length" label="— TRUNK —">
+              <el-option-group v-if="trunkOptions.length" :label="t('— TRUNK —')">
                 <el-option v-for="o in trunkOptions" :key="o.value" :value="o.value" :label="o.label"></el-option>
               </el-option-group>
-              <el-option-group v-if="queueOptions.length" label="— QUEUE 分机队列 —">
+              <el-option-group v-if="queueOptions.length" :label="t('— QUEUE 分机队列 —')">
                 <el-option v-for="o in queueOptions" :key="o.value" :value="o.value" :label="o.label"></el-option>
               </el-option-group>
-              <el-option-group v-if="trunkApiOk && !trunkOptions.length && !gatewayOptions.length" label="— OUT —">
-                <el-option disabled value="" label="(none available)"></el-option>
+              <el-option-group v-if="trunkApiOk && !trunkOptions.length && !gatewayOptions.length" :label="t('— OUT —')">
+                <el-option disabled value="" :label="t('(none available)')"></el-option>
               </el-option-group>
-              <el-option-group label="— EXT Extension / BIZ 业务 —">
-                <el-option value="extension:" label="extension:<extension> → BIZ 内部分机"></el-option>
-                <el-option value="queue:"     label="queue:<队列> → BIZ 队列"></el-option>
-                <el-option value="ivr:"       label="ivr:<IVR> → BIZ 语音菜单"></el-option>
-                <el-option value="hangup"     label="hangup → BIZ 挂机"></el-option>
+              <el-option-group :label="t('— EXT Extension / BIZ 业务 —')">
+                <el-option value="extension:" :label="t('extension:<extension> → BIZ 内部分机')"></el-option>
+                <el-option value="queue:"     :label="t('queue:<队列> → BIZ 队列')"></el-option>
+                <el-option value="ivr:"       :label="t('ivr:<IVR> → BIZ 语音菜单')"></el-option>
+                <el-option value="hangup"     :label="t('hangup → BIZ 挂机')"></el-option>
               </el-option-group>
-              <el-option-group label="— LOCAL 本地 —">
-                <el-option value="local:ai"   label="local:ai → 🤖 AI 对话 (走 ai_backends 表)"></el-option>
+              <el-option-group :label="t('— LOCAL 本地 —')">
+                <el-option value="local:ai"   :label="t('local:ai → 🤖 AI 对话 (走 ai_backends 表)')"></el-option>
               </el-option-group>
             </el-select>
             <div class="text-xs text-slate-400 mt-1">
@@ -446,17 +446,17 @@ app.component('dialplan-rules', {
           <div class="grid grid-cols-2 gap-4">
             <el-form-item label="录音控制（本规则命中时触发）">
               <el-select v-model="form.rec_action" style="width:100%">
-                <el-option :value="0" label="Never"></el-option>
-                <el-option :value="1" label="Start — 命中后开始录音"></el-option>
-                <el-option :value="2" label="Stop — 命中后停止录音"></el-option>
+                <el-option :value="0" :label="t('Never')"></el-option>
+                <el-option :value="1" :label="t('Start — 命中后开始录音')"></el-option>
+                <el-option :value="2" :label="t('Stop — 命中后停止录音')"></el-option>
               </el-select>
               <div class="text-xs text-slate-400 mt-1">{{ t('每规则独立Config，下一规则可不同；0=none 1=start 2=stop') }}</div>
             </el-form-item>
-            <el-form-item label="Media模式（本规则路由时）">
+            <el-form-item :label="t('Media模式（本规则路由时）')">
               <el-select v-model="form.media_mode" style="width:100%">
-                <el-option :value="0" label="Auto — 自动决策"></el-option>
-                <el-option :value="1" label="Bypass — 媒体直连绕过 nsbc"></el-option>
-                <el-option :value="2" label="Relay — nsbc 锚定媒体（H.264 视频录制必需）"></el-option>
+                <el-option :value="0" :label="t('Auto — 自动决策')"></el-option>
+                <el-option :value="1" :label="t('Bypass — 媒体直连绕过 nsbc')"></el-option>
+                <el-option :value="2" :label="t('Relay — nsbc 锚定媒体（H.264 视频录制必需）')"></el-option>
               </el-select>
               <div class="text-xs text-slate-400 mt-1">
                 WebRTC 通话自动走 SRTP_RELAY；BYPASS 模式媒体不经 nsbc 锚定，<b>不支持视频录制</b>。
@@ -480,7 +480,7 @@ app.component('dialplan-rules', {
               mp4 格式自动将 A/B 腿语音 + 视频合成到同一个 mp4 文件。
             </div>
           </el-form-item>
-          <el-form-item label="录音路径模板（空=系统Default）">
+          <el-form-item :label="t('录音路径模板（空=系统Default）')">
             <el-input v-model="form.rec_path_template"
                       placeholder="如 YYYY-MM-DD/{caller}-{callee}-{callid}.wav"
                       clearable>
@@ -534,25 +534,25 @@ app.component('dialplan-rules', {
               <el-input-number v-model="form.sched_hangup_s" :min="0" :max="86400" :step="60"
                 controls-position="right" style="width:100%"
                 :placeholder="t('0 = 不限 / 走全局')"></el-input-number>
-              <div class="form-hint">REQ-DP-TIMEOUT-001：双腿 confirm 后强制挂断（0=Session Timer 继续生效）</div>
+              <div class="form-hint">{{ t('REQ-DP-TIMEOUT-001：双腿 confirm 后强制挂断（0=Session Timer 继续生效）') }}</div>
             </el-form-item>
             <el-form-item label="B-leg 等待接通超时 (秒)">
               <el-input-number v-model="form.originate_call_timeout_s" :min="0" :max="3600" :step="5"
                 controls-position="right" style="width:100%"
                 :placeholder="t('0 = 走全局默认 50s')"></el-input-number>
-              <div class="form-hint">REQ-DP-TIMEOUT-001：originate 创建的 call 发起 B-leg INVITE 后等待 answer 的超时</div>
+              <div class="form-hint">{{ t('REQ-DP-TIMEOUT-001：originate 创建的 call 发起 B-leg INVITE 后等待 answer 的超时') }}</div>
             </el-form-item>
           </div>
-          <el-form-item label="Enable">
-            <el-switch v-model="form.enabled" active-text="ON" inactive-text="OFF"></el-switch>
+          <el-form-item :label="t('Enable')">
+            <el-switch v-model="form.enabled" :active-text="t('ON')" :inactive-text="t('OFF')"></el-switch>
           </el-form-item>
-          <el-form-item label="Description"><el-input v-model="form.description" type="textarea" :rows="2"></el-input></el-form-item>
-          <el-form-item label="拨号Action（SIP 头改写 / 号码变换）">
+          <el-form-item :label="t('Description')"><el-input v-model="form.description" type="textarea" :rows="2"></el-input></el-form-item>
+          <el-form-item :label="t('拨号Action（SIP 头改写 / 号码变换）')">
             <div class="w-full">
               <div class="flex justify-between items-center mb-1">
-                <span class="text-xs text-slate-500">结构化数据（点击切换 Raw JSON）</span>
+                <span class="text-xs text-slate-500">{{ t('结构化数据（点击切换 Raw JSON）') }}</span>
                 <el-button link size="small" type="primary" @click="rawMode.action_json = !rawMode.action_json">
-                  {{ rawMode.action_json ? t('结构化Edit') : 'Raw JSON' }}
+                  {{ rawMode.action_json ? t('结构化Edit') : t('Raw JSON') }}
                 </el-button>
               </div>
               <el-input v-if="rawMode.action_json" v-model="form.action_json" type="textarea" :rows="6"
@@ -560,16 +560,16 @@ app.component('dialplan-rules', {
               <dp-action-editor v-else v-model="form.action_json"></dp-action-editor>
             </div>
             <div class="text-xs text-slate-400 mt-1">
-              Settings SIP INVITE 出站头改写规则（对齐 FreeSWITCH sofia_glue.c 原生变量）。Save后点"Reload 到 C 侧"生效。
+              {{ t('Settings SIP INVITE 出站头改写规则（对齐 FreeSWITCH sofia_glue.c 原生变量）。Save后点"Reload 到 C 侧"生效。') }}
             </div>
           </el-form-item>
           <!-- REQ-DP-APP-001: Application 链Edit器 -->
-          <el-form-item label="拨号Application Chain（Application Chain）">
+          <el-form-item :label="t('拨号Application Chain（Application Chain）')">
             <div class="w-full">
               <div class="flex justify-between items-center mb-1">
                 <span class="text-xs text-slate-500">顺序执行：pre_answer → playback → sleep → answer …（空链则跳过）</span>
                 <el-button link size="small" type="primary" @click="rawMode.app_chain = !rawMode.app_chain">
-                  {{ rawMode.app_chain ? t('结构化Edit') : 'Raw JSON' }}
+                  {{ rawMode.app_chain ? t('结构化Edit') : t('Raw JSON') }}
                 </el-button>
               </div>
               <el-input v-if="rawMode.app_chain" v-model="form.app_chain" type="textarea" :rows="6"
@@ -577,14 +577,14 @@ app.component('dialplan-rules', {
               <dp-app-chain-editor v-else v-model="form.app_chain"></dp-app-chain-editor>
             </div>
             <div class="text-xs text-slate-400 mt-1">
-              选中命中本规则后依次执行的 Application。C 侧 dp_execute 命中规则 → dp_execute_app_chain 逐调 app_registry 中Register的 17 个内建 apps。
+              {{ t('选中命中本规则后依次执行的 Application。C 侧 dp_execute 命中规则 → dp_execute_app_chain 逐调 app_registry 中Register的 17 个内建 apps。') }}
               <code class="bg-slate-100 px-1 rounded ml-1">sleep</code> 返回 PENDING 时 timer_wheel 挂起，到点后自动继续。
             </div>
           </el-form-item>
           <!-- ★ 完整 Rule JSON 双向同步预览/编辑框 -->
           <el-divider content-position="left">
             <i class="fas fa-code mr-1 text-indigo-500"></i>
-            Full Rule JSON（双向同步 · 直接改这里也能更新上方条目）
+            {{ t('Full Rule JSON（双向同步 · 直接改这里也能更新上方条目）') }}
           </el-divider>
           <el-form-item label="">
             <div class="w-full">
@@ -853,7 +853,7 @@ app.component('dialplan-rules', {
         await load();
       } catch (e) {
         ElementPlus.ElMessage({
-          message: 'Reload 失败：' + e.message,
+          message: t('Reload 失败：') + e.message,
           type: 'error',
           duration: 4000,
           showClose: true,
@@ -962,7 +962,7 @@ app.component('dialplan-rules', {
       matchTestResult.value = null;
       if (!expr.trim()) {
         matchValid.value = false;
-        matchError.value = 'Match Expression为空';
+        matchError.value = t('Match Expression为空');
         return;
       }
       try {
@@ -988,7 +988,7 @@ app.component('dialplan-rules', {
         }
       } catch (e) {
         matchValid.value = false;
-        matchError.value = e.message || '语法Error';
+        matchError.value = e.message || t('语法Error');
       }
     }
     async function save() {
@@ -996,7 +996,7 @@ app.component('dialplan-rules', {
       try {
         // ★ 前端必填校验 — name trim 后为空直接拦截，避免打到后端 400
         if (!form.value.name || !form.value.name.trim()) {
-          ElMessage.error('Rule Name 不能为空');
+          ElMessage.error(t('Rule Name 不能为空'));
           return;
         }
         form.value.name = form.value.name.trim();
@@ -1029,14 +1029,14 @@ app.component('dialplan-rules', {
         else await API.post(API_PATH, payload);
         showModal.value = false;
         await load();
-      } catch (e) { ElMessage.error('Save失败: ' + e.message); }
+      } catch (e) { ElMessage.error(t('Save失败: ') + e.message); }
       finally { saving.value = false; }
     }
     async function del(id) {
       try {
         await API.delete(API_PATH + '/' + id);
         await load();
-      } catch (e) { ElMessage.error('Delete失败: ' + e.message); }
+      } catch (e) { ElMessage.error(t('Delete失败: ') + e.message); }
     }
 
     onMounted(() => { load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchTenants(); });
@@ -1070,20 +1070,20 @@ app.component('ai-backends', {
 
       <el-table :data="items" border stripe size="default" style="width:100%">
         <el-table-column type="index" label="#" width="55" align="center"></el-table-column>
-        <el-table-column prop="name" label="Name" min-width="140"></el-table-column>
-        <el-table-column prop="nsb_web_url" label="nsb-web URL" min-width="180">
+        <el-table-column prop="name" :label="t('Name')" min-width="140"></el-table-column>
+        <el-table-column prop="nsb_web_url" :label="t('nsb-web URL')" min-width="180">
           <template #default="{ row }"><code class="text-xs">{{ row.nsb_web_url }}</code></template>
         </el-table-column>
-        <el-table-column prop="llm_provider" label="LLM" width="100" align="center">
+        <el-table-column prop="llm_provider" :label="t('LLM')" width="100" align="center">
           <template #default="{ row }"><el-tag size="small" effect="plain">{{ row.llm_provider }}</el-tag></template>
         </el-table-column>
-        <el-table-column prop="llm_model" label="Model" width="140" align="center">
+        <el-table-column prop="llm_model" :label="t('Model')" width="140" align="center">
           <template #default="{ row }"><span class="text-xs text-slate-500">{{ row.llm_model || '—' }}</span></template>
         </el-table-column>
-        <el-table-column prop="asr_provider" label="ASR" width="100" align="center">
+        <el-table-column prop="asr_provider" :label="t('ASR')" width="100" align="center">
           <template #default="{ row }"><el-tag size="small" type="success" effect="plain">{{ row.asr_provider }}</el-tag></template>
         </el-table-column>
-        <el-table-column prop="tts_provider" label="TTS" width="100" align="center">
+        <el-table-column prop="tts_provider" :label="t('TTS')" width="100" align="center">
           <template #default="{ row }"><el-tag size="small" type="warning" effect="plain">{{ row.tts_provider }}</el-tag></template>
         </el-table-column>
         <el-table-column prop="transfer_dest" label="转人工" width="100" align="center">
@@ -1098,20 +1098,20 @@ app.component('ai-backends', {
             <span v-else class="text-slate-300">—</span>
           </template>
         </el-table-column>
-        <el-table-column prop="enabled" label="Enabled" width="80" align="center">
+        <el-table-column prop="enabled" :label="t('Enabled')" width="80" align="center">
           <template #default="{ row }">
             <el-tag :type="row.enabled ? 'success' : 'info'" effect="light" size="small" round>
-              {{ row.enabled ? 'ON' : 'OFF' }}
+              {{ row.enabled ? t('ON') : t('OFF') }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="updated_at" label="Updated" width="180">
+        <el-table-column prop="updated_at" :label="t('Updated')" width="180">
           <template #default="{ row }"><span class="text-xs text-slate-400">{{ row.updated_at }}</span></template>
         </el-table-column>
-        <el-table-column label="Actions" width="150" align="center" fixed="right">
+        <el-table-column :label="t('Actions')" width="150" align="center" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="openEdit(row)">{{ t('Edit') }}</el-button>
-            <el-popconfirm title="Delete this AI backend?" @confirm="del(row.id)">
+            <el-popconfirm :title="t('Delete this AI backend?')" @confirm="del(row.id)">
               <template #reference><el-button link type="danger" size="small">{{ t('Delete') }}</el-button></template>
             </el-popconfirm>
           </template>
@@ -1119,37 +1119,37 @@ app.component('ai-backends', {
       </el-table>
 
       <!-- 新建/编辑弹窗 -->
-      <el-dialog v-model="showModal" :title="editingId ? 'Edit AI Backend' : 'New AI Backend'" width="820px" destroy-on-close>
+      <el-dialog v-model="showModal" :title="editingId ? t('Edit AI Backend') : t('New AI Backend')" width="820px" destroy-on-close>
         <el-form tag="div" :model="form" label-position="top">
           <el-tabs v-model="activeTab">
             <!-- Tab 1: 基本 -->
             <el-tab-pane label="基本信息" name="basic">
               <div class="grid grid-cols-2 gap-4">
-                <el-form-item label="Name" required>
+                <el-form-item :label="t('Name')" required>
                   <el-input v-model="form.name" placeholder="例：default / doubao-cn / mock-test"></el-input>
                 </el-form-item>
-                <el-form-item label="Enable">
-                  <el-switch v-model="form.enabled" active-text="ON" inactive-text="OFF"></el-switch>
+                <el-form-item :label="t('Enable')">
+                  <el-switch v-model="form.enabled" :active-text="t('ON')" :inactive-text="t('OFF')"></el-switch>
                 </el-form-item>
               </div>
-              <el-form-item label="Description">
+              <el-form-item :label="t('Description')">
                 <el-input v-model="form.description" type="textarea" :rows="2" placeholder="可选"></el-input>
               </el-form-item>
             </el-tab-pane>
 
             <!-- Tab 2: 控制通道 -->
-            <el-tab-pane label="nsb-web 控制通道" name="control">
-              <el-form-item label="nsb-web URL">
-                <el-input v-model="form.nsb_web_url" placeholder="https://127.0.0.1:443"></el-input>
-                <div class="text-xs text-slate-400 mt-1">AI agent 通过此 URL 调用 nsb-web HTTP API 发起 SIP 呼叫</div>
+            <el-tab-pane :label="t('nsb-web 控制通道')" name="control">
+              <el-form-item :label="t('nsb-web URL')">
+                <el-input v-model="form.nsb_web_url" :placeholder="t('https://127.0.0.1:443')"></el-input>
+                <div class="text-xs text-slate-400 mt-1">{{ t('AI agent 通过此 URL 调用 nsb-web HTTP API 发起 SIP 呼叫') }}</div>
               </el-form-item>
               <div class="grid grid-cols-2 gap-4">
-                <el-form-item label="Transport">
+                <el-form-item :label="t('Transport')">
                   <el-select v-model="form.transport" style="width:100%">
-                    <el-option value="https" label="HTTPS (推荐)"></el-option>
-                    <el-option value="http" label="HTTP (内网开发)"></el-option>
-                    <el-option value="wss" label="WSS (WebSocket Secure)"></el-option>
-                    <el-option value="ws" label="WS (WebSocket)"></el-option>
+                    <el-option value="https" :label="t('HTTPS (推荐)')"></el-option>
+                    <el-option value="http" :label="t('HTTP (内网开发)')"></el-option>
+                    <el-option value="wss" :label="t('WSS (WebSocket Secure)')"></el-option>
+                    <el-option value="ws" :label="t('WS (WebSocket)')"></el-option>
                   </el-select>
                 </el-form-item>
                 <el-form-item label="TLS 证书校验">
@@ -1158,49 +1158,49 @@ app.component('ai-backends', {
                   <div class="text-xs text-slate-400 mt-1">内网自签证书建议打开跳过</div>
                 </el-form-item>
               </div>
-              <el-form-item label="API Token">
-                <el-input v-model="form.nsb_web_token" type="password" form="nsbc-f" show-password placeholder="nsb-web /api/v1/login 登录获取"></el-input>
+              <el-form-item :label="t('API Token')">
+                <el-input v-model="form.nsb_web_token" type="password" form="nsbc-f" show-password :placeholder="t('nsb-web /api/v1/login 登录获取')"></el-input>
               </el-form-item>
             </el-tab-pane>
 
             <!-- Tab 3: LLM -->
             <el-tab-pane label="LLM 大模型" name="llm">
               <div class="grid grid-cols-2 gap-4">
-                <el-form-item label="LLM Provider">
+                <el-form-item :label="t('LLM Provider')">
                   <el-select v-model="form.llm_provider" style="width:100%">
-                    <el-option value="mock" label="mock（内置回音，开发测试用）"></el-option>
-                    <el-option value="openai" label="OpenAI / 兼容 (gpt-4o-mini 等)"></el-option>
+                    <el-option value="mock" :label="t('mock（内置回音，开发测试用）')"></el-option>
+                    <el-option value="openai" :label="t('OpenAI / 兼容 (gpt-4o-mini 等)')"></el-option>
                     <el-option value="doubao" label="豆包 / 火山方舟"></el-option>
-                    <el-option value="ollama" label="Ollama (本地部署)"></el-option>
+                    <el-option value="ollama" :label="t('Ollama (本地部署)')"></el-option>
                     <el-option value="qwen" label="通义千问"></el-option>
                   </el-select>
                 </el-form-item>
-                <el-form-item label="Model">
-                  <el-input v-model="form.llm_model" placeholder="gpt-4o-mini"></el-input>
+                <el-form-item :label="t('Model')">
+                  <el-input v-model="form.llm_model" :placeholder="t('gpt-4o-mini')"></el-input>
                 </el-form-item>
               </div>
-              <el-form-item label="API Key">
-                <el-input v-model="form.llm_api_key" type="password" form="nsbc-f" show-password placeholder="sk-..."></el-input>
+              <el-form-item :label="t('API Key')">
+                <el-input v-model="form.llm_api_key" type="password" form="nsbc-f" show-password :placeholder="t('sk-...')"></el-input>
               </el-form-item>
-              <el-form-item label="Endpoint (可选，自定义 URL)">
-                <el-input v-model="form.llm_endpoint" placeholder="https://api.openai.com/v1"></el-input>
-                <div class="text-xs text-slate-400 mt-1">留空 = Provider 默认地址；私有化部署或中转代理时填写</div>
+              <el-form-item :label="t('Endpoint (可选，自定义 URL)')">
+                <el-input v-model="form.llm_endpoint" :placeholder="t('https://api.openai.com/v1')"></el-input>
+                <div class="text-xs text-slate-400 mt-1">{{ t('留空 = Provider 默认地址；私有化部署或中转代理时填写') }}</div>
               </el-form-item>
             </el-tab-pane>
 
             <!-- Tab 4: ASR -->
             <el-tab-pane label="ASR 语音识别" name="asr">
               <div class="grid grid-cols-2 gap-4">
-                <el-form-item label="ASR Provider">
+                <el-form-item :label="t('ASR Provider')">
                   <el-select v-model="form.asr_provider" style="width:100%">
-                    <el-option value="nway" label="nway (NSBC 内建，走 Event Client)"></el-option>
-                    <el-option value="whisper" label="Whisper / faster-whisper"></el-option>
+                    <el-option value="nway" :label="t('nway (NSBC 内建，走 Event Client)')"></el-option>
+                    <el-option value="whisper" :label="t('Whisper / faster-whisper')"></el-option>
                     <el-option value="aliyun" label="阿里云智能语音"></el-option>
                     <el-option value="tencent" label="腾讯云 ASR"></el-option>
                   </el-select>
                 </el-form-item>
                 <el-form-item label="ASR 地址">
-                  <el-input v-model="form.asr_addr" placeholder="127.0.0.1:8089"></el-input>
+                  <el-input v-model="form.asr_addr" :placeholder="t('127.0.0.1:8089')"></el-input>
                 </el-form-item>
               </div>
             </el-tab-pane>
@@ -1208,16 +1208,16 @@ app.component('ai-backends', {
             <!-- Tab 5: TTS -->
             <el-tab-pane label="TTS 语音合成" name="tts">
               <div class="grid grid-cols-2 gap-4">
-                <el-form-item label="TTS Provider">
+                <el-form-item :label="t('TTS Provider')">
                   <el-select v-model="form.tts_provider" style="width:100%">
-                    <el-option value="nway" label="nway (NSBC 内建)"></el-option>
-                    <el-option value="edge" label="Edge TTS (免费, 离线)"></el-option>
+                    <el-option value="nway" :label="t('nway (NSBC 内建)')"></el-option>
+                    <el-option value="edge" :label="t('Edge TTS (免费, 离线)')"></el-option>
                     <el-option value="aliyun" label="阿里云智能语音"></el-option>
                     <el-option value="tencent" label="腾讯云 TTS"></el-option>
                   </el-select>
                 </el-form-item>
                 <el-form-item label="TTS 地址">
-                  <el-input v-model="form.tts_addr" placeholder="127.0.0.1:8090"></el-input>
+                  <el-input v-model="form.tts_addr" :placeholder="t('127.0.0.1:8090')"></el-input>
                 </el-form-item>
               </div>
             </el-tab-pane>
@@ -1243,7 +1243,7 @@ app.component('ai-backends', {
                       </template>
                     </el-select>
                     <el-input v-else v-model="form.transfer_dest" style="flex:1"
-                      :placeholder="transferKind === 'uri' ? 'sip:1007@example.com' : '例：1007 或 extension:1007'"></el-input>
+                      :placeholder="transferKind === 'uri' ? t('sip:1007@example.com') : '例：1007 或 extension:1007'"></el-input>
                   </div>
                   <div class="text-xs text-slate-400 mt-1">
                     <b>分机号</b>：转给单个分机（1007 / <code>extension:1007</code>）；<br>
@@ -1253,19 +1253,19 @@ app.component('ai-backends', {
                 </el-form-item>
                 <el-form-item label="VAD 静音阈值">
                   <el-select v-model="form.vad_threshold" style="width:100%" clearable>
-                    <el-option value="low" label="low (静音判定宽松，适合噪声大环境)"></el-option>
-                    <el-option value="default" label="default (平衡)"></el-option>
-                    <el-option value="high" label="high (静音判定严格，安静环境)"></el-option>
+                    <el-option value="low" :label="t('low (静音判定宽松，适合噪声大环境)')"></el-option>
+                    <el-option value="default" :label="t('default (平衡)')"></el-option>
+                    <el-option value="high" :label="t('high (静音判定严格，安静环境)')"></el-option>
                   </el-select>
                 </el-form-item>
               </div>
               <div class="grid grid-cols-2 gap-4">
-                <el-form-item label="Barge-in（打断说话）">
+                <el-form-item :label="t('Barge-in（打断说话）')">
                   <el-switch v-model="form.barge_in" active-text="允许" inactive-text="禁止"></el-switch>
                   <div class="text-xs text-slate-400 mt-1">用户开始说话时立即停止 LLM 正在播的 TTS</div>
                 </el-form-item>
                 <el-form-item label="录音保存目录">
-                  <el-input v-model="form.record_dir" placeholder="/var/lib/nsbc/ai-records"></el-input>
+                  <el-input v-model="form.record_dir" :placeholder="t('/var/lib/nsbc/ai-records')"></el-input>
                 </el-form-item>
               </div>
             </el-tab-pane>
@@ -1384,7 +1384,7 @@ app.component('ai-backends', {
       saving.value = true;
       try {
         if (!form.value.name || !form.value.name.trim()) {
-          ElMessage.error('AI Backend Name 不能为空');
+          ElMessage.error(t('AI Backend Name 不能为空'));
           return;
         }
         const payload = { ...form.value };
@@ -1413,7 +1413,7 @@ app.component('ai-backends', {
         showModal.value = false;
         await load();
       } catch (e) {
-        ElMessage.error('Save 失败: ' + (e.message || e));
+        ElMessage.error(t('Save 失败: ') + (e.message || e));
       } finally {
         saving.value = false;
       }
@@ -1423,7 +1423,7 @@ app.component('ai-backends', {
       try {
         await API.delete(API_PATH + '/' + id);
         await load();
-      } catch (e) { ElMessage.error('Delete 失败: ' + (e.message || e)); }
+      } catch (e) { ElMessage.error(t('Delete 失败: ') + (e.message || e)); }
     }
 
     onMounted(() => { load(); fetchQueueOptions(); });
@@ -1470,13 +1470,13 @@ app.component('queues', crudTable(
   ],
   [
     { key: 'tenant_id', label: t('Tenant'), type: 'async-select',
-      help: 'Owner tenant (list auto-filtered by current tenant)' },
+      help: t('Owner tenant (list auto-filtered by current tenant)') },
     { key: 'name', label: t('Name'), type: 'text' },
     { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
     { key: 'ring_strategy', label: t('Ringing策略'), type: 'select', options: [
       { value: 'ringall', label: t('ringall (全Ringing)') },
       { value: 'leastrecent', label: t('leastrecent (最近Idle)') },
-      { value: 'roundrobin', label: 'roundrobin (轮询)' },
+      { value: 'roundrobin', label: t('roundrobin (轮询)') },
       { value: 'fewestcalls', label: t('fewestcalls (最少Call)') },
     ], default: 'ringall' },
     { key: 'max_wait_sec', label: t('最大等待 (s)'), type: 'number', default: 600 },
@@ -1513,13 +1513,13 @@ app.component('ivr-menus', crudTable(
   [
     { key: 'name', label: t('Name'), type: 'text' },
     { key: 'tenant_id', label: t('Tenant'), type: 'text' },
-    { key: 'entry_node', label: 'Entry Node', type: 'text' },
+    { key: 'entry_node', label: t('Entry Node'), type: 'text' },
     { key: 'enabled', label: t('Status'), type: 'bool' },
   ],
   [
     { key: 'name', label: t('Name'), type: 'text' },
     { key: 'tenant_id', label: t('Tenant'), type: 'number', default: 1 },
-    { key: 'entry_node', label: 'Entry Node', type: 'text', default: 'main' },
+    { key: 'entry_node', label: t('Entry Node'), type: 'text', default: 'main' },
     { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
     { key: 'nodes_json', label: t('IVR Menu Tree'), type: 'json', editor: 'ivr-options',
       default: '[{"name":"main","prompt":"welcome.wav","initial_timeout_s":5,"interdigit_timeout_s":3,"max_retries":3,"choices":[{"key":"1","act":"submenu","arg":"sales"},{"key":"2","act":"transfer","arg":"1000"},{"key":"*","act":"hangup","arg":""}],"timeout_action":{"act":"hangup","arg":""},"invalid_action":{"act":"play","arg":"invalid.wav"}}]' },
@@ -1541,15 +1541,15 @@ app.component('ha-groups', crudTable(
   ],
   [
     { key: 'name', label: '组名', type: 'text', default: '' },
-    { key: 'enabled', label: '启用 HA', type: 'bool', default: false,
+    { key: 'enabled', label: t('启用 HA'), type: 'bool', default: false,
       help: 'HA 模块总开关；关掉后 nsbcd 运行在 solo-active 模式' },
 
     // ---- 核心仲裁 ----
-    { key: 'peer', label: '对端地址 (peer)', type: 'text', default: '',
+    { key: 'peer', label: t('对端地址 (peer)'), type: 'text', default: '',
       help: '对端 nsbcd 的心跳地址 IP:端口（如 10.0.0.81:5070）；留空则启用 UDP broadcast 自动 discover' },
     { key: 'heartbeat_ms', label: '心跳间隔 (ms)', type: 'number', default: 500,
       help: '默认 500ms；仲裁周期 = heartbeat_ms / 4 = 125ms；范围 [50, 10000]' },
-    { key: 'failover_ms', label: 'Failover 窗口 (ms)', type: 'number', default: 3000,
+    { key: 'failover_ms', label: t('Failover 窗口 (ms)'), type: 'number', default: 3000,
       help: '对端连续不可见超此时长才升主；建议 heartbeat_ms × 6；范围 [100, 60000]' },
     { key: 'priority', label: '仲裁优先级', type: 'number', default: 100,
       help: '大者 ACTIVE；双方相同则 hostname 字典序 tie-break；主高备低避免不确定性' },
@@ -1565,7 +1565,7 @@ app.component('ha-groups', crudTable(
       help: 'CPU 使用率 ≥ 此值 → 健康门 UNHEALTHY → 让位 STANDBY' },
 
     // ---- 状态复制 (replica) ----
-    { key: 'replica_enabled', label: '启用状态复制 (replica)', type: 'bool', default: false,
+    { key: 'replica_enabled', label: t('启用状态复制 (replica)'), type: 'bool', default: false,
       help: '主→备注册/对话 TCP 推送总开关；启用需同时填 peer' },
     { key: 'replica_port', label: '复制 TCP 端口', type: 'number', default: 5071,
       help: '主端监听，备端连接；与 UDP 心跳 5070 分离' },
@@ -1581,7 +1581,7 @@ app.component('ha-groups', crudTable(
     // ---- BFD 亚秒探测 ----
     { key: 'bfd_enabled', label: '启用 BFD 亚秒探测', type: 'bool', default: false,
       help: 'RFC 5881；启用后心跳线程额外发 BFD Control 包；建议同步调小 failover_ms' },
-    { key: 'bfd_local_disc', label: 'Local Discriminator', type: 'number', default: 1,
+    { key: 'bfd_local_disc', label: t('Local Discriminator'), type: 'number', default: 1,
       help: '1–2^24-1，双方必须不同' },
     { key: 'bfd_tx_interval', label: '发包间隔 (ms)', type: 'number', default: 200,
       help: 'desired_min_tx_interval；建议 100–500' },
@@ -1595,7 +1595,7 @@ app.component('ha-groups', crudTable(
       help: 'FREEZE→DRAIN→FULL push→yield 无感切换；不走 SHM 共享内存' },
     { key: 'hitless_shm_prefix', label: 'SHM 段名前缀', type: 'text', default: 'nsbc_ha_',
       help: '实际段名 = prefix + hostname；多节点互不干扰' },
-    { key: 'hitless_freeze_ms', label: 'Freeze 窗口 (ms)', type: 'number', default: 1000,
+    { key: 'hitless_freeze_ms', label: t('Freeze 窗口 (ms)'), type: 'number', default: 1000,
       help: '老进程 stop 前冻结输入等待新进程 ready' },
     { key: 'hitless_timeout_ms', label: '升级超时 (ms)', type: 'number', default: 10000,
       help: '新进程在 freeze 内未上线则放弃滚动，回退重启老进程' },
@@ -1640,12 +1640,12 @@ app.component('sip-profiles', crudTable(
     { key: 'enable_timer', label: t('IMS Session Timer (RFC 4028)'), type: 'bool', default: false },
     { key: 'enable_gruu', label: t('IMS GRUU (+sip.instance)'), type: 'bool', default: false },
     { key: 'dtmf_mode', label: 'DTMF 模式', type: 'select', options: [
-      { value: 'rfc4733', label: 'RFC 4733 telephone-event (推荐)' },
-      { value: 'info',    label: 'SIP INFO application/dtmf-relay' },
-      { value: 'inband',  label: 'Inband 双频 G.711' },
-      { value: 'auto',    label: '自动 (SDP 协商优先 RFC4733)' },
+      { value: 'rfc4733', label: t('RFC 4733 telephone-event (推荐)') },
+      { value: 'info',    label: t('SIP INFO application/dtmf-relay') },
+      { value: 'inband',  label: t('Inband 双频 G.711') },
+      { value: 'auto',    label: t('自动 (SDP 协商优先 RFC4733)') },
     ], default: 'rfc4733' },
-    { key: 'realm', label: 'SIP Realm', type: 'text', default: 'nsbc.local' },
+    { key: 'realm', label: t('SIP Realm'), type: 'text', default: 'nsbc.local' },
     { key: 'description', label: t('Notes'), type: 'textarea' },
   ],
 ));
