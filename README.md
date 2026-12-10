@@ -250,6 +250,12 @@ chmod +x configure
 make -j$(nproc)
 ```
 
+> **Docker development mode**: `nsbcd` is a Linux-only binary (it needs `epoll`,
+> `eventfd`, `accept4`), and the core and the Rust web sidecar talk to each other over
+> Unix Domain Sockets — so both have to live in the same OS namespace. That is why the
+> container *is* our development environment, not merely a packaging format:
+> `./scripts/docker.sh up` → `https://127.0.0.1:8443`.
+
 ### 3. Build nsbc-web (Rust sidecar)
 
 ```bash

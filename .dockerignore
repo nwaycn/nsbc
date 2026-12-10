@@ -1,0 +1,11 @@
+# Docker 构建上下文裁剪（注意：不是 .gitignore，Docker 只认这个文件）
+.git
+.gitignore
+web/target
+db
+logs
+tls
+build
+deploy/docker/compose.yml
+**/._*
+**/.DS_Store

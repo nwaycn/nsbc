@@ -244,6 +244,11 @@ chmod +x configure
 make -j$(nproc)
 ```
 
+> **Docker 开发模式**：`nsbcd` 是 Linux 专用二进制（需要 `epoll`/`eventfd`/`accept4`），
+> 且核心与 Rust 边车之间靠 Unix Domain Socket 通信，必须同处一个 OS 命名空间 ——
+> 所以容器就是我们的开发运行环境，不只是打包形式：
+> `./scripts/docker.sh up` → `https://127.0.0.1:8443`。
+
 ### 3. 构建 nsbc-web（Rust 边车）
 
 ***中国大陆用户可能代理下更好,添加或更新~/.cargo/config.toml文件***

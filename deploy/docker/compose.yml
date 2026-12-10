@@ -1,0 +1,57 @@
+# ============================================================
+# NSBC 本地栈（核心 nsbcd + 边车 nsbc-web 在同一容器内）
+#
+#   docker compose -f deploy/docker/compose.yml up -d --build
+#   docker compose -f deploy/docker/compose.yml logs -f
+#   docker compose -f deploy/docker/compose.yml down
+#
+# 状态目录（conf/tls/db/logs）直接挂仓库本机目录，
+# 容器里改配置、跑出来的 DB 和日志都在你工作区里，改完刷新浏览器即可。
+# ============================================================
+name: nsbc-local
+
+services:
+  nsbc:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: nsbc:local
+    container_name: nsbc-local
+    restart: unless-stopped
+    environment:
+      # ⚠️ 2026-11-26 上游改了 DB 引导逻辑：conf/nsbc.yaml 的 `db.dsn` 留空时，
+      # 边车**不再隐式接管** db/web.db，而是进入「首次运行 Web 初始化向导」
+      # （向导会生成新的 JWT 密钥与初始管理员密码并写回 yaml）。
+      # 本地栈要保留 admin/Admin123 + 已有 SQLite ⇒ 显式指定 DSN 跳过向导。
+      # DSN 用**绝对路径**（边车 CWD 是 /opt/nsbc/web，相对路径会解析错）。
+      # 优先级：NSBC_DB_DSN > yaml 的 db.dsn > 遗留库 > 向导。
+      - NSBC_DB_DSN=sqlite:///opt/nsbc/db/web.db
+    ports:
+      # Web 管理控制台（HTTPS，自签证书）
+      # 上游 conf/nsbc.yaml 的 web.bind 已改为 0.0.0.0:443（容器内端口），
+      # 宿主机侧仍映射到 8443，避免占用宿主 443 且保持访问地址不变。
+      - "8443:443"
+      # SIP 内部 profile（0.0.0.0:5060）
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      # SIP TLS
+      - "5061:5061/tcp"
+      # SIP 外部 profile（0.0.0.0:5080）
+      - "5080:5080/udp"
+      - "5080:5080/tcp"
+      - "5081:5081/tcp"
+      # Prometheus 指标（核心默认只绑容器内 127.0.0.1，见 README 说明）
+      - "9100:9100"
+    volumes:
+      - ../../conf:/opt/nsbc/conf
+      - ../../tls:/opt/nsbc/tls
+      - ../../db:/opt/nsbc/db
+      - ../../logs:/opt/nsbc/logs
+    healthcheck:
+      # control.sock（核心绑，边车连）+ data 通道两条（边车绑，核心连）
+      # ⚠️ 2026-11 上游把 data.sock 拆成 data_push.sock / data_cmd.sock（双 DGRAM）
+      test: ["CMD-SHELL", "test -S /var/run/nsbc/control.sock && test -S /var/run/nsbc/data_push.sock && test -S /var/run/nsbc/data_cmd.sock"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
