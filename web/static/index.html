@@ -16,6 +16,17 @@
   <script>(function(){try{var c=JSON.parse(localStorage.getItem('nsbc-tw-cache-v1')||'null');if(c&&c.ts===window.__NSBC_TW_BUILD_TS__&&c.css&&c.css.length>5000){var s=document.createElement('style');s.id='__nsbc_tw_cache__';s.textContent=c.css;document.head.appendChild(s);window.__nsbc_tw_cached__=true;}}catch(e){}})();</script>
   <!-- 主题初始化 — Vue 渲染前设 data-theme 防暗色首屏闪烁（三态：system/light/dark） -->
   <script>try{var m=localStorage.getItem('nsbc_theme')||'system';var d=(m==='dark')||(m==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);if(d)document.documentElement.dataset.theme='dark';}catch(e){}</script>
+  <!-- 新版 UI 入口开关：?ui=v2 跳到 /ui2/（Vue3+Vite 构建式，源码在 web/ui2/）
+       旧版纯静态 UI 默认保留，本页不做任何改动即可继续使用 —— 两版并存互为对照 -->
+  <script>
+    (function () {
+      try {
+        if (new URLSearchParams(location.search).get('ui') === 'v2') {
+          location.replace('/ui2/index.html' + location.hash);
+        }
+      } catch (e) {}
+    })();
+  </script>
   <script>
     window.tailwind = window.tailwind || {};
     window.tailwind.config = {

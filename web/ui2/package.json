@@ -1,0 +1,25 @@
+{
+  "name": "nsbc-web-ui",
+  "private": true,
+  "version": "2.5.5",
+  "type": "module",
+  "description": "NSBC 管理控制台 — Vue3 + Vite 构建式前端（旧版纯静态 UI 保留在 web/static 作对照）",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --port 5173"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "^2.3.1",
+    "element-plus": "2.9.7",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "vite": "^6.0.7"
+  }
+}

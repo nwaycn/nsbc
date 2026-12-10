@@ -69,3 +69,7 @@ dist/
 
 # 本地运行的临时产物/中间文件（打包、构建日志、脚本等）
 .local/
+client/android/.gradle/
+
+# Vue3 构建式前端（web/ui2）
+web/ui2/node_modules/
