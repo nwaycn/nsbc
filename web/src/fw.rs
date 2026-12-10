@@ -88,8 +88,14 @@ fn ipv4(s: &str) -> bool {
     })
 }
 
-/// Ensure the nsbc_ban table/chain/sets exist.
-/// Safe to call repeatedly (idempotent — `add` fails silently when object already exists).
+/// Ensure the nsbc_ban table/chain/sets exist **and exactly two drop rules**.
+///
+/// `nft add rule` always appends — it does NOT deduplicate identical rules.
+/// The old implementation called it on every 60s sync, so a long-running
+/// deployment accumulated hundreds/thousands of duplicate
+/// `ip saddr @banned_ips drop` rules (every packet walks all of them).
+/// Reconcile by counting our comment-tagged rules and rebuilding the chain
+/// only when the count is off (also self-heals legacy duplicates).
 pub fn ensure_table() -> Result<(), FwError> {
     // Quick pre-flight: is nft present and executable?
     if Command::new("nft").arg("--version").output().is_err() {
@@ -98,23 +104,37 @@ pub fn ensure_table() -> Result<(), FwError> {
         ));
     }
 
-    // table — `add` returns error when exists; we ignore that.
+    // table/chain/sets — `add` returns error when exists; we ignore that.
     for stmt in [
         format!("add table {NFT_TABLE}"),
         format!("add chain {NFT_CHAIN} {{ type filter hook input priority -100; }}"),
         format!("add set {NFT_SET_V4} {{ type ipv4_addr; flags interval; size 10240; }}"),
         format!("add set {NFT_SET_V6} {{ type ipv6_addr; flags interval; size 10240; }}"),
-        format!(
-            "add rule  {NFT_CHAIN} ip saddr @banned_ips drop comment \"nsbc-auto-ban\""
-        ),
-        format!(
-            "add rule  {NFT_CHAIN} ip6 saddr @banned_ips6 drop comment \"nsbc-auto-ban\""
-        ),
     ] {
-        // use `|| true` style via ignore success only — errors (e.g. "object exists") are OK
+        // errors (e.g. "object exists") are OK
         let _ = run(&stmt);
     }
+
+    // Reconcile rules: expected exactly one v4 + one v6 drop rule.
+    if chain_rule_count() != 2 {
+        let _ = run(&format!("flush chain {NFT_CHAIN}"));
+        let _ = run(&format!(
+            "add rule  {NFT_CHAIN} ip saddr @banned_ips drop comment \"nsbc-auto-ban\""
+        ));
+        let _ = run(&format!(
+            "add rule  {NFT_CHAIN} ip6 saddr @banned_ips6 drop comment \"nsbc-auto-ban\""
+        ));
+    }
     Ok(())
+}
+
+/// Count our own rules in the input chain (`comment "nsbc-auto-ban"`).
+/// Missing chain/list error is tolerated as 0 so the caller rebuilds.
+fn chain_rule_count() -> usize {
+    match run(&format!("list chain {NFT_CHAIN}")) {
+        Ok(out) => out.lines().filter(|l| l.contains("nsbc-auto-ban")).count(),
+        Err(_) => 0,
+    }
 }
 
 fn run(stmt: &str) -> Result<String, FwError> {
