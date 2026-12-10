@@ -3622,25 +3622,23 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
             p = eol ? eol + 1 : end;
             continue;
         }
-        /*  PLAIN：浏览器 offer 的 a=rtcp:9 IN IP4 0.0.0.0 是 discard 占位
-         *  （RFC 3605 port 9 = 不收 RTCP；0.0.0.0 是 WebRTC BUNDLE 副产物）。
-         *  原样透传给 Linphone/FreeSWITCH 会拿到伪 RTCP 端口/地址——这是与
-         *  FreeSWITCH offer 的最大可见差异。改写成 SBC 真实 RTCP 地址
-         *  （本段 RTP 端口 + 1，RFC 3550 §11），与 FS 生成的 offer 形态对齐。
-         *  判定从严：仅 port==9 且含 0.0.0.0 时才改，真实 a=rtcp 值不动。 */
+        /*  PLAIN：对外通告的 RTCP 地址必须是 SBC 自己的（本段 RTP 端口 + 1，
+         *  RFC 3550 §11）。原实现只改写 a=rtcp:9 IN IP4 0.0.0.0 占位，对端
+         *  SDP 里的真实值（如 a=rtcp:4017 IN IP4 112.64.68.154）会原样透传
+         *  ——既把被叫真实地址泄漏给主叫（违反拓扑隐藏），又让主叫的
+         *  RTCP/PLI/FIR 绕过 SBC 直连被叫，视频关键帧请求路径错乱。
+         *  这里对 PLAIN 方向统一改写；端口/地址取当前 m= 段改写后的值。 */
         if (dir == MB_SDP_PLAIN && llen >= 7 &&
             memcmp(p, "a=rtcp:", 7) == 0 && sec_rtp_port != 0) {
-            int rport = atoi(p + 7);
-            if (rport == 9 && memmem(p, llen, "0.0.0.0", 7) != NULL) {
-                int n = snprintf(tmp, sizeof(tmp), "a=rtcp:%u IN IP4 %s",
-                                 (unsigned)(sec_rtp_port + 1u), ip);
-                if (n > 0 && (size_t)n < sizeof(tmp)) {
-                    outp = tmp;
-                    outlen = (size_t)n;
+            int n = snprintf(tmp, sizeof(tmp), "a=rtcp:%u IN IP4 %s",
+                             (unsigned)(sec_rtp_port + 1u), ip);
+            if (n > 0 && (size_t)n < sizeof(tmp)) {
+                if (outp == p)
                     llog(LOG_INFO, "media",
-                         "rewrite: a=rtcp placeholder 9/0.0.0.0 -> %u IN IP4 %s (dir=PLAIN)",
+                         "rewrite: a=rtcp -> %u IN IP4 %s (dir=PLAIN)",
                          (unsigned)(sec_rtp_port + 1u), ip);
-                }
+                outp = tmp;
+                outlen = (size_t)n;
             }
         }
         if (dir == MB_SDP_PLAIN && llen >= 2 && p[0] == 'a' && p[1] == '=' &&
