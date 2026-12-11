@@ -45,11 +45,18 @@ UMask=0077
 # 非 root 运行 ⇒ 需要显式放开运行期要写的目录（ProtectSystem=full 把 /opt 变只读）
 ReadWritePaths=/opt/nsbc/logs /opt/nsbc/db /opt/nsbc/tls /opt/nsbc/data /var/lib/nsbc /var/log/nsbc
 
-# Web 控制台默认监听 0.0.0.0:443 —— 1024 以下属特权端口，
-# 非 root 进程需要 CAP_NET_BIND_SERVICE 才能 bind。
-# 只给这一个能力（不给完整 root 能力集），配合上面的沙箱项使用。
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# ---- 能力（两项，都不是 root）----
+# CAP_NET_BIND_SERVICE：Web 控制台默认监听 0.0.0.0:443 —— 1024 以下属特权端口，
+#   非 root 进程需要它才能 bind。
+# CAP_NET_ADMIN：nftables 自动封禁同步器（web/src/fw.rs，main.rs 里 fw::spawn 每 60s
+#   跑一次）通过 nft 二进制改内核 netlink 里的 inet nsbc_ban 表/链/集合与两条 drop 规则，
+#   没有它 nft 一律报 "Operation not permitted (you must be root)"，
+#   内核层 DROP 这一层加固静默失效（nsbc 内部动态封禁仍生效，firewall 同步只是加固层）。
+# 边车是 nft 的父进程，ambient capability 会随 execve 传给 nft 子进程，
+# 所以 nft 二进制本身不需要 file capability，账号也不需要是 root。
+# 只给这两项，不给完整 root 能力集；核心 nsbcd 不需要任何能力。
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 
 # 运维可覆盖的额外变量放这里（- 前缀 = 文件不存在时不报错）
 EnvironmentFile=-/etc/nsbc/nsbc-web.env

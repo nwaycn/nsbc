@@ -313,6 +313,18 @@ WorkingDirectory=/opt/nsbc
 Restart=on-failure
 RestartSec=3
 
+# Two capabilities — neither is root:
+#   CAP_NET_BIND_SERVICE — bind 0.0.0.0:443 (privileged port < 1024)
+#   CAP_NET_ADMIN        — the nftables auto-ban synchronizer drives the
+#                          `inet nsbc_ban` table through the `nft` binary
+# Without CAP_NET_ADMIN every nft call fails with
+# "Operation not permitted (you must be root)" and the kernel-level DROP
+# layer silently stops working (in-process bans still apply — fail-open).
+# `nft` is a child of the sidecar, so ambient capabilities reach it; the
+# binary itself needs no file capability and the account needs not be root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+
 [Install]
 WantedBy=multi-user.target
 ```
