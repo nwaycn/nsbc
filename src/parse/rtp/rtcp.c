@@ -71,7 +71,9 @@ nsbc_rc_t rtcp_rb_get(const rtcp_pkt_t *p, int idx, rtcp_rb_t *rb)
 
     size_t base = (p->pt == 200) ? 24 : 4;
     size_t off = base + (size_t)idx * 24;
-    if (off + 24 > p->total)
+    /* ★ P1 边界修复：p->total 含 4B 公共头，body 实际长度是 total-4，
+     * 原比较 off+24 > p->total 会多算 4 字节，末尾报告块可越界读。 */
+    if (p->total < 4 || off + 24 > p->total - 4)
         return NSBC_ERR;
     const uint8_t *q = p->body + off;
     rb->ssrc = rtp_rd32(q);
@@ -126,7 +128,8 @@ nsbc_rc_t rtcp_fb_ssrc(const rtcp_pkt_t *p, uint32_t *media_ssrc,
 {
     if (p->pt != 205 && p->pt != 206)
         return NSBC_INVAL;
-    if (p->total < 8)
+    /* ★ P1 边界修复：需要 4B 头 + 8B body；原 <8 少算 4B 头 */
+    if (p->total < 12)
         return NSBC_ERR;
     *media_ssrc = rtp_rd32(p->body);
     *src_ssrc = rtp_rd32(p->body + 4);
@@ -139,7 +142,8 @@ nsbc_rc_t rtcp_nack_get(const rtcp_pkt_t *p, int idx, uint16_t *pid,
 {
     if (p->pt != 205 || p->rc != 1)
         return NSBC_INVAL;
-    if (p->total < 8 || (size_t)(idx + 1) * 4 > p->total - 8)
+    /* ★ P1 边界修复：FCI 可用长度 = total - 4(头) - 8(固定字段) */
+    if (p->total < 12 || (size_t)(idx + 1) * 4 > p->total - 12)
         return NSBC_INVAL;
     const uint8_t *q = p->body + 8 + (size_t)idx * 4;
     *pid = rtp_rd16(q);
@@ -153,7 +157,8 @@ nsbc_rc_t rtcp_fir_get(const rtcp_pkt_t *p, int idx, uint32_t *ssrc,
 {
     if (p->pt != 206 || p->rc != 4)
         return NSBC_INVAL;
-    if (p->total < 8 || (size_t)(idx + 1) * 8 > p->total - 8)
+    /* ★ P1 边界修复：FCI 可用长度 = total - 4(头) - 8(固定字段) */
+    if (p->total < 12 || (size_t)(idx + 1) * 8 > p->total - 12)
         return NSBC_INVAL;
     const uint8_t *q = p->body + 8 + (size_t)idx * 8;
     *ssrc = rtp_rd32(q);

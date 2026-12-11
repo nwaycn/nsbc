@@ -756,6 +756,9 @@ int topo_egress_strip_raw(const char *in, size_t in_len,
     size_t w = 0;
     size_t i = 0;
     int line_idx = 0;
+    /* ★ P0-4 FIX: 记录 header 结束（首个空行之后）的位置，body 原样拷贝，
+     * 不参与 strip / 尾部 CRLF 归一化，避免改写 Content-Length 所指的内容。 */
+    size_t body_off = in_len;
 
     /* 临时小 buffer：Via NAT strip / rewrite_uri 结果写入 out 的内部位置，
      * 不需要 malloc —— 因为它们最终要 memcpy 进 out，直接写到 out 预留位置
@@ -772,6 +775,13 @@ int topo_egress_strip_raw(const char *in, size_t in_len,
             line_content_end--;
         size_t line_content_len = line_content_end - i;
         size_t total_line_len = (eol < in_len) ? (eol + 1 - i) : line_content_len;
+
+        /* ★ P0-4 FIX: 空行 = header 结束。记录 body 起点并停止逐行处理，
+         * 后面的 SDP 等内容整体 memcpy，绝不按 header 行剥/改。 */
+        if (line_idx > 0 && line_content_len == 0) {
+            body_off = (eol < in_len) ? eol + 1 : in_len;
+            break;
+        }
 
         char lc[64];
         size_t val_start = (size_t)-1;
@@ -871,7 +881,7 @@ int topo_egress_strip_raw(const char *in, size_t in_len,
         line_idx++;
     }
 
-    /* 尾部清理：去空行 + 补 CRLFCRLF 结尾 */
+    /* 尾部清理：只作用于 header 区（body 尚未写入） */
     while (w >= 2 && out[w-2] == '\r' && out[w-1] == '\n') w -= 2;
     while (w >= 1 && out[w-1] == '\n') w -= 1;
     if (w > 0 && !(w >= 4 && out[w-4] == '\r' && out[w-3] == '\n'
@@ -880,6 +890,13 @@ int topo_egress_strip_raw(const char *in, size_t in_len,
         if (w + need + 1 > out_cap) return NSBC_NOMEM;
         if (need == 2) { out[w++] = '\r'; out[w++] = '\n'; }
         else { out[w++] = '\r'; out[w++] = '\n'; out[w++] = '\r'; out[w++] = '\n'; }
+    }
+    /* ★ P0-4 FIX: body 原样拷贝（不 strip、不归一化 CRLF），保持 Content-Length 一致 */
+    if (body_off < in_len) {
+        size_t body_len = in_len - body_off;
+        if (w + body_len + 1 > out_cap) return NSBC_NOMEM;
+        memcpy(out + w, in + body_off, body_len);
+        w += body_len;
     }
     out[w] = 0;
     *out_len = w;

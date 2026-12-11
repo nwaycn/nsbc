@@ -3104,12 +3104,27 @@ static int sdp_inject_per_section(const char *in, size_t inlen,
     const char *end = in + inlen;
     int has_section = 0;
     int section_rejected = 0;  /* 当前 m= 段是否被拒（port=0） */
+    int ice_lite_done = 0;     /* 会话级 a=ice-lite 是否已补 */
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
         const char *line_end = eol ? eol : end;
         size_t llen = (size_t)(line_end - p);
 
         if (llen >= 2 && p[0] == 'm' && p[1] == '=') {
+            /*  首个 m= 行之前补会话级 a=ice-lite（RFC 8445 §2.5：ICE-Lite
+             *  必须在 SDP 中声明）。NSBC 只发 host candidate、不主动发起
+             *  connectivity check，是标准 ICE-Lite 角色；不声明会让部分
+             *  full-ICE 实现按对等 full agent 处理。输入已带则跳过。 */
+            if (!ice_lite_done) {
+                ice_lite_done = 1;
+                static const char ICE_LITE_LINE[] = "a=ice-lite\r\n";
+                if (!memmem(in, inlen, "a=ice-lite", 10)) {
+                    if (used + sizeof(ICE_LITE_LINE) - 1 >= outsz)
+                        return NSBC_NOSPC;
+                    memcpy(out + used, ICE_LITE_LINE, sizeof(ICE_LITE_LINE) - 1);
+                    used += sizeof(ICE_LITE_LINE) - 1;
+                }
+            }
             /* 新媒体段开始——先把上一段的注入块写出去（如果有且未拒绝） */
             if (has_section && !section_rejected) {
                 if (used + inject_len >= outsz) return NSBC_NOSPC;
@@ -3358,6 +3373,14 @@ static int sdp_build_webrtc_answer(
                 int dl = snprintf(dir_line, sizeof(dir_line), "a=sendrecv\r\n");
                 if (dl > 0 && used + (size_t)dl < outsz) {
                     memcpy(out + used, dir_line, (size_t)dl); used += (size_t)dl;
+                }
+                /*  会话级 a=ice-lite（RFC 8445 §2.5）：NSBC 只提供 host
+                 *  candidate 并被动应答 Binding Request，属标准 ICE-Lite。 */
+                static const char ICE_LITE_LINE[] = "a=ice-lite\r\n";
+                if (!memmem(in, inlen, "a=ice-lite", 10) &&
+                    used + sizeof(ICE_LITE_LINE) - 1 < outsz) {
+                    memcpy(out + used, ICE_LITE_LINE, sizeof(ICE_LITE_LINE) - 1);
+                    used += sizeof(ICE_LITE_LINE) - 1;
                 }
                 if (bpos > 0 && (size_t)bpos < outsz - used) {
                     memcpy(out + used, bundle_line, (size_t)bpos);
@@ -3624,25 +3647,23 @@ int bridge_rewrite_sdp(const char *in, size_t in_len, char *out,
             p = eol ? eol + 1 : end;
             continue;
         }
-        /*  PLAIN：浏览器 offer 的 a=rtcp:9 IN IP4 0.0.0.0 是 discard 占位
-         *  （RFC 3605 port 9 = 不收 RTCP；0.0.0.0 是 WebRTC BUNDLE 副产物）。
-         *  原样透传给 Linphone/FreeSWITCH 会拿到伪 RTCP 端口/地址——这是与
-         *  FreeSWITCH offer 的最大可见差异。改写成 SBC 真实 RTCP 地址
-         *  （本段 RTP 端口 + 1，RFC 3550 §11），与 FS 生成的 offer 形态对齐。
-         *  判定从严：仅 port==9 且含 0.0.0.0 时才改，真实 a=rtcp 值不动。 */
+        /*  PLAIN：对外通告的 RTCP 地址必须是 SBC 自己的（本段 RTP 端口 + 1，
+         *  RFC 3550 §11）。原实现只改写 a=rtcp:9 IN IP4 0.0.0.0 占位，对端
+         *  SDP 里的真实值（如 a=rtcp:4017 IN IP4 112.64.68.154）会原样透传
+         *  ——既把被叫真实地址泄漏给主叫（违反拓扑隐藏），又让主叫的
+         *  RTCP/PLI/FIR 绕过 SBC 直连被叫，视频关键帧请求路径错乱。
+         *  这里对 PLAIN 方向统一改写；端口/地址取当前 m= 段改写后的值。 */
         if (dir == MB_SDP_PLAIN && llen >= 7 &&
             memcmp(p, "a=rtcp:", 7) == 0 && sec_rtp_port != 0) {
-            int rport = atoi(p + 7);
-            if (rport == 9 && memmem(p, llen, "0.0.0.0", 7) != NULL) {
-                int n = snprintf(tmp, sizeof(tmp), "a=rtcp:%u IN IP4 %s",
-                                 (unsigned)(sec_rtp_port + 1u), ip);
-                if (n > 0 && (size_t)n < sizeof(tmp)) {
-                    outp = tmp;
-                    outlen = (size_t)n;
+            int n = snprintf(tmp, sizeof(tmp), "a=rtcp:%u IN IP4 %s",
+                             (unsigned)(sec_rtp_port + 1u), ip);
+            if (n > 0 && (size_t)n < sizeof(tmp)) {
+                if (outp == p)
                     llog(LOG_INFO, "media",
-                         "rewrite: a=rtcp placeholder 9/0.0.0.0 -> %u IN IP4 %s (dir=PLAIN)",
+                         "rewrite: a=rtcp -> %u IN IP4 %s (dir=PLAIN)",
                          (unsigned)(sec_rtp_port + 1u), ip);
-                }
+                outp = tmp;
+                outlen = (size_t)n;
             }
         }
         if (dir == MB_SDP_PLAIN && llen >= 2 && p[0] == 'a' && p[1] == '=' &&
@@ -6158,7 +6179,15 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
         for (int side = 0; side < 2; ++side) {
             if (!need_dtls_on_side[side])
                 continue; /* 明文侧跳过，不建 DTLS server */
-            if (e->dtls[side]) continue;
+            /*  已存在的 DTLS server 同样算“可用”：re-INVITE/会话刷新时
+             *  dtls[side] 通常早已由首 INVITE 建好，这里直接 continue 会让
+             *  any_dtls_ok 保持 0 → 误判“无可用终结器”降级 BYPASS →
+             *  发给 WebRTC 的 offer 退回明文 SDP → 浏览器回 488 →
+             *  905s 左右会话刷新失败、双方挂断（15 分 11 秒问题）。 */
+            if (e->dtls[side]) {
+                any_dtls_ok = 1;
+                continue;
+            }
             dtls_server_t *ds = NULL;
             if (dtls_server_create(e->relay->fd_rtp[side], DTLS_ROLE_SERVER,
                                    &dc, &ds) == NSBC_OK) {
@@ -6194,6 +6223,17 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
                 e->relay = NULL;
             }
             e->mode = MB_BYPASS;
+            /*  降级后必须立即按 BYPASS 返回原始 SDP。
+             *  原实现只改 e->mode 继续往下走：b_ws 时下方 “ICE/DTLS 注入”
+             *  会解引用 e->dtls[1]（此处必为 NULL）→ snprintf("%s", dcp->…)
+             *  段错误。re-INVITE/会话刷新（Session-Expires=1800 → 900s 刷新）
+             *  走进该分支必崩，表现为“15 分钟后通话被挂断 + nsbcd core dump”。 */
+            mode = MB_BYPASS;
+            if (inlen >= outsz)
+                return NSBC_NOSPC;
+            memcpy(out, in, inlen);
+            out[inlen] = '\0';
+            return (int)inlen;
         }
     }
     /*  RACE-FIX: dtls 创建 + node 赋值 + admit_ssrc 全部完成后，
@@ -6285,7 +6325,11 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
     /* ICE/DTLS 凭证注入（仅 SRTP_RELAY + B=WebRTC 时执行）。
      * 关键：必须 per-section 注入——每个 m= 段都要有一套相同的凭证。
      * 用 b_ws 而非 e->dtls[1]（Phase C 后 dtls[] 与端点类型解耦）。 */
-    if (b_ws) {
+    if (b_ws && !e->dtls[1])
+        llog(LOG_WARN, "dtls",
+             "offer_hook: b_ws but dtls[1]==NULL — skip ICE/DTLS inject call=%p",
+             call);
+    if (b_ws && e->dtls[1]) {
             const dtls_cfg_t *dcp =
                 dtls_server_cfg((const dtls_server_t *)e->dtls[1]);
             char ice_extra[352];
@@ -6790,7 +6834,11 @@ int bridge_answer_hook(void *call, const char *in, size_t inlen,
      * 与 offer_hook 注释同理）。
      * 同样必须 per-section 注入——每个 m= 段都要有一套相同的凭证。
      * 用 e->a_ws 而非 e->dtls[0]（Phase C 后 dtls[] 与端点类型解耦）。 */
-    if (e->a_ws) {
+    if (e->a_ws && !e->dtls[0])
+        llog(LOG_WARN, "dtls",
+             "answer_hook: a_ws but dtls[0]==NULL — skip ICE/DTLS inject call=%p",
+             call);
+    if (e->a_ws && e->dtls[0]) {
         const dtls_cfg_t *dcp =
             dtls_server_cfg((const dtls_server_t *)e->dtls[0]);
         char ice_extra[352];

@@ -42,11 +42,17 @@ typedef struct {
 
 /* 一次 REFER 请求的解析视图（零拷贝，随报文生命周期） */
 typedef struct {
-    sip_tok_t        refer_to;    /* Refer-To 目标 URI（含 Require?） */
-    sip_tok_t        referred_by; /* Referred-By（可空） */
-    refer_replaces_t replaces;    /* Refer-To 参数 ?Replaces= 解出，可空 */
+    sip_tok_t        refer_to;     /* Refer-To 原始头值（含 <> 与参数） */
+    sip_tok_t        refer_to_uri; /* <> 内 URI（不含 ? 参数；无 <> 时为 '?' 前） */
+    sip_tok_t        referred_by;  /* Referred-By（可空） */
+    refer_replaces_t replaces;     /* 生效的 Replaces（独立头优先，其次 URI 参数） */
     int              has_replaces;
-    int              no_refersub; /* Refer-To 参数 norefersub（RFC4488） */
+    int              no_refersub;  /* Refer-To 参数 norefersub（RFC4488） */
+    /* Refer-To 内 ?Replaces= 百分号解码缓冲（定长，零堆分配）。
+     * uri_replaces 的 sip_tok_t 切片指向本缓冲。 */
+    char             uri_repl_buf[REFER_CID_MAX + REFER_TAG_MAX * 2 + 8];
+    refer_replaces_t uri_replaces;
+    int              has_uri_replaces;
 } refer_req_t;
 
 /* 从已解析消息抽 REFER 视图（失败 PROTO：缺 Refer-To） */

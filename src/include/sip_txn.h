@@ -138,6 +138,8 @@ void txn_ist_force_disarm_h(sip_txn_t *t);
 const char *txn_first_request(const sip_txn_t *t, size_t *len);
 txn_state_t txn_state(const sip_txn_t *t);
 txn_kind_t txn_kind(const sip_txn_t *t);
+/* 事务请求方法（CANCEL/ACK 收尾路径需要区分 PRACK 等 in-dialog 事务） */
+sip_method_t txn_method(const sip_txn_t *t);
 const nsbc_sa_t *txn_peer(const sip_txn_t *t);
 /* 事务创建时捕获的本地入向监听端口（UDP 5060/5080 等）；
  * WS/WSS 入向场景为 0。供 registrar.c 等模块按端口匹配 profile 用。 */

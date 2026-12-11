@@ -167,6 +167,18 @@ dig_auth_rc_t digest_verify(const digest_cfg_t *d, const sip_msg_t *m,
     if (!user[0] || !realm[0] || !nonce[0] || !uri[0] || !resp[0])
         return DIG_AUTH_BAD_FORMAT;
 
+    /* ★ P1 RFC 3261 §22.2 / RFC 2617：realm 必须等于本域，uri 必须等于请求行
+     * 的 Request-URI。否则客户端可对任意 uri 计算 HA2 通过认证，实际请求却
+     * 指向别处（认证语义绕过）。 */
+    if (strcmp(realm, d->realm) != 0 ||
+        m->ruri_raw.p == NULL || strlen(uri) != m->ruri_raw.len ||
+        memcmp(uri, m->ruri_raw.p, m->ruri_raw.len) != 0) {
+        llog(LOG_WARN, "dig",
+             "key=bad_digest reason=uri_realm_mismatch user=%s realm=%s uri=%s",
+             user, realm, uri);
+        return DIG_AUTH_MISMATCH;
+    }
+
     int nrc = digest_check_nonce(d, nonce, strlen(nonce), now_ms);
     if (nrc == NSBC_AUTH)
         return DIG_AUTH_BAD_NONCE;

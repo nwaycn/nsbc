@@ -194,6 +194,22 @@ const repl_rec_t *repl_at(ha_repl_t *r, uint64_t seq)
     return &r->ring[seq % REPL_RING_CAP];
 }
 
+/* ★ P1：加锁复制一条记录。repl_publish 会 memset 覆盖同一 ring 槽位，
+ * 直接用 repl_at 返回的裸指针在发送线程里编码存在撕裂/UAF 竞态。 */
+int repl_copy_at(ha_repl_t *r, uint64_t seq, repl_rec_t *out)
+{
+    if (r == NULL || out == NULL)
+        return NSBC_INVAL;
+    int rc = NSBC_NOENT;
+    pthread_mutex_lock(&r->lock);
+    if (seq > r->ack_seq && seq <= r->pub_seq) {
+        memcpy(out, &r->ring[seq % REPL_RING_CAP], sizeof(*out));
+        rc = NSBC_OK;
+    }
+    pthread_mutex_unlock(&r->lock);
+    return rc;
+}
+
 const char *repl_type_name(repl_type_t t)
 {
     switch (t) {

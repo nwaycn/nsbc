@@ -448,7 +448,13 @@ int wpool_resize(worker_pool_t *p, unsigned new_n)
                     w->started = 0;
                 }
                 if (w->mag) { mem_mag_destroy(w->mag); w->mag = NULL; }
-                if (w->q)   { mem_mpsc_destroy(w->q);   w->q = NULL; }
+                /* ★ P0-2 RACE-FIX: 摘链前等 in-flight submitter 释放引用，
+                 * 用 atomic exchange 一次性置 NULL，消除“已 free 未置 NULL”窗口。 */
+                {
+                    int can_destroy = worker_q_can_destroy(w, i);
+                    mem_mpsc_t *q = __atomic_exchange_n(&w->q, NULL, __ATOMIC_ACQ_REL);
+                    if (q && can_destroy) mem_mpsc_destroy(q);
+                }
                 if (w->ready_initialized) { sem_destroy(&w->ready); w->ready_initialized = 0; }
                 if (w->rd)  { w->rd = NULL; }
             }
@@ -488,10 +494,8 @@ int wpool_resize(worker_pool_t *p, unsigned new_n)
              * 超时则泄漏队列，绝不强 destroy。 */
             {
                 int can_destroy = worker_q_can_destroy(w, i);
-                if (w->q) {
-                    if (can_destroy) mem_mpsc_destroy(w->q);
-                    w->q = NULL;
-                }
+                mem_mpsc_t *q = __atomic_exchange_n(&w->q, NULL, __ATOMIC_ACQ_REL);
+                if (q && can_destroy) mem_mpsc_destroy(q);
             }
             if (w->ready_initialized) { sem_destroy(&w->ready); w->ready_initialized = 0; }
             if (w->rd)  { w->rd = NULL; }
@@ -573,10 +577,8 @@ void wpool_destroy(worker_pool_t *p)
         /* ★ P0-2.3 / P1-11：同 wpool_resize — 等 q_refcnt 归零，超时泄漏不 UAF */
         {
             int can_destroy = worker_q_can_destroy(w, i);
-            if (w->q) {
-                if (can_destroy) mem_mpsc_destroy(w->q);
-                w->q = NULL;
-            }
+            mem_mpsc_t *q = __atomic_exchange_n(&w->q, NULL, __ATOMIC_ACQ_REL);
+            if (q && can_destroy) mem_mpsc_destroy(q);
         }
         if (w->ready_initialized) { sem_destroy(&w->ready); w->ready_initialized = 0; }
         if (w->rd)  { w->rd = NULL; }
@@ -619,16 +621,21 @@ int wpool_submit(worker_pool_t *p, uint64_t hash_key, worker_job_t *job)
             return NSBC_INVAL;
         }
         idx = (unsigned)(hash_key % (uint64_t)n_active);
-        if (__atomic_load_n(&p->w[idx].slot_ready, __ATOMIC_ACQUIRE))
-            break;  /* slot 存活，安全 */
-        /* slot 已死（concurrent scale-down/up）— 重试 */
+        if (!__atomic_load_n(&p->w[idx].slot_ready, __ATOMIC_ACQUIRE))
+            continue;  /* slot 已死（concurrent scale-down/up）— 重试 */
+        /* ★ P0-2 RACE-FIX: 先自增 q_refcnt，再复查 slot_ready。
+         * check→refcnt 之间 resize 可能已 join 完、看到 refcnt==0 并 destroy q；
+         * 自增后复查能发现 slot 已死，回退计数重试，绝不向已释放队列 push。 */
+        __atomic_fetch_add(&p->w[idx].q_refcnt, 1, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&p->w[idx].slot_ready, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&p->w[idx].q, __ATOMIC_ACQUIRE) != NULL)
+            break;  /* slot 存活且队列可访问，安全 */
+        __atomic_fetch_sub(&p->w[idx].q_refcnt, 1, __ATOMIC_RELEASE);
     }
 
-    /* ★ P0-2.3 RACE-FIX: double-check 后 fetch_add q_refcnt，
-     * 阻止 scale-down 在 mem_mpsc_push 前 destroy q。 */
-    __atomic_fetch_add(&p->w[idx].q_refcnt, 1, __ATOMIC_ACQUIRE);
+    mem_mpsc_t *q = __atomic_load_n(&p->w[idx].q, __ATOMIC_ACQUIRE);
     job->enqueued_ns = worker_now_ns();
-    if (mem_mpsc_push(p->w[idx].q, job) != NSBC_OK) {
+    if (mem_mpsc_push(q, job) != NSBC_OK) {
         __atomic_fetch_sub(&p->w[idx].q_refcnt, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&p->rejected, 1, __ATOMIC_RELAXED);
         worker_submit_leave(p);
@@ -665,9 +672,14 @@ int wpool_submit_any(worker_pool_t *p, worker_job_t *job)
         /* slot 死了（被 concurrent resize tear down）→ 跳过 */
         if (!__atomic_load_n(&p->w[idx].slot_ready, __ATOMIC_ACQUIRE))
             continue;
-        /* ★ P0-2.3 RACE-FIX: 同 wpool_submit — 引用保护 q 生命周期 */
-        __atomic_fetch_add(&p->w[idx].q_refcnt, 1, __ATOMIC_ACQUIRE);
-        if (mem_mpsc_push(p->w[idx].q, job) == NSBC_OK) {
+        /* ★ P0-2 RACE-FIX: 同 wpool_submit — 自增后复查 slot，引用保护 q 生命周期 */
+        __atomic_fetch_add(&p->w[idx].q_refcnt, 1, __ATOMIC_ACQ_REL);
+        if (!__atomic_load_n(&p->w[idx].slot_ready, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_sub(&p->w[idx].q_refcnt, 1, __ATOMIC_RELEASE);
+            continue;
+        }
+        mem_mpsc_t *q = __atomic_load_n(&p->w[idx].q, __ATOMIC_ACQUIRE);
+        if (q && mem_mpsc_push(q, job) == NSBC_OK) {
             __atomic_fetch_sub(&p->w[idx].q_refcnt, 1, __ATOMIC_RELEASE);
             __atomic_add_fetch(&p->submitted, 1, __ATOMIC_RELAXED);
             if (sem_post(&p->w[idx].ready) != 0)

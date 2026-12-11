@@ -152,6 +152,10 @@ int sip_build_response(char *buf, size_t cap, const sip_msg_t *req,
      * SIP.js 把它当 dialog remote tag 存进 rem_tag → rem_tag == loc_tag 污染。 */
     copy_req_to_with_tag(&b, req, to_tag);  /* 响应 From */
     sipb_copy_hdr(&b, req, SIP_H_FROM);     /* 响应 To */
+    /* ★ P1 RFC 3261 §12.1.2 / §12.2.1：对话建立响应（2xx/101-199）必须
+     * 原样复制请求的 Record-Route，否则 UAC 的 dialog route set 为空，
+     * 后续 in-dialog 请求绕过代理链。 */
+    sipb_copy_hdr(&b, req, SIP_H_RECORD_ROUTE);
     sipb_copy_hdr(&b, req, SIP_H_CALL_ID);
     sipb_copy_hdr(&b, req, SIP_H_CSEQ);
     if (contact)
@@ -223,7 +227,9 @@ int sip_build_request(char *buf, size_t cap, const sip_req_spec_t *s)
     if (s->supported && s->supported[0]) {
         sipb_catf(&b, "Supported: %s\r\n", s->supported);
     } else {
-        sipb_cat(&b, "Supported: replaces, 100rel, precondition, gruu, path, outbound, sec-agree, timer, answermode, eventlist\r\n");
+        /* 默认不声明 100rel：PRACK 能力必须由上层按 profile 显式设置
+         * s->supported（RFC 3262；未实现 PRACK 时声明会让对端发可靠 1xx）。 */
+        sipb_cat(&b, "Supported: replaces, precondition, gruu, path, outbound, sec-agree, timer, answermode, eventlist\r\n");
     }
     /* ---- REQ-IMS：Allow 头通告本 B2BUA 支持的方法 ----
      * RFC 3261 §20.5 — 运营商 IMS/SSF 网关要求 Allow 头做兼容性判断；

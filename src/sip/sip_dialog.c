@@ -36,6 +36,35 @@ static void tok_copy(char *dst, size_t cap, sip_tok_t t)
     dst[n] = '\0';
 }
 
+/* ★ P1 修复：remote target 必须是完整 Contact URI（RFC 3261 §12.1.1），
+ * 之前只存 uri.host，后续 BYE/ACK/INFO 的 R-URI 丢失 user/port/transport 参数。
+ * 直接从 Contact 头值取 URI 部分（name-addr 取 <> 内），原样保留所有参数。 */
+static void dlg_copy_contact_uri(char *out, size_t cap, const sip_hdr_t *h)
+{
+    if (!out || cap == 0)
+        return;
+    out[0] = '\0';
+    if (!h || !h->value.p || h->value.len == 0)
+        return;
+    const char *p = h->value.p;
+    size_t len = h->value.len;
+    const char *lt = memchr(p, '<', len);
+    if (lt) {
+        const char *gt = memchr(lt + 1, '>', len - (size_t)(lt + 1 - p));
+        if (gt) {
+            p = lt + 1;
+            len = (size_t)(gt - p);
+        }
+    } else {
+        while (len && (*p == ' ' || *p == '\t')) { ++p; --len; }
+        while (len && (p[len - 1] == ' ' || p[len - 1] == '\t')) --len;
+    }
+    if (len >= cap)
+        len = cap - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+}
+
 static dlg_shard_t *shard(dlg_mgr_t *m, const char *cid, size_t clen,
                           const char *lt, size_t ltlen)
 {
@@ -127,7 +156,7 @@ sip_dialog_t *dlg_uas_new(dlg_mgr_t *m, const sip_msg_t *req)
     d->remote_cseq = cseq->u.cseq.number;
     d->init_method = req->method;
     if (contact && sip_hdr_parse_addr(contact) == NSBC_OK)
-        tok_copy(d->target, sizeof(d->target), contact->u.addr.uri.host);
+        dlg_copy_contact_uri(d->target, sizeof(d->target), contact);
     /* UAS 路由集（dialog route set）：
      * RFC 3261 §12.2.1：dialog 内后续请求的 Route 头链由入站请求的
      * Record-Route 头顺序生成。但 INVITE 入站时 UE 可能从 REGISTER 200 OK
@@ -283,7 +312,7 @@ int dlg_uac_on_response(dlg_mgr_t *m, const sip_msg_t *resp)
         tok_copy(d->remote_tag, sizeof(d->remote_tag), to->u.addr.tag);
     sip_hdr_t *contact = sip_hdr_get(resp, SIP_H_CONTACT);
     if (contact && sip_hdr_parse_addr(contact) == NSBC_OK)
-        tok_copy(d->target, sizeof(d->target), contact->u.addr.uri.host);
+        dlg_copy_contact_uri(d->target, sizeof(d->target), contact);
     /* UAC 路由集 = Record-Route 逆序：直接从后往前填 d->routes，
      * 省掉 tmp[DLG_ROUTE_MAX][DLG_URI_MAX] 768B 栈空间。
      * ★ 关键：和 UAS (dlg_uas_new L148-149) 保持一致，直接存完整头值
@@ -322,7 +351,7 @@ int dlg_uas_on_request(sip_dialog_t *d, const sip_msg_t *req)
     d->remote_cseq = cs->u.cseq.number;
     sip_hdr_t *contact = sip_hdr_get(req, SIP_H_CONTACT);
     if (contact && sip_hdr_parse_addr(contact) == NSBC_OK)
-        tok_copy(d->target, sizeof(d->target), contact->u.addr.uri.host);
+        dlg_copy_contact_uri(d->target, sizeof(d->target), contact);
     return NSBC_OK;
 }
 
