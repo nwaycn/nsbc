@@ -78,17 +78,17 @@
       <el-form tag="div" :model="form" label-position="top">
         <el-form-item v-for="f in formSchema" :key="f.key" :label="f.label">
           <template v-if="f.type === 'select'">
-            <el-select v-model="form[f.key]" :placeholder="t('Please select')" style="width:100%" clearable>
+            <el-select v-model="form[f.key]" :placeholder="t('Please select')" style="width:100%" clearable :disabled="locked(f)">
               <el-option v-for="o in f.options" :key="o.value" :label="o.label" :value="o.value"></el-option>
             </el-select>
           </template>
           <template v-else-if="f.type === 'async-select'">
-            <el-select v-model="form[f.key]" :placeholder="t('Loading options...')" style="width:100%" clearable :loading="asyncLoading[f.key]">
+            <el-select v-model="form[f.key]" :placeholder="t('Loading options...')" style="width:100%" clearable :loading="asyncLoading[f.key]" :disabled="locked(f)">
               <el-option v-for="o in asyncOptions[f.key]" :key="o.value" :label="o.label" :value="o.value"></el-option>
             </el-select>
           </template>
-          <el-input-number v-else-if="f.type === 'number'" v-model="form[f.key]" :controls="false" style="width:100%"></el-input-number>
-          <el-switch v-else-if="f.type === 'bool'" v-model="form[f.key]" :active-text="t('ON')" :inactive-text="t('OFF')"></el-switch>
+          <el-input-number v-else-if="f.type === 'number'" v-model="form[f.key]" :controls="false" style="width:100%" :disabled="locked(f)"></el-input-number>
+          <el-switch v-else-if="f.type === 'bool'" v-model="form[f.key]" :active-text="t('ON')" :inactive-text="t('OFF')" :disabled="locked(f)"></el-switch>
           <template v-else-if="f.type === 'json'">
             <div class="w-full">
               <div class="flex justify-between items-center mb-1">
@@ -98,7 +98,7 @@
                 </el-button>
               </div>
               <el-input v-if="rawMode[f.key]" v-model="form[f.key]" type="textarea" :rows="6"
-                :placeholder="t('Valid JSON, e.g. {&quot;clip&quot;:&quot;44&quot;}')" resize="none"></el-input>
+                :placeholder="t('Valid JSON, e.g. {&quot;clip&quot;:&quot;44&quot;}')" resize="none" :disabled="locked(f)"></el-input>
               <TrunkCodecEditor v-else-if="f.editor === 'trunk-codec'" v-model="form[f.key]"></TrunkCodecEditor>
               <DpActionEditor v-else-if="f.editor === 'dp-action'" v-model="form[f.key]"></DpActionEditor>
               <DpAppChainEditor v-else-if="f.editor === 'dp-app-chain'" v-model="form[f.key]"></DpAppChainEditor>
@@ -107,13 +107,16 @@
               <IvrOptionsEditor v-else-if="f.editor === 'ivr-options'" v-model="form[f.key]"></IvrOptionsEditor>
               <HaNodeListEditor v-else-if="f.editor === 'ha-node-list'" v-model="form[f.key]"></HaNodeListEditor>
               <el-input v-else v-model="form[f.key]" type="textarea" :rows="6" resize="none"
-                :placeholder="t('Enter JSON string')"></el-input>
+                :placeholder="t('Enter JSON string')" :disabled="locked(f)"></el-input>
             </div>
           </template>
-          <el-input v-else-if="f.type === 'textarea'" v-model="form[f.key]" type="textarea" :rows="3" resize="vertical"></el-input>
-          <el-input v-else-if="f.type === 'password'" v-model="form[f.key]" type="password" form="nsbc-f" show-password placeholder="••••••••"></el-input>
-          <el-input v-else v-model="form[f.key]" placeholder="••••••••"></el-input>
+          <el-input v-else-if="f.type === 'textarea'" v-model="form[f.key]" type="textarea" :rows="3" resize="vertical" :disabled="locked(f)"></el-input>
+          <el-input v-else-if="f.type === 'password'" v-model="form[f.key]" type="password" form="nsbc-f" show-password placeholder="••••••••" :disabled="locked(f)"></el-input>
+          <el-input v-else v-model="form[f.key]" placeholder="••••••••" :disabled="locked(f)"></el-input>
           <div v-if="f.help" class="text-xs text-slate-400 mt-1">{{ f.help }}</div>
+          <div v-if="locked(f)" class="text-xs text-amber-600 mt-1">
+            {{ t('Not editable after creation — the backend update API does not accept this field') }}
+          </div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -159,6 +162,18 @@ const asyncOptions = reactive({});
 const asyncLoading = reactive({});
 
 const hasBoolColumn = computed(() => props.columns.some((c) => c.type === 'bool'));
+
+// ★ 后端 Create / Update DTO 的字段集常常不一致，而且两边都带
+//   #[serde(deny_unknown_fields)]：HaGroupUpdate / TimeGroupUpdate 没有 name，
+//   IvrMenuUpdate 连 name 和 tenant_id 都没有。整表单提交会把只在创建侧存在的
+//   字段带进 PUT ⇒ serde 直接拒成 422，编辑必然失败。
+//   所以 formSchema 支持逐字段声明只在某一侧提交：
+//     omitOnCreate: true  → POST 时不带
+//     omitOnUpdate: true  → PUT 时不带，且编辑态下控件置灰（改了也不会生效，别让人白改）
+//     intOnCreate:  true  → 创建侧把布尔转成 1/0（TenantCreate.enabled 是 i64）
+function locked(f) {
+  return !!editingId.value && !!f.omitOnUpdate;
+}
 
 function doSearch() {
   keyword.value = (searchKeyword.value || '').trim();
@@ -250,11 +265,17 @@ async function save() {
       }
     }
     const body = {};
+    const isUpdate = !!editingId.value;
     props.formSchema.forEach((f) => {
+      // 只在一侧存在的字段绝不能带到另一侧（deny_unknown_fields ⇒ 422）
+      if (isUpdate ? f.omitOnUpdate : f.omitOnCreate) return;
       const v = form[f.key];
       if (v === undefined) return;
       if (f.type === 'password' && v === '') return;
-      body[f.key] = v;
+      // 有的 Create DTO 把开关列声明成 i64（TenantCreate.enabled），传 JSON 布尔会被
+      // serde 拒成 422；创建侧按 1/0 提交，编辑侧仍传布尔（TenantUpdate.enabled 是 bool）。
+      if (!isUpdate && f.intOnCreate && typeof v === 'boolean') body[f.key] = v ? 1 : 0;
+      else body[f.key] = v;
     });
     if (editingId.value) await API.put(props.path + '/' + editingId.value, body);
     else await API.post(props.path, body);

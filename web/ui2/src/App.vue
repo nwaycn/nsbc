@@ -16,7 +16,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted } from 'vue';
+import { computed, onMounted, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import DefaultLayout from '@/layouts/DefaultLayout.vue';
 import { useAuth } from '@/stores/auth.js';
@@ -34,6 +34,13 @@ const route = useRoute();
 onMounted(() => {
   if (isAuthed.value) fetchTenants();
 });
+
+// ★ 登录成功后必须重新拉租户列表。
+// App.vue 是根组件，登录只是 router-view 里换了子组件，App 不会重新挂载 ——
+// 原来只在 onMounted 里判断 isAuthed，首次进入时还没登录 ⇒ 永远不拉；
+// 登录成功后顶栏的租户下拉（AppTopBar → useTenant().tenantOptions）恒为空，
+// 整个界面被锁死在 T1 作用域，租户作用域根本切不了。
+watch(isAuthed, (v) => { if (v) fetchTenants(); });
 
 const ready = computed(() => (isAuthed.value ? true : route.path === '/login' || route.path === '/setup'));
 </script>

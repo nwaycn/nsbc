@@ -677,7 +677,7 @@ export default {
   "Packet loss": "丢包",
   "Jitter (ms)": "抖动(ms)",
   "Reload to the C side": "重新加载到 C 侧",
-  "Rules are isolated per tenant; Default = T1 (default)": "跨租户规则互相隔离，默认选 T1 (default)",
+  "The rule belongs to the tenant selected at the top of this page; rules are isolated per tenant": "规则归属页面顶部选定的租户；跨租户规则互相隔离",
   "Profile (= FreeSWITCH context)": "所属 Profile（= FreeSWITCH context）",
   "internal = default.xml, external = public.xml; rules of the two contexts are fully isolated": "internal = default.xml；external = public.xml，两个上下文规则完全隔离",
   " — for external gateways use the carrier IP": " — 外部网关请填运营商 IP",
@@ -993,4 +993,5 @@ export default {
   "Phase 2 · L4v2+L4v3 tick · L5 OVERDRAWN kill": "Phase 2 · L4v2+L4v3 计费 tick · L5 OVERDRAWN 强挂",
   "The webhook dispatcher asynchronously POSTs events to your URL from inside nsbc-web (P1 implementation).": "Webhook Dispatcher 会在 nsbc-web 内部异步 POST 事件到你注册的 URL（P1 实现）。",
   "Custom SIP header format: one header per line, each ending with \\r\\n. Available variables: ${callid} ${caller} ${callee} ${from_user} ${to_user} ${from_ip} ${to_ip}": "Custom SIP header format: one header per line, each ending with \\r\\n. Available variables: ${callid} ${caller} ${callee} ${from_user} ${to_user} ${from_ip} ${to_ip}",
+  "Not editable after creation — the backend update API does not accept this field": "创建后不可修改 —— 后端更新接口不接受该字段",
 };

@@ -182,7 +182,9 @@ vrrp_instance VI_1 {
           <el-table-column prop="key" :label="t('Setting')" width="260"/>
           <el-table-column prop="effect" :label="t('Applies')" width="120">
             <template #default="{ row }">
-              <el-tag :type="row.effect.includes('重启') ? 'warning' : 'success'" size="small">{{ row.effect }}</el-tag>
+              <!-- ★ 用显式字段判「是否需要重启」，不要拿本地化后的文案做 includes('重启') 匹配：
+                   英文界面下 t('Restart')='Restart'，老写法会把所有需重启项渲染成 success 绿标。 -->
+              <el-tag :type="row.needsRestart ? 'warning' : 'success'" size="small">{{ row.effect }}</el-tag>
             </template>
           </el-table-column>
           <el-table-column prop="note" :label="t('Notes')"/>
@@ -300,19 +302,19 @@ const haConfigDump = `ha:
 `.trim();
 
 const configEffect = computed(() => ([
-  { key: 'ha.enabled', effect: t('Restart'), note: 'CGF_RESTART' },
-  { key: 'ha.peer', effect: t('Restart'), note: t('A resolution failure degrades to solo-active') },
-  { key: 'ha.heartbeat_ms', effect: t('Hot reload'), note: t('Range [50, 10000], default 500') },
-  { key: 'ha.failover_ms', effect: t('Hot reload'), note: t('Range [100, 60000], default 3000') },
-  { key: 'ha.priority', effect: t('Hot reload'), note: t('Range [1, 65535], default 100') },
-  { key: 'ha.replica.enabled', effect: t('Restart'), note: t('transport TCP connect/listen needs a rebuild') },
-  { key: 'ha.replica.port', effect: t('Restart'), note: t('default 5071') },
-  { key: 'ha.replica.ring_cap', effect: t('Restart'), note: t('ring buffer, statically allocated') },
-  { key: 'ha.replica.lag_warn', effect: t('Hot reload'), note: t('default 10000') },
-  { key: 'ha.bfd.enabled', effect: t('Restart'), note: t('the BFD control socket must be created') },
-  { key: 'ha.bfd.desired_min_tx_interval', effect: t('Hot reload'), note: t('default 200') },
-  { key: 'ha.bfd.detect_multiplier', effect: t('Hot reload'), note: t('default 3') },
-  { key: 'ha.hitless.enabled', effect: t('Restart'), note: '' },
+  { key: 'ha.enabled', effect: t('Restart'), needsRestart: true, note: 'CGF_RESTART' },
+  { key: 'ha.peer', effect: t('Restart'), needsRestart: true, note: t('A resolution failure degrades to solo-active') },
+  { key: 'ha.heartbeat_ms', effect: t('Hot reload'), needsRestart: false, note: t('Range [50, 10000], default 500') },
+  { key: 'ha.failover_ms', effect: t('Hot reload'), needsRestart: false, note: t('Range [100, 60000], default 3000') },
+  { key: 'ha.priority', effect: t('Hot reload'), needsRestart: false, note: t('Range [1, 65535], default 100') },
+  { key: 'ha.replica.enabled', effect: t('Restart'), needsRestart: true, note: t('transport TCP connect/listen needs a rebuild') },
+  { key: 'ha.replica.port', effect: t('Restart'), needsRestart: true, note: t('default 5071') },
+  { key: 'ha.replica.ring_cap', effect: t('Restart'), needsRestart: true, note: t('ring buffer, statically allocated') },
+  { key: 'ha.replica.lag_warn', effect: t('Hot reload'), needsRestart: false, note: t('default 10000') },
+  { key: 'ha.bfd.enabled', effect: t('Restart'), needsRestart: true, note: t('the BFD control socket must be created') },
+  { key: 'ha.bfd.desired_min_tx_interval', effect: t('Hot reload'), needsRestart: false, note: t('default 200') },
+  { key: 'ha.bfd.detect_multiplier', effect: t('Hot reload'), needsRestart: false, note: t('default 3') },
+  { key: 'ha.hitless.enabled', effect: t('Restart'), needsRestart: true, note: '' },
 ]));
 
 const haCommands = computed(() => ([

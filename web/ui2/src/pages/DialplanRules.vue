@@ -3,6 +3,14 @@
     <div class="ui-page-head">
       <span class="ui-page-icon"><i class="fa-solid fa-code-branch"></i></span><h2 class="ui-page-title">{{ t('Dialplan Rules') }}</h2>
       <div class="flex items-center gap-2">
+        <!-- ★ 页面级租户作用域：列表与新建规则用的是同一个租户。
+             原来租户选择只在弹窗里，而列表固定按全局 tenant_id 过滤 ⇒
+             给别的租户建的规则保存后就从列表里消失了（web/src/db/mod.rs:7878 按 tenant_id 过滤）。 -->
+        <el-select v-model="scopeTenant" size="small" style="width:230px" filterable @change="onScopeChange">
+          <el-option v-for="t in tenantOptions" :key="t.id" :value="t.id"
+            :label="'T' + t.id + ' — ' + t.tenant_name + (t.enabled ? '' : ' (停用)')">
+          </el-option>
+        </el-select>
         <el-button size="small" @click="reloadRules">
           <el-icon><Refresh /></el-icon>{{ t('Reload to the C side') }}
         </el-button>
@@ -135,12 +143,12 @@
     <el-dialog v-model="showModal" :title="editingId ? t('Edit Dialplan Rule') : t('New Dialplan Rule')" width="900px" destroy-on-close>
       <el-form tag="div" :model="form" label-position="top">
         <el-form-item :label="t('Tenant')">
-          <el-select v-model="form.tenant_id" style="width:100%" filterable>
+          <el-select v-model="form.tenant_id" style="width:100%" filterable disabled>
             <el-option v-for="t in tenantOptions" :key="t.id" :value="t.id"
               :label="'T' + t.id + ' — ' + t.tenant_name + (t.enabled ? '' : ' (停用)')">
             </el-option>
           </el-select>
-          <div class="text-xs text-slate-400 mt-1">{{ t('Rules are isolated per tenant; Default = T1 (default)') }}</div>
+          <div class="text-xs text-slate-400 mt-1">{{ t('The rule belongs to the tenant selected at the top of this page; rules are isolated per tenant') }}</div>
         </el-form-item>
         <el-form-item :label="t('Rule Name')" required><el-input v-model="form.name" placeholder="例：DID 51350820 → 内部 alice"></el-input></el-form-item>
         <el-form-item :label="t('Profile (= FreeSWITCH context)')">
@@ -406,7 +414,7 @@
 <script setup>
 // 旧版：app.component('dialplan-rules', { template, setup }) —— 带 internal/external Profile Tab 分区
 // CIDR DefaultValue：internal/external 都默认 0.0.0.0/0 放行（安全边界在 auth/profile 层，CIDR 是额外闸门）
-import { ref, computed, reactive, watch, nextTick, onMounted } from 'vue';
+import { ref, computed, reactive, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
 import { ElMessage } from 'element-plus';
 import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
@@ -434,6 +442,7 @@ let ruleJsonTimer = null;
 const ruleJsonFromForm = () => {
   const f = form.value;
   const obj = {
+    tenant_id: f.tenant_id ?? scopeTenant.value,
     name: f.name || '',
     profile_name: f.profile_name || 'internal',
     src_ip_cidr: f.src_ip_cidr || '0.0.0.0/0',
@@ -490,6 +499,7 @@ function ruleJsonOnBlur() {
   ruleJsonError.value = '';
   // 反向 merge 回 form（只覆盖 JSON 里有的字段）
   const f = form.value;
+  if (obj.tenant_id !== undefined) f.tenant_id = Number(obj.tenant_id);
   if (obj.name !== undefined) f.name = obj.name;
   if (obj.profile_name !== undefined) f.profile_name = obj.profile_name;
   if (obj.src_ip_cidr !== undefined) f.src_ip_cidr = obj.src_ip_cidr;
@@ -564,6 +574,8 @@ const queueOptions = ref([]);      // [{ value: 'queue:xxx', label }]
 const trunkApiOk = ref(false);
 // Tenant下拉（tenant_id 外Key）
 const tenantOptions = ref([]);    // [{ id, tenant_name, enabled }]
+// 页面级租户作用域：列表按它过滤，新建规则也归它 ⇒ 建完一定在列表里看得到
+const scopeTenant = ref(API.tenantId());
 
 async function fetchTenants() {
   try {
@@ -629,7 +641,8 @@ const pagedItems = computed(() => {
 });
 
 async function load() {
-  const q = new URLSearchParams({ limit: '500', offset: '0' });
+  // 显式带上 tenant_id：列表与页面作用域一致（client.js 检测到已显式指定就不再自动拼）
+  const q = new URLSearchParams({ limit: '500', offset: '0', tenant_id: String(scopeTenant.value) });
   try {
     const r = await API.get(API_PATH + '?' + q.toString());
     items.value = r.items;
@@ -639,6 +652,10 @@ async function load() {
     items.value = [];
     ElMessage.error(t('Load failed: ') + (e.message || e));
   }
+}
+/* 切换页面级租户作用域 → 重新拉列表 */
+function onScopeChange() {
+  load();
 }
 async function reloadRules() {
   try {
@@ -692,7 +709,7 @@ function toJsonStr(v) {
 
 function openCreate() {
   form.value = {
-    tenant_id: 1,
+    tenant_id: scopeTenant.value,
     name: '',
     profile_name: activeProfile.value,
     src_ip_cidr: activeProfile.value === 'internal' ? RFC1918 : '0.0.0.0/0',
@@ -838,5 +855,14 @@ async function del(id) {
   } catch (e) { ElMessage.error(t('Delete failed: ') + e.message); }
 }
 
-onMounted(() => { load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchTenants(); });
+/* 顶栏切换全局租户作用域 → 页面级作用域跟着走，列表重新拉 */
+function onGlobalTenantChanged(e) {
+  const id = Number(e.detail) || API.tenantId();
+  if (id !== scopeTenant.value) { scopeTenant.value = id; load(); }
+}
+onMounted(() => {
+  load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchTenants();
+  window.addEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
+});
+onBeforeUnmount(() => window.removeEventListener('nsbc-tenant-changed', onGlobalTenantChanged));
 </script>

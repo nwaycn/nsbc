@@ -26,7 +26,9 @@ const columns = computed(() => [
 ]);
 
 const formSchema = computed(() => [
-  { key: 'name', label: t('Name'), type: 'text' },
+  // TimeGroupCreate 有 name，TimeGroupUpdate 没有（web/src/db/mod.rs:7183 / 7197），
+  // 两者都 deny_unknown_fields ⇒ 编辑时带着 name 必然 422。
+  { key: 'name', label: t('Name'), type: 'text', omitOnUpdate: true },
   { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
   { key: 'time_ranges', label: '时间范围', type: 'json', editor: 'time-ranges',
     default: '[{"days":"1-5","from":"09:00","to":"18:00"}]' },

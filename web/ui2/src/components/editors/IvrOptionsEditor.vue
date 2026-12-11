@@ -140,21 +140,38 @@ function normalizeNode(n) {
   };
 }
 
+// 判断一个 JSON 数组是「节点树」还是旧版「扁平选项列表」。
+// 节点条目必带 name/choices/prompt/timeout_action 之一；扁平条目只有 key/act/arg。
+function isNodeTree(arr) {
+  if (!arr.length) return true;
+  const e = arr[0] || {};
+  return 'name' in e || 'choices' in e || 'prompt' in e
+    || 'timeout_action' in e || 'invalid_action' in e;
+}
+
 function syncFrom() {
   _syncing = true;
   try {
     const raw = props.modelValue || '';
-    if (typeof raw === 'string' && raw.startsWith('[')) {
-      const parsed = JSON.parse(raw);
-      nodes.value = (Array.isArray(parsed) ? parsed : []).map(normalizeNode);
+    let parsed;
+    if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+      parsed = JSON.parse(raw);
     } else if (Array.isArray(raw)) {
-      nodes.value = raw.map(normalizeNode);
+      parsed = raw;
     } else {
-      // 旧前端发的扁平 options_json — 转换成单一 main 节点
-      const flat = raw ? JSON.parse(raw) : [];
-      const choices = (Array.isArray(flat) ? flat : []).map(o => ({
+      parsed = raw ? JSON.parse(raw) : [];
+    }
+    const arr = Array.isArray(parsed) ? parsed : [];
+    if (isNodeTree(arr)) {
+      nodes.value = arr.map(normalizeNode);
+    } else {
+      // ★ 旧扁平 options_json：[{"key":"1","act":"transfer","arg":"1000"}]
+      //   旧实现只按 '[' 开头判断，扁平数组也被节点数组分支接走、normalizeNode
+      //   改写成一堆空名节点 ⇒ 打开再保存就丢掉全部选项（原扁平兼容分支是死代码）。
+      //   现在按内容判定，扁平格式还原成单个 main 节点，选项原样带回。
+      const choices = arr.map(o => ({
         key: o.key || '1',
-        act: o.act || 'transfer',
+        act: o.act || o.action?.act || 'transfer',
         arg: o.arg || o.target || '',
       }));
       nodes.value = [{

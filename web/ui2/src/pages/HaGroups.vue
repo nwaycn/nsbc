@@ -28,7 +28,9 @@ const columns = computed(() => [
 ]);
 
 const formSchema = computed(() => [
-  { key: 'name', label: '组名', type: 'text', default: '' },
+  // HaGroupCreate 有 name，HaGroupUpdate 没有（web/src/db/mod.rs:7058 / 7116），
+  // 两者都 deny_unknown_fields ⇒ 编辑时带着 name 必然 422。
+  { key: 'name', label: '组名', type: 'text', default: '', omitOnUpdate: true },
   { key: 'enabled', label: t('Enable HA'), type: 'bool', default: false,
     help: 'HA 模块总开关；关掉后 nsbcd 运行在 solo-active 模式' },
 

@@ -94,16 +94,32 @@ const origLoading = ref(false);
 const origMsg = ref('');
 const origOk = ref(false);
 
+// core 的 FS 风格变量块解析（src/oam/call_commands.c:1076 parse_fs_brace_vars）：
+//   '}' 收尾、',' 分隔 k=v，值原样 snprintf 进 SIP 头（caller id number/name）。
+// ⇒ 用户输入里的 '{' '}' ',' 会破坏 {k=v,k=v} 结构（能注入额外变量、提前截断），
+//   CR/LF 会变成 SIP 头注入。这里统一挡掉。
+function sanitizeVarValue(v) {
+  return String(v == null ? '' : v)
+    .replace(/[\r\n\0]/g, '')   // 防 SIP 头注入
+    .replace(/[{},]/g, '')      // 防破坏变量块结构
+    .trim();
+}
+// 被叫地址排在 '}' 之后，属于命令剩余部分：不能带空白/控制字符，
+// 否则会把后面的 '&app' 挤进地址解析里。
+function sanitizeDest(v) {
+  return String(v == null ? '' : v).replace(/[\s\r\n\0]/g, '');
+}
+
 async function submitOriginate() {
   const f = origForm.value;
-  const dest = (f.call_url || '').trim();
+  const dest = sanitizeDest(f.call_url);
   if (!dest) { return; }
   // 组装 FreeSWITCH 风格命令：{var=val,...}dest &app
   // Core parse_fs_brace_vars 支持 origination_caller_id_number /
   // origination_caller_id_name / originate_timeout（s）。
   const vars = [];
-  if (f.caller_id) vars.push('origination_caller_id_number=' + String(f.caller_id).trim());
-  if (f.caller_name) vars.push('origination_caller_id_name=' + String(f.caller_name).trim());
+  if (f.caller_id) vars.push('origination_caller_id_number=' + sanitizeVarValue(f.caller_id));
+  if (f.caller_name) vars.push('origination_caller_id_name=' + sanitizeVarValue(f.caller_name));
   if (f.timeout) vars.push('originate_timeout=' + parseInt(f.timeout, 10));
   let url = (vars.length ? '{' + vars.join(',') + '}' : '') + dest;
   // answer 不是 Core 支持的后置 app（Core 里它会跳过），仅支持 park/echo/hangup

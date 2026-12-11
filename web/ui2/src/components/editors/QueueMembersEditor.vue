@@ -42,7 +42,19 @@ function syncFrom() {
   let parsed = true;
   try {
     const v = JSON.parse(props.modelValue || '[]');
-    rows.value = Array.isArray(v) ? v : [];
+    // ★ enabled 归一成真布尔。
+    //   DB 里的 members_json 可能把 enabled 存成数字 0/1（历史数据 / 手写 SQL），
+    //   而 v-model 绑 checkbox 时 Vue 用 looseEqual(value, true) 判定勾选状态
+    //   ⇒ 数字 1 和数字 0 都显示成「未勾选」，界面与真实状态相反。
+    //   缺失时按启用处理（与后端 normalize_queue_members 的 unwrap_or(true) 一致）。
+    rows.value = (Array.isArray(v) ? v : []).map((r) => {
+      const e = r && r.enabled;
+      return {
+        ...r,
+        enabled: e === undefined || e === null ? true
+          : (typeof e === 'number' ? e !== 0 : !!e),
+      };
+    });
   } catch (e) {
     parsed = false;
   }

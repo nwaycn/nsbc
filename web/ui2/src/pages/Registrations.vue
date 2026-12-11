@@ -103,6 +103,8 @@ const pageSize = ref(50);
 const loadDebouncing = ref(false);
 let debounceTimer = null;
 let inflight = false;
+let pendingReload = false;    // 在途期间又来了新请求 → 记下来，当前这次跑完补一次
+let pendingSilent = true;     // 补跑是否静默：只要有一次是非静默（用户操作），就必须显示 loading
 let autoRefreshTimer = null;
 
 // 直接用后端返回的行（DB 已经 keyword 过滤 + 分页）
@@ -133,7 +135,14 @@ function onPageChange(page) {
 
 // 后端 DB 原生过滤 + 分页
 async function load(silent) {
-  if (inflight) return;
+  // ★ 不要直接丢弃在途期间到来的新请求：翻页/改搜索词时正好撞上上一轮拉取，
+  //   旧实现 `if (inflight) return;` 会让这次翻页永远不生效，界面停在旧页。
+  //   改成记一个 pending：当前这轮跑完立刻补一轮，按最新状态取数。
+  if (inflight) {
+    pendingReload = true;
+    if (silent !== true) pendingSilent = false;
+    return;
+  }
   inflight = true;
   if (silent !== true) loading.value = true;
   error.value = null;
@@ -150,6 +159,11 @@ async function load(silent) {
   } finally {
     inflight = false;
     if (silent !== true) loading.value = false;
+    if (pendingReload) {
+      const s = pendingSilent;
+      pendingReload = false; pendingSilent = true;
+      load(s);
+    }
   }
 }
 

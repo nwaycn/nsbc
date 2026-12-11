@@ -63,6 +63,18 @@ export function fmtLoss(v) {
   return v + '%';
 }
 
+// HTML 转义 —— 供「拼 HTML 字符串再交给 v-html」的格式化函数使用。
+// LivePanel 的表格单元格是 v-html（components/LivePanel.vue:43），
+// 所以任何来自服务端/内核的原值拼进 HTML 前都必须先转义。
+export function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // Status 字符串 → 带颜色徽章 HTML。
 // 覆盖 C 侧 LEG_* 状态名 + hold/unhold 自定义值：
 //   calling / ringing / early / confirmed / active / held / terminated / failed / ended
@@ -80,7 +92,9 @@ export function stateBadge(v) {
     failed: ['bg-red-100 text-red-700', '❌ ' + t('Failed')],
     ended: ['bg-gray-100 text-gray-600', '⏹ ' + t('Ended')],
   };
-  const [cls, label] = map[s] || ['bg-gray-100 text-gray-600', v];
+  // ★ 未命中的回退分支会把服务端原值拼进 HTML，而这个 HTML 会被 v-html 渲染
+  //   ⇒ 原值里带 <img onerror=...> 之类就是 DOM 注入。必须转义。
+  const [cls, label] = map[s] || ['bg-gray-100 text-gray-600', escapeHtml(v)];
   return `<span class="inline-block px-2 py-0.5 rounded text-xs font-medium ${cls}">${label}</span>`;
 }
 

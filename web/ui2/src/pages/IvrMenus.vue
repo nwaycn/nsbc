@@ -26,8 +26,10 @@ const columns = computed(() => [
 ]);
 
 const formSchema = computed(() => [
-  { key: 'name', label: t('Name'), type: 'text' },
-  { key: 'tenant_id', label: t('Tenant'), type: 'number', default: 1 },
+  // IvrMenuCreate 有 name/tenant_id，IvrMenuUpdate 两个都没有（web/src/db/mod.rs:7296 / 7326），
+  // 两者都 deny_unknown_fields ⇒ 编辑时带着它们必然 422。
+  { key: 'name', label: t('Name'), type: 'text', omitOnUpdate: true },
+  { key: 'tenant_id', label: t('Tenant'), type: 'number', default: 1, omitOnUpdate: true },
   { key: 'entry_node', label: t('Entry Node'), type: 'text', default: 'main' },
   { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
   { key: 'nodes_json', label: t('IVR Menu Tree'), type: 'json', editor: 'ivr-options',

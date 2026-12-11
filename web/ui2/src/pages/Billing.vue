@@ -16,8 +16,8 @@
             <span class="text-sm font-medium" :class="billingEnabled ? 'text-green-600' : 'text-gray-400'">
               {{ billingEnabled ? t('● Enabled') : t('○ Disabled') }}
             </span>
-            <input type="checkbox" class="sr-only peer" v-model="switchLoading" :disabled="switchBusy"
-                   @change="toggleBilling">
+            <input type="checkbox" class="sr-only peer" :checked="billingEnabled" :disabled="switchBusy"
+                   @change="toggleBilling($event.target.checked)">
             <div class="relative w-14 h-7 bg-gray-300 peer-checked:bg-green-500 rounded-full transition-colors
                         after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white
                         after:rounded-full after:h-6 after:w-6 after:shadow after:transition-all
@@ -125,7 +125,6 @@ import { isCoreOfflineError } from '@/utils/formatters.js';
 
 // 旧版：web/static/js/pages-live.js:999 app.component('billing-page', {...})
 const billingEnabled = ref(false);
-const switchLoading = ref(false);  // 双向绑定的「视觉 loading」
 const switchBusy = ref(false);     // API 调用锁
 const switchMsg = ref('');
 const switchMsgOk = ref(true);
@@ -174,9 +173,13 @@ async function loadEnabled() {
   }
 }
 
-async function toggleBilling() {
-  if (switchBusy.value) { switchLoading.value = !switchLoading.value; return; }
-  const want = switchLoading.value; // 已经是新 state（v-model 先更新了）
+async function toggleBilling(want) {
+  // ★ 开关的勾选状态直接绑定 billingEnabled（真实状态），不再用另一个「视觉 state」。
+  //   原来 v-model="switchLoading" 而 switchLoading 初始为 false、从不跟 loadEnabled() 同步
+  //   ⇒ 计费明明开着，拨杆却显示关；点一下还会拿 switchLoading 当「期望值」，
+  //   结果与真实状态完全对不上。
+  if (switchBusy.value) return;
+  want = !!want;
   switchBusy.value = true;
   switchMsg.value = '';
   try {
@@ -187,7 +190,7 @@ async function toggleBilling() {
       : t('✓ Billing disabled (reserve, settle and tick are all bypassed)');
     switchMsgOk.value = true;
   } catch (e) {
-    switchLoading.value = !want; // 回滚视觉 state
+    // billingEnabled 只在 API 成功后改 ⇒ 失败时拨杆自动回到原状态，不需要手工回滚
     switchMsg.value = t('✗ Switch failed: ') + e.message;
     switchMsgOk.value = false;
   } finally {
