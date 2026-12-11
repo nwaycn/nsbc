@@ -8,11 +8,18 @@ set -u
 ROOT=/opt/nsbc
 RUN_DIR=/var/run/nsbc
 
-mkdir -p "$RUN_DIR" "$ROOT/logs" "$ROOT/db" "$ROOT/tls" /var/lib/nsbc/recordings
+# 容器以普通账号 nsbc 运行（见 Dockerfile 的 USER nsbc）。
+# 这些目录在镜像构建期已由 root 建好并 chown 给 nsbc，
+# 这里只做兜底 —— 非 root 无法在 /var/run 等 root 属主目录下新建，
+# 所以建目录失败不该导致启动失败，能用就行。
+for d in "$RUN_DIR" "$ROOT/logs" "$ROOT/db" "$ROOT/tls" "$ROOT/data/snapshots" \
+         /var/lib/nsbc/recordings; do
+    [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || true
+done
 
 # ---- 1) 边车 ----
 cd "$ROOT/web" || exit 1
-./nsbc-web -c "$ROOT/conf/nsbc.yaml" &
+"$ROOT/nsbc-web" -c "$ROOT/conf/nsbc.yaml" &
 WEB_PID=$!
 
 # 等两条 data 通道都 bind 出来（最多 10 秒）

@@ -7,15 +7,16 @@ Wants=network-online.target
 [Service]
 Type=simple
 
-# 必须 root：核心 src/oam/uds_client.c:770 的 recv_cmd_once() 按 SCM_CREDENTIALS 取对端 uid，
-# 非 root 发来的 CMD_REQ 一律丢弃，而边车要经 data_cmd.sock 下发 reload ⇒ 发送方必须 uid=0
-# （上游 Docker 部署同样不设 USER）。折中：跑 root，用下方沙箱项把能封的封掉。
-# ⚠️ 不要加 PrivateTmp=yes：核心把 client socket bind 在 /tmp/nsbc_client_<pid>_{cmd,push}.sock，
-#    两个服务各自私有 /tmp 会让边车 sendto 报 "No such file or directory" ⇒ 全局熔断。
+# ---- 运行账号：独立的非特权系统账号 ----
+# 与核心同一个系统账号 nsbc：核心对 UDS 对端的校验要求"同 uid 或 root"
+# （src/oam/uds_client.c uds_peer_uid_trusted），同账号才能互相驱动。
+User=nsbc
+Group=nsbc
 
-# 边车从 CWD 下的 static/ 读静态资源（web/src/static_files.rs）
+# 二进制与 nsbcd / nsbc_cli 同级（/opt/nsbc/nsbc-web）；
+# 静态资源单独放 /opt/nsbc/web/，边车按 CWD 下的 static/ 读（web/src/static_files.rs）
 WorkingDirectory=/opt/nsbc/web
-ExecStart=/opt/nsbc/web/nsbc-web -c /opt/nsbc/conf/nsbc.yaml
+ExecStart=/opt/nsbc/nsbc-web -c /opt/nsbc/conf/nsbc.yaml
 
 Restart=always
 RestartSec=3s
@@ -40,6 +41,15 @@ LockPersonality=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 UMask=0077
+
+# 非 root 运行 ⇒ 需要显式放开运行期要写的目录（ProtectSystem=full 把 /opt 变只读）
+ReadWritePaths=/opt/nsbc/logs /opt/nsbc/db /opt/nsbc/tls /opt/nsbc/data /var/lib/nsbc /var/log/nsbc
+
+# Web 控制台默认监听 0.0.0.0:443 —— 1024 以下属特权端口，
+# 非 root 进程需要 CAP_NET_BIND_SERVICE 才能 bind。
+# 只给这一个能力（不给完整 root 能力集），配合上面的沙箱项使用。
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
 # 运维可覆盖的额外变量放这里（- 前缀 = 文件不存在时不报错）
 EnvironmentFile=-/etc/nsbc/nsbc-web.env

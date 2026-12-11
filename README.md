@@ -321,7 +321,51 @@ sleep 3
 # Then start nsbcd
 nohup ./nsbcd &
 ```
-### 6. Open and test
+
+> **Runtime account**: the core and the sidecar must run under the **same**
+> account — the sidecar connects to the core over UDS, and the core drops
+> frames from a mismatched peer (the sidecar then pulls no configuration and
+> the core receives no commands). Production deployments use the dedicated
+> `nsbc` system account (no login shell); see
+> [Debian package deployment](#debian-package-deployment) and
+> `deploy/systemd/install.sh`. `nsbc_cli` talks to the core control socket
+> `/run/nsbc/control.sock` (0600, owned by the service account), so run it as
+> root or as that account.
+
+### 6. Debian package deployment
+
+The repo ships a standard `debian/` packaging tree that produces an installable
+`.deb`:
+
+```bash
+# Build (dpkg-buildpackage inside a container — the C core is Linux-only,
+# so this also works from macOS)
+make deb              # amd64
+make deb ARCH=arm64   # arm64
+# artifact: dist/nsbc_1.0.0-1_amd64.deb
+
+# Install
+sudo apt install ./dist/nsbc_1.0.0-1_amd64.deb
+```
+
+After installation:
+
+| Item | Location |
+|------|----------|
+| Core `nsbcd` | `/usr/lib/nsbc/nsbcd` |
+| Dynamic modules | `/usr/lib/nsbc/mod/` |
+| Sidecar `nsbc-web` | `/usr/lib/nsbc/nsbc-web` |
+| Ops CLI | `/usr/lib/nsbc/nsbc_cli` |
+| Config | `/etc/nsbc/nsbc.yaml` |
+| Runtime account | `nsbc` (system account, no login shell) |
+| systemd units | `nsbcd.service`, `nsbc-web.service` |
+
+```bash
+systemctl status nsbcd nsbc-web
+journalctl -u nsbcd -u nsbc-web -f
+```
+
+### 7. Open and test
 
 Open `https://<your-ip>:443/webrtc.html` in your browser.
 Register with default extensions:

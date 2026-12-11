@@ -10,11 +10,12 @@ Requires=nsbc-web.service
 [Service]
 Type=simple
 
-# 必须 root：核心 src/oam/uds_client.c:770 的 recv_cmd_once() 按 SCM_CREDENTIALS 取对端 uid，
-# 非 root 发来的 CMD_REQ 一律丢弃，而边车要经 data_cmd.sock 下发 reload ⇒ 发送方必须 uid=0
-# （上游 Docker 部署同样不设 USER）。折中：跑 root，用下方沙箱项把能封的封掉。
-# ⚠️ 不要加 PrivateTmp=yes：核心把 client socket bind 在 /tmp/nsbc_client_<pid>_{cmd,push}.sock，
-#    两个服务各自私有 /tmp 会让边车 sendto 报 "No such file or directory" ⇒ 全局熔断。
+# ---- 运行账号：独立的非特权系统账号 ----
+# 核心与边车跑在同一个系统账号 nsbc 下（install.sh 创建）。
+# 核心对 UDS 对端的校验从"uid 必须为 0"放宽为"uid 为 0 或与自身同 uid"
+# （src/oam/uds_client.c uds_peer_uid_trusted），因此同账号互通不依赖 root。
+User=nsbc
+Group=nsbc
 
 # nsbcd 与 mod/ 必须同级（运行期按 <exe_dir>/mod/mod.load 找动态模块）
 WorkingDirectory=/opt/nsbc
@@ -45,6 +46,9 @@ LockPersonality=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 UMask=0027
+
+# 非 root 运行 ⇒ 需要显式放开运行期要写的目录（ProtectSystem=full 把 /opt 变只读）
+ReadWritePaths=/opt/nsbc/logs /opt/nsbc/db /opt/nsbc/tls /opt/nsbc/data /var/lib/nsbc /var/log/nsbc
 
 [Install]
 WantedBy=multi-user.target

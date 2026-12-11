@@ -154,6 +154,38 @@ Rust 旁车进程（`nsbc-web`）是一个独立进程，提供管理控制台�
 
 ## 3. 安装
 
+### 3.1 Debian 包（推荐）
+
+仓库带标准 `debian/` 打包目录：
+
+```bash
+make deb              # 容器内 dpkg-buildpackage，产物在 dist/
+sudo apt install ./dist/nsbc_1.0.0-1_amd64.deb
+```
+
+安装布局：
+
+```
+/usr/lib/nsbc/nsbcd           — SIP 守护进程（核心）
+/usr/lib/nsbc/nsbc_cli        — 交互式 CLI
+/usr/lib/nsbc/mod/*.so        — 动态模块（+ mod.load）
+/usr/lib/nsbc/nsbc-web        — Rust 边车
+/usr/lib/nsbc/web/static/     — SPA 静态资源
+/etc/nsbc/nsbc.yaml           — 配置（conffile，升级保留）
+/etc/nsbc/jwt.secret          — JWT 签名密钥（postinst 生成）
+/var/lib/nsbc/                — db / tls / recordings / data
+/var/log/nsbc/                — nsbcd.log + audit.jsonl
+```
+
+包安装时自动完成：
+
+- 创建系统账号 `nsbc`（系统账号，无登录 shell、无家目录）
+- 建立上述目录并把运行期可写目录属主交给 `nsbc`
+- 生成 JWT 密钥（`root:nsbc` 0640）
+- 安装并 enable `nsbcd.service` / `nsbc-web.service`
+
+### 3.2 源码安装
+
 ```bash
 sudo make install
 # 安装内容：
@@ -170,16 +202,22 @@ sudo make install
 /opt/nsbc/
 ├── nsbcd
 ├── nsbc_cli
+├── nsbc-web                 # Rust 边车（与 nsbcd/nsbc_cli 同级）
 ├── conf/
 │   └── nsbc.yaml
 ├── web/
-│   ├── nsbc-web
-│   └── static/            # SPA 静态资源
+│   └── static/              # SPA 静态资源（边车按 CWD 读 static/）
 ├── tls/                   # cert.pem + key.pem（由 nsbc-web 自动生成）
 ├── logs/                  # nsbcd.log + audit.jsonl
 ├── run/                   # /var/run/nsbc/ 软链接至此或作为实际 UDS 目录
 ├── recordings/
 └── data/snapshots/
+```
+
+也可以直接用仓库里的安装脚本（建账号 + 装 systemd 单元）：
+
+```bash
+sudo ./deploy/systemd/install.sh --ip 192.168.1.10
 ```
 
 创建运行用户（推荐）：
@@ -189,6 +227,18 @@ sudo useradd -r -s /usr/sbin/nologin nsbc
 sudo mkdir -p /var/run/nsbc /var/log/nsbc /var/lib/nsbc
 sudo chown -R nsbc:nsbc /var/run/nsbc /var/log/nsbc /var/lib/nsbc
 ```
+
+> **为什么核心与边车必须同账号**：边车要连核心的 UDS 数据通道，对端身份
+> 与核心不一致时核心会丢帧（边车拉不到配置、核心收不到指令）。
+> 两者用同一个 `nsbc` 账号即可互相驱动，全程不需要 root。
+>
+> **nsbc_cli 的运行身份**：核心控制口 `/run/nsbc/control.sock` 权限 0600、
+> 属主为服务账号，所以 `nsbc_cli` 要以 root 或 `nsbc` 账号执行。
+>
+> **443 是特权端口**：Web 控制台默认绑 `0.0.0.0:443`，非 root 运行需要
+> `CAP_NET_BIND_SERVICE`（systemd 单元已配 `AmbientCapabilities=`；
+> Docker 镜像用 file capability）。SIP 端口 5060/5061/5062 与指标口 9100
+> 都 >1024，不需要额外能力。
 
 ---
 
@@ -296,7 +346,7 @@ After=network.target
 Type=simple
 User=nsbc
 Group=nsbc
-ExecStart=/opt/nsbc/web/nsbc-web -c /opt/nsbc/conf/nsbc.yaml
+ExecStart=/opt/nsbc/nsbc-web -c /opt/nsbc/conf/nsbc.yaml
 WorkingDirectory=/opt/nsbc
 Restart=on-failure
 RestartSec=3

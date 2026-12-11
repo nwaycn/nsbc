@@ -5,6 +5,10 @@ Copies <src> to <dst> and rewrites only the keys that genuinely differ outside a
 container. Every rewrite is explicit and idempotent, so re-running is safe.
 
 Usage: patch_config.py <src/nsbc.yaml> <dst/nsbc.yaml> [--ip <host-ip>]
+                       [--set dotted.key=value ...]
+
+--set 可以覆盖任意 dotted key，用于不同安装布局（native /opt/nsbc 与
+Debian /etc/nsbc 的相对路径基准不同，必须全部落到绝对路径）。
 """
 
 import argparse
@@ -70,6 +74,13 @@ def main():
     ap.add_argument("--web-bind", default="0.0.0.0:443")
     ap.add_argument("--db-dsn", default="sqlite:///opt/nsbc/db/web.db")
     ap.add_argument("--recording-dir", default="/var/lib/nsbc/recordings")
+    ap.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="dotted.key=value",
+        help="额外覆盖任意 dotted key（可重复），用于适配不同安装布局",
+    )
     args = ap.parse_args()
 
     with open(args.src, "r", encoding="utf-8") as f:
@@ -78,6 +89,12 @@ def main():
     overrides = build_overrides(
         args.ip, args.web_bind, args.db_dsn, args.recording_dir
     )
+    # --set 放在最后：同一 key 时以 --set 为准
+    for item in args.set:
+        if "=" not in item:
+            sys.exit(f"--set expects dotted.key=value, got: {item}")
+        key, value = item.split("=", 1)
+        overrides[key.strip()] = value
     missing = []
     for key, value in overrides.items():
         text, ok = set_scalar(text, key, value)

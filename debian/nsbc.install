@@ -1,0 +1,10 @@
+usr/lib/nsbc/nsbcd
+usr/lib/nsbc/nsbc_cli
+usr/lib/nsbc/nsbc-web
+usr/lib/nsbc/mod/mod.load
+usr/lib/nsbc/mod/*.so
+usr/lib/nsbc/web/static
+usr/share/nsbc/nsbc.yaml.template
+usr/share/nsbc/patch_config.py
+usr/share/nsbc/geoip-update.sh
+etc/nsbc/nsbc.yaml

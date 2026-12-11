@@ -325,7 +325,45 @@ sleep 3
 nohup ./nsbcd &
 ```
 
-### 6. 打开并测试
+> **运行账号**：核心与边车必须跑在**同一个**账号下 —— 边车要连核心的 UDS，
+> 对端身份对不上时核心会丢帧（表现为边车拉不到配置、核心收不到指令）。
+> 生产部署用 `nsbc` 这个独立系统账号（无登录 shell），见下面的
+> [Debian 包部署](#debian-包部署) 与 `deploy/systemd/install.sh`。
+> `nsbc_cli` 直连核心控制口 `/run/nsbc/control.sock`（0600，属主为服务账号）时，
+> 也要以 root 或该账号执行。
+
+### 6. Debian 包部署
+
+仓库带标准 `debian/` 打包目录，产出可直接安装的 `.deb`：
+
+```bash
+# 构建（容器内跑 dpkg-buildpackage；C 核心是 Linux 专用，本机是 macOS 也能构建）
+make deb              # amd64
+make deb ARCH=arm64   # arm64
+# 产物：dist/nsbc_1.0.0-1_amd64.deb
+
+# 安装
+sudo apt install ./dist/nsbc_1.0.0-1_amd64.deb
+```
+
+安装后：
+
+| 项 | 位置 |
+|----|------|
+| 核心 `nsbcd` | `/usr/lib/nsbc/nsbcd` |
+| 动态模块 | `/usr/lib/nsbc/mod/` |
+| 边车 `nsbc-web` | `/usr/lib/nsbc/nsbc-web` |
+| 运维 CLI | `/usr/lib/nsbc/nsbc_cli` |
+| 配置 | `/etc/nsbc/nsbc.yaml` |
+| 运行账号 | `nsbc`（系统账号，无登录 shell） |
+| systemd 单元 | `nsbcd.service`、`nsbc-web.service` |
+
+```bash
+systemctl status nsbcd nsbc-web
+journalctl -u nsbcd -u nsbc-web -f
+```
+
+### 7. 打开并测试
 
 浏览器访问 `https://<your-ip>:443/webrtc.html`，注册默认分机：
 

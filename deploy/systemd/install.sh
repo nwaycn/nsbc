@@ -22,7 +22,8 @@ usage() {
 部署布局:
   /opt/nsbc/nsbcd, nsbc_cli   C 核心与运维 CLI（nsbcd 必须与 mod/ 同级）
   /opt/nsbc/mod/*.so          动态模块（+ mod.load）
-  /opt/nsbc/web/nsbc-web      Rust 边车（与 static/ 同级，边车按 CWD 读静态资源）
+  /opt/nsbc/nsbc-web           Rust 边车（与 nsbcd/nsbc_cli 同级）
+  /opt/nsbc/web/static/        SPA 静态资源（边车按 CWD 读 static/）
   /opt/nsbc/conf/nsbc.yaml    配置（两侧共用）
   /opt/nsbc/{tls,db,logs}/    证书 / SQLite / 日志
   /etc/nsbc/jwt.secret        JWT 签名密钥（root:root 0640）
@@ -67,38 +68,53 @@ command -v systemctl >/dev/null || { echo "systemd not available" >&2; exit 1; }
 echo "==> sidecar binary = $WEB_BIN"
 
 # ---- 1. 用户与目录 ----
-echo "==> creating directories"
-# 两个进程都必须 root：核心 recv_cmd_once() 要求 UDS 对端 uid=0（src/oam/uds_client.c:770），
-# 边车要下发 reload 就必须 uid=0，所以不建 nsbc 用户，属主统一 root:root。
-# 服务进程要写的目录必须可写，划错的后果（踩过）：
-#   tls/ 不可写 -> 边车 auto_generate 失败 -> 拒降级明文 HTTP -> 退出 1 -> 崩溃循环
-#   logs/ 不可写 -> 核心写不了 nsbcd.log；web/logs 不存在 -> 边车建不了自己的日志
-install -d -o root -g root -m 0755 \
-    "$PREFIX" "$PREFIX/conf" "$PREFIX/web" "$PREFIX/mod" "$PREFIX/web/static" \
-    "$PREFIX/tls" "$PREFIX/logs" "$PREFIX/db" "$PREFIX/data" "$PREFIX/data/snapshots" \
-    "$PREFIX/web/logs" \
-    "$STATE_DIR" "$STATE_DIR/recordings" "$RUN_DIR" /var/cache/nsbc-geoip
-install -d -o root -g root -m 0750 "$ETC_DIR"
+echo "==> creating system account"
+# 核心与边车以同一个非特权系统账号 nsbc 运行：
+# 核心对 UDS 对端的校验要求"同 uid 或 root"（src/oam/uds_client.c
+# uds_peer_uid_trusted），同账号的核心↔边车才能互相驱动，且都不需要 root。
+if ! getent group nsbc >/dev/null; then
+    addgroup --system nsbc
+fi
+if ! getent passwd nsbc >/dev/null; then
+    adduser --system --ingroup nsbc --home "$STATE_DIR" --no-create-home \
+            --shell /usr/sbin/nologin --gecos "NSBC service account" nsbc
+fi
 
-# 归一化属主（上一版部署可能留下 nsbc:nsbc 的旧文件）
-chown -R root:root "$PREFIX" "$STATE_DIR" /var/cache/nsbc-geoip 2>/dev/null || true
+echo "==> creating directories"
+# 服务进程要写的目录必须对 nsbc 可写，划错的后果（踩过）：
+#   tls/ 不可写 -> 边车 auto_generate 失败 -> 拒降级明文 HTTP -> 退出 1 -> 崩溃循环
+#   logs/ 不可写 -> 核心写不了 nsbcd.log、边车写不了 nsbc-web.log
+install -d -o root -g root -m 0755 \
+    "$PREFIX" "$PREFIX/conf" "$PREFIX/web" "$PREFIX/mod" "$PREFIX/web/static"
+install -d -o nsbc -g nsbc -m 0750 \
+    "$PREFIX/tls" "$PREFIX/logs" "$PREFIX/db" "$PREFIX/data" "$PREFIX/data/snapshots"
+install -d -o nsbc -g nsbc -m 0750 \
+    "$STATE_DIR" "$STATE_DIR/recordings" "$RUN_DIR" /var/cache/nsbc-geoip
+install -d -o root -g nsbc -m 0750 "$ETC_DIR"
+
+# 归一化属主：二进制与配置 root 可读，运行时目录归 nsbc
+chown -R root:root "$PREFIX/conf" "$PREFIX/web/static" "$PREFIX/mod" 2>/dev/null || true
+chown -R nsbc:nsbc "$PREFIX/tls" "$PREFIX/logs" "$PREFIX/db" "$PREFIX/data" 2>/dev/null || true
+chown -R nsbc:nsbc "$STATE_DIR" /var/cache/nsbc-geoip 2>/dev/null || true
+
 
 # ---- 2. 二进制与模块 ----
 echo "==> installing binaries"
-install -o root -g root -m 0750 "$SRC/nsbcd"  "$PREFIX/nsbcd"
-install -o root -g root -m 0750 "$SRC/nsbc_cli" "$PREFIX/nsbc_cli"
+# 二进制 root 属主、nsbc 组可执行（服务以 nsbc 运行 ⇒ 需要执行权限）
+install -o root -g nsbc -m 0750 "$SRC/nsbcd"  "$PREFIX/nsbcd"
+install -o root -g nsbc -m 0750 "$SRC/nsbc_cli" "$PREFIX/nsbc_cli"
 
 echo "==> installing dynamic modules"
-install -d -o root -g root -m 0750 "$PREFIX/mod"
+install -d -o root -g nsbc -m 0750 "$PREFIX/mod"
 rm -f "$PREFIX/mod"/*.so
-install -o root -g root -m 0750 "$SRC"/mod/*.so "$PREFIX/mod/"
-install -o root -g root -m 0640 "$SRC/mod/mod.load" "$PREFIX/mod/mod.load"
+install -o root -g nsbc -m 0750 "$SRC"/mod/*.so "$PREFIX/mod/"
+install -o root -g nsbc -m 0640 "$SRC/mod/mod.load" "$PREFIX/mod/mod.load"
 
 echo "==> installing sidecar + static assets"
-install -o root -g root -m 0750 "$WEB_BIN" "$PREFIX/web/nsbc-web"
+install -o root -g nsbc -m 0750 "$WEB_BIN" "$PREFIX/nsbc-web"
 rm -rf "$PREFIX/web/static"
 cp -a "$SRC/web/static" "$PREFIX/web/static"
-chown -R root:root "$PREFIX/web/static"
+chown -R root:nsbc "$PREFIX/web/static"
 find "$PREFIX/web/static" -type d -exec chmod 0750 {} +
 find "$PREFIX/web/static" -type f -exec chmod 0640 {} +
 
@@ -110,7 +126,8 @@ python3 "$(dirname "$0")/patch_config.py" \
     --web-bind "0.0.0.0:443" \
     --db-dsn "sqlite://$PREFIX/db/web.db" \
     --recording-dir "$STATE_DIR/recordings"
-chown root:root "$PREFIX/conf/nsbc.yaml"
+# 服务账号要能读配置（0640 root:nsbc）
+chown root:nsbc "$PREFIX/conf/nsbc.yaml"
 chmod 0640 "$PREFIX/conf/nsbc.yaml"
 
 # ---- 4. JWT 密钥 ----
@@ -122,7 +139,8 @@ if [ ! -s "$ETC_DIR/jwt.secret" ]; then
 else
     echo "    keeping the existing secret"
 fi
-chown root:root "$ETC_DIR/jwt.secret"
+# 边车以 nsbc 运行 ⇒ 密钥必须对 nsbc 可读（root:nsbc 0640）
+chown root:nsbc "$ETC_DIR/jwt.secret"
 chmod 0640 "$ETC_DIR/jwt.secret"
 
 # ---- 5. tmpfiles + systemd 单元 ----

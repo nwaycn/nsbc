@@ -43,6 +43,10 @@ services:
       # Prometheus 指标
       - "9100:9100"
     volumes:
+      # 容器内以 uid 1000（nsbc）运行 ⇒ 下面这几个 bind mount 的宿主目录
+      # 必须对该 uid 可写，否则边车写不了 TLS 证书 / SQLite / 日志。
+      # macOS + OrbStack：目录属主由宿主用户决定，直接跑通常可用；
+      # Linux：需 sudo chown -R 1000:1000 conf tls db logs
       - ../../conf:/opt/nsbc/conf
       - ../../tls:/opt/nsbc/tls
       - ../../db:/opt/nsbc/db

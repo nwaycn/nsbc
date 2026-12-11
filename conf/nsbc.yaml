@@ -11,17 +11,19 @@
 # [Deployment directory layout]
 #   /home/nway/nsbc/                    <- deploy root (example path, relocatable)
 #   ├── nsbcd
+#   ├── nsbc_cli
+#   ├── nsbc-web                        <- Rust sidecar (same level as nsbcd)
 #   ├── conf/nsbc.yaml                  <- ← this file lives here
-#   ├── web/nsbc-web + static/
+#   ├── web/static/                     <- SPA assets (sidecar reads ./static/ from its CWD)
 #   ├── tls/cert.pem + key.pem          <- auto_generate creates automatically
 #   ├── logs/                           <- mkdir_p creates automatically
 #   ├── run/                            <- UDS socket directory
 #   └── data/snapshots/
 #
 # [Startup order]: start Web first (auto_generate creates certs), then nsbcd
-#   cd /home/nway/nsbc/web && ./nsbc-web &
+#   cd /home/nway/nsbc/web && ../nsbc-web -c ../conf/nsbc.yaml &
 #   sleep 2
-#   cd /home/nway/nsbc && ./nsbcd &
+#   cd /home/nway/nsbc && ./nsbcd -c conf/nsbc.yaml &
 #
 # [Config search order on both sides]
 #   nsbcd (C)  : -c > <exe>/conf/nsbc.yaml -> /etc/nsbc/nsbc.yaml
@@ -179,7 +181,8 @@ recording:
 # so the Web UI can Tab-separate "正常" vs "恶意" calls.
 security:
   # master switch: false = 所有 fail2ban 计数不启用（静态 blacklist 仍生效）
-  auto_ban: true                        # 默认 on（src/mod/security/security.c:1716）
+  auto_ban: true
+                                                                        
 
   # SIP REGISTER auth-failure trigger（扫号器最常触发的通道）
   # 60 秒内同一 IP 认证失败 >= threshold → ban ban_duration_s 秒

@@ -1,0 +1,19 @@
+#!/bin/bash
+# prerm —— 停止服务（debhelper 的 systemd 片段负责 disable）。
+set -e
+
+case "$1" in
+remove|deconfigure)
+    # debhelper 的 dh_installsystemd 会在 remove 时 stop+disable，
+    # 这里只在纯 remove 场景兜底停一次，避免残留进程占着 /run/nsbc 的 socket。
+    if [ "$1" = "remove" ]; then
+        systemctl stop nsbcd.service nsbc-web.service >/dev/null 2>&1 || true
+    fi
+    ;;
+upgrade|failed-upgrade)
+    ;;
+esac
+
+#DEBHELPER#
+
+exit 0

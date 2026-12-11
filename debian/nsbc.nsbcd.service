@@ -1,0 +1,56 @@
+[Unit]
+Description=NSBC SIP/Media core (C) - SIP stack, media bridge, call control
+Documentation=file:///etc/nsbc/nsbc.yaml
+After=network-online.target nsbc-web.service
+Wants=network-online.target
+# 边车绑 data_push.sock / data_cmd.sock，核心是它们的客户端；
+# 边车挂了要连带停核心，避免核心对着死 socket 空转。
+Requires=nsbc-web.service
+
+[Service]
+Type=simple
+
+# ---- 运行账号：独立的非特权系统账号 ----
+# 核心与边车跑在同一个系统账号 nsbc 下（postinst 创建）。
+# 2026-12 起不再要求 root：核心对 UDS 对端的校验从"uid 必须为 0"放宽为
+# "uid 为 0 或与自身同 uid"（src/oam/uds_client.c uds_peer_uid_trusted），
+# 因此同账号的核心↔边车互通不再依赖 root 身份。
+User=nsbc
+Group=nsbc
+
+# nsbcd 与 mod/ 必须同级（运行期按 <exe_dir>/mod/mod.load 找动态模块）
+WorkingDirectory=/usr/lib/nsbc
+ExecStart=/usr/lib/nsbc/nsbcd -c /etc/nsbc/nsbc.yaml
+
+# 先边车、后核心：等两条 data 通道 bind 出来再拉核心，否则核心连不上 data socket
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 150); do [ -S /run/nsbc/data_push.sock ] && [ -S /run/nsbc/data_cmd.sock ] && exit 0; sleep 0.2; done; echo "nsbc: data channel not ready after 30s" >&2; exit 1'
+
+Restart=always
+RestartSec=3s
+TimeoutStopSec=20s
+KillSignal=SIGTERM
+
+RuntimeDirectory=nsbc
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
+
+# ---- 沙箱 ----
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0027
+
+# SIP 信令端口在 1024 以上（5060/5061/5062），无需特权端口能力。
+# 指标端口 9100 同样 >1024。
+ReadWritePaths=/var/lib/nsbc /var/log/nsbc /run/nsbc
+
+[Install]
+WantedBy=multi-user.target
