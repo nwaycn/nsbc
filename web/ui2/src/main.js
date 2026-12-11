@@ -6,6 +6,7 @@ import '@/styles/main.css';
 
 import App from './App.vue';
 import router from './router/index.js';
+import { pinia } from './stores/pinia.js';
 import { t, getLang, setLang } from './stores/i18n.js';
 import { startSessionStream } from './utils/sse.js';
 
@@ -37,6 +38,11 @@ import { startSessionStream } from './utils/sse.js';
 
 const app = createApp(App);
 
+// Pinia：6 个 store（auth / i18n / setup / sidebar / tenant / theme）都挂在它上面。
+// 必须在 app.mount() 之前 app.use(pinia)（否则组件里的 useStore() 拿不到 pinia），
+// 放在最前面也让 router 的 beforeEach（首次导航就会跑）能拿到 store。
+app.use(pinia);
+
 app.use(ElementPlus);
 for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
   app.component(key, component);
@@ -45,8 +51,6 @@ for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
 // 模板里直接用 t() / getLang() / setLang()
 app.config.globalProperties.t = t;
 app.config.globalProperties.getLang = getLang;
-app.config.globalProperties.setLang = setLang;
-
 app.config.globalProperties.setLang = setLang;
 
 // 跳登录页：history 模式下 location.hash 不会触发路由跳转，
