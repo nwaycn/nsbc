@@ -13,6 +13,7 @@ SIP方法实现完整性审计.md
 /.vscode
 /configs
 /config/
+.worktrees/
 
 # Rust 构建产物
 /web/target
