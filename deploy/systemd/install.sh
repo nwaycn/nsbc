@@ -92,6 +92,11 @@ install -d -o nsbc -g nsbc -m 0750 \
     "$STATE_DIR" "$STATE_DIR/recordings" "$RUN_DIR" /var/cache/nsbc-geoip
 install -d -o root -g nsbc -m 0750 "$ETC_DIR"
 
+# systemd 单元的 ReadWritePaths 里列了 /var/log/nsbc —— 该目录不存在时
+# systemd 在 NAMESPACE 阶段就失败（status=226/NAMESPACE），两个服务都起不来。
+# 必须先建出来，否则首次安装必然崩溃循环。
+install -d -o nsbc -g nsbc -m 0750 /var/log/nsbc
+
 # 归一化属主：二进制与配置 root 可读，运行时目录归 nsbc
 chown -R root:root "$PREFIX/conf" "$PREFIX/web/static" "$PREFIX/mod" 2>/dev/null || true
 chown -R nsbc:nsbc "$PREFIX/tls" "$PREFIX/logs" "$PREFIX/db" "$PREFIX/data" 2>/dev/null || true
