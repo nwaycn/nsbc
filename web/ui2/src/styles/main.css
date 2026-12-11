@@ -372,10 +372,10 @@
   .side-logo {
     width: 28px; height: 28px; flex: 0 0 auto; border-radius: 8px;
     display: inline-flex; align-items: center; justify-content: center;
-    background: linear-gradient(135deg, #6E79E0 0%, #4F5BD0 100%);
-    color: #fff; font-size: 12px;
-    box-shadow: 0 2px 8px rgba(94, 106, 210, 0.35);
+    padding: 0; border: none; background: transparent;
+    box-shadow: 0 2px 8px rgba(94, 106, 210, 0.32);
   }
+  button.side-logo { cursor: pointer; }
   .side-brand { font-size: 14px; font-weight: 650; color: var(--side-fg); letter-spacing: -0.01em; white-space: nowrap; }
   .side-toggle {
     margin-left: auto; width: 26px; height: 26px; flex: 0 0 auto; border-radius: 7px;

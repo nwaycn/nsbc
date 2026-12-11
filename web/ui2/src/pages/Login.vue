@@ -2,8 +2,8 @@
   <div class="min-h-screen flex items-center justify-center bg-gradient-to-br from-[#0F0F10] via-[#1A1433] to-[#2D1B5E]">
     <div class="login-card rounded-2xl shadow-pop p-8 w-[400px] border border-black/5">
       <div class="flex items-center gap-3 mb-5">
-        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center shadow-lg shadow-blue-600/30">
-          <i class="fa-solid fa-server text-white text-lg"></i>
+        <div class="w-10 h-10 rounded-xl flex items-center justify-center shadow-lg shadow-indigo-600/30">
+          <BrandLogo :size="40" />
         </div>
         <div>
           <h1 class="text-xl font-bold text-slate-800">{{ t('NSBC Console') }}</h1>
@@ -72,6 +72,7 @@ import API from '@/api/client.js';
 import { useAuth } from '@/stores/auth.js';
 import { t, getLang, setLang } from '@/stores/i18n.js';
 import { takeStashedSetupPassword } from '@/stores/setup.js';
+import BrandLogo from '@/components/BrandLogo.vue';
 
 // 旧版：web/static/js/app-core.js 的登录区（captchaSvg + refreshCaptcha + login）
 const router = useRouter();

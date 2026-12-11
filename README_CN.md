@@ -1,61 +1,70 @@
-# NSBC — 一体化 SIP 全栈平台
+<div align="center">
+  <img src="docs/assets/nsbc-logo.svg" alt="NSBC Logo" width="104" height="104" />
 
-[![Build Status](https://img.shields.io/github/actions/workflow/status/nsbc/nsbc/ci.yml?branch=main)](https://github.com/nsbc/nsbc/actions)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![C](https://img.shields.io/badge/C11-nobody-c11?logo=c)](https://isocpp.org/std/the-standard)
-[![Rust](https://img.shields.io/badge/Rust-stable-dea584?logo=rust)](https://www.rust-lang.org/)
-[![欢迎 PR](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/nsbc/nsbc/pulls)
+  <h1>NSBC</h1>
 
-**SBC 安全、PBX 功能、SIP 代理性能 — 统一守护进程，单二进制部署。**
+  <p><strong>一体化 SIP 全栈平台</strong></p>
+
+  <p>
+    SBC 安全、PBX 功能、SIP 代理性能 — 统一守护进程，单二进制部署。
+  </p>
+
+  <p>
+    <a href="https://github.com/nsbc/nsbc/actions"><img src="https://img.shields.io/github/actions/workflow/status/nsbc/nsbc/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white" alt="Build Status" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-5E6AD2?style=flat-square" alt="License" /></a>
+    <a href="https://en.cppreference.com/w/c/11"><img src="https://img.shields.io/badge/Core-C11-3E47A8?style=flat-square&logo=c&logoColor=white" alt="C11" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Sidecar-Rust-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust" /></a>
+    <a href="https://github.com/nsbc/nsbc/pulls"><img src="https://img.shields.io/badge/PRs-welcome-007A53?style=flat-square" alt="欢迎 PR" /></a>
+  </p>
+
+  <p>
+    <a href="README.md">English</a> · <strong>简体中文</strong>
+  </p>
+
+  <p>
+    <a href="#快速上手">快速上手</a> ·
+    <a href="docs/cookbook.md">操作手册</a> ·
+    <a href="docs/architecture.md">架构参考</a> ·
+    <a href="docs/call-flows_cn.md">调用链参考</a> ·
+    <a href="docs/user-guide_cn.md">使用指南</a>
+  </p>
+</div>
 
 ---
 
-## 目录
+<details>
+<summary><strong>目录</strong></summary>
 
-- [NSBC — 一体化 SIP 全栈平台](#nsbc--一体化-sip-全栈平台)
-  - [目录](#目录)
-  - [架构总览](#架构总览)
-    - [系统架构](#系统架构)
-    - [B2BUA 呼叫流程](#b2bua-呼叫流程)
-  - [核心特性](#核心特性)
-  - [系统要求](#系统要求)
-  - [快速上手](#快速上手)
-    - [1. 安装依赖（Debian/Ubuntu）](#1-安装依赖debianubuntu)
-    - [2. 克隆、配置与构建](#2-克隆配置与构建)
-    - [3. 构建 nsbc-web（Rust 边车）](#3-构建-nsbc-webrust-边车)
-    - [4. 获取数字 TLS 证书（可选但推荐）](#4-获取数字-tls-证书可选但推荐)
-      - [4.1 安装 acme.sh](#41-安装-acmesh)
-      - [4.2 签发证书](#42-签发证书)
-      - [4.3 部署证书](#43-部署证书)
-- [查看 tls 目录内容](#查看-tls-目录内容)
-    - [5. 运行](#5-运行)
-    - [6. 打开并测试](#6-打开并测试)
-  - [配置说明](#配置说明)
-  - [Web 管理控制台](#web-管理控制台)
-  - [内部架构](#内部架构)
-    - [核心组件](#核心组件)
-    - [模块系统](#模块系统)
-      - [mod.load —— 动态模块清单](#modload--动态模块清单)
-  - [模块清单](#模块清单)
-    - [静态链接（内置 nsbcd）](#静态链接内置-nsbcd)
-    - [动态加载（`mod_*.so`）](#动态加载mod_so)
-  - [可观测性](#可观测性)
-    - [Prometheus 指标](#prometheus-指标)
-    - [结构化日志](#结构化日志)
-    - [HEPv3 抓包](#hepv3-抓包)
-  - [API 参考](#api-参考)
-    - [`nsbc_cli`（本地 Esl / JSON-RPC）](#nsbc_cli本地-esl--json-rpc)
-    - [Web 管理 API](#web-管理-api)
-  - [性能基准](#性能基准)
-  - [路线图](#路线图)
-  - [贡献指南](#贡献指南)
-  - [许可证](#许可证)
-  - [致谢](#致谢)
+- [架构总览](#架构总览)
+  - [系统架构](#系统架构)
+  - [B2BUA 呼叫流程](#b2bua-呼叫流程)
+- [核心特性](#核心特性)
+- [系统要求](#系统要求)
+- [快速上手](#快速上手)
+  - [1. 安装依赖（Debian/Ubuntu）](#1-安装依赖debianubuntu)
+  - [2. 克隆、配置与构建](#2-克隆配置与构建)
+  - [3. 构建 nsbc-web（Rust 边车）](#3-构建-nsbc-webrust-边车)
+  - [4. 获取数字 TLS 证书（可选但推荐）](#4-获取数字-tls-证书可选但推荐)
+  - [5. 运行](#5-运行)
+  - [6. Debian 包部署](#6-debian-包部署)
+  - [7. 打开并测试](#7-打开并测试)
+- [配置说明](#配置说明)
+- [Web 管理控制台](#web-管理控制台)
+- [内部架构](#内部架构)
+  - [核心组件](#核心组件)
+  - [模块系统](#模块系统)
+- [模块清单](#模块清单)
+  - [静态链接（内置 nsbcd）](#静态链接内置-nsbcd)
+  - [动态加载（`mod_*.so`）](#动态加载mod_so)
+- [可观测性](#可观测性)
+- [API 参考](#api-参考)
+- [性能基准](#性能基准)
+- [路线图](#路线图)
+- [贡献指南](#贡献指南)
+- [许可证](#许可证)
+- [致谢](#致谢)
 
-> 深入文档：[操作手册（Cookbook）](docs/cookbook.md) ·
-> [架构参考](docs/architecture.md) ·
-> [调用链参考（SIP 与 WebRTC）](docs/call-flows_cn.md) ·
-> [使用指南](docs/user-guide_cn.md)
+</details>
 
 ---
 
@@ -239,8 +248,6 @@ chmod +x configure
 
 ./configure                 # 扫描 src/，读取 conf/modules.conf
 
-
-
 make -j$(nproc)
 ```
 
@@ -251,15 +258,15 @@ make -j$(nproc)
 
 ### 3. 构建 nsbc-web（Rust 边车）
 
-***中国大陆用户可能代理下更好,添加或更新~/.cargo/config.toml文件***
-```bash
-[source.crates-io]
-replace-with = 'ustc'
-
-[source.ustc]
-registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
-```
-
+> **提示（中国大陆用户）**：建议在 `~/.cargo/config.toml` 中配置国内镜像源以加速依赖拉取：
+>
+> ```toml
+> [source.crates-io]
+> replace-with = 'ustc'
+>
+> [source.ustc]
+> registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+> ```
 
 ```bash
 cd web
@@ -272,9 +279,13 @@ make build-acme
 # 会自动把 static/ 和 target/release/nsbc-web 复制到上级目录
 cd ..
 ```
+
 ### 4. 获取数字 TLS 证书（可选但推荐）
-默认情况下，nsbc-web 在首次启动时会自动创建 SQLite 数据库和自签名 TLS 证书。对于生产环境，建议使用 acme.sh 从 Let’s Encrypt 获取受信任的证书来替换自签名证书。
-#### 4.1 安装 acme.sh
+
+默认情况下，`nsbc-web` 在首次启动时会自动创建 SQLite 数据库和自签名 TLS 证书。对于生产环境，建议使用 `acme.sh` 从 Let's Encrypt 获取受信任的证书来替换自签名证书。
+
+#### 4.1 安装 `acme.sh`
+
 ```bash
 # 使用 curl 安装 acme.sh（自动创建 cron 任务）
 curl https://get.acme.sh | sh
@@ -287,6 +298,7 @@ acme.sh --version
 ```
 
 #### 4.2 签发证书
+
 ```bash
 # 使用 Let's Encrypt 测试服务器签发证书
 #（生产环境请使用 https://acme-v02.api.letsencrypt.org/directory）
@@ -294,25 +306,27 @@ acme.sh --issue \
   --domain nsbc.opensips.net.cn \
   --server https://acme-staging-v02.api.letsencrypt.org/directory \
   --standalone
-命令参数逐行解析：
-参数	说明
---issue	签发新证书
---domain <域名>	要签发证书的域名
---server <URL>	使用的 ACME 服务器地址（staging 用于测试，production 用于正式证书）
---standalone	使用独立模式（启动临时 HTTP 服务器在 80 端口进行域名验证）
 ```
+
+| 参数 | 说明 |
+|---|---|
+| `--issue` | 签发新证书 |
+| `--domain <域名>` | 要签发证书的域名 |
+| `--server <URL>` | 使用的 ACME 服务器地址（staging 用于测试，production 用于正式证书） |
+| `--standalone` | 使用独立模式（启动临时 HTTP 服务器在 80 端口进行域名验证） |
 
 #### 4.3 部署证书
-证书签发后，将生成的 cert.pem 和 key.pem 文件复制到 nsbc 的 TLS 目录中（例如 $NSBC/tls/）：
-# 查看 tls 目录内容
-```bash
-ll tls
-total 12
 
--rw-r--r-- 1 root root 652 Oct 28 10:17 cert.pem
--rw------- 1 root root 241 Oct 28 10:17 key.pem
+证书签发后，将生成的 `cert.pem` 和 `key.pem` 文件复制到 NSBC 的 TLS 目录中（例如 `$NSBC/tls/`）：
+
+```bash
+# 查看 tls 目录内容
+ls -l tls
+# -rw-r--r-- 1 root root 652 Oct 28 10:17 cert.pem
+# -rw------- 1 root root 241 Oct 28 10:17 key.pem
 ```
-请确保配置 nsbc-web 使用这些证书，而非自签名证书。
+
+请确保配置 `nsbc-web` 使用这些证书，而非自签名证书。
 
 ### 5. 运行
 

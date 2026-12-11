@@ -3,7 +3,7 @@
     <!-- 品牌头：品牌标识 + 折叠开关（开关收在侧栏内，不再寄居顶栏） -->
     <div class="side-head">
       <template v-if="!collapsed">
-        <span class="side-logo"><i class="fa-solid fa-server"></i></span>
+        <span class="side-logo"><BrandLogo :size="28" /></span>
         <span class="side-brand">{{ t('NSBC Console') }}</span>
         <button type="button" class="side-toggle"
           :title="t('Collapse sidebar')" :aria-label="t('Collapse sidebar')"
@@ -14,7 +14,7 @@
       <template v-else>
         <button type="button" class="side-logo" :title="t('Expand sidebar')" :aria-label="t('Expand sidebar')"
           @click="toggleCollapsed">
-          <i class="fa-solid fa-server"></i>
+          <BrandLogo :size="28" />
         </button>
         <button type="button" class="side-toggle"
           :title="t('Expand sidebar')" :aria-label="t('Expand sidebar')"
@@ -64,6 +64,7 @@ import { computed } from 'vue';
 import { useRoute } from 'vue-router';
 import { t } from '@/stores/i18n.js';
 import { useSidebar } from '@/stores/sidebar.js';
+import BrandLogo from '@/components/BrandLogo.vue';
 
 const route = useRoute();
 const { collapsed, groups, toggleCollapsed, toggleGroup } = useSidebar();
