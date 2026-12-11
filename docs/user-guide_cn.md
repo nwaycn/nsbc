@@ -217,6 +217,7 @@ sudo make install
 也可以直接用仓库里的安装脚本（建账号 + 装 systemd 单元）：
 
 ```bash
+# 把示例 IP 换成目标机自己的地址；不传 --ip 时脚本会自动取默认路由的源地址
 sudo ./deploy/systemd/install.sh --ip 192.168.1.10
 ```
 
