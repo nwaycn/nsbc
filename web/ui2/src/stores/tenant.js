@@ -1,12 +1,14 @@
 import { ref } from 'vue';
+import { defineStore, storeToRefs } from 'pinia';
 import API from '@/api/client.js';
+import { pinia } from './pinia.js';
 
 // 当前租户（作用域）：与旧版一致 —— localStorage['nsbc_tenant_id'] + 广播 nsbc-tenant-changed
-const tenantId = ref(parseInt(localStorage.getItem('nsbc_tenant_id') || '1', 10) || 1);
-const tenantOptions = ref([]);
-const tenantLoading = ref(false);
+export const useTenantStore = defineStore('tenant', () => {
+  const tenantId = ref(parseInt(localStorage.getItem('nsbc_tenant_id') || '1', 10) || 1);
+  const tenantOptions = ref([]);
+  const tenantLoading = ref(false);
 
-export function useTenant() {
   async function fetchTenants() {
     tenantLoading.value = true;
     try {
@@ -34,4 +36,26 @@ export function useTenant() {
   }
 
   return { tenantId, tenantOptions, tenantLoading, fetchTenants, changeTenant };
+});
+
+// ===== 兼容层：保持既有模块级导出面 =====
+let _store = null;
+function tenantStore() {
+  if (!_store) _store = useTenantStore(pinia);
+  return _store;
+}
+
+export function useTenant() {
+  const store = tenantStore();
+  const { tenantId, tenantOptions, tenantLoading } = storeToRefs(store);
+  return {
+    // tenantId 必须保持可写 ref：
+    //   AppTopBar 的 <el-select v-model="tenantId"> 编译为
+    //   `_isRef(tenantId) ? (tenantId).value = $event : null` —— 非 ref 会写成空操作。
+    tenantId,
+    tenantOptions,
+    tenantLoading,
+    fetchTenants: store.fetchTenants,
+    changeTenant: store.changeTenant,
+  };
 }

@@ -1,4 +1,9 @@
 import StepUp from './stepup.js';
+// ★ Pinia：401 强制登出直接调用 auth store 的 action（取代原先靠 CustomEvent 绕一圈的做法）。
+//   stores/auth.js 反向 import 本文件（login 要用 API）⇒ 两者构成循环依赖，
+//   所以这里的 store 调用必须放在函数体内 —— 模块求值期不触发，避免 TDZ。
+import { useAuthStore } from '@/stores/auth.js';
+import { pinia } from '@/stores/pinia.js';
 
 // 与旧版 web/static/js/app-core.js 的 API 对象保持同语义：
 //  - base: /api/v1
@@ -155,21 +160,13 @@ export const API = {
   },
 
   _forceLogout() {
-    StepUp.clear();
-    // 侧边栏的收缩态/分组展开态是界面偏好，强制登出也不该清掉（对齐 auth.js 的 logout）
-    const uiPrefs = {
-      nsbc_sidebar_collapsed: localStorage.getItem('nsbc_sidebar_collapsed'),
-      nsbc_sidebar_groups: localStorage.getItem('nsbc_sidebar_groups'),
-    };
-    localStorage.clear();
-    for (const [k, v] of Object.entries(uiPrefs)) {
-      if (v !== null) localStorage.setItem(k, v);
-    }
-    // 通知 auth store 清掉内存态（对齐旧版 app-core.js:225 的 window.__auth.token = null）。
-    // 不清的话 isAuthed 仍为 true，登录表单会渲染在仍可见的顶栏+侧栏外壳里。
-    window.dispatchEvent(new CustomEvent('nsbc-force-logout'));
-    // history 模式下 location.hash 不会触发路由跳转，统一交给 main.js 处理
-    window.dispatchEvent(new CustomEvent('nsbc-goto-login'));
+    // 强制登出（401 且续期也失败）：
+    //   清 localStorage（保住侧栏界面偏好）+ 清 auth store 的内存态 + 派发
+    //   nsbc-force-logout（掐断 SSE，utils/sse.js 监听）与 nsbc-goto-login（router 跳登录页）。
+    //   这三件事现在都在 auth store 的 forceLogout() action 里 —— 对齐旧版 app-core.js:225
+    //   「window.__auth.token = null」的语义：内存态必须跟着 localStorage 一起清，
+    //   否则 isAuthed 仍为 true，登录表单会渲染在仍可见的顶栏+侧栏外壳里。
+    useAuthStore(pinia).forceLogout();
   },
 
   get(p) { return this.req('GET', p); },
