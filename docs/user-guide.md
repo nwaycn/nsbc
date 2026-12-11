@@ -158,7 +158,7 @@ cargo build --release
 cargo build --features acme --release
 ```
 
-The Rust sidecar (`nsbc-web`) is a separate process that provides the management console and stores configuration in SQLite/Postgres/MySQL. It communicates with `nsbcd` over Unix domain sockets (`/var/run/nsbc/control.sock` for commands, `/var/run/nsbc/data.sock` for real-time events).
+The Rust sidecar (`nsbc-web`) is a separate process that provides the management console and stores configuration in SQLite/Postgres/MySQL. It communicates with `nsbcd` over three Unix domain sockets: `/var/run/nsbc/control.sock` for commands (plain-text line protocol), `/var/run/nsbc/data_push.sock` for real-time event push (one-way), and `/var/run/nsbc/data_cmd.sock` for config fetch and reload dispatch (bidirectional).
 
 ---
 
@@ -288,7 +288,7 @@ cd .. && ./nsbcd -c conf/nsbc.yaml
 
 ### 6.1 Startup Order
 
-1. **Rust sidecar (`nsbc-web`) first** — binds HTTPS on port 443 (or 8443 with `-p` override), auto-generates self-signed TLS cert, creates SQLite DB, and opens `/var/run/nsbc/control.sock` + `data.sock`.
+1. **Rust sidecar (`nsbc-web`) first** — binds HTTPS on port 443 (or 8443 with `-p` override), auto-generates self-signed TLS cert, creates SQLite DB, and opens `/var/run/nsbc/control.sock` + `data_push.sock` + `data_cmd.sock`.
 2. **C daemon (`nsbcd`) second** — connects to both UDS sockets, pulls **all config tables** via `cfg.pull_all` (v0.5.0 unified entry), then starts SIP transports and media bridge.
 
 > ⚠️ If you skip this order — start `nsbcd` when `nsbc-web` isn't up yet — `nsbcd` will retry the DB pull 10×500ms and proceed with only YAML-configured trunks. **All non-YAML config (trunks, dialplan rules, SIP profiles from the web DB) will be missing** until you run `echo "reload" | nc -U /var/run/nsbc/control.sock` or `kill -HUP $(pidof nsbcd)` after `nsbc-web` is up.
@@ -417,7 +417,7 @@ The web console provides real-time panels:
 - **Security Center** — dynamic ban list, fence rules, global config
 - **Metrics** — Prometheus scrape endpoint display
 
-Data flows from nsbcd → nsbc-web over `data.sock` using a broadcast channel. Default polling interval 5 seconds.
+Data flows from nsbcd → nsbc-web over `data_push.sock` using a broadcast channel. Default polling interval 5 seconds.
 
 ---
 
@@ -588,7 +588,7 @@ socat - UNIX-CONNECT:/var/run/nsbc/control.sock
 
 ### 10.3 Event Bus / Subscriptions
 
-The C core publishes structured events on the event bus. Clients subscribe via ESL or data.sock.
+The C core publishes structured events on the event bus. Clients subscribe via ESL or data_push.sock.
 
 Core event types:
 
