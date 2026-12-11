@@ -12,10 +12,25 @@
          未命中则 Play CDN 跑，MutationObserver 静默 3s + 加载 ≥8s 后存缓存
          BUILD_TS 手动失效（改了 class/config 就更新）
   -->
-  <script>window.__NSBC_TW_BUILD_TS__ = '20261115-002';</script>
+  <script>window.__NSBC_TW_BUILD_TS__ = '20261210-001';</script>
   <script>(function(){try{var c=JSON.parse(localStorage.getItem('nsbc-tw-cache-v1')||'null');if(c&&c.ts===window.__NSBC_TW_BUILD_TS__&&c.css&&c.css.length>5000){var s=document.createElement('style');s.id='__nsbc_tw_cache__';s.textContent=c.css;document.head.appendChild(s);window.__nsbc_tw_cached__=true;}}catch(e){}})();</script>
-  <!-- 主题初始化 — Vue 渲染前设 data-theme 防暗色首屏闪烁 -->
-  <script>try{if(localStorage.getItem('nsbc_theme')==='dark')document.documentElement.dataset.theme='dark';}catch(e){}</script>
+  <!-- 主题初始化 — Vue 渲染前设 data-theme 防暗色首屏闪烁（三态：system/light/dark） -->
+  <script>try{var m=localStorage.getItem('nsbc_theme')||'system';var d=(m==='dark')||(m==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);if(d)document.documentElement.dataset.theme='dark';}catch(e){}</script>
+  <!-- 新版 UI 入口开关：?ui=v2 跳到 /ui2/（Vue3+Vite 构建式，源码在 web/ui2/）
+       旧版纯静态 UI 默认保留，本页不做任何改动即可继续使用 —— 两版并存互为对照。
+       新版是 history 模式的 SPA（干净地址 /ui2/realtime），服务端 static_files.rs
+       对 /ui2/<route> 一律回落 index.html ⇒ 这里把旧版的 hash 路由翻译成路径。 -->
+  <script>
+    (function () {
+      try {
+        if (new URLSearchParams(location.search).get('ui') === 'v2') {
+          var h = location.hash || '';
+          var r = (h.charAt(0) === '#') ? h.slice(1) : '';
+          location.replace('/ui2/' + r.replace(/^\/+/, ''));
+        }
+      } catch (e) {}
+    })();
+  </script>
   <script>
     window.tailwind = window.tailwind || {};
     window.tailwind.config = {
@@ -139,7 +154,7 @@
       try { saved = localStorage.getItem('nsbc_lang'); } catch (e) {}
       var lang = saved || ((navigator.language || '').indexOf('zh') === 0 ? 'zh' : 'en');
       window.NSBC_LANG = lang;
-      if (lang === 'zh') document.write('<script src="js/lang-zh.js?v=20261124b"><\/script>');
+      if (lang === 'zh') document.write('<script src="js/lang-zh.js?v=20261210a"><\/script>');
     })();
   </script>
   <script src="js/i18n.js"></script>
@@ -371,6 +386,7 @@
       --el-border-color-light:     rgba(255,255,255,0.06);
       --el-fill-color:           #171717;
       --el-fill-color-light:     #1F1F1F;
+      --el-fill-color-blank:     #171717;
       --el-bg-color:             #171717;
       --el-bg-color-page:        #0F0F10;
       --el-table-border-color:   rgba(255,255,255,0.06);
@@ -394,6 +410,52 @@
     [data-theme=dark] .table-row:hover { background: var(--bg-muted); }
     [data-theme=dark] ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); }
     [data-theme=dark] ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.25); }
+
+    /* ===== 顶栏（Topbar）===== */
+    .topbar { background:#FFFFFF; border-bottom:1px solid #E5E5E5; }
+    .topbar-brand { color:#0A0A0A; }
+    .topbar-btn {
+      display:inline-flex; align-items:center; gap:.4rem;
+      height:2.25rem; padding:0 .6rem; border-radius:.5rem;
+      color:#525252; cursor:pointer; white-space:nowrap;
+      transition:background-color .15s, color .15s;
+    }
+    .topbar-btn:hover { background:#F5F5F5; color:#0A0A0A; }
+    .topbar-avatar {
+      width:1.75rem; height:1.75rem; border-radius:9999px;
+      background:#5E6AD2; color:#FFFFFF;
+      display:inline-flex; align-items:center; justify-content:center;
+      font-size:.7rem; font-weight:600; flex-shrink:0;
+    }
+    /* 头像菜单面板 */
+    .user-panel { color:#1F1F1F; }
+    .user-panel-title { color:#0A0A0A; }
+    .user-menu-item {
+      display:flex; align-items:center; gap:.5rem; width:100%;
+      padding:.45rem .5rem; border-radius:.375rem;
+      color:#1F1F1F; font-size:.8125rem; text-align:left;
+      transition:background-color .15s, color .15s;
+    }
+    .user-menu-item:hover { background:#F5F5F5; }
+    .user-menu-item.danger { color:#E5484D; }
+    .user-menu-item.danger:hover { background:#FEF2F2; }
+
+    /* ===== 暗色模式：顶栏 + 弹出层 ===== */
+    [data-theme=dark] .topbar { background:var(--bg); border-bottom-color:var(--border); }
+    [data-theme=dark] .topbar-brand { color:var(--ink); }
+    [data-theme=dark] .topbar-btn { color:#A3A3A3; }
+    [data-theme=dark] .topbar-btn:hover { background:#1F1F1F; color:#F5F5F5; }
+    [data-theme=dark] .user-panel { color:var(--ink-2); }
+    [data-theme=dark] .user-panel-title { color:var(--ink); }
+    [data-theme=dark] .user-menu-item { color:var(--ink-2); }
+    [data-theme=dark] .user-menu-item:hover { background:#262626; color:var(--ink); }
+    [data-theme=dark] .user-menu-item.danger { color:#F87171; }
+    [data-theme=dark] .user-menu-item.danger:hover { background:#2A1517; }
+    [data-theme=dark] {
+      --el-bg-color-overlay: #1F1F1F;
+      --el-dropdown-menuItem-hover-fill: #262626;
+      --el-dropdown-menuItem-hover-color: #F5F5F5;
+    }
   </style>
 </head>
 <body class="bg-white text-slate-900">
@@ -542,68 +604,161 @@
   </div>
 
   <!-- Main Layout — Linear 风 -->
-  <div v-else class="min-h-screen flex bg-white">
-    <aside class="w-60 bg-[#0F0F10] text-[#8A8F98] flex flex-col border-r border-white/[0.04]">
-      <div class="h-14 flex items-center gap-2 px-4 border-b border-white/[0.04]">
+  <div v-else class="min-h-screen flex flex-col bg-white">
+
+    <!-- ===== 顶栏：品牌 + 语言 / 主题 / 头像菜单 ===== -->
+    <header class="topbar sticky top-0 z-40 h-14 flex items-center gap-3 px-4 flex-shrink-0">
+      <!-- 左：品牌 -->
+      <div class="w-60 flex items-center gap-2 flex-shrink-0">
         <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center shadow-lg shadow-blue-600/20">
           <i class="fa-solid fa-server text-white text-sm"></i>
         </div>
-        <span class="font-semibold text-white text-sm">{{ t('NSBC Console') }}</span>
+        <span class="topbar-brand font-semibold text-sm">{{ t('NSBC Console') }}</span>
       </div>
-      <nav class="flex-1 p-2 space-y-0.5 text-sm overflow-auto">
-        <a v-for="m in menuItems" :key="m.path"
-           :href="'#' + m.path"
-           :class="route === m.path ? 'nav-item active' : 'nav-item'"
-           class="flex items-center gap-2 px-3 py-2 rounded transition-colors">
-          <i :class="m.icon"></i>
-          <span>{{ m.label }}</span>
-        </a>
-      </nav>
-      <div class="p-3 border-t border-white/[0.04] text-xs text-[#8A8F98]">
-        <div class="flex items-center gap-2 mb-1">
-          <i class="fa-solid fa-building text-blue-400"></i>
-          <span class="text-[#E6E6E6]">{{ t('Current Tenant') }}</span>
-        </div>
-        <el-select v-model="tenantId" size="small" style="width:100%"
+
+      <!-- 左：当前租户（作用域切换） -->
+      <div class="flex items-center gap-2 min-w-0 flex-shrink-0" :title="t('Current Tenant')">
+        <i class="fa-solid fa-building text-blue-500"></i>
+        <el-select v-model="tenantId" size="small" style="width:190px"
           :placeholder="t('Loading...')" :loading="tenantLoading"
           @change="changeTenant">
           <el-option v-for="to in tenantOptions" :key="to.value" :value="to.value"
             :label="to.label"></el-option>
         </el-select>
       </div>
-      <div class="p-3 border-t border-white/[0.04] text-xs text-[#8A8F98]">
-        <div class="flex items-center gap-2 mb-1">
-          <i class="fa-solid fa-user-circle text-blue-400"></i>
-          <span class="text-[#E6E6E6]">{{ auth.user }}</span>
-          <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold"
-            :class="auth.role === 'L2' ? 'bg-red-500/20 text-red-300' : auth.role === 'L1' ? 'bg-amber-500/20 text-amber-300' : 'bg-blue-500/20 text-blue-300'">
-            {{ auth.role }}
-          </span>
-        </div>
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-3">
-            <a href="#" @click.prevent="showPwdDialog = true" class="hover:text-blue-400 transition-colors">
-              <i class="fa-solid fa-key mr-1"></i>{{ t('Change Password') }}
-            </a>
-            <span class="text-white/15">|</span>
-            <a href="#/login" @click.prevent="logout" class="hover:text-red-400 transition-colors">
-              <i class="fa-solid fa-right-from-bracket mr-1"></i>{{ t('Logout') }}
-            </a>
-          </div>
-          <span class="flex items-center gap-1">
-            <button @click="setLang('en')" :class="getLang() === 'en' ? 'text-blue-400 font-semibold' : 'text-white/30 hover:text-white/70'" class="transition-colors">EN</button>
-            <span class="text-white/15">|</span>
-            <button @click="setLang('zh')" :class="getLang() === 'zh' ? 'text-blue-400 font-semibold' : 'text-white/30 hover:text-white/70'" class="transition-colors">中文</button>
-            <span class="text-white/15">|</span>
-            <button @click="toggleTheme" :title="isDark ? 'Light mode' : 'Dark mode'" class="text-white/30 hover:text-white/70 transition-colors">
-              <i :class="isDark ? 'fa-solid fa-sun' : 'fa-solid fa-moon'"></i>
-            </button>
-          </span>
-        </div>
-      </div>
-    </aside>
 
-    <main class="flex-1 p-6 overflow-auto bg-[#FAFAFA]">
+      <!-- 右：语言 → 主题 → 头像 -->
+      <div class="flex-1 flex items-center justify-end gap-1.5 min-w-0">
+
+        <!-- 语言 -->
+        <el-dropdown trigger="click" @command="onLangCommand">
+          <button class="topbar-btn" :title="t('Language')">
+            <i class="fa-solid fa-globe"></i>
+            <span class="text-sm">{{ getLang() === 'zh' ? '中文' : 'English' }}</span>
+            <i class="fa-solid fa-chevron-down text-[10px] opacity-60"></i>
+          </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="zh">
+                <span class="flex items-center gap-2">
+                  <span class="inline-flex items-center justify-center w-3">
+                    <i class="fa-solid fa-check text-[10px]" v-if="getLang() === 'zh'"></i>
+                  </span>
+                  <span>中文</span>
+                </span>
+              </el-dropdown-item>
+              <el-dropdown-item command="en">
+                <span class="flex items-center gap-2">
+                  <span class="inline-flex items-center justify-center w-3">
+                    <i class="fa-solid fa-check text-[10px]" v-if="getLang() === 'en'"></i>
+                  </span>
+                  <span>English</span>
+                </span>
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+
+        <!-- 主题（跟随系统 / 亮色 / 暗色） -->
+        <el-dropdown trigger="click" @command="onThemeCommand">
+          <button class="topbar-btn" :title="t('Theme')">
+            <i :class="themeMode === 'system' ? 'fa-solid fa-desktop' : (themeMode === 'light' ? 'fa-solid fa-sun' : 'fa-solid fa-moon')"></i>
+            <span class="text-sm">{{ themeMode === 'system' ? t('Follow system') : (themeMode === 'light' ? t('Light mode') : t('Dark mode')) }}</span>
+            <i class="fa-solid fa-chevron-down text-[10px] opacity-60"></i>
+          </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="system">
+                <span class="flex items-center gap-2">
+                  <span class="inline-flex items-center justify-center w-3">
+                    <i class="fa-solid fa-check text-[10px]" v-if="themeMode === 'system'"></i>
+                  </span>
+                  <i class="fa-solid fa-desktop w-3 text-center"></i>
+                  <span>{{ t('Follow system') }}</span>
+                </span>
+              </el-dropdown-item>
+              <el-dropdown-item command="light">
+                <span class="flex items-center gap-2">
+                  <span class="inline-flex items-center justify-center w-3">
+                    <i class="fa-solid fa-check text-[10px]" v-if="themeMode === 'light'"></i>
+                  </span>
+                  <i class="fa-solid fa-sun w-3 text-center"></i>
+                  <span>{{ t('Light mode') }}</span>
+                </span>
+              </el-dropdown-item>
+              <el-dropdown-item command="dark">
+                <span class="flex items-center gap-2">
+                  <span class="inline-flex items-center justify-center w-3">
+                    <i class="fa-solid fa-check text-[10px]" v-if="themeMode === 'dark'"></i>
+                  </span>
+                  <i class="fa-solid fa-moon w-3 text-center"></i>
+                  <span>{{ t('Dark mode') }}</span>
+                </span>
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+
+        <!-- 头像菜单：登录用户 / 改密码 / 登出 -->
+        <el-popover ref="userPopRef" placement="bottom-end" :width="264" trigger="click"
+                    popper-class="nsbc-user-pop" @show="onUserMenuOpen" @hide="onUserMenuClose">
+          <template #reference>
+            <button class="topbar-btn pl-1.5" :title="auth.user">
+              <span class="topbar-avatar">{{ (auth.user || '?').slice(0, 1).toUpperCase() }}</span>
+              <span class="text-sm max-w-[120px] truncate hidden md:inline">{{ auth.user }}</span>
+              <i class="fa-solid fa-chevron-down text-[10px] opacity-60"></i>
+            </button>
+          </template>
+
+          <div class="user-panel">
+            <!-- 登录用户 -->
+            <div class="flex items-center gap-2 pb-3 mb-3 border-b" style="border-color:var(--border)">
+              <i class="fa-solid fa-user-circle text-blue-400"></i>
+              <span class="user-panel-title font-semibold text-sm">{{ auth.user }}</span>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                :class="auth.role === 'L2' ? 'bg-red-500/20 text-red-300' : auth.role === 'L1' ? 'bg-amber-500/20 text-amber-300' : 'bg-blue-500/20 text-blue-300'">
+                {{ auth.role }}
+              </span>
+            </div>
+
+            <!-- 操作 -->
+            <div>
+              <button class="user-menu-item" @click="openChangePassword">
+                <i class="fa-solid fa-key"></i><span>{{ t('Change Password') }}</span>
+              </button>
+              <!-- 新版 UI 入口（Vue3+Vite 构建式，源码在 web/ui2/）
+                   用 ?ui=v2 走本页 <head> 里已有的跳转脚本（index.html:19-28），
+                   该跳转保留当前 hash ⇒ 与 ui2 → 旧版方向对称，往返不丢当前页。
+                   链接是相对引用 "?ui=v2"：按 RFC 3986 §5.2.2，
+                   空路径 + 有 query 时沿用 base 的 path 与 fragment ⇒ hash 不丢。
+                   标题用中文直写，不往旧词典 lang-zh.js 加键（旧版无此元素、
+                   加键会破坏「不改旧词典」的约束；旧版菜单已有 4 处同样的中文直写）。 -->
+              <a class="user-menu-item" href="?ui=v2" title="新版 UI (Vue3)">
+                <i class="fa-solid fa-code-branch"></i><span>新版 UI</span>
+              </a>
+              <button class="user-menu-item danger" @click="doLogout">
+                <i class="fa-solid fa-right-from-bracket"></i><span>{{ t('Logout') }}</span>
+              </button>
+            </div>
+          </div>
+        </el-popover>
+      </div>
+    </header>
+
+    <div class="flex-1 flex min-h-0">
+      <aside class="w-60 bg-[#0F0F10] text-[#8A8F98] flex flex-col border-r border-white/[0.04] flex-shrink-0">
+        <nav class="flex-1 p-2 space-y-0.5 text-sm overflow-auto">
+          <a v-for="m in menuItems" :key="m.path"
+             :href="'#' + m.path"
+             :class="route === m.path ? 'nav-item active' : 'nav-item'"
+             class="flex items-center gap-2 px-3 py-2 rounded transition-colors">
+            <i :class="m.icon"></i>
+            <span>{{ m.label }}</span>
+          </a>
+        </nav>
+      </aside>
+
+      <main class="flex-1 p-6 overflow-auto bg-[#FAFAFA] min-w-0">
       <!-- 业务配置 -->
       <tenants           v-if="route === '/tenants'"></tenants>
       <extensions       v-else-if="route === '/extensions'"></extensions>
@@ -666,13 +821,14 @@
       </el-dialog>
 
     </main>
+    </div>
   </div>
 </div>
 
 <!-- 应用核心（API、编辑器、工厂、App 创建） -->
-<script src="js/app-core.js?v=20261124c"></script>
+<script src="js/app-core.js?v=20261211b"></script>
 <!-- CRUD 实体页面（extensions/gateways/trunks 等） -->
-<script src="js/pages-crud.js?v=20261121a"></script>
+<script src="js/pages-crud.js?v=20261211b"></script>
 <!-- 实时监控面板（realtime/channels/cdrs 等） -->
 <script src="js/pages-live.js?v=20261124a"></script>
 <script src="js/pages-security.js?v=20261023d"></script>

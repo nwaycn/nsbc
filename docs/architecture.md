@@ -23,8 +23,9 @@ graph TD
     end
 
     subgraph UDS["Unix Domain Sockets"]
-        CTRL[control.sock<br/>OAM commands]
-        DATA[data.sock<br/>C→Web events]
+        CTRL[control.sock<br/>OAM commands<br/>plain-text line protocol]
+        PUSH[data_push.sock<br/>C→Web events<br/>12B frame + JSON]
+        CMD[data_cmd.sock<br/>C↔Web control<br/>12B frame + JSON]
     end
 
     subgraph CCORE["C Core — nsbcd (single multi-threaded process)"]
@@ -77,7 +78,7 @@ graph TD
 
         subgraph OAM["OAM Layer"]
             OBS[oam_module.c<br/>obs_metrics / obs_control]
-            UDSC[uds_client.c<br/>→ Web data.sock]
+            UDSC[uds_client.c<br/>→ Web data_push.sock<br/>+ data_cmd.sock]
             PB[playback_engine.c]
             VAD[vad_engine.c]
         end
@@ -104,8 +105,9 @@ graph TD
 
     AX <-->|REST /metrics / /api/v1| CTRL
     OBS -->|command| CTRL
-    OBS -->|event JSON| UDSC --> DATA
-    UDSC -.->|/var/run/nsbc/data.sock| AX
+    OBS -->|event JSON| UDSC --> PUSH
+    UDSC -->|CMD_REQ / CMD_RSP| CMD
+    UDSC -.->|/var/run/nsbc/data_push.sock<br/>/var/run/nsbc/data_cmd.sock| AX
 
     MOD --> CFG
     MOD --> RCU
@@ -362,7 +364,7 @@ Source identifiers ([media_bridge.c](../src/media/bridge/media_bridge.c),
 flowchart TD
     Start(["nsbcd main()"]) --> LoadCfg[cfg_load_file + cfg_version_check]
     LoadCfg --> BuildCtx["build ctx<br/>(arenas, RCU, reactor_mgr with N reactors,<br/>wpool min→max, tw)"]
-    BuildCtx --> RegBuiltin["modmgr_register_builtin(nsbc_builtin_modules)<br/>DBAL → endpoints → agent_pool → outreg → dialplan<br/>→ queue → hep → signaling → oam → ha → recording<br/>→ billing → applications → security"]
+    BuildCtx --> RegBuiltin["modmgr_register_builtin(nsbc_builtin_modules)<br/>endpoints → agent_pool → outreg → dialplan<br/>→ queue → hep → signaling → oam → ha → recording<br/>→ billing → applications → security<br/>(DBAL 已编译期剔除 —— C 核心不接数据库)"]
     RegBuiltin --> LoadDynamic["modmgr_load_all(mod.load)<br/>dlopen → dlsym nsbcm_xxx"]
     LoadDynamic --> DisableYAML["YAML modules.enable / modules.disable<br/>filter"]
     DisableYAML --> L0["modmgr_init_level(EARLY)"]
@@ -398,8 +400,13 @@ Key facts from the source:
 - Module levels (`mod_level_t`): `MOD_L_EARLY` (0), `MOD_L_MEM_READY` (1),
   `MOD_L_NET_READY` (2), `MOD_L_WORKER_READY` (3), `MOD_L_FINAL` (4).
 - The builtin list in [builtin.c](../src/core/builtin.c) hard-codes the required
-  modules with their registration order (DBAL, endpoints, agent_pool, outreg,
+  modules with their registration order (endpoints, agent_pool, outreg,
   dialplan, queue, hep, signaling, oam, ha, recording, billing, applications, security).
+  DBAL is *not* in that list at runtime: `nsbcm_dbal` sits behind
+  `#ifndef NSBC_NO_DB_MODULE`, and the core build always defines that macro
+  (`Makefile`: `override CPPFLAGS += -DNSBC_NO_DB_MODULE`, plus `src/db/*.c`
+  excluded from the source lists). The C core therefore has zero database code
+  — persistence lives entirely in the Rust sidecar.
 - Each module descriptor (`nsbc_module_t`) lists `deps[0..ND-1]` and the DFS
   visitor (`dfs_visit`) in [module.c](../src/core/module.c) validates and sorts.
 - `oam` declares dependencies on `{signaling}`, `queue` on `{agent_pool}`,
@@ -588,7 +595,7 @@ sequenceDiagram
     participant SPA as Browser SPA<br/>Vue 3 + Element+
     participant WEB as nsbc-web<br/>Tokio/Axum
     participant CTL as control.sock<br/>(Unix Domain Socket)
-    participant DATA as data.sock
+    participant DATA as data_push.sock<br/>(Unix Domain Socket)
     participant CORE as nsbcd
 
     SPA->>WEB: HTTPS GET /api/v1/calls<br/>Authorization: Bearer JWT
@@ -622,12 +629,26 @@ sequenceDiagram
 
 Source identifiers from [web/src/main.rs](../web/src/main.rs), [web/Cargo.toml](../web/Cargo.toml):
 - Web tech stack: Tokio 1 multi-thread runtime + Axum 0.7 (no Actix-Web, `#![deny(unsafe_code)]`).
-- UDS paths (hard-coded, not configurable): `/var/run/nsbc/control.sock` (OAM commands) and
-  `/var/run/nsbc/data.sock` (C→Web write-through events).
+- UDS paths (hard-coded, not configurable) — three sockets:
+  - `/var/run/nsbc/control.sock` — nsbcd listens; Web and nsbc_cli connect. Plain-text line
+    protocol (one command per `\n` line), used for OAM commands and queries.
+  - `/var/run/nsbc/data_push.sock` — nsbc-web listens; nsbcd connects. `SOCK_DGRAM` + 12-byte
+    frame header + JSON payload, one-way push of write-through events (CDR, registration,
+    runtime, audit, session).
+  - `/var/run/nsbc/data_cmd.sock` — nsbc-web listens; nsbcd connects. Same 12-byte frame +
+    JSON protocol but bidirectional, used for handshake, config fetch (`cfg.pull_all`),
+    reload dispatch and HA1 queries.
+  The push/cmd paths are derived from the configured base path `/var/run/nsbc/data.sock`
+  by `uds_derive_paths()` ([src/include/uDS_client.h](../src/include/uDS_client.h)).
 - Event broadcast channels: `AppState.calls_tx` (cap 256, SESSION real-time),
   `AppState.vad_tx` (cap 1024, VAD_EVENT for AI barge-in).
-- Web has `sqlx` optional DB connection (restricted account from a separate DB schema, only
-  CDR/audit/config_history writes; per REQ-WEB-013 the core never accesses this DB directly).
+- Database ownership: the sidecar is the *only* persistence layer. `nsbc-web` opens the
+  `sqlx` connection (SQLite/Postgres/MySQL; DSN from `NSBC_DB_DSN`, SQLite runs in WAL mode,
+  on-disk file `/opt/nsbc/db/web.db`) and owns CDR/audit/config_history writes.
+  The C core never touches a database — its call rules live in an in-memory projection
+  rebuilt from the sidecar's bulk `cfg.pull_all` push
+  (`src/oam/cfg_sync.c` → `web/src/uds_server.rs` → `src/oam/cfg_sync.c`), and the dialplan
+  hot path reads that in-memory `dp_table`, not a per-call database query.
 
 ---
 
@@ -671,7 +692,7 @@ sequenceDiagram
             REG->>EB: event_handler_trigger("REGISTER_OK", ...)
             REG->>EB: nsbc_event_push("REGISTER_OK", payload_json)
             EB->>UDS: uds_send_session("REGISTER_OK", ...)
-            UDS->>UDS: ring buffer → Web data.sock
+            UDS->>UDS: ring buffer → Web data_push.sock
         end
     end
 ```
@@ -692,27 +713,27 @@ A `✓` in `B depends on A` means `B`'s descriptor lists `A` in its `deps[]`, or
 code path in `A` directly calls / invokes `B`'s public API. Column headings are the
 major modules from `builtin.c` and `src/mod/*`.
 
-| Module / depends-on | DBAL | endpoints | agent_pool | outreg | dialplan | queue | hep | signaling | oam | ha | recording | billing | applications | security | media_bridge | registrar | location_db | txn_mgr | sip_transport | b2bua | event_bus | obs | wpool | tw | reactor | RCU |
-|---------------------|------|-----------|------------|--------|----------|-------|-----|-----------|-----|----|-----------|---------|--------------|----------|-------------|-----------|-------------|---------|---------------|-------|-----------|-----|-------|----|---------|-----|
-| **signaling**       |      | ✓         |            |        |          |       |     |           |     | ✓  | ✓         |         |              |          | ✓           | ✓         | ✓           | ✓       | ✓             | ✓     |           |     |       | ✓  | ✓       | ✓   |
-| **b2bua**           |      | ✓         |            | ✓      | ✓        | ✓     |     |           |     |    | ✓         | ✓       | ✓            | ✓        | ✓           | ✓         | ✓           | ✓       | ✓             | ✓     | ✓         |     | ✓     | ✓  | ✓       | ✓   |
-| **registrar**       |      | ✓         |            |        |          |       |     |           |     |    |           |         |              | ✓        |             |           | ✓           | ✓       | ✓             |       | ✓         |     |       | ✓  | ✓       |     |
-| **media_bridge**    |      |           |            |        |          |       | ✓   |           |     |    | ✓         |         |              |          |             |           |             |         |               |       |           |     |       | ✓  | ✓       |     |
-| **sip_txn**         |      |           |            |        |          |       |     |           |     |    |           |         |              |          |             |           |             |         |               |       |           |     |       | ✓  |         |     |
-| **sip_transport**   |      |           |            |        |          |       |     |           |     |    |           |         |              |          |             |           |             |         |               |       |           |     |       | ✓  | ✓       |     |
-| **oam**             |      |           |            |        |          |       |     | ✓         |     |    |           |         |              |          |             |           |             |         |               |       |           | ✓   |       |    |         |     |
-| **billing**         |      |           |            |        |          |       |     |           | ✓    |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **security**        |      |           |            |        |          |       |     |           | ✓    |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **applications**    |      |           |            |        | ✓        |       |     |           | ✓    |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **recording**       |      |           |            |        |          |       |     |           |      |    |           |         |              |          | ✓           |           |             |         |               |       |           |     |       |    |         |     |
-| **dialplan**        |      |           |            |        |          |       |     |           |      |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **queue**           |      |           | ✓          |        |          |       |     |           |      |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **ha**              |      | ✓         |            |        |          |       |     | ✓         | ✓    |    |           |         |              |          |             |           |             |         |               |       |           | ✓   |       |    |         | ✓   |
-| **agent_pool**      |      | ✓         |            |        |          |       |     |           |      |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **outreg**          |      |           |            |        |          |       |     |           |      |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **endpoints**       |      |           |            |        |          |       |     |           |      |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **event_bus**       |      |           |            |        |          |       |     |           |      |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         |     |
-| **wpool**           |      |           |            |        |          |       |     |           |      |    |           |         |              |          |             |           |             |         |               |       |           |     |       |    |         | ✓   |
+| Module / depends-on | endpoints | agent_pool | outreg | dialplan | queue | hep | signaling | oam | ha | recording | billing | applications | security | media_bridge | registrar | location_db | txn_mgr | sip_transport | b2bua | event_bus | obs | wpool | tw | reactor | RCU |
+| --------------------- | ----------- | ------------ | -------- | ---------- | ------- | ----- | ----------- | ----- | ---- | ----------- | --------- | -------------- | ---------- | ------------- | ----------- | ------------- | --------- | --------------- | ------- | ----------- | ----- | ------- | ---- | --------- | ----- |
+| **signaling** | ✓ |  |  |  |  |  |  |  | ✓ | ✓ |  |  |  | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |  |  |  | ✓ | ✓ | ✓ |
+| **b2bua** | ✓ |  | ✓ | ✓ | ✓ |  |  |  |  | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |  | ✓ | ✓ | ✓ | ✓ |
+| **registrar** | ✓ |  |  |  |  |  |  |  |  |  |  |  | ✓ |  |  | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ | ✓ |  |
+| **media_bridge** |  |  |  |  |  | ✓ |  |  |  | ✓ |  |  |  |  |  |  |  |  |  |  |  |  | ✓ | ✓ |  |
+| **sip_txn** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | ✓ |  |  |
+| **sip_transport** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | ✓ | ✓ |  |
+| **oam** |  |  |  |  |  |  | ✓ |  |  |  |  |  |  |  |  |  |  |  |  |  | ✓ |  |  |  |  |
+| **billing** |  |  |  |  |  |  |  | ✓ |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **security** |  |  |  |  |  |  |  | ✓ |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **applications** |  |  |  | ✓ |  |  |  | ✓ |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **recording** |  |  |  |  |  |  |  |  |  |  |  |  |  | ✓ |  |  |  |  |  |  |  |  |  |  |  |
+| **dialplan** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **queue** |  | ✓ |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **ha** | ✓ |  |  |  |  |  | ✓ | ✓ |  |  |  |  |  |  |  |  |  |  |  |  | ✓ |  |  |  | ✓ |
+| **agent_pool** | ✓ |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **outreg** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **endpoints** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **event_bus** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| **wpool** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | ✓ |
 
 **Notes:**
 

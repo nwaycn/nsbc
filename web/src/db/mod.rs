@@ -6156,12 +6156,15 @@ pub struct Trunk {
     pub register_proxy:          String,
     pub expire_seconds:          i64,
     pub retry_seconds:           i64,
+    #[serde(serialize_with = "bool_i64::serialize")]
     pub caller_id_in_from:       i64,
     pub contact_params:          String,
+    #[serde(serialize_with = "bool_i64::serialize")]
     pub extension_in_contact:    i64,
     pub ping_seconds:            i64,
     pub inbound_extension:       String,
     pub cid_type:                String,
+    #[serde(serialize_with = "bool_i64::serialize")]
     pub rfc5626:                 i64,
     pub reg_id:                  String,
     pub peer_ip:                 String,
@@ -6169,9 +6172,12 @@ pub struct Trunk {
     pub per_number_max_channels: i64,
     pub custom_headers:          String,
     // --- 3GPP IMS automatic header injection (REQ-TRUNK-IMS-001) ---
+    #[serde(serialize_with = "bool_i64::serialize")]
     pub ims_enabled:             i64,
     pub ims_domain:              String,
+    #[serde(serialize_with = "bool_i64::serialize")]
     pub ims_auto_privacy:        i64,
+    #[serde(serialize_with = "bool_i64::serialize")]
     pub ims_auto_pani:           i64,
     pub ims_pani_value:          String,
     pub created_at:     String,
@@ -10089,6 +10095,7 @@ pub struct Tenant {
     pub id:             i64,
     pub tenant_name:    String,
     pub description:    String,
+    #[serde(serialize_with = "bool_i64::serialize")]
     pub enabled:        i64,
     pub match_domain:   String,
     pub match_did_prefix: String,

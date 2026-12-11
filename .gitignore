@@ -1,13 +1,11 @@
-
 NSBC开源发布宣传稿.md
 审计要求说明书.md
 SIP方法实现完整性审计.md
 审计报告_第一轮_P0.md
 审计报告_第三轮.md
 审计报告_第二轮.md
-/web/target
-/web/vendor
 /内网测试机.md
+/发行版/
 /skills
 /.skills
 /.requires
@@ -15,8 +13,12 @@ SIP方法实现完整性审计.md
 /.vscode
 /configs
 /config/
+.worktrees/
+
+# Rust 构建产物
+/web/target
+/web/vendor
 /examples/event_client/python/__pycache__/
-/发行版/
 
 # Build artifacts (configure + make outputs)
 /config.mk
@@ -28,7 +30,13 @@ SIP方法实现完整性审计.md
 /mod/
 /tls/
 /logs/
-/scripts/
+
+# scripts/ 是本地约定的已跟踪运维脚本目录（docker.sh 等），不忽略
+__pycache__/
+
+# 运行时产物（nsbc-web 边车自动生成）
+db/
+acme-cache/
 
 # Website docs & drafts
 /website/SKILL.md
@@ -59,3 +67,27 @@ ai_agent_cpm
 ai_agent_daemon.exe
 binaries/
 dist/
+
+# 本地运行的临时产物/中间文件（打包、构建日志、脚本等）
+.local/
+client/android/.gradle/
+
+# Debian 打包的中间产物（构建时生成，不入库）
+# debian/nsbc/ 是二进制包的暂存目录（dh_install 落点），内容随源码变
+/debian/nsbc/
+/debian/tmp/
+/debian/files
+/debian/debhelper-build-stamp
+/debian/*.debhelper.log
+/debian/*.substvars
+/debian/*.buildinfo
+/debian/*.changes
+/debian/.debhelper/
+/debian/*.debhelper
+/debian/postinst.d/
+/debian/prerm.d/
+
+# Vue3 构建式前端（web/ui2）
+.pnpm-store/
+web/ui2/node_modules/
+web/static/ui2/

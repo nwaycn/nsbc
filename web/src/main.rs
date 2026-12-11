@@ -364,12 +364,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Logging: logs/nsbc-web.log under binary directory (hard-coded, not configurable)
+    // Logging: logs/nsbc-web.log under binary directory by default.
+    // NSBC_LOG_DIR can override it — Debian 包里程序目录 /usr/lib/nsbc 是只读的
+    // （ProtectSystem=full），日志必须落到 /var/log/nsbc 才写得进去。
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let log_dir = exe_dir.join("logs");
+    let log_dir = match std::env::var_os("NSBC_LOG_DIR") {
+        Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
+        _ => exe_dir.join("logs"),
+    };
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         eprintln!("nsbc-web: cannot create {}: {e}; falling back to stderr", log_dir.display());
     }

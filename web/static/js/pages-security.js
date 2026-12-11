@@ -11,28 +11,28 @@ app.component('security-center', {
     <div>
       <div class="flex items-center justify-between mb-4">
         <h2 class="text-lg font-semibold">
-          <i class="fa-solid fa-shield-halved"></i> Security Center
+          <i class="fa-solid fa-shield-halved"></i> {{ t('Security Center') }}
         </h2>
       </div>
 
       <el-tabs v-model="tab">
 
         <!-- ================ Tab 1: Dynamic Ban ================ -->
-        <el-tab-pane label="🚫 Dynamic Ban" name="bans">
+        <el-tab-pane :label="t('🚫 Dynamic Ban')" name="bans">
           <div class="flex items-center justify-between mb-3">
-            <el-input v-model="query" placeholder="Search by IP / UA / reason"
+            <el-input v-model="query" :placeholder="t('Search by IP / UA / reason')"
               size="small" style="width:240px" clearable
               @keyup.enter="reload" @clear="reload"></el-input>
             <div class="flex items-center gap-2">
               <el-button size="small" type="primary" :disabled="!missingFwIps.length"
-                @click="fwSyncMissing" :title="'Push ' + missingFwIps.length + ' core-banned IP(s) to nftables'">
-                <i class="fa-solid fa-fire"></i> Sync Missing to FW ({{ missingFwIps.length }})
+                @click="fwSyncMissing" :title="t('Push') + ' ' + missingFwIps.length + ' ' + t('core-banned IP(s) to nftables')">
+                <i class="fa-solid fa-fire"></i> {{ t('Sync Missing to FW') }} ({{ missingFwIps.length }})
               </el-button>
               <el-button size="small" type="primary" @click="reload">
-                <i class="fa-solid fa-magnifying-glass"></i> Search
+                <i class="fa-solid fa-magnifying-glass"></i> {{ t('Search') }}
               </el-button>
               <el-button size="small" @click="fullReload">
-                <i class="fa-solid fa-rotate"></i> Refresh All
+                <i class="fa-solid fa-rotate"></i> {{ t('Refresh All') }}
               </el-button>
             </div>
           </div>
@@ -42,7 +42,7 @@ app.component('security-center', {
             <div class="flex items-center justify-between mb-2">
               <div class="flex items-center gap-2 font-semibold text-sm">
                 <i class="fa-solid fa-user-pen text-red-500"></i>
-                Manual Ban - ops shortcut (skips fail2ban threshold)
+                {{ t('Manual Ban - ops shortcut (skips fail2ban threshold)') }}
               </div>
               <el-tooltip placement="top" effect="dark"
                 content="Two layers: core ban table (process-level immediate) + nftables kernel DROP. Use Unban in list to clear both.">
@@ -51,31 +51,31 @@ app.component('security-center', {
             </div>
             <div class="flex items-end gap-2">
               <div class="flex-1">
-                <label class="text-xs text-gray-500 block mb-1">IP Address</label>
-                <el-input v-model="banIp" size="small" placeholder="e.g. 45.61.144.127" clearable />
+                <label class="text-xs text-gray-500 block mb-1">{{ t('IP Address') }}</label>
+                <el-input v-model="banIp" size="small" :placeholder="t('e.g. 45.61.144.127')" clearable />
               </div>
               <div style="width:160px">
-                <label class="text-xs text-gray-500 block mb-1">Duration</label>
+                <label class="text-xs text-gray-500 block mb-1">{{ t('Duration') }}</label>
                 <el-select v-model="banDurKey" size="small" style="width:100%">
-                  <el-option label="5 min (300s)" value="300"></el-option>
-                  <el-option label="30 min (1800s)" value="1800"></el-option>
-                  <el-option label="1 hour (3600s)" value="3600"></el-option>
-                  <el-option label="2 hours (7200s)" value="7200"></el-option>
-                  <el-option label="6 hours (21600s)" value="21600"></el-option>
-                  <el-option label="1 day (86400s)" value="86400"></el-option>
+                  <el-option :label="t('5 min (300s)')" value="300"></el-option>
+                  <el-option :label="t('30 min (1800s)')" value="1800"></el-option>
+                  <el-option :label="t('1 hour (3600s)')" value="3600"></el-option>
+                  <el-option :label="t('2 hours (7200s)')" value="7200"></el-option>
+                  <el-option :label="t('6 hours (21600s)')" value="21600"></el-option>
+                  <el-option :label="t('1 day (86400s)')" value="86400"></el-option>
                 </el-select>
               </div>
               <div>
                 <el-button size="small" type="danger" :loading="banSending"
                   :disabled="!banIp" @click="manualBan">
-                  <i class="fa-solid fa-ban"></i> Ban Now
+                  <i class="fa-solid fa-ban"></i> {{ t('Ban Now') }}
                 </el-button>
               </div>
             </div>
           </el-card>
 
           <el-alert type="info" :closable="false" class="mb-3"
-            title="Auto-ban when same IP hits REGISTER auth failure threshold within the counting window；Ban期间其 REGISTER/INVITE 均静默丢弃。Observing = count below threshold; auto-unban when remaining reaches zero. Click Unban to clear immediately. Restarting nsbcd also clears the table." />
+            :title="t('Auto-ban when same IP hits REGISTER auth failure threshold within the counting window；Ban期间其 REGISTER/INVITE 均静默丢弃。Observing = count below threshold; auto-unban when remaining reaches zero. Click Unban to clear immediately. Restarting nsbcd also clears the table.')" />
 
           <div v-if="loading" class="text-gray-400 py-8 text-center">{{ t('Loading......') }}</div>
           <div v-else-if="error" class="text-red-500 py-8 text-center">⚠ {{ error }}</div>
@@ -84,23 +84,23 @@ app.component('security-center', {
             No banned or observing IPs
           </div>
           <el-table v-else :data="rows" size="small" border>
-            <el-table-column label="IP Address" min-width="150">
+            <el-table-column :label="t('IP Address')" min-width="150">
               <template #default="{ row }">
                 <span class="font-mono">{{ row.ip }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="State" width="100">
+            <el-table-column :label="t('State')" width="100">
               <template #default="{ row }">
                 <el-tag v-if="row.state === 'ban'" type="danger" size="small">
-                  Banned
+                  {{ t('Banned') }}
                 </el-tag>
-                <el-tag v-else type="warning" size="small">Observing</el-tag>
+                <el-tag v-else type="warning" size="small">{{ t('Observing') }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="Fails" width="90" align="center">
+            <el-table-column :label="t('Fails')" width="90" align="center">
               <template #default="{ row }">{{ row.fails }}</template>
             </el-table-column>
-            <el-table-column label="Remaining" width="110" align="center">
+            <el-table-column :label="t('Remaining')" width="110" align="center">
               <template #default="{ row }">
                 <span v-if="row.state === 'ban'" class="text-red-600 font-mono">
                   {{ fmtDur(row.remaining_s) }}
@@ -108,53 +108,53 @@ app.component('security-center', {
                 <span v-else>-</span>
               </template>
             </el-table-column>
-            <el-table-column label="Last Activity" width="110" align="center">
-              <template #default="{ row }">{{ row.act_ago_s }}s ago</template>
+            <el-table-column :label="t('Last Activity')" width="110" align="center">
+              <template #default="{ row }">{{ row.act_ago_s }} {{ t('s ago') }}</template>
             </el-table-column>
-            <el-table-column label="Core Ban" width="90" align="center">
+            <el-table-column :label="t('Core Ban')" width="90" align="center">
               <template #default="{ row }">
                 <el-tag v-if="row.state === 'ban'" type="danger" size="small">
-                  <i class="fa-solid fa-lock"></i> Core
+                  <i class="fa-solid fa-lock"></i> {{ t('Core') }}
                 </el-tag>
-                <el-tag v-else type="warning" size="small">Observe</el-tag>
+                <el-tag v-else type="warning" size="small">{{ t('Observe') }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="nftables FW" width="110" align="center">
+            <el-table-column :label="t('nftables FW')" width="110" align="center">
               <template #default="{ row }">
                 <template v-if="row.state !== 'ban'">
                   <span class="text-gray-300">-</span>
                 </template>
                 <template v-else-if="fwIps.includes(row.ip)">
                   <el-tag type="success" size="small" effect="light">
-                    <i class="fa-solid fa-shield-halved"></i> Synced
+                    <i class="fa-solid fa-shield-halved"></i> {{ t('Synced') }}
                   </el-tag>
                 </template>
                 <template v-else>
                   <el-tag type="warning" size="small" effect="light">
-                    <i class="fa-solid fa-triangle-exclamation"></i> Missing
+                    <i class="fa-solid fa-triangle-exclamation"></i> {{ t('Missing') }}
                   </el-tag>
                 </template>
               </template>
             </el-table-column>
-            <el-table-column label="Action" min-width="260" align="center">
+            <el-table-column :label="t('Action')" min-width="260" align="center">
               <template #default="{ row }">
                 <!-- ============ Observing 行：还没 ban ============ -->
                 <template v-if="row.state !== 'ban'">
                   <el-button size="small" type="danger" plain
                     @click="manualBanFor(row.ip)">
-                    <i class="fa-solid fa-ban"></i> Ban Now
+                    <i class="fa-solid fa-ban"></i> {{ t('Ban Now') }}
                   </el-button>
                   <el-button size="small" type="warning" plain
                     @click="fwAddFor(row.ip)">
-                    <i class="fa-solid fa-shield-halved"></i> FW Only
+                    <i class="fa-solid fa-shield-halved"></i> {{ t('FW Only') }}
                   </el-button>
                   <el-popconfirm v-if="row.fails > 0"
                     :title="'Clear fail counts for ' + row.ip + '?'"
-                    confirm-button-text="Clear" cancel-button-text="Cancel"
+                    :confirm-button-text="t('Clear')" :cancel-button-text="t('Cancel')"
                     @confirm="clearCounts(row.ip)">
                     <template #reference>
                       <el-button size="small" plain>
-                        <i class="fa-solid fa-eraser"></i> Clear
+                        <i class="fa-solid fa-eraser"></i> {{ t('Clear') }}
                       </el-button>
                     </template>
                   </el-popconfirm>
@@ -163,11 +163,11 @@ app.component('security-center', {
                 <!-- ============ Banned 行 ============ -->
                 <template v-else>
                   <el-popconfirm :title="unbanTitle(row)"
-                    confirm-button-text="Unban" cancel-button-text="Cancel"
+                    :confirm-button-text="t('Unban')" :cancel-button-text="t('Cancel')"
                     @confirm="unban(row.ip)">
                     <template #reference>
                       <el-button size="small" type="danger" plain>
-                        <i class="fa-solid fa-user-xmark"></i> Unban
+                        <i class="fa-solid fa-user-xmark"></i> {{ t('Unban') }}
                       </el-button>
                     </template>
                   </el-popconfirm>
@@ -176,14 +176,14 @@ app.component('security-center', {
                   <el-button v-if="fwIps.includes(row.ip)"
                     size="small" type="warning" plain
                     @click="fwDelFor(row.ip)">
-                    <i class="fa-solid fa-shield"></i> Remove FW
+                    <i class="fa-solid fa-shield"></i> {{ t('Remove FW') }}
                   </el-button>
 
                   <!-- 还没同步 nft：一键推过去 -->
                   <el-button v-else
                     size="small" type="primary" plain
                     @click="fwAddFor(row.ip)">
-                    <i class="fa-solid fa-fire"></i> Push FW
+                    <i class="fa-solid fa-fire"></i> {{ t('Push FW') }}
                   </el-button>
                 </template>
               </template>
@@ -204,18 +204,18 @@ app.component('security-center', {
         </el-tab-pane>
 
         <!-- ================ Tab 2: Fence Rules ================ -->
-        <el-tab-pane label="🛡️ Fence Rules" name="fence">
+        <el-tab-pane :label="t('🛡️ Fence Rules')" name="fence">
           <div class="flex items-center justify-between mb-3">
             <div class="flex items-center gap-3">
               <el-radio-group v-model="blKind" size="small" @change="blPage=1; loadBl()">
-                <el-radio-button label="">{{ t('All') }}</el-radio-button>
+                <el-radio-button label="">{{ t('All (filter)') }}</el-radio-button>
                 <el-radio-button label="deny">{{ t('Blacklist (deny)') }}</el-radio-button>
                 <el-radio-button label="allow">{{ t('Whitelist (allow)') }}</el-radio-button>
               </el-radio-group>
               <el-radio-group v-model="blType" size="small" @change="blPage=1; loadBl()">
-                <el-radio-button label="">{{ t('All') }}</el-radio-button>
-                <el-radio-button label="ip_cidr">IP CIDR</el-radio-button>
-                <el-radio-button label="ua">UA</el-radio-button>
+                <el-radio-button label="">{{ t('All (filter)') }}</el-radio-button>
+                <el-radio-button label="ip_cidr">{{ t('IP CIDR') }}</el-radio-button>
+                <el-radio-button label="ua">{{ t('UA') }}</el-radio-button>
                 <el-radio-button label="called_prefix">{{ t('Called Prefix') }}</el-radio-button>
                 <el-radio-button label="caller_prefix">{{ t('Caller Prefix') }}</el-radio-button>
               </el-radio-group>
@@ -234,10 +234,10 @@ app.component('security-center', {
             </div>
             <div class="flex items-center gap-2">
               <el-button size="small" @click="blPage=1; loadBl()">
-                <i class="fa-solid fa-rotate"></i> Refresh
+                <i class="fa-solid fa-rotate"></i> {{ t('Refresh') }}
               </el-button>
               <el-button size="small" type="primary" @click="openAdd">
-                <i class="fa-solid fa-plus"></i> New Rule
+                <i class="fa-solid fa-plus"></i> {{ t('New Rule') }}
               </el-button>
             </div>
           </div>
@@ -249,47 +249,47 @@ app.component('security-center', {
           <div v-else-if="blError" class="text-red-500 py-8 text-center">⚠ {{ blError }}</div>
           <div v-else-if="!blRows.length" class="text-gray-400 py-8 text-center">
             <i class="fa-solid fa-circle-check text-2xl mb-2 block text-green-500"></i>
-            No fence rules
+            {{ t('No fence rules') }}
           </div>
           <el-table v-else :data="blRows" size="small" border>
-            <el-table-column label="Mode" width="100">
+            <el-table-column :label="t('Mode')" width="100">
               <template #default="{ row }">
-                <el-tag v-if="row.kind === 'allow'" type="success" size="small">ALLOW</el-tag>
-                <el-tag v-else type="danger" size="small">DENY</el-tag>
+                <el-tag v-if="row.kind === 'allow'" type="success" size="small">{{ t('ALLOW') }}</el-tag>
+                <el-tag v-else type="danger" size="small">{{ t('DENY') }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="Type" width="110">
+            <el-table-column :label="t('Type')" width="110">
               <template #default="{ row }">
-                <el-tag v-if="row.rule_type === 'ip_cidr'" type="info" size="small">IP CIDR</el-tag>
-                <el-tag v-else-if="row.rule_type === 'ua'" type="warning" size="small">UA</el-tag>
-                <el-tag v-else-if="row.rule_type === 'called_prefix'" type="" size="small">Called Prefix</el-tag>
-                <el-tag v-else type="" size="small">Caller Prefix</el-tag>
+                <el-tag v-if="row.rule_type === 'ip_cidr'" type="info" size="small">{{ t('IP CIDR') }}</el-tag>
+                <el-tag v-else-if="row.rule_type === 'ua'" type="warning" size="small">{{ t('UA') }}</el-tag>
+                <el-tag v-else-if="row.rule_type === 'called_prefix'" type="" size="small">{{ t('Called Prefix') }}</el-tag>
+                <el-tag v-else type="" size="small">{{ t('Caller Prefix') }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="Value" min-width="200">
+            <el-table-column :label="t('Value')" min-width="200">
               <template #default="{ row }">
                 <span class="font-mono">{{ row.value }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="Notes" min-width="120" show-overflow-tooltip>
+            <el-table-column :label="t('Notes')" min-width="120" show-overflow-tooltip>
               <template #default="{ row }">{{ row.comment || '-' }}</template>
             </el-table-column>
-            <el-table-column label="Enabled" width="80" align="center">
+            <el-table-column :label="t('Enabled')" width="80" align="center">
               <template #default="{ row }">
                 <el-switch :model-value="row.enabled === 1" size="small"
                   @change="v => toggleBl(row, v)" />
               </template>
             </el-table-column>
-            <el-table-column label="Created" width="170">
+            <el-table-column :label="t('Created')" width="170">
               <template #default="{ row }">{{ row.created_at }}</template>
             </el-table-column>
-            <el-table-column label="Action" width="90" align="center">
+            <el-table-column :label="t('Action')" width="90" align="center">
               <template #default="{ row }">
-                <el-popconfirm :title="'Delete rule ' + row.value + '？'"
-                  confirm-button-text="Delete" cancel-button-text="Cancel"
+                <el-popconfirm :title="t('Delete rule') + ' ' + row.value + '？'"
+                  :confirm-button-text="t('Delete')" :cancel-button-text="t('Cancel')"
                   @confirm="removeBl(row.id)">
                   <template #reference>
-                    <el-button size="small" type="danger" plain>Delete</el-button>
+                    <el-button size="small" type="danger" plain>{{ t('Delete') }}</el-button>
                   </template>
                 </el-popconfirm>
               </template>
@@ -309,30 +309,30 @@ app.component('security-center', {
           </div>
 
           <!-- New Rule dialog -->
-          <el-dialog v-model="dlgVisible" title="New Fence Rule" width="480px">
+          <el-dialog v-model="dlgVisible" :title="t('New Fence Rule')" width="480px">
             <el-form tag="div" label-width="90px">
-              <el-form-item label="Mode">
+              <el-form-item :label="t('Mode')">
                 <el-radio-group v-model="form.kind">
-                  <el-radio label="deny">Blacklist (match → drop)</el-radio>
-                  <el-radio label="allow">Whitelist (match → allow)</el-radio>
+                  <el-radio label="deny">{{ t('Blacklist (match → drop)') }}</el-radio>
+                  <el-radio label="allow">{{ t('Whitelist (match → allow)') }}</el-radio>
                 </el-radio-group>
               </el-form-item>
-              <el-form-item label="Type">
+              <el-form-item :label="t('Type')">
                 <el-select v-model="form.type" style="width:200px">
-                  <el-option label="IP CIDR" value="ip_cidr"></el-option>
-                  <el-option label="UA Substring" value="ua"></el-option>
-                  <el-option label="Called Prefix" value="called_prefix"></el-option>
-                  <el-option label="Caller Prefix" value="caller_prefix"></el-option>
+                  <el-option :label="t('IP CIDR')" value="ip_cidr"></el-option>
+                  <el-option :label="t('UA Substring')" value="ua"></el-option>
+                  <el-option :label="t('Called Prefix')" value="called_prefix"></el-option>
+                  <el-option :label="t('Caller Prefix')" value="caller_prefix"></el-option>
                 </el-select>
               </el-form-item>
               <el-form-item :label="valueLabel">
                 <el-input v-model="form.value" :placeholder="valuePlaceholder"></el-input>
               </el-form-item>
-              <el-form-item label="Notes">
+              <el-form-item :label="t('Notes')">
                 <el-input v-model="form.comment" maxlength="64"
-                  placeholder="Optional" />
+                  :placeholder="t('Optional')" />
               </el-form-item>
-              <el-form-item label="Enable">
+              <el-form-item :label="t('Enable')">
                 <el-switch v-model="form.enabled" />
               </el-form-item>
             </el-form>
@@ -344,7 +344,7 @@ app.component('security-center', {
         </el-tab-pane>
 
         <!-- ================ Tab 3: Global Config ================ -->
-        <el-tab-pane label="⚙️ Global Config" name="config">
+        <el-tab-pane :label="t('⚙️ Global Config')" name="config">
           <div v-if="cfgLoading" class="text-gray-400 py-8 text-center">{{ t('Loading......') }}</div>
           <div v-else-if="cfgError" class="text-red-500 py-8 text-center">⚠ {{ cfgError }}</div>
           <div v-else class="space-y-5">
@@ -353,15 +353,15 @@ app.component('security-center', {
             <el-card shadow="never" class="border">
               <template #header>
                 <div class="flex items-center gap-2 font-semibold">
-                  <i class="fa-solid fa-layer-group"></i> Fence Mode
+                  <i class="fa-solid fa-layer-group"></i> {{ t('Fence Mode') }}
                 </div>
               </template>
               <div class="flex items-center justify-between">
                 <div>
                   <div class="text-sm font-medium">fence_mode</div>
                   <div class="text-xs text-gray-500 mt-1">
-                    performance (0): fully disable software fence, rely on hardware；
-                    security (1): full fence check (recommended)
+                    {{ t('performance (0): fully disable software fence, rely on hardware；') }}
+                    {{ t('security (1): full fence check (recommended)') }}
                   </div>
                 </div>
                 <el-switch
@@ -377,11 +377,11 @@ app.component('security-center', {
             <el-card shadow="never" class="border">
               <template #header>
                 <div class="flex items-center gap-2 font-semibold">
-                  <i class="fa-solid fa-ban"></i> Disable SIP Methods
+                  <i class="fa-solid fa-ban"></i> {{ t('Disable SIP Methods') }}
                 </div>
               </template>
               <div class="text-xs text-gray-500 mb-3">
-                Requests matching disabled methods are silently dropped. Bitmap (1<<(idx-1)), 0=allow.
+                {{ t('Requests matching disabled methods are silently dropped. Bitmap (1<<(idx-1)), 0=allow.') }}
               </div>
               <div class="grid grid-cols-4 gap-3">
                 <el-checkbox v-for="m in methodList" :key="m.name"
@@ -392,7 +392,7 @@ app.component('security-center', {
                 </el-checkbox>
               </div>
               <div class="mt-3 text-sm">
-                Current bitmap：<span class="font-mono text-red-500">0x{{ cfg.method_blocked.toString(16) }}</span>
+                {{ t('Current bitmap') }}：<span class="font-mono text-red-500">0x{{ cfg.method_blocked.toString(16) }}</span>
               </div>
             </el-card>
 
@@ -400,7 +400,7 @@ app.component('security-center', {
             <el-card shadow="never" class="border">
               <template #header>
                 <div class="flex items-center gap-2 font-semibold">
-                  <i class="fa-solid fa-triangle-exclamation"></i> Auto-Ban (fail2ban)
+                  <i class="fa-solid fa-triangle-exclamation"></i> {{ t('Auto-Ban (fail2ban)') }}
                 </div>
               </template>
 
@@ -424,7 +424,7 @@ app.component('security-center', {
                 <div>
                   <label class="text-xs text-gray-500 block mb-1">
                     <i class="fa-solid fa-crosshairs text-orange-500 mr-1"></i>
-                    Fail Threshold（次 / 窗口）
+                    {{ t('Fail Threshold（次 / 窗口）') }}
                   </label>
                   <el-input-number v-model="cfg.authfail_threshold"
                     :min="1" :max="1000" :step="1" size="small"
@@ -480,72 +480,72 @@ app.component('security-center', {
             <div class="flex justify-end gap-2">
               <el-button size="small" @click="loadCfg">{{ t('Reload') }}</el-button>
               <el-button size="small" type="primary" :loading="cfgSaving" @click="saveCfg">
-                <i class="fa-solid fa-floppy-disk"></i> Save & Push to Core
+                <i class="fa-solid fa-floppy-disk"></i> {{ t('Save & Push to Core') }}
               </el-button>
             </div>
           </div>
         </el-tab-pane>
 
         <!-- Tab 4: Firewall (nftables kernel DROP) -->
-        <el-tab-pane label="Firewall (nftables)" name="fw">
+        <el-tab-pane :label="t('Firewall (nftables)')" name="fw">
           <div class="flex items-center justify-between mb-3">
             <div class="text-sm text-gray-500">
-              nftables table <span class="font-mono">inet nsbc_ban</span> -
-              kernel DROP at NIC. Auto-sync every 60s from core ban list.
+              {{ t('nftables table') }} <span class="font-mono">inet nsbc_ban</span> -
+              {{ t('kernel DROP at NIC. Auto-sync every 60s from core ban list.') }}
             </div>
             <div class="flex items-center gap-2">
               <el-button size="small" @click="loadFw">
-                <i class="fa-solid fa-rotate"></i> Refresh
+                <i class="fa-solid fa-rotate"></i> {{ t('Refresh') }}
               </el-button>
               <el-button size="small" type="primary" :loading="fwSyncing"
                 @click="fwSync">
-                <i class="fa-solid fa-arrows-rotate"></i> Sync From Core
+                <i class="fa-solid fa-arrows-rotate"></i> {{ t('Sync From Core') }}
               </el-button>
             </div>
           </div>
 
-          <div v-if="fwLoading" class="text-gray-400 py-8 text-center">Loading...</div>
-          <div v-else-if="fwError" class="text-red-500 py-8 text-center">Error: {{ fwError }}</div>
+          <div v-if="fwLoading" class="text-gray-400 py-8 text-center">{{ t('Loading...') }}</div>
+          <div v-else-if="fwError" class="text-red-500 py-8 text-center">{{ t('Error') }}: {{ fwError }}</div>
           <div v-else-if="!fwIps || !fwIps.length" class="text-gray-400 py-8 text-center">
-            nftables ban set is empty
+            {{ t('nftables ban set is empty') }}
           </div>
           <el-table v-else :data="fwIps" size="small" border>
-            <el-table-column label="IP Address" min-width="180">
+            <el-table-column :label="t('IP Address')" min-width="180">
               <template #default="{ row }">
                 <span class="font-mono">{{ row }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="Action" width="120" align="center">
+            <el-table-column :label="t('Action')" width="120" align="center">
               <template #default="{ row }">
                 <el-button size="small" type="danger" plain
-                  @click="fwDel(row)">Remove</el-button>
+                  @click="fwDel(row)">{{ t('Remove') }}</el-button>
               </template>
             </el-table-column>
           </el-table>
 
           <div v-if="missingFwIps && missingFwIps.length" class="mt-3 text-xs text-yellow-600">
             <i class="fa-solid fa-triangle-exclamation"></i>
-            {{ missingFwIps.length }} core-banned IP(s) missing from nftables - click "Sync From Core".
+            {{ missingFwIps.length }} {{ t('core-banned IP(s) missing from nftables - click "Sync From Core".') }}
           </div>
 
           <!-- manually add to nftables only (pre-block before auto-ban threshold) -->
           <el-card shadow="never" class="border mt-4">
             <div class="flex items-center gap-2 font-semibold text-sm mb-2">
               <i class="fa-solid fa-circle-plus text-blue-500"></i>
-              Add to nftables only (pre-block, skips core)
+              {{ t('Add to nftables only (pre-block, skips core)') }}
             </div>
             <div class="flex items-end gap-2">
               <div class="flex-1">
-                <el-input v-model="fwAddIp" size="small" placeholder="e.g. 1.2.3.4" clearable />
+                <el-input v-model="fwAddIp" size="small" :placeholder="t('e.g. 1.2.3.4')" clearable />
               </div>
               <el-button size="small" type="primary" :loading="fwAdding"
                 :disabled="!fwAddIp" @click="fwAdd">
-                <i class="fa-solid fa-plus"></i> Add
+                <i class="fa-solid fa-plus"></i> {{ t('Add') }}
               </el-button>
             </div>
             <div class="text-xs text-yellow-600 mt-2">
-              This does NOT create a core ban entry - will NOT survive auto-sync (60s).
-              Use "Ban Now" in Tab 1 to block at both layers.
+              {{ t('This does NOT create a core ban entry - will NOT survive auto-sync (60s).') }}
+              {{ t('Use "Ban Now" in Tab 1 to block at both layers.') }}
             </div>
           </el-card>
         </el-tab-pane>
@@ -632,11 +632,11 @@ app.component('security-center', {
 
     const valueLabel = computed(() => {
       switch (form.type) {
-        case 'ip_cidr': return 'IP / CIDR';
+        case 'ip_cidr': return t('IP / CIDR');
         case 'ua': return t('UA Substring');
         case 'called_prefix': return t('Callee Number Prefix');
         case 'caller_prefix': return t('Caller ID Prefix');
-        default: return 'Value';
+        default: return t('Value');
       }
     });
     const valuePlaceholder = computed(() => {
@@ -645,7 +645,7 @@ app.component('security-center', {
         case 'ua': return t('e.g. friendly-scanner (case-insensitive substring)');
         case 'called_prefix': return t('e.g. 100* or 100 (exact)');
         case 'caller_prefix': return t('e.g. 900*');
-        default: return 'Value';
+        default: return t('Value');
       }
     });
 
@@ -792,8 +792,8 @@ app.component('security-center', {
     function unbanTitle(row) {
       const synced = fwIps.value.includes(row.ip);
       if (synced)
-        return 'Unban ' + row.ip + ' ?\nClear core ban + remove nftables kernel DROP';
-      return 'Unban ' + row.ip + ' ?\nClear core ban (not yet in nftables anyway)';
+        return t('Unban') + ' ' + row.ip + ' ?\n' + t('Clear core ban + remove nftables kernel DROP');
+      return t('Unban') + ' ' + row.ip + ' ?\n' + t('Clear core ban (not yet in nftables anyway)');
     }
 
     // Observing 行的 "Ban Now" 快捷按钮

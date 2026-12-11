@@ -278,7 +278,7 @@ bridge_offer_hook() + bridge_rewrite_sdp() 按呼叫决策：
 
 ## 第三部分 — Web（nsbc-web）→ 核心控制面
 
-Web 边车通过两条 UDS 通道驱动上述链路（C 核心不访问数据库）：
+Web 边车通过三条 UDS 通道驱动上述链路（C 核心不访问数据库）：
 
 ```mermaid
 flowchart LR
@@ -292,7 +292,7 @@ flowchart LR
         RL["reload_commands.c :47<br/>dp_rules_reload_json 等"]
     end
     subgraph EV["事件推送"]
-        DS["data.sock<br/>C → Web SSE"]
+        DS["data_push.sock<br/>C → Web SSE"]
         SSE["/calls/stream SSE<br/>app-core.js:1143"]
     end
 

@@ -482,12 +482,20 @@ fn find_config(explicit: Option<&str>) -> Option<PathBuf> {
 
 /// 主配置文件路径：显式 -c > 自动发现 > <exe_dir>/conf/nsbc.yaml。
 /// 向导把生成的 db.dsn / auth.jwt_secret 写回这里，保持“所有配置只在 nsbc.yaml”。
+///
+/// 返回值一律是**绝对且无 `..` 的规范路径**：向导会用它推导默认库路径
+/// `<conf 的上级>/db/web.db`，再把该路径拼进 `db.dsn` 写回 YAML。
+/// 若此处返回相对路径，`db.dsn` 写回的是相对串：建库时按 CWD 解析、
+/// 重启后 `Config::load` 按 cfg_dir 解析，两套基准不一致 ⇒
+/// 库文件找不到 ⇒ 反复判定“未配置” ⇒ 初始化向导死循环。
 pub(crate) fn config_file_path(config_path: Option<&str>) -> PathBuf {
     if let Some(p) = config_path.map(PathBuf::from).filter(|p| p.exists()) {
-        return p;
+        // canonicalize：消解 `..` 与相对段，同时跟随软链写回真实文件
+        return std::fs::canonicalize(&p).unwrap_or(p);
     }
     if let Some(p) = find_config(None) {
-        return p;
+        // 自动发现可能命中 <exe_dir>/../conf/nsbc.yaml（含 `..`），同样需要规范化
+        return std::fs::canonicalize(&p).unwrap_or(p);
     }
     let exe_dir = std::env::current_exe()
         .ok()

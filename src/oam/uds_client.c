@@ -738,10 +738,26 @@ static void dispatch_frame(const uint8_t *frame, size_t len)
     free(full_payload);
 }
 
+/* UDS 对端 uid 的信任判定 —— 调用点在 recv_cmd_once()。
+ *
+ * 信任名单（2026-12 起放宽）：
+ *   - uid 0（root）：运维用 nsbc_cli 直连核心的既有路径
+ *   - 与本进程相同的 uid：核心与边车跑在同一个专用服务账号下（同 uid 互信）
+ * 之前只认 uid 0，导致核心+边车被迫整体以 root 运行（部署侧要求"独立普通账号"
+ * 就必须先解开这条）。放宽后信任边界仍是"仅本机、同账号或 root 的进程"。
+ */
+static int uds_peer_uid_trusted(uid_t peer_uid)
+{
+    if (peer_uid == 0) return 1;                  /* root：运维直连 */
+    if (peer_uid == geteuid()) return 1;         /* 同服务账号：核心 ↔ 边车 */
+    return 0;
+}
+
 /* datagram 收帧 —— 天然一帧一 recv，分片帧在 dispatch_frame 里累积/完成。
- * recvmsg 替代 recv：用 SCM_CREDENTIALS 拿 peer uid，非 root 发来的 datagram
+ * recvmsg 替代 recv：用 SCM_CREDENTIALS 拿 peer uid，不在信任名单里的 datagram
  * 直接丢弃（安全修复 P0-5）。Linux ≥ 2.6.8 支持，Ubuntu 22.04 肯定可用。
- * 内核不支持时（CMSG_FIRSTHDR 返回 NULL）退回到"仅本机可达"信任模型。 */
+ * 内核不支持时（CMSG_FIRSTHDR 返回 NULL）退回到"仅本机可达"信任模型。
+ */
 static int recv_cmd_once(void)
 {
     uint8_t frame[NSBC_MAX_FRAME];
@@ -767,12 +783,12 @@ static int recv_cmd_once(void)
                 cmsg->cmsg_type  == SCM_CREDENTIALS) {
                 struct ucred *uc = (struct ucred *)CMSG_DATA(cmsg);
                 peer_uid = uc->uid;
-                if (peer_uid != 0) {
+                if (!uds_peer_uid_trusted(peer_uid)) {
                     uid_ok = 0;
                     llog(LOG_WARN, "uds",
-                         "drop datagram from non-root uid=%u "
-                         "(CMD_REQ requires peer uid=0)",
-                         (unsigned)peer_uid);
+                         "drop datagram from untrusted uid=%u "
+                         "(CMD_REQ requires uid=0 or same uid=%u)",
+                         (unsigned)peer_uid, (unsigned)geteuid());
                 } else {
                     uid_ok = 1;
                 }

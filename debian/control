@@ -1,0 +1,38 @@
+Source: nsbc
+Section: net
+Priority: optional
+Maintainer: Li Hao <1354608370@qq.com>
+Build-Depends: debhelper-compat (= 13),
+               dpkg-dev,
+               pkg-config,
+               libssl-dev,
+               libsrtp2-dev,
+               libpcre2-dev,
+               libedit-dev,
+               libsqlite3-dev,
+               cargo,
+               rustc,
+               nodejs,
+               npm,
+               python3
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: nsbc
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends},
+         adduser,
+         libatomic1
+Recommends: cron
+Description: NSBC — unified SIP stack / media switch / call control daemon
+ NSBC (Next-generation SBC) 是一个统一守护进程，把 SIP 协议栈、媒体桥接、
+ 呼叫控制与 Web 管理控制台合并部署：
+ .
+   * nsbcd     — C 核心（SIP 信令、媒体桥、模块加载）
+   * nsbc-web  — Rust 边车（HTTP API、事件接收、Web 控制台静态资源）
+   * nsbc_cli  — 运维命令行客户端（连 /var/run/nsbc/control.sock）
+ .
+ 核心与边车通过 Unix Domain Socket 通信（/run/nsbc），因此必须安装在同一
+ 主机上。二者以同一个非特权系统账号 nsbc 运行。
+ .
+ 本包安装 systemd 单元 nsbcd.service / nsbc-web.service，安装后自动启用。
