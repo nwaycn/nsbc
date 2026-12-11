@@ -184,7 +184,7 @@ let inflight = false; // in-flight 互斥
 
 // Tab 切换（REQ-SEC-005: malicious filter）
 const tabs = computed(() => [
-  { key: 'all', label: t('All'), icon: '📋' },
+  { key: 'all', label: t('All records'), icon: '📋' },
   { key: 'normal', label: t('Normal'), icon: '✅' },
   { key: 'malicious', label: t('Malicious'), icon: '⚠️' },
 ]);
