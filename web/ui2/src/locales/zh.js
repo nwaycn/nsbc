@@ -30,6 +30,7 @@ export default {
   "Add node": "添加节点",
   "Add time rule": "添加时间段",
   "All": "全选",
+  "All records": "全部",
   "answer (auto-answer)": "answer（应答）",
   "Answer time": "接通时间",
   "Application (optional)": "应用（可选）",
