@@ -1117,11 +1117,8 @@ static void relay_recv_one(rtp_relay_t *r, int side, int is_rtcp,
         nsbc_sa_t src;
         struct sockaddr_storage ss;
         socklen_t sl = sizeof(ss);
-        /* 2026-11-26 本仓修：声明处初始化。
-         * 上游新增 srtp_lane 分支后，GCC 12 -O2 报 'n' may be used uninitialized
-         * （relay_recv_one 内有 goto packet_ready 跨块跳转，GCC 分析保守）。
-         * 实际每条路径在使用前都会给 n 赋值，但初始化成 -1 可保证万一漏赋值
-         * 时读到的是确定值而不是栈垃圾。 */
+        /* GCC 12 -O2 因 goto packet_ready 跨块跳转误报 'n' may be used uninitialized
+         * （实际每条路径使用前都已赋值），-Werror 下不初始化编译不过。 */
         ssize_t n = -1;
 
         if (srtp_lane) {

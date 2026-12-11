@@ -1,17 +1,11 @@
 <template>
-  <header class="topbar sticky top-0 z-40 h-14 flex items-center gap-3 px-4 flex-shrink-0">
-    <!-- 左：品牌 -->
-    <div class="w-60 flex items-center gap-2 flex-shrink-0">
-      <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center shadow-lg shadow-blue-600/20">
-        <i class="fa-solid fa-server text-white text-sm"></i>
-      </div>
-      <span class="topbar-brand font-semibold text-sm">{{ t('NSBC Console') }}</span>
-    </div>
-
+  <!-- 顶栏只管「全局作用域 + 账号」；品牌与折叠开关已移入侧栏头，
+       顶栏不再需要跟着侧栏宽度伸缩（原实现里品牌块 w-60↔w-14 会让按钮飞出 200px）。 -->
+  <header class="shell-topbar">
     <!-- 左：当前租户（作用域切换） -->
-    <div class="flex items-center gap-2 min-w-0 flex-shrink-0" :title="t('Current Tenant')">
-      <i class="fa-solid fa-building text-blue-500"></i>
-      <el-select v-model="tenantId" size="small" style="width:190px"
+    <div class="topbar-scope" :title="t('Current Tenant')">
+      <i class="fa-solid fa-building text-[13px]"></i>
+      <el-select v-model="tenantId" size="small" style="width:170px"
         :placeholder="t('Loading...')" :loading="tenantLoading"
         @change="changeTenant">
         <el-option v-for="to in tenantOptions" :key="to.value" :value="to.value" :label="to.label"></el-option>
@@ -19,7 +13,7 @@
     </div>
 
     <!-- 右：语言 → 主题 → 头像 -->
-    <div class="flex-1 flex items-center justify-end gap-1.5 min-w-0">
+    <div class="flex-1 flex items-center justify-end gap-1 min-w-0">
       <el-dropdown trigger="click" @command="onLangCommand">
         <button class="topbar-btn" :title="t('Language')">
           <i class="fa-solid fa-globe"></i>
@@ -63,13 +57,8 @@
         </template>
       </el-dropdown>
 
+      <!-- 旧版 UI 入口在头像菜单里（见 UserMenu.vue） -->
       <UserMenu />
-
-      <!-- 回旧版纯静态 UI（两版并存对照） -->
-      <a href="/index.html" class="topbar-btn" :title="t('Legacy UI')">
-        <i class="fa-solid fa-code-branch"></i>
-        <span class="text-sm hidden lg:inline">{{ t('Legacy UI') }}</span>
-      </a>
     </div>
   </header>
 </template>

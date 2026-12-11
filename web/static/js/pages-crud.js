@@ -366,7 +366,7 @@ app.component('dialplan-rules', {
             </el-select>
             <div class="text-xs text-slate-400 mt-1">{{ t('internal = default.xml；external = public.xml，两个 context 规则完全隔离') }}</div>
           </el-form-item>
-          <el-form-item :label="'源 IP 准入 CIDR（多网段逗号分隔）' + (form.profile_name === 'external' ? t(' — 外部Gateway请填运营商 IP') : t(' — 默认 0.0.0.0/0 放行，生产建议按规则收紧')">
+          <el-form-item :label="'源 IP 准入 CIDR（多网段逗号分隔）' + (form.profile_name === 'external' ? t(' — 外部Gateway请填运营商 IP') : t(' — 默认 0.0.0.0/0 放行，生产建议按规则收紧'))">
             <el-input v-model="form.src_ip_cidr" placeholder="0.0.0.0/0 或 10.0.0.0/8,192.168.0.0/16 等"></el-input>
           </el-form-item>
           <el-form-item :label="t('CalleeMatch Expression')">
@@ -528,7 +528,7 @@ app.component('dialplan-rules', {
                 <el-option :value="2" :label="t('Force OFF')"></el-option>
               </el-select>
             </el-form-item>
-          </el-divider>
+          </div>
           <div class="grid grid-cols-2 gap-4">
             <el-form-item label="接通后最大通话时长 (秒)">
               <el-input-number v-model="form.sched_hangup_s" :min="0" :max="86400" :step="60"

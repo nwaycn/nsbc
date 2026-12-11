@@ -32,6 +32,15 @@ async fn static_handler(uri: Uri) -> Response {
     }
     // Prevent directory traversal: strip all ../
     let clean = path.replace("..", "");
+    // ui2 是 Vue Router history 模式的 SPA：/ui2/<route> 这类深链在磁盘上没有
+    // 对应文件，直接 404 会让「收藏 / 直接贴地址」都用不了 ⇒ 回落到 ui2/index.html，
+    // 由前端路由接管。带扩展名的路径（assets/*、*.js）照常按真实文件返回，
+    // 缺文件时 404 比回落成 HTML 更明确。
+    if let Some(sub) = clean.strip_prefix("ui2/") {
+        if sub.is_empty() || !sub.contains('.') {
+            return serve("ui2/index.html").await;
+        }
+    }
     serve(&clean).await
 }
 

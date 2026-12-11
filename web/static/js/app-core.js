@@ -652,7 +652,7 @@ const DialplanActionEditor = {
         <div class="text-[11px] text-gray-500 font-semibold pt-2">{{ t('─ Extra SIP Headers (injected into extra block) ─') }}</div>
         <div class="struct-row">
           <span class="struct-label w-40 shrink-0">sip_invite_pid_params</span>
-          <input v-model="action.sip_invite_pid_params" :placeholder="t('e.g. P-Asserted-Identity: <sip:...>')"
+          <input v-model="action.sip_invite_pid_params" :placeholder="t('e.g. P-Asserted-Identity: <sip:...>')">
           <span class="hint">{{ t('full header line or shorthand') }}</span>
         </div>
         <div class="struct-row flex-wrap items-start">

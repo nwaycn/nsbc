@@ -1,13 +1,8 @@
-# ============================================================
 # NSBC 本地栈（核心 nsbcd + 边车 nsbc-web 在同一容器内）
-#
 #   docker compose -f deploy/docker/compose.yml up -d --build
 #   docker compose -f deploy/docker/compose.yml logs -f
 #   docker compose -f deploy/docker/compose.yml down
-#
-# 状态目录（conf/tls/db/logs）直接挂仓库本机目录，
-# 容器里改配置、跑出来的 DB 和日志都在你工作区里，改完刷新浏览器即可。
-# ============================================================
+# conf/tls/db/logs 直接挂仓库本机目录：容器里改的配置、跑出的 DB 和日志都留在工作区。
 name: nsbc-local
 
 services:
@@ -19,37 +14,43 @@ services:
     container_name: nsbc-local
     restart: unless-stopped
     environment:
-      # ⚠️ 2026-11-26 上游改了 DB 引导逻辑：conf/nsbc.yaml 的 `db.dsn` 留空时，
-      # 边车**不再隐式接管** db/web.db，而是进入「首次运行 Web 初始化向导」
-      # （向导会生成新的 JWT 密钥与初始管理员密码并写回 yaml）。
-      # 本地栈要保留 admin/Admin123 + 已有 SQLite ⇒ 显式指定 DSN 跳过向导。
-      # DSN 用**绝对路径**（边车 CWD 是 /opt/nsbc/web，相对路径会解析错）。
+      # 显式指定 DSN 跳过「首次运行 Web 初始化向导」（向导会重写 yaml、换掉 admin/Admin123）。
+      # 必须绝对路径：边车 CWD 是 /opt/nsbc/web，相对路径会解析错。
       # 优先级：NSBC_DB_DSN > yaml 的 db.dsn > 遗留库 > 向导。
       - NSBC_DB_DSN=sqlite:///opt/nsbc/db/web.db
+      # JWT 签名密钥走文件而非环境变量，避免出现在 docker inspect / ps 输出里。
+      # 与 deploy/systemd/nsbc-web.service:50 对齐；文件优先于 conf/nsbc.yaml 的
+      # auth.jwt_secret（仓库里那份是开源公开默认值，生产必须换掉）。
+      # 宿主机文件必须已存在且 >=32 字节：sudo sh -c "openssl rand -hex 32 | tr -d '\n' > /etc/nsbc/jwt.secret"
+      - NSBC_JWT_SECRET_FILE=/etc/nsbc/jwt.secret
+      # Web 侧安全审计日志（YAML 的 audit.file 是死配置，只认这个环境变量）
+      - NSBC_AUDIT_FILE=/opt/nsbc/logs/audit.jsonl
+      # 录音目录用绝对路径，避免 C/Rust 两侧 exe_dir 基准不一致
+      - NSBC_RECORDING_PATH=/var/lib/nsbc/recordings
+      - RUST_LOG=info
     ports:
-      # Web 管理控制台（HTTPS，自签证书）
-      # 上游 conf/nsbc.yaml 的 web.bind 已改为 0.0.0.0:443（容器内端口），
-      # 宿主机侧仍映射到 8443，避免占用宿主 443 且保持访问地址不变。
+      # Web 控制台：容器内 443（上游 web.bind 已改 0.0.0.0:443），宿主仍映射 8443
       - "8443:443"
-      # SIP 内部 profile（0.0.0.0:5060）
+      # SIP 内部 profile
       - "5060:5060/udp"
       - "5060:5060/tcp"
       # SIP TLS
       - "5061:5061/tcp"
-      # SIP 外部 profile（0.0.0.0:5080）
+      # SIP 外部 profile
       - "5080:5080/udp"
       - "5080:5080/tcp"
       - "5081:5081/tcp"
-      # Prometheus 指标（核心默认只绑容器内 127.0.0.1，见 README 说明）
+      # Prometheus 指标
       - "9100:9100"
     volumes:
       - ../../conf:/opt/nsbc/conf
       - ../../tls:/opt/nsbc/tls
       - ../../db:/opt/nsbc/db
       - ../../logs:/opt/nsbc/logs
+      # JWT 密钥只读挂载（单文件 bind：宿主机文件不存在时 Docker 会建成目录并导致启动失败）
+      - /etc/nsbc/jwt.secret:/etc/nsbc/jwt.secret:ro
     healthcheck:
-      # control.sock（核心绑，边车连）+ data 通道两条（边车绑，核心连）
-      # ⚠️ 2026-11 上游把 data.sock 拆成 data_push.sock / data_cmd.sock（双 DGRAM）
+      # control.sock（核心绑，边车连）+ data 两条（边车绑，核心连；2026-11 起拆成 push/cmd 双 DGRAM）
       test: ["CMD-SHELL", "test -S /var/run/nsbc/control.sock && test -S /var/run/nsbc/data_push.sock && test -S /var/run/nsbc/data_cmd.sock"]
       interval: 10s
       timeout: 3s

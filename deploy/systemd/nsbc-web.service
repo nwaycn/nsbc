@@ -1,0 +1,58 @@
+[Unit]
+Description=NSBC management sidecar (Rust) - HTTP API, event receiver
+Documentation=file:///opt/nsbc/conf/nsbc.yaml
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# 必须 root：核心 src/oam/uds_client.c:770 的 recv_cmd_once() 按 SCM_CREDENTIALS 取对端 uid，
+# 非 root 发来的 CMD_REQ 一律丢弃，而边车要经 data_cmd.sock 下发 reload ⇒ 发送方必须 uid=0
+# （上游 Docker 部署同样不设 USER）。折中：跑 root，用下方沙箱项把能封的封掉。
+# ⚠️ 不要加 PrivateTmp=yes：核心把 client socket bind 在 /tmp/nsbc_client_<pid>_{cmd,push}.sock，
+#    两个服务各自私有 /tmp 会让边车 sendto 报 "No such file or directory" ⇒ 全局熔断。
+
+# 边车从 CWD 下的 static/ 读静态资源（web/src/static_files.rs）
+WorkingDirectory=/opt/nsbc/web
+ExecStart=/opt/nsbc/web/nsbc-web -c /opt/nsbc/conf/nsbc.yaml
+
+Restart=always
+RestartSec=3s
+TimeoutStopSec=20s
+KillSignal=SIGTERM
+
+# 与核心共享的 UDS 运行目录（/run/nsbc）；Preserve=yes 保证边车重启不会删掉核心已绑定的 control.sock
+RuntimeDirectory=nsbc
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
+
+# ---- 沙箱 ----
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+# 运维可覆盖的额外变量放这里（- 前缀 = 文件不存在时不报错）
+EnvironmentFile=-/etc/nsbc/nsbc-web.env
+
+# 数据库：绝对路径，跳过首次运行初始化向导
+Environment=NSBC_DB_DSN=sqlite:///opt/nsbc/db/web.db
+# JWT 签名密钥走文件而非环境变量，避免出现在 systemctl show / ps 输出里
+Environment=NSBC_JWT_SECRET_FILE=/etc/nsbc/jwt.secret
+# Web 侧安全审计日志（YAML 的 audit.file 是死配置，只认这个环境变量）
+Environment=NSBC_AUDIT_FILE=/opt/nsbc/logs/audit.jsonl
+# 录音目录用绝对路径，避免 C/Rust 两侧 exe_dir 基准不一致
+Environment=NSBC_RECORDING_PATH=/var/lib/nsbc/recordings
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

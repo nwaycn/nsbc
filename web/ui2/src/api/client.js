@@ -10,7 +10,7 @@ export const API = {
   token: () => localStorage.getItem('nsbc_token'),
   tenantId: () => parseInt(localStorage.getItem('nsbc_tenant_id') || '1', 10) || 1,
   _inflight: new Map(),
-  _refreshing: false,
+  _refreshPromise: null,   // 401 静默续期单飞（见 _ensureRefreshedToken）
 
   headers(hasBody) {
     const h = { 'x-nsbc-api-version': '1' };
@@ -43,6 +43,30 @@ export const API = {
     try { return await promise; } finally { if (method === 'GET') this._inflight.delete(dedupKey); }
   },
 
+  // 401 静默续期（单飞）：并发 401 只发一次 /auth/refresh，其余请求等同一个 Promise。
+  // 必须带 x-nsbc-api-version：后端 apiversion::enforce 对 /api/v1/* 全局 fail-closed
+  // （web/src/main.rs:201），缺头一律 400 API_VERSION_MISMATCH ⇒ 续期永远失败。
+  async _ensureRefreshedToken() {
+    if (!this._refreshPromise) {
+      this._refreshPromise = (async () => {
+        const refreshToken = localStorage.getItem('nsbc_refresh_token');
+        if (!refreshToken) throw new Error('no refresh token');
+        const refreshRes = await fetch(this.base + '/auth/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-nsbc-api-version': '1' },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        if (!refreshRes.ok) throw new Error('refresh failed: ' + refreshRes.status);
+        const rd = await refreshRes.json();
+        localStorage.setItem('nsbc_token', rd.access_token);
+        if (rd.refresh_token) localStorage.setItem('nsbc_refresh_token', rd.refresh_token);
+        window.dispatchEvent(new CustomEvent('nsbc-token-refreshed', { detail: rd.access_token }));
+        return rd.access_token;
+      })().finally(() => { this._refreshPromise = null; });
+    }
+    return this._refreshPromise;
+  },
+
   async _doReq(method, path, body, finalPath, opts) {
     const MAX_429_RETRY = 2;
     let delay = 500;
@@ -59,31 +83,24 @@ export const API = {
         continue;
       }
       if (res.status === 401) {
-        const refreshToken = localStorage.getItem('nsbc_refresh_token');
         const isRefreshReq = path === '/auth/refresh';
-        if (refreshToken && !isRefreshReq && !this._refreshing) {
+        if (!isRefreshReq) {
           try {
-            this._refreshing = true;
-            const refreshRes = await fetch(this.base + '/auth/refresh', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ refresh_token: refreshToken }),
-            });
-            if (refreshRes.ok) {
-              const rd = await refreshRes.json();
-              localStorage.setItem('nsbc_token', rd.access_token);
-              if (rd.refresh_token) localStorage.setItem('nsbc_refresh_token', rd.refresh_token);
-              window.dispatchEvent(new CustomEvent('nsbc-token-refreshed', { detail: rd.access_token }));
-              const retryOpts = Object.assign({}, opts, { headers: this.headers(opts.body !== undefined) });
-              const retryRes = await fetch(this.base + path, retryOpts);
-              if (retryRes.status === 401) { this._forceLogout(); throw new Error('Unauthorized'); }
-              const retryText = await retryRes.text();
-              if (!retryRes.ok) throw new Error(retryText || retryRes.statusText);
-              return retryText ? JSON.parse(retryText) : null;
-            }
+            // 共享单飞续期：并发 401 时只发一次 /auth/refresh，其余请求等同一个 Promise。
+            // 旧版（app-core.js:192）用 _refreshing 布尔量：第二个 401 看到标志为 true 就
+            // 直接跳到 localStorage.clear() + 跳登录页 —— 会把刚续出来的新 token 一起清掉。
+            await this._ensureRefreshedToken();
+            const retryOpts = Object.assign({}, opts, { headers: this.headers(opts.body !== undefined) });
+            // 用 finalPath 重放：GET 的 tenant_id 过滤是在 finalPath 上拼的，
+            // 用原始 path 会丢掉租户过滤、拿到跨租户数据。
+            const retryRes = await fetch(this.base + finalPath, retryOpts);
+            if (retryRes.status === 401) { this._forceLogout(); throw new Error('Unauthorized'); }
+            const retryText = await retryRes.text();
+            if (!retryRes.ok) throw new Error(retryText || retryRes.statusText);
+            return retryText ? JSON.parse(retryText) : null;
           } catch (e) {
-            // refresh 失败 → 落到下面清 localStorage
-          } finally { this._refreshing = false; }
+            // 续期失败 → 落到下面清 localStorage
+          }
         }
         this._forceLogout();
         throw new Error('Unauthorized');
@@ -119,8 +136,20 @@ export const API = {
 
   _forceLogout() {
     StepUp.clear();
+    // 侧边栏的收缩态/分组展开态是界面偏好，强制登出也不该清掉（对齐 auth.js 的 logout）
+    const uiPrefs = {
+      nsbc_sidebar_collapsed: localStorage.getItem('nsbc_sidebar_collapsed'),
+      nsbc_sidebar_groups: localStorage.getItem('nsbc_sidebar_groups'),
+    };
     localStorage.clear();
-    window.location.hash = '#/login';
+    for (const [k, v] of Object.entries(uiPrefs)) {
+      if (v !== null) localStorage.setItem(k, v);
+    }
+    // 通知 auth store 清掉内存态（对齐旧版 app-core.js:225 的 window.__auth.token = null）。
+    // 不清的话 isAuthed 仍为 true，登录表单会渲染在仍可见的顶栏+侧栏外壳里。
+    window.dispatchEvent(new CustomEvent('nsbc-force-logout'));
+    // history 模式下 location.hash 不会触发路由跳转，统一交给 main.js 处理
+    window.dispatchEvent(new CustomEvent('nsbc-goto-login'));
   },
 
   get(p) { return this.req('GET', p); },

@@ -1,0 +1,50 @@
+[Unit]
+Description=NSBC SIP/Media core (C) - SIP stack, media bridge, call control
+Documentation=file:///opt/nsbc/conf/nsbc.yaml
+After=network-online.target nsbc-web.service
+Wants=network-online.target
+# 边车绑 data_push.sock / data_cmd.sock，核心是它们的客户端；
+# 边车挂了要连带停核心，避免核心对着死 socket 空转。
+Requires=nsbc-web.service
+
+[Service]
+Type=simple
+
+# 必须 root：核心 src/oam/uds_client.c:770 的 recv_cmd_once() 按 SCM_CREDENTIALS 取对端 uid，
+# 非 root 发来的 CMD_REQ 一律丢弃，而边车要经 data_cmd.sock 下发 reload ⇒ 发送方必须 uid=0
+# （上游 Docker 部署同样不设 USER）。折中：跑 root，用下方沙箱项把能封的封掉。
+# ⚠️ 不要加 PrivateTmp=yes：核心把 client socket bind 在 /tmp/nsbc_client_<pid>_{cmd,push}.sock，
+#    两个服务各自私有 /tmp 会让边车 sendto 报 "No such file or directory" ⇒ 全局熔断。
+
+# nsbcd 与 mod/ 必须同级（运行期按 <exe_dir>/mod/mod.load 找动态模块）
+WorkingDirectory=/opt/nsbc
+ExecStart=/opt/nsbc/nsbcd -c /opt/nsbc/conf/nsbc.yaml
+
+# 先边车、后核心：等两条 data 通道 bind 出来再拉核心，否则核心连不上 data socket
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 150); do [ -S /run/nsbc/data_push.sock ] && [ -S /run/nsbc/data_cmd.sock ] && exit 0; sleep 0.2; done; echo "nsbc: data channel not ready after 30s" >&2; exit 1'
+
+Restart=always
+RestartSec=3s
+TimeoutStopSec=20s
+KillSignal=SIGTERM
+
+RuntimeDirectory=nsbc
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
+
+# ---- 沙箱 ----
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
