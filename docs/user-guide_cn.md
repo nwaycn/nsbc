@@ -148,7 +148,7 @@ cargo build --release
 cargo build --features acme --release
 ```
 
-Rust 旁车进程（`nsbc-web`）是一个独立进程，提供管理控制台并将配置存储在 SQLite/Postgres/MySQL 中。它通过 Unix 域套接字与 `nsbcd` 通信（`/var/run/nsbc/control.sock` 用于命令，`/var/run/nsbc/data.sock` 用于实时事件）。
+Rust 旁车进程（`nsbc-web`）是一个独立进程，提供管理控制台并将配置存储在 SQLite/Postgres/MySQL 中。它通过三条 Unix 域套接字与 `nsbcd` 通信：`/var/run/nsbc/control.sock` 用于命令（明文行协议）、`/var/run/nsbc/data_push.sock` 用于实时事件推送（单向）、`/var/run/nsbc/data_cmd.sock` 用于配置拉取与重载下发（双向）。
 
 ---
 
@@ -456,7 +456,7 @@ Web 控制台提供以下实时面板：
 - **安全中心** — 动态封禁列表、围栏规则、全局配置
 - **指标** — Prometheus 抓取端点显示
 
-数据通过 `data.sock` 使用广播通道从 nsbcd → nsbc-web 传输，默认轮询间隔为 5 秒。
+数据通过 `data_push.sock` 使用广播通道从 nsbcd → nsbc-web 传输，默认轮询间隔为 5 秒。
 
 ---
 
@@ -604,7 +604,7 @@ nsbc_cli help                         # 显示所有命令
 
 ### 10.3 事件总线 / 订阅
 
-C 核心在事件总线上发布结构化事件，客户端可通过 ESL 或 data.sock 订阅。
+C 核心在事件总线上发布结构化事件，客户端可通过 ESL 或 data_push.sock 订阅。
 
 核心事件类型：
 

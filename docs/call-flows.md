@@ -278,7 +278,7 @@ bridge_offer_hook() + bridge_rewrite_sdp() decide per call:
 
 ## Part 3 — Web (nsbc-web) → Core control path
 
-The web sidecar drives the above call chains through two UDS channels (no DB access from C core):
+The web sidecar drives the above call chains through three UDS channels (no DB access from C core):
 
 ```mermaid
 flowchart LR
@@ -292,7 +292,7 @@ flowchart LR
         RL["reload_commands.c :47<br/>dp_rules_reload_json etc."]
     end
     subgraph EV["Event push"]
-        DS["data.sock<br/>C → Web SSE"]
+        DS["data_push.sock<br/>C → Web SSE"]
         SSE["/calls/stream SSE<br/>app-core.js:1143"]
     end
 
