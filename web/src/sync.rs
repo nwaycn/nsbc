@@ -71,10 +71,17 @@ pub fn normalize_queue_members(members_json: &str) -> Vec<String> {
             .filter_map(|v| match v {
                 serde_json::Value::String(s) if !s.is_empty() => Some(s),
                 serde_json::Value::Object(o) => {
-                    let on = o
-                        .get("enabled")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(true);
+                    // ★ enabled 可能是布尔，也可能是数字 0/1（历史数据 / 手写 SQL）。
+                    //   原来只用 as_bool()，数字会返回 None ⇒ unwrap_or(true) ⇒
+                    //   明明标了 enabled=0 的成员照样被推给内核、照样振铃。
+                    let on = o.get("enabled").map(|x| match x {
+                        serde_json::Value::Bool(b) => *b,
+                        serde_json::Value::Number(n) => {
+                            n.as_i64().map(|i| i != 0).unwrap_or(true)
+                        }
+                        serde_json::Value::Null => true,
+                        _ => true,
+                    }).unwrap_or(true);
                     if !on {
                         return None;
                     }

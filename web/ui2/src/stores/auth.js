@@ -78,6 +78,9 @@ export function useAuth() {
       if (v !== null) localStorage.setItem(k, v);
     }
     clearSession();
+    // 主动登出也要掐掉 SSE 长连接（utils/sse.js 监听这个事件）。
+    // 之前只有 401 强制登出路径会派发，正常登出时 SSE 仍带着旧 token 存活。
+    window.dispatchEvent(new CustomEvent('nsbc-force-logout'));
     // history 模式下不能用 location.hash —— 它只改 hash 不改路径，router 不会跳。
     // 统一走 CustomEvent，由 main.js（router 在手边）执行 router.push。
     window.dispatchEvent(new CustomEvent('nsbc-goto-login'));

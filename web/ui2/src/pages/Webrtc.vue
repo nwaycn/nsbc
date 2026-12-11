@@ -28,7 +28,8 @@
                  :placeholder="t('nsbc.local · SIP auth realm / tenant unique id')" /></div>
       </div>
       <div class="flex gap-2 items-center">
-        <el-button v-if="!registered" type="primary" size="small" @click="doRegister">
+        <el-button v-if="!registered" type="primary" size="small" @click="doRegister"
+          :loading="registering" :disabled="registering">
           <i class="fa-solid fa-right-to-bracket mr-1"></i>{{ t('Register') }}
         </el-button>
         <el-button v-else type="danger" size="small" @click="doUnregister">
@@ -381,6 +382,7 @@ const target = ref('');
 
 const ua = shallowRef(null);
 const registered = ref(false);
+const registering = ref(false);   // Register 进行中（防连点重复建 UA）
 const regStatus = ref(t('Not registered'));
 const regClass = ref('text-gray-400');
 
@@ -545,6 +547,10 @@ function _setupLocalPreview(pc) {
 
 // ======== Register ========
 async function doRegister() {
+  // ★ 防重入：原来没有任何保护，连点两次 Register 会建出两个 UA，
+  //   前一个既没被 unregister 也没被 stop，一直活到刷新页面（还在占着 WSS 连接）。
+  if (registering.value) return;
+  registering.value = true;
   let JsSIP = null;
   try {
     JsSIP = await loadJsSIP();
@@ -552,13 +558,17 @@ async function doRegister() {
     ElMessage.error(t('JsSIP is not loaded! Check the script src in index.html'));
     regStatus.value = '❌ ' + t('Error');
     regClass.value = 'text-red-500';
+    registering.value = false;
     return;
   }
   regStatus.value = t('Connecting...'); regClass.value = 'text-yellow-600';
 
   try {
     const socket = new JsSIP.WebSocketInterface(wssServer.value);
-    ua.value = markRaw(new JsSIP.UA({
+    // ★ 抓住本次创建的实例：回调里不能再读共享的 ua.value。
+    //   原来 ua.value.on('connected', () => ua.value.register()) 读的是当前 ua.value，
+    //   一旦重复 Register，前一个 UA 的 connected 回调会去 register 后一个实例。
+    const instance = markRaw(new JsSIP.UA({
       sockets: [socket],
       uri: 'sip:' + username.value + '@' + realm.value,
       password: password.value,
@@ -568,13 +578,22 @@ async function doRegister() {
       connection_recovery_min_interval: 2,
       connection_recovery_max_interval: 30,
     }));
+    ua.value = instance;
 
-    ua.value.on('connecting',   () => pushSipLog('🔌 JsSIP connecting...'));
-    ua.value.on('connected',    () => { pushSipLog('🔌 JsSIP connected'); ua.value.register(); });
-    ua.value.on('disconnected', () => pushSipLog('🔌 JsSIP disconnected'));
+    instance.on('connecting',   () => pushSipLog('🔌 JsSIP connecting...'));
+    instance.on('connected',    () => { pushSipLog('🔌 JsSIP connected'); instance.register(); });
+    instance.on('disconnected', () => pushSipLog('🔌 JsSIP disconnected'));
+    // 传输层建连失败（网络不通等）：必须放开 Register 按钮，否则永远卡在 loading
+    instance.on('failed', (e) => {
+      registering.value = false;
+      regStatus.value = '❌ ' + t('Register failed');
+      regClass.value = 'text-red-500';
+      pushSipLog('<span class="text-red-500">TRANSPORT FAILED</span> ' + escapeHtml(e && e.cause ? e.cause : ''));
+    });
 
-    ua.value.on('registered', () => {
+    instance.on('registered', () => {
       registered.value = true;
+      registering.value = false;
       regStatus.value = '✅ Registered ' + username.value;
       regClass.value = 'text-green-600';
       pushSipLog('<span class="text-green-400">REGISTERED</span> as ' + escapeHtml(username.value));
@@ -586,19 +605,20 @@ async function doRegister() {
         ringCtx.resume().catch(() => {});
       }
     });
-    ua.value.on('unregistered', () => {
+    instance.on('unregistered', () => {
       registered.value = false;
       regStatus.value = t('Not registered');
       regClass.value = 'text-gray-400';
       pushSipLog('<span class="text-gray-400">UNREGISTERED</span>');
     });
-    ua.value.on('registrationFailed', (e) => {
+    instance.on('registrationFailed', (e) => {
+      registering.value = false;
       regStatus.value = '❌ ' + t('Register failed');
       regClass.value = 'text-red-500';
       pushSipLog('<span class="text-red-500">REGISTRATION FAILED</span> ' + escapeHtml(e.cause));
     });
 
-    ua.value.on('sip', (e) => {
+    instance.on('sip', (e) => {
       try {
         if (e.direction === 'incoming') {
           if (e.response) pushSipLog('← ' + e.response.status_code);
@@ -610,7 +630,7 @@ async function doRegister() {
     });
 
     // ★ 统一 Session 事件绑定（Incoming路径 + Outgoing call路径都走这里）
-    ua.value.on('newRTCSession', (e) => {
+    instance.on('newRTCSession', (e) => {
       const sess = e.session;
       const from = sess.remote_identity?.uri?.toString() || '?';
 
@@ -636,7 +656,7 @@ async function doRegister() {
       }
     });
 
-    ua.value.start();
+    instance.start();
   } catch (e) {
     regStatus.value = '❌ ' + t('Error');
     regClass.value = 'text-red-500';

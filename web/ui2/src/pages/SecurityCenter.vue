@@ -67,13 +67,16 @@
         <el-alert type="info" :closable="false" class="mb-3"
           :title="t('Auto-ban when the same IP hits the REGISTER auth failure threshold within the counting window; while banned its REGISTER/INVITE are silently dropped. Observing = count below threshold; it unbans automatically once the remaining time reaches zero. Click Unban to clear it immediately. Restarting nsbcd also clears the table.')" />
 
+        <!-- 错误横幅独立于表格：/security/bans 与 /security/firewall 是两路独立请求，
+             只想屏蔽掉那一路出错时，bans 的真实数据仍要看得见。
+             同时：有 error 时不再显示「无封禁记录」——那正是后端挂了时的误导。 -->
+        <div v-if="error && !loading" class="text-red-500 py-2 mb-2 text-center">⚠ {{ error }}</div>
         <div v-if="loading" class="text-gray-400 py-8 text-center">{{ t('Loading......') }}</div>
-        <div v-else-if="error" class="text-red-500 py-8 text-center">⚠ {{ error }}</div>
-        <div v-else-if="!rows.length" class="text-gray-400 py-8 text-center">
+        <div v-else-if="!rows.length && !error" class="text-gray-400 py-8 text-center">
           <i class="fa-solid fa-circle-check text-2xl mb-2 block text-green-500"></i>
           {{ t('No banned or observing IPs') }}
         </div>
-        <el-table v-else :data="rows" size="small" border>
+        <el-table v-else-if="rows.length" :data="rows" size="small" border>
           <el-table-column :label="t('IP Address')" min-width="150">
             <template #default="{ row }">
               <span class="font-mono">{{ row.ip }}</span>
@@ -577,13 +580,19 @@ async function load() {
     const q = (query.value || '').trim();
     if (q) params.set('query', q);
     // Parallel: core ban list + nftables fw set
+    // 失败不能吞成空列表：/security/bans 挂掉（403/500/core 不可达）时若回落到 {data:[]}
+    // 界面会显示「无封禁记录」，运维据此误判为没有封禁。逐路记录错误并显示出来。
+    const errs = [];
     const [banData, fwData] = await Promise.all([
-      API.get('/security/bans?' + params.toString()).catch(() => ({ data: [], total: 0 })),
-      API.get('/security/firewall').catch(() => ({ ips: [] })),
+      API.get('/security/bans?' + params.toString())
+        .catch((e) => { errs.push('bans: ' + (e.message || String(e))); return { data: [], total: 0 }; }),
+      API.get('/security/firewall')
+        .catch((e) => { errs.push('firewall: ' + (e.message || String(e))); return { ips: [] }; }),
     ]);
     rows.value = banData.data || [];
     banTotal.value = banData.total || rows.value.length;
     fwIps.value = fwData.ips || [];
+    if (errs.length) error.value = errs.join(' | ');
   } catch (e) {
     error.value = e.message;
   }
@@ -715,24 +724,35 @@ const cfg = reactive({
   // fail2ban 五维（与后端 security_config 表对齐）
   auto_ban: 1, authfail_threshold: 3, authfail_window_s: 60,
   ban_duration_s: 300, ratelimit_regs: 20, ratelimit_window_s: 60,
+  // INVITE 限速两维 —— 必须一起读、一起写：后端 PUT 对缺失键一律 unwrap_or(0)
+  // （web/src/routes/security.rs:467-474）后整行 upsert，只写其余字段会把它俩清零。
+  ratelimit_invites: 0, ratelimit_invites_active: 0,
 });
 const cfgLoading = ref(false), cfgError = ref(null), cfgSaving = ref(false);
 
-// method_blocked Bitmap定义（与 C 侧 sip_method_t 对齐）
+// method_blocked Bitmap 定义 —— 必须与 C 侧 sip_method_t 枚举顺序一致：
+//   src/include/sip_msg.h:20-36  SIP_M_UNKNOWN=0, INVITE=1, ACK=2, OPTIONS=3, BYE=4,
+//                               CANCEL=5, REGISTER=6, PRACK=7, SUBSCRIBE=8, NOTIFY=9,
+//                               PUBLISH=10, INFO=11, REFER=12, MESSAGE=13, UPDATE=14
+//   src/mod/security/security.c:634-636  mask = 1u << (method - 1)
+// 旧表把 BYE/CANCEL/REGISTER/OPTIONS 整段错位（勾 BYE 实际禁 OPTIONS），且漏了 PRACK。
 const methodList = [
-  { name: 'INVITE',   bit: 0x001 },  // SIP_M_INVITE = 1 → (1<<0)
-  { name: 'ACK',      bit: 0x002 },  // 2 → (1<<1)
-  { name: 'BYE',      bit: 0x004 },  // 3 → (1<<2)
-  { name: 'CANCEL',   bit: 0x008 },  // 4
-  { name: 'REGISTER', bit: 0x010 },  // 5
-  { name: 'OPTIONS',  bit: 0x020 },  // 6
-  { name: 'INFO',     bit: 0x040 },  // 7
-  { name: 'SUBSCRIBE',bit: 0x080 },  // 8
-  { name: 'NOTIFY',   bit: 0x100 },  // 9
-  { name: 'PUBLISH',  bit: 0x200 },  // 10
-  { name: 'REFER',    bit: 0x400 },  // 11
-  { name: 'MESSAGE',  bit: 0x800 },  // 12
-  { name: 'UPDATE',   bit: 0x1000 }, // 13
+  { name: 'INVITE',    bit: 1 << 0  },  // SIP_M_INVITE   = 1
+  { name: 'ACK',       bit: 1 << 1  },  // SIP_M_ACK      = 2
+  { name: 'OPTIONS',   bit: 1 << 2  },  // SIP_M_OPTIONS  = 3
+  { name: 'BYE',       bit: 1 << 3  },  // SIP_M_BYE      = 4
+  { name: 'CANCEL',    bit: 1 << 4  },  // SIP_M_CANCEL   = 5
+  { name: 'REGISTER',  bit: 1 << 5  },  // SIP_M_REGISTER = 6
+  { name: 'PRACK',     bit: 1 << 6  },  // SIP_M_PRACK    = 7
+  { name: 'SUBSCRIBE', bit: 1 << 7  },  // SIP_M_SUBSCRIBE= 8
+  { name: 'NOTIFY',    bit: 1 << 8  },  // SIP_M_NOTIFY   = 9
+  { name: 'PUBLISH',   bit: 1 << 9  },  // SIP_M_PUBLISH  = 10
+  { name: 'INFO',      bit: 1 << 10 },  // SIP_M_INFO     = 11
+  { name: 'REFER',     bit: 1 << 11 },  // SIP_M_REFER    = 12
+  { name: 'MESSAGE',   bit: 1 << 12 },  // SIP_M_MESSAGE  = 13
+  // C 侧 security_check_fence 的守卫是 method < SIP_M_MESSAGE + 1，UPDATE(14) 取不到，
+  // 所以这个位目前不会被核心生效；保留条目是为了与枚举对齐，别误以为它已生效。
+  { name: 'UPDATE',    bit: 1 << 13 },  // SIP_M_UPDATE   = 14（核心当前不检查）
 ];
 
 function isMethodSet(blocked, bit) { return (blocked & bit) !== 0; }
@@ -753,6 +773,11 @@ async function loadCfg() {
     cfg.ban_duration_s       = data.ban_duration_s     ?? 300;
     cfg.ratelimit_regs       = data.ratelimit_regs     ?? 20;
     cfg.ratelimit_window_s   = data.ratelimit_window_s ?? 60;
+    // 界面上没有这两个控件，但必须读进来原样回传：
+    // 后端 PUT 对缺失键 unwrap_or(0) 后整行 upsert（security.rs:467-474），
+    // 只写其余字段会把 INVITE 限速清零并推给核心。
+    cfg.ratelimit_invites        = data.ratelimit_invites        ?? 0;
+    cfg.ratelimit_invites_active = data.ratelimit_invites_active ?? 0;
   } catch (e) { cfgError.value = e.message; }
   cfgLoading.value = false;
 }
@@ -769,6 +794,9 @@ async function saveCfg() {
       ban_duration_s: cfg.ban_duration_s,
       ratelimit_regs: cfg.ratelimit_regs,
       ratelimit_window_s: cfg.ratelimit_window_s,
+      // 原样回传：后端对缺失键 unwrap_or(0) 后整行 upsert，漏写即清零
+      ratelimit_invites: cfg.ratelimit_invites,
+      ratelimit_invites_active: cfg.ratelimit_invites_active,
     });
     // API 返回完整行 — 用后端值覆写（防御后端 clamp 默认值）
     Object.assign(cfg, data);

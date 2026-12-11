@@ -24,10 +24,12 @@ const columns = computed(() => [
   { key: 'tenant_id', label: t('Tenant ID'), type: 'text' },
   { key: 'extension', label: t('Extension'), type: 'text' },
   { key: 'ext_type', label: t('Type'), type: 'text' },
-  { key: 'full_name', label: t('Full Name'), type: 'text' },
   { key: 'enabled', label: t('Status'), type: 'bool' },
 ]);
 
+// full_name 是幽灵字段：后端 Extension / ExtensionCreate / ExtensionUpdate（web/src/db/mod.rs:5678-5767）
+// 都没有它，而两个 DTO 都带 deny_unknown_fields ⇒ 带着它新建/编辑必然 422，列表里也恒为 '-'。
+// 已从表单与列里删掉；要支持「全名」需先在 DB 与三个结构体里加列。
 const formSchema = computed(() => [
   { key: 'tenant_id', label: t('Tenant'), type: 'async-select',
     help: t('Owner tenant (list auto-filtered by current tenant)') },
@@ -37,7 +39,6 @@ const formSchema = computed(() => [
               { value: 'external', label: t('External Extension (outbound via trunk)') }],
     default: 'internal', help: t('Required for external') },
   { key: 'password', label: t('Password'), type: 'password', help: t('Leave empty if external extension does not register') },
-  { key: 'full_name', label: t('Full Name'), type: 'text' },
   { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
   { key: 'description', label: t('Notes'), type: 'textarea' },
   // 外部ExtensionConfig（ext_type=external 时有效）

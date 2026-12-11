@@ -181,6 +181,8 @@ const currentPage = ref(1);
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 let timer = null;
 let inflight = false; // in-flight 互斥
+let pendingReload = false;    // 在途期间又来了新请求 → 记下来，当前这次跑完补一次
+let pendingSilent = true;     // 补跑是否静默：只要有一次是非静默（用户操作），就必须显示 loading
 
 // Tab 切换（REQ-SEC-005: malicious filter）
 const tabs = computed(() => [
@@ -284,7 +286,14 @@ function formatBillsec(row) {
 }
 
 async function load(silent) {
-  if (inflight) return;
+  // ★ 不要直接丢弃在途期间到来的新请求：翻页/切 Tab 时正好撞上上一轮拉取，
+  //   旧实现 `if (inflight) return;` 会让这次翻页永远不生效，界面停在旧页。
+  //   改成记一个 pending：当前这轮跑完立刻补一轮，按最新状态（页码/筛选）取数。
+  if (inflight) {
+    pendingReload = true;
+    if (silent !== true) pendingSilent = false;
+    return;
+  }
   inflight = true;
   if (silent !== true) loading.value = true;
   error.value = null;
@@ -317,6 +326,11 @@ async function load(silent) {
   } finally {
     inflight = false;
     if (silent !== true) loading.value = false;
+    if (pendingReload) {
+      const s = pendingSilent;
+      pendingReload = false; pendingSilent = true;
+      load(s);
+    }
   }
 }
 

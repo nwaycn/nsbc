@@ -28,7 +28,11 @@ export const API = {
     if (hasBody) opts.body = JSON.stringify(body);
 
     let finalPath = path;
-    if (!hasBody && method === 'GET' && !path.startsWith('/tenants')) {
+    // GET 自动拼当前租户作用域（/tenants 本身除外）。
+    // 调用方已经显式指定 tenant_id 时不再拼：否则会变成 ?tenant_id=5&tenant_id=1，
+    // serde_urlencoded 对重复字段直接报 duplicate field ⇒ 400。
+    if (!hasBody && method === 'GET' && !path.startsWith('/tenants')
+        && !/[?&]tenant_id=/.test(path)) {
       const tid = this.tenantId();
       if (tid > 0) {
         const sep = path.includes('?') ? '&' : '?';
@@ -85,21 +89,37 @@ export const API = {
       if (res.status === 401) {
         const isRefreshReq = path === '/auth/refresh';
         if (!isRefreshReq) {
+          // ★ 只有「续期本身失败」才允许走到 _forceLogout()。
+          //   原来把重放也裹在同一个 try 里、catch 是空的 ⇒ 续期成功但重放返回
+          //   500/404/403 时，异常被空 catch 吞掉，再落到 _forceLogout()：
+          //   一次服务端错误就把用户踢下线，还提示 "Unauthorized"（实际跟鉴权无关）。
+          let refreshed = false;
           try {
             // 共享单飞续期：并发 401 时只发一次 /auth/refresh，其余请求等同一个 Promise。
             // 旧版（app-core.js:192）用 _refreshing 布尔量：第二个 401 看到标志为 true 就
             // 直接跳到 localStorage.clear() + 跳登录页 —— 会把刚续出来的新 token 一起清掉。
             await this._ensureRefreshedToken();
+            refreshed = true;
+          } catch (e) {
+            // 续期失败 → 令牌确实失效，走下面的强制登出
+          }
+          if (refreshed) {
             const retryOpts = Object.assign({}, opts, { headers: this.headers(opts.body !== undefined) });
             // 用 finalPath 重放：GET 的 tenant_id 过滤是在 finalPath 上拼的，
             // 用原始 path 会丢掉租户过滤、拿到跨租户数据。
             const retryRes = await fetch(this.base + finalPath, retryOpts);
             if (retryRes.status === 401) { this._forceLogout(); throw new Error('Unauthorized'); }
             const retryText = await retryRes.text();
-            if (!retryRes.ok) throw new Error(retryText || retryRes.statusText);
+            if (!retryRes.ok) {
+              // 续期成功、重放返回非 401 ⇒ 服务端错误，原样抛给调用方，不登出
+              let msg = retryText || retryRes.statusText;
+              try {
+                const d = JSON.parse(retryText);
+                msg = (d && d.error && d.error.message) || (d && d.detail) || msg;
+              } catch (_) { /* 非 JSON 响应体，保留原文 */ }
+              throw new Error(msg);
+            }
             return retryText ? JSON.parse(retryText) : null;
-          } catch (e) {
-            // 续期失败 → 落到下面清 localStorage
           }
         }
         this._forceLogout();
