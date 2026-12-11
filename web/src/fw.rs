@@ -189,8 +189,7 @@ pub fn remove_ip(ip: &str) -> Result<(), FwError> {
 }
 
 /// Fetch IPs currently in the nsbc_ban set (v4 ∪ v6).
-/// Parses `nft list set ...` output (the `elements = { 1.2.3.4, 5.6.7.8 }` line);
-/// empty = "No such file" silently → vec empty.
+/// Parses `nft list set ...` output; empty = "No such file" silently → vec empty.
 pub fn list_ips() -> Result<Vec<String>, FwError> {
     let mut all = BTreeSet::new();
     for (set, is_v4) in [(NFT_SET_V4, true), (NFT_SET_V6, false)] {
@@ -199,21 +198,70 @@ pub fn list_ips() -> Result<Vec<String>, FwError> {
             Err(FwError::NftFailed { stderr, .. }) if stderr.contains("No such file") => continue,
             Err(e) => return Err(e),
         };
-        for line in out.lines() {
-            // Match pattern: "    elements = { 1.2.3.4, 5.6.7.8 }" or multiline form
-            let Some(rest) = line.strip_prefix("elements =") else { continue };
-            let Some(rest) = rest.strip_prefix(' ') else { continue };
-            let Some(rest) = rest.strip_prefix('{') else { continue };
-            let Some(body) = rest.strip_suffix('}') else { continue };
-            for tok in body.split(',') {
-                let tok = tok.trim();
-                if tok.is_empty() { continue; }
-                if is_v4 && !ipv4(tok) { continue; }
-                all.insert(tok.to_string());
-            }
+        for tok in parse_elements(&out) {
+            if is_v4 && !ipv4(&tok) { continue; }
+            all.insert(tok);
         }
     }
     Ok(all.into_iter().collect())
+}
+
+/// Extract the IP literals from an `nft list set` output.
+///
+/// Real nft output is tab-indented and wraps long element lists:
+///
+/// ```text
+/// \tset banned_ips {
+/// \t\ttype ipv4_addr
+/// \t\tsize 10240
+/// \t\tflags interval
+/// \t\telements = { 192.0.2.1,
+/// \t\t\t     198.51.100.7 }
+/// \t}
+/// ```
+///
+/// So the `elements = {` marker is *not* at line start, and the list may span
+/// several lines — match the marker anywhere and gather tokens until the
+/// closing brace.
+fn parse_elements(out: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    let mut collecting = false;
+    for line in out.lines() {
+        if !collecting {
+            // Skip until the "elements = {" marker (nft may indent it).
+            let Some(pos) = line.find("elements =") else { continue };
+            let rest = &line[pos + "elements =".len()..];
+            let Some(rest) = rest.trim_start().strip_prefix('{') else { continue };
+            collecting = true;
+            if let Some(end) = rest.find('}') {
+                // Single-line form: "elements = { 1.2.3.4 }"
+                collect_tokens(&rest[..end], &mut ips);
+                collecting = false;
+            } else {
+                collect_tokens(rest, &mut ips);
+            }
+            continue;
+        }
+        // Inside the braces: stop at the closing one.
+        let (body, closed) = match line.find('}') {
+            Some(i) => (&line[..i], true),
+            None => (line, false),
+        };
+        collect_tokens(body, &mut ips);
+        if closed {
+            collecting = false;
+        }
+    }
+    ips
+}
+
+/// Split a fragment of nft element output into bare IP literals.
+fn collect_tokens(frag: &str, out: &mut Vec<String>) {
+    for tok in frag.split([',', ' ', '\t', '\n', '\r']) {
+        let tok = tok.trim();
+        if tok.is_empty() { continue; }
+        out.push(tok.to_string());
+    }
 }
 
 /// Full-replace the nsbc_ban set with `ips` (差集 = flush + add all).
@@ -323,4 +371,55 @@ where
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real `nft list set` output is tab-indented — the old parser required the
+    /// line to start with "elements =", so it never matched and the API always
+    /// reported an empty ban set.
+    #[test]
+    fn parse_elements_single_line_tab_indented() {
+        let out = "table inet nsbc_ban {\n\tset banned_ips {\n\t\ttype ipv4_addr\n\t\tsize 10240\n\t\tflags interval\n\t\telements = { 192.0.2.1 }\n\t}\n}\n";
+        assert_eq!(parse_elements(out), vec!["192.0.2.1".to_string()]);
+    }
+
+    /// nft wraps long element lists across lines.
+    #[test]
+    fn parse_elements_multiline_wrapped() {
+        let out = "table inet nsbc_ban {\n\tset banned_ips {\n\t\ttype ipv4_addr\n\t\tsize 10240\n\t\tflags interval\n\t\telements = { 192.0.2.1,\n\t\t\t     198.51.100.7,\n\t\t\t     203.0.113.9 }\n\t}\n}\n";
+        assert_eq!(
+            parse_elements(out),
+            vec![
+                "192.0.2.1".to_string(),
+                "198.51.100.7".to_string(),
+                "203.0.113.9".to_string()
+            ]
+        );
+    }
+
+    /// Empty set — nft prints no elements line at all.
+    #[test]
+    fn parse_elements_empty_set() {
+        let out = "table inet nsbc_ban {\n\tset banned_ips {\n\t\ttype ipv4_addr\n\t\tsize 10240\n\t\tflags interval\n\t}\n}\n";
+        assert!(parse_elements(out).is_empty());
+    }
+
+    /// IPv6 set — the v6 set prints bare v6 literals.
+    #[test]
+    fn parse_elements_v6() {
+        let out = "table inet nsbc_ban {\n\tset banned_ips6 {\n\t\ttype ipv6_addr\n\t\tsize 10240\n\t\tflags interval\n\t\telements = { 2001:db8::1 }\n\t}\n}\n";
+        assert_eq!(parse_elements(out), vec!["2001:db8::1".to_string()]);
+    }
+
+    #[test]
+    fn ipv4_accepts_only_dotted_quad() {
+        assert!(ipv4("192.0.2.1"));
+        assert!(ipv4("0.0.0.0"));
+        assert!(!ipv4("192.0.2"));
+        assert!(!ipv4("192.0.2.256"));
+        assert!(!ipv4("2001:db8::1"));
+    }
 }

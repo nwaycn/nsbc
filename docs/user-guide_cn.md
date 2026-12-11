@@ -240,6 +240,18 @@ sudo chown -R nsbc:nsbc /var/run/nsbc /var/log/nsbc /var/lib/nsbc
 > `CAP_NET_BIND_SERVICE`（systemd 单元已配 `AmbientCapabilities=`；
 > Docker 镜像用 file capability）。SIP 端口 5060/5061/5062 与指标口 9100
 > 都 >1024，不需要额外能力。
+>
+> **内核层封禁（nftables）需要 `CAP_NET_ADMIN`**：边车每 60s 把核心的动态封禁表
+> 同步进内核 nftables 的 `inet nsbc_ban` 表（`input` 链 + `banned_ips` / `banned_ips6`
+> 两个集合 + 两条 drop 规则），让被封 IP 在网卡层就丢包。
+> systemd 单元已把 `CAP_NET_ADMIN` 与 `CAP_NET_BIND_SERVICE` 一起授予边车，
+> **不需要以 root 手工执行 nft**，也不需要把账号改成 root ——
+> `nft` 是边车的子进程，ambient capability 会自动传给它。
+> 缺这项能力时 nft 会报 `Operation not permitted (you must be root)`，
+> 表现为 Security Center 的「nftables 防火墙」页报错、被封 IP 不在内核层丢包
+> （nsbc 内部动态封禁、CDR、审计仍然正常 —— 这一层是加固，缺失时 fail-open）。
+> 核心 `nsbcd` 不需要这项能力。作用范围与两种形态的授予方式详见
+> [打包与部署形态](packaging-and-deployment.md#31-边车需要的两项能力都不是-root)。
 
 ---
 

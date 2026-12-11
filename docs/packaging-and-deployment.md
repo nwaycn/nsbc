@@ -43,22 +43,52 @@
 | 5080/5081 | 外部 profile | 否 | 无需能力 |
 | 9100 | Prometheus 指标 | 否 | 无需能力 |
 
-只有 Web 控制台的 443 需要特权端口能力，两种形态各用一种方式：
+SIP 与指标端口都 >1024，不需要任何额外能力。
+
+### 3.1 边车需要的两项能力（都不是 root）
+
+| 能力 | 作用 | 缺失后果 |
+|------|------|---------|
+| `CAP_NET_BIND_SERVICE` | Web 控制台 bind 0.0.0.0:443（特权端口） | 边车起不来，443 绑不上 |
+| `CAP_NET_ADMIN` | 边车的 nftables 自动封禁同步器通过 `nft` 改内核 netlink | nft 一律报 `Operation not permitted (you must be root)`，**内核层 DROP 封禁这一层加固失效** |
+
+`CAP_NET_ADMIN` 的作用范围：只用于 `inet nsbc_ban` 这张自有的 nftables 表
+（`input` 链 + `banned_ips` / `banned_ips6` 两个集合 + 两条 `drop` 规则）。
+`nft` 是边车的子进程，ambient capability 会随 `execve` 传给它，
+所以 **nft 二进制本身不需要 file capability，账号也不需要是 root**。
+
+> 缺 `CAP_NET_ADMIN` 时是 fail-open：nsbc 内部动态封禁、CDR、审计照常工作，
+> 只是「内核层丢包」这层加固失效（Security Center 的 nftables 封禁页会报错）。
+> 核心 `nsbcd` 不需要这项能力 —— 它不碰 nftables，单元里也不给。
+
+**不需要以 root 手工执行 nft**：表、链、集合、drop 规则全部由边车自己创建与维护
+（`web/src/fw.rs`，`ensure_table()` 幂等），每 60s 与核心封禁表同步一次。
+运维只负责把 `CAP_NET_ADMIN` 授给边车，不要手工 `nft add`/`flush` 这张表 ——
+手工加的规则会被下一轮同步冲掉（同步语义是全量替换）。
+
+两种交付形态各用一种方式授予：
 
 - **systemd**（Debian 包 / 源码部署）：
   ```ini
-  AmbientCapabilities=CAP_NET_BIND_SERVICE
-  CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+  AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+  CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
   ```
-  只给这一个能力，不给完整 root 能力集。
+  目标机 systemd ≥ 227 支持一行多值（systemd 257 已实测通过）；
+  只给这两项，不给完整 root 能力集，其余沙箱项（NoNewPrivileges、ProtectSystem、
+  ProtectKernelTunables 等）保持不变。
 
 - **Docker**：在镜像里给二进制打 file capability
   ```dockerfile
   setcap cap_net_bind_service=+ep /opt/nsbc/nsbc-web
   ```
   （需要 `libcap2-bin`，已在 Dockerfile 里装。）
-
-SIP 与指标端口都 >1024，不需要任何额外能力。
+  注意：**当前镜像没有装 `nftables`** —— 容器里没有 `nft` 二进制，
+  边车的 firewall 同步层直接 fail-open（`fw.rs` 检测到 nft 缺失就禁用该层，
+  nsbc 内部动态封禁不受影响）。本地开发栈用默认 bridge 网络，
+  容器有自己的 netns，即使装上 nftables 也只作用于容器网络栈，
+  不影响宿主机。要在容器里启用这一层，需要同时满足：
+  镜像内装 `nftables` + 二进制打上 `cap_net_admin` + `network_mode: host`。
+  **宿主机部署请走 systemd 形态** —— 见上面 3.1 的 `CAP_NET_ADMIN` 授予方式。
 
 ## 4. 目录与属主
 
