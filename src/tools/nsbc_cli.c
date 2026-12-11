@@ -57,8 +57,16 @@
  * 常量
  * ================================================================ */
 #define NSBC_VERSION     "2.6.0"
+/* 构建时间戳：默认取编译器 __DATE__/__TIME__；
+ * Debian/Ubuntu 打包时可从外部注入（-DNSBC_BUILD_DATE=...），
+ * 以满足可复现构建（dpkg-buildflags 会打开 -Wdate-time，
+ * 源码里出现 __DATE__ 会被直接判为错误）。 */
+#ifndef NSBC_BUILD_DATE
 #define NSBC_BUILD_DATE  __DATE__
+#endif
+#ifndef NSBC_BUILD_TIME
 #define NSBC_BUILD_TIME  __TIME__
+#endif
 #define RECV_BUF         (64 * 1024)
 #define CLI_PROMPT       "nsbc> "
 #define FILTER_MAX       8

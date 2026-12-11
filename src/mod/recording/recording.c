@@ -680,7 +680,7 @@ int recording_apply_dp_action(rec_mgr_t *mgr, uint8_t rec_action,
             if (reg_get(callid, leg) != NULL) continue;
             rec_open_t req = { 0 };
             snprintf(req.callid, sizeof(req.callid), "%s", callid);
-            snprintf(req.reason, sizeof(req.reason),
+            snprintf(req.reason, sizeof(req.reason), "%s",
                      reason ? reason : "dialplan");
             req.mode = REC_MODE_SINGLE;
             req.leg_mask = (leg == 0) ? 1 : 2;
