@@ -66,15 +66,9 @@ export const useAuthStore = defineStore('auth', () => {
   //   清 localStorage（保住侧栏界面偏好）+ 清内存态 + 派发两个事件。
   function terminateSession() {
     StepUp.clear();
-    // 侧边栏的收缩态/分组展开态是本 UI 的界面偏好，登出不该把它一起清掉
-    // （localStorage.clear() 会连同 nsbc_lang / nsbc_theme 一起清，这里只保住自己的两份）。
-    const uiPrefs = {
-      nsbc_sidebar_collapsed: localStorage.getItem('nsbc_sidebar_collapsed'),
-      nsbc_sidebar_groups: localStorage.getItem('nsbc_sidebar_groups'),
-    };
-    localStorage.clear();
-    for (const [k, v] of Object.entries(uiPrefs)) {
-      if (v !== null) localStorage.setItem(k, v);
+    // 仅清理认证会话键，保留用户语言（nsbc_lang）、主题（nsbc_theme）与侧栏偏好
+    for (const k of ['nsbc_token', 'nsbc_refresh_token', 'nsbc_user', 'nsbc_role']) {
+      localStorage.removeItem(k);
     }
     clearSession();
     // 主动登出也要掐掉 SSE 长连接（utils/sse.js 监听这个事件）。

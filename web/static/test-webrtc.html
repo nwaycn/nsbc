@@ -233,14 +233,19 @@ function render() {
       else if (g.cases[ci].status === 'fail') failC++;
       else skipC++;
     }
+    var esc = function(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    };
     var badgeCls = failC > 0 ? 'fail' : (skipC === g.cases.length ? 'skip' : 'ok');
-    html += '<div class="test-group"><h2>' + g.title
+    html += '<div class="test-group"><h2>' + esc(g.title)
       + ' <span class="badge ' + badgeCls + '">' + okC + '/' + g.cases.length + '</span></h2><ul class="cases">';
     for (var ci2 = 0; ci2 < g.cases.length; ci2++) {
       var cs = g.cases[ci2];
       var ic = cs.status === 'pass' ? '✅' : cs.status === 'fail' ? '❌' : '⏭';
-      html += '<li class="' + cs.status + '"><span class="name">' + ic + ' ' + cs.name
-        + '</span><span class="msg">' + (cs.msg || '') + '</span></li>';
+      html += '<li class="' + esc(cs.status) + '"><span class="name">' + ic + ' ' + esc(cs.name)
+        + '</span><span class="msg">' + esc(cs.msg || '') + '</span></li>';
     }
     html += '</ul></div>';
   }

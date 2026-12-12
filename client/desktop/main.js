@@ -12,15 +12,15 @@ app.commandLine.appendSwitch('allow-file-access-from-files');
  * registerExpiresSec / reconnectDelayMs 在桌面端沿用 SDK 默认值，未放到设置页。
  */
 const DEFAULT_CONFIG = {
-  server: '10.0.0.80',
+  server: '',
   wssPort: 5062,
   wsPath: '/ws',
   useTls: true,
   realm: 'nsbc.local',
-  username: '1000',
-  password: 'secret123',
+  username: '',
+  password: '',
   displayName: '',
-  stunServer: 'stun:10.0.0.80:3478',
+  stunServer: '',
   turnServer: '',
   turnUsername: '',
   turnCredential: '',
@@ -32,14 +32,14 @@ const DEFAULT_CONFIG = {
   registerExpiresSec: 300,
   autoReconnect: true,
   reconnectDelayMs: 2000,
-  allowSelfSignedCert: true,
+  allowSelfSignedCert: false,
   icePolicy: 'ALL',
   logLevel: 'INFO'
 };
 
 const LOG_LEVELS = ['NONE', 'ERROR', 'WARN', 'INFO', 'DEBUG', 'VERBOSE'];
 
-let allowSelfSigned = true;
+let allowSelfSigned = false;
 let mainWindow = null;
 
 function configPath() {

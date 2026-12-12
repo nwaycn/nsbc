@@ -350,7 +350,15 @@ function sdpCodecWhitelist(description) {
 function log(cls, msg) {
   const ts = new Date().toLocaleTimeString();
   const div = document.createElement('div');
-  div.innerHTML = `<span class="ts">[${ts}]</span> <span class="${cls}">${msg}</span>`;
+  const tsSpan = document.createElement('span');
+  tsSpan.className = 'ts';
+  tsSpan.textContent = `[${ts}]`;
+  const msgSpan = document.createElement('span');
+  msgSpan.className = String(cls || 'info');
+  msgSpan.textContent = String(msg ?? '');
+  div.appendChild(tsSpan);
+  div.appendChild(document.createTextNode(' '));
+  div.appendChild(msgSpan);
   const box = $('sipLog');
   box.appendChild(div); box.scrollTop = box.scrollHeight;
   while (box.children.length > 500) box.removeChild(box.firstChild);

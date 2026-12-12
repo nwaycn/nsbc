@@ -95,6 +95,9 @@ func registerDBRoutes[T any](group *gin.RouterGroup, pool *pgxpool.Pool, meta pg
 	// GET /:id — Get
 	g.GET("/"+idParam, func(c *gin.Context) {
 		id := parseID(c, meta.IDKind, cParam)
+		if c.IsAborted() {
+			return
+		}
 		var tenantArg []string
 		if meta.TenantColumn != "" {
 			tenantArg = []string{c.Param("tenant_id")}
@@ -141,6 +144,9 @@ func registerDBRoutes[T any](group *gin.RouterGroup, pool *pgxpool.Pool, meta pg
 			injectTenantID(&entity, c.Param("tenant_id"))
 		}
 		id := parseID(c, meta.IDKind, cParam)
+		if c.IsAborted() {
+			return
+		}
 		var tenantArg []string
 		if meta.TenantColumn != "" {
 			tenantArg = []string{c.Param("tenant_id")}
@@ -168,6 +174,9 @@ func registerDBRoutes[T any](group *gin.RouterGroup, pool *pgxpool.Pool, meta pg
 			patches["tenant_id"] = c.Param("tenant_id")
 		}
 		id := parseID(c, meta.IDKind, cParam)
+		if c.IsAborted() {
+			return
+		}
 		var tenantArg []string
 		if meta.TenantColumn != "" {
 			tenantArg = []string{c.Param("tenant_id")}
@@ -186,6 +195,9 @@ func registerDBRoutes[T any](group *gin.RouterGroup, pool *pgxpool.Pool, meta pg
 	// DELETE /:id — Delete
 	g.DELETE("/"+idParam, func(c *gin.Context) {
 		id := parseID(c, meta.IDKind, cParam)
+		if c.IsAborted() {
+			return
+		}
 		var tenantArg []string
 		if meta.TenantColumn != "" {
 			tenantArg = []string{c.Param("tenant_id")}
@@ -253,13 +265,28 @@ func parseID(c *gin.Context, kind pg.IDKind, paramName string) any {
 func NewDBRoutes(protected *gin.RouterGroup, pool *pgxpool.Pool) {
 	allMetas := pg.AllTableMetas()
 
-	// 租户级路由组 (protected 上已经有 AuthMiddleware, 再加 TenantMiddleware)
-	// 注意: Gin 的 .Use() 返回 IRoutes 接口, 不能链式接 *gin.RouterGroup, 所以分开写
+	// 租户级路由组 (protected 上已经有 AuthMiddleware, 再加 TenantMiddleware + 写操作 RBAC)
 	tenantGroup := protected.Group("/admin/v1/tenants/:tenant_id/db")
 	tenantGroup.Use(TenantMiddleware())
+	tenantGroup.Use(func(c *gin.Context) {
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+			claims, ok := c.Get("claims")
+			if !ok {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthenticated"})
+				return
+			}
+			role := claims.(*auth.AuthClaims).Role
+			if role != auth.RoleSuperAdmin && role != auth.RoleTenantAdmin {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "insufficient_role"})
+				return
+			}
+		}
+		c.Next()
+	})
 
-	// 全局路由组 (只要 AuthMiddleware)
+	// 全局路由组：安全修复 — 必须 super_admin 才能访问 admin_users/roles/tenants 等全局表
 	globalGroup := protected.Group("/admin/v1/db")
+	globalGroup.Use(RoleMiddleware(nil, auth.RoleSuperAdmin))
 
 	// ===== MODULE 1: 租户 & 用户 & RBAC =====
 	// tenants 本身是全局表, 不做租户隔离

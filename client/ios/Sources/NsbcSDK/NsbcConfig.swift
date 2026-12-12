@@ -42,7 +42,7 @@ public struct NsbcConfig: Codable {
     public var autoReconnect: Bool = true
     public var reconnectDelayMs: Int = 2000
     public var icePolicy: IceTransportPolicy = .all
-    public var allowSelfSignedCert: Bool = true
+    public var allowSelfSignedCert: Bool = false
     public var logLevel: LogLevel = .info
 
     public init() {}
@@ -50,21 +50,21 @@ public struct NsbcConfig: Codable {
     /// 与 Android `assets/nsbc.json` 等价的示例默认配置。
     public static var sample: NsbcConfig {
         var c = NsbcConfig()
-        c.server = "10.0.0.80"
+        c.server = ""
         c.wssPort = 5062
         c.wsPath = "/ws"
         c.useTls = true
         c.realm = "nsbc.local"
-        c.username = "1000"
-        c.password = "secret123"
-        c.stunServer = "stun:10.0.0.80:3478"
+        c.username = ""
+        c.password = ""
+        c.stunServer = ""
         c.videoEnabled = true
         c.videoWidth = 1280
         c.videoHeight = 720
         c.videoFps = 30
         c.mirrorLocalPreview = true
         c.autoReconnect = true
-        c.allowSelfSignedCert = true
+        c.allowSelfSignedCert = false
         c.logLevel = .info
         return c.normalized()
     }
