@@ -523,7 +523,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Auth domain: use cfg.auth instead of from_env (includes default account injection)
     // 无 DB 时忽略 YAML 内置 JWT 密钥，改用进程内随机值（开源默认值不能当签名密钥用）；
     // 显式设置的 NSBC_JWT_SECRET 仍优先。
-    let auth = Arc::new(if db.pool().is_none() {
+    let auth = Arc::new(if !db.is_available() {
         AuthSvc::from_config_ephemeral(&cfg.auth)?
     } else {
         AuthSvc::from_config(&cfg.auth)?
@@ -885,14 +885,19 @@ mod tests {
         arg.hash_password(password.as_bytes(), &salt).unwrap().to_string()
     }
 
-    fn app() -> (axum::Router, Arc<AppState<MockCore>>) {
+    async fn app() -> (axum::Router, Arc<AppState<MockCore>>) {
         // Two local accounts: u0=L0 read-only, u1=L1 operation.
         let accounts = format!("L0:u0:{};L1:u1:{}", phc("pw0"), phc("pw1"));
-        app_with(Arc::new(AuthSvc::for_test(&accounts)))
+        app_with(Arc::new(AuthSvc::for_test(&accounts))).await
     }
 
     /// Assemble a full-link app with custom AuthSvc (lock/rate-limit thresholds, audit file).
-    fn app_with(auth: Arc<AuthSvc>) -> (axum::Router, Arc<AppState<MockCore>>) {
+    async fn app_with(auth: Arc<AuthSvc>) -> (axum::Router, Arc<AppState<MockCore>>) {
+        std::env::set_var("NSBC_SKIP_PUBLIC_IP_DETECT", "1");
+        let db = crate::db::Db::from_dsn("sqlite::memory:").await;
+        db.ensure_default_web_user("u0", "L0", &phc("pw0")).await;
+        db.ensure_default_web_user("u1", "L1", &phc("pw1")).await;
+
         let canned = BTreeMap::from([
             ("show calls".to_string(), Ok("active=1 total=2 failed=0\n".into())),
             (
@@ -928,12 +933,12 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
         ]);
         let core = MockCore {
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
-            canned: Arc::new(canned),
+            canned: Arc::new(std::sync::Mutex::new(canned)),
         };
         let st = Arc::new(AppState {
             core,
             auth,
-            db: crate::db::Db::new(),
+            db,
             api_major: API_MAJOR,
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             recording_root: std::path::PathBuf::from("/tmp/nsbc-test-recordings"),
@@ -977,13 +982,23 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
         (status, String::from_utf8(bytes.to_vec()).unwrap())
     }
 
-    async fn login(app: &axum::Router, user: &str, pw: &str) -> (StatusCode, Value) {
+    async fn login(
+        app: &axum::Router,
+        st: &AppState<MockCore>,
+        user: &str,
+        pw: &str,
+    ) -> (StatusCode, Value) {
+        let cid = "test-captcha-id";
+        let ccode = "ABCD";
+        st.auth.captcha.insert_for_test(cid, ccode);
         let (s, b) = call(
             app,
             Method::POST,
             "/api/v1/auth/login",
             None,
-            Some(&format!(r#"{{"username":"{user}","password":"{pw}"}}"#)),
+            Some(&format!(
+                r#"{{"username":"{user}","password":"{pw}","captcha_id":"{cid}","captcha_code":"{ccode}"}}"#
+            )),
             true,
         )
         .await;
@@ -999,7 +1014,7 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
 
     #[tokio::test]
     async fn login_jwt_session_rbac_and_core_proxy() {
-        let (app, st) = app();
+        let (app, st) = app().await;
 
         // /health: no auth, no version header
         assert_eq!(call(&app, Method::GET, "/health", None, None, false).await.0, StatusCode::OK);
@@ -1012,11 +1027,12 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
             StatusCode::BAD_REQUEST
         );
         // Wrong password → unified 401 (no leak whether user exists)
-        let (s, _) = login(&app, "u0", "wrong").await;
+        let (s, _) = login(&app, &st, "u0", "wrong").await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
+        st.auth.captcha.insert_for_test("ghost-cap", "WXYZ");
         let (s, b) = call(
             &app, Method::POST, "/api/v1/auth/login", None,
-            Some(r#"{"username":"ghost","password":"pw0"}"#), true).await;
+            Some(r#"{"username":"ghost","password":"pw0","captcha_id":"ghost-cap","captcha_code":"WXYZ"}"#), true).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert!(b.contains("INVALID_CREDENTIALS"), "body={b}");
         // Username outside whitelist → 400
@@ -1026,7 +1042,7 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
         assert_eq!(s, StatusCode::BAD_REQUEST);
 
         // L0 login success, get access/refresh
-        let (s, v0) = login(&app, "u0", "pw0").await;
+        let (s, v0) = login(&app, &st, "u0", "pw0").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v0["token_type"], "Bearer");
         assert_eq!(v0["expires_in"], 900);
@@ -1080,7 +1096,7 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
         );
 
         // L1 login → hangup 200 / notfound 404
-        let (s, v1) = login(&app, "u1", "pw1").await;
+        let (s, v1) = login(&app, &st, "u1", "pw1").await;
         assert_eq!(s, StatusCode::OK);
         let (a1, _r1) = tokens(&v1);
         assert_eq!(
@@ -1100,18 +1116,23 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert!(b.contains("TOKEN_EXPIRED"), "body={b}");
 
-        // Core unreachable (uncanned command) → 502, not 500
+        // Core unreachable (uncanned command "stats") → 502, not 500
+        assert_eq!(
+            call(&app, Method::GET, "/api/v1/metrics", Some(&a0), None, true).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        // /api/v1/registrations reads DB directly → 200 when DB is initialized
         assert_eq!(
             call(&app, Method::GET, "/api/v1/registrations", Some(&a0), None, true).await.0,
-            StatusCode::BAD_GATEWAY
+            StatusCode::OK
         );
     }
 
     #[tokio::test]
     async fn refresh_rotation_replay_and_logout() {
-        let (app, _st) = app();
+        let (app, st) = app().await;
 
-        let (_, v) = login(&app, "u1", "pw1").await;
+        let (_, v) = login(&app, &st, "u1", "pw1").await;
         let (a1, r1) = tokens(&v);
         // access token is usable directly
         assert_eq!(
@@ -1163,7 +1184,7 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
         assert_eq!(s, StatusCode::UNAUTHORIZED);
 
         // Refresh used as access → type mix-up 401
-        let (_, v3) = login(&app, "u0", "pw0").await;
+        let (_, v3) = login(&app, &st, "u0", "pw0").await;
         let (_, r3) = tokens(&v3);
         assert_eq!(
             call(&app, Method::GET, "/api/v1/calls", Some(&r3), None, true).await.0,
@@ -1196,7 +1217,7 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
             rl_login: 6,
             ..Limits::default()
         };
-        let (app, _st) = app_with(Arc::new(AuthSvc::build(&accounts, limits, audit)));
+        let (app, st) = app_with(Arc::new(AuthSvc::build(&accounts, limits, audit))).await;
 
         // 1) REQ-WEB-009: reject unknown fields → 422 (consumes one login quota)
         let (s, _) = call(
@@ -1206,17 +1227,17 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
 
         // 2) 3 consecutive wrong passwords: all 401; 3rd triggers lockout (still 401 on that attempt)
         for _ in 0..3 {
-            let (s, b) = login(&app, "u0", "wrong").await;
+            let (s, b) = login(&app, &st, "u0", "wrong").await;
             assert_eq!(s, StatusCode::UNAUTHORIZED);
             assert_eq!(b["error"]["code"], "INVALID_CREDENTIALS");
         }
         // 3) Even correct password returns 423 after lockout (no argon2 verification performed)
-        let (s, b) = login(&app, "u0", "pw0").await;
+        let (s, b) = login(&app, &st, "u0", "pw0").await;
         assert_eq!(s, StatusCode::LOCKED);
         assert_eq!(b["error"]["code"], "ACCOUNT_LOCKED");
         // 4) Lockout is per-username: u1 is unaffected (this is the 6th login request total,
         // exactly fills the quota)
-        let (s, _) = login(&app, "u1", "pw1").await;
+        let (s, _) = login(&app, &st, "u1", "pw1").await;
         assert_eq!(s, StatusCode::OK);
         // 5) 7th login → 429 with Retry-After
         let req = Request::builder()

@@ -42,7 +42,7 @@ pub struct ListQuery {
 pub async fn list<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>, Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let enabled = match q.enabled.as_deref() { Some("true") => Some(true), Some("false") => Some(false), _ => None };
     let (items, total) = st.db
         .list_ivr_menus(enabled, q.tenant_id, q.keyword.as_deref(), q.limit.unwrap_or(50).clamp(1, 500), q.offset.unwrap_or(0).max(0))
@@ -53,7 +53,7 @@ pub async fn list<C: CoreApi + Clone + Send + Sync>(
 pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>, Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_ivr_menu(id).await.map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("ivr menu not found".into()))?;
     Ok(Json(row))
@@ -62,7 +62,7 @@ pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
 pub async fn create<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>, Json(body): Json<crate::db::IvrMenuCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.create_ivr_menu(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref de) = e {
             let m = de.message().to_ascii_lowercase();
@@ -79,7 +79,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>, Path(id): Path<i64>,
     Json(body): Json<crate::db::IvrMenuUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.update_ivr_menu(id, body).await.map_err(|e| match e {
         sqlx::Error::RowNotFound => ApiError::NotFound("ivr menu not found".into()),
         other => ApiError::Db(other.to_string()),
@@ -92,7 +92,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync + 'static>(
 pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>, Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     if !st.db.delete_ivr_menu(id).await.map_err(|e| ApiError::Db(e.to_string()))? {
         return Err(ApiError::NotFound("ivr menu not found".into()));
     }
@@ -104,7 +104,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
 pub async fn reload<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_ivr_menus().await.map_err(|e| ApiError::Db(e.to_string()))?;
     let json = serde_json::to_string(&rows)
         .map_err(|e| ApiError::Db(e.to_string()))?;

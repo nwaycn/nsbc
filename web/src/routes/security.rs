@@ -260,7 +260,7 @@ async fn list_blacklist<C: CoreApi + Clone>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<BlacklistQueryParams>,
 ) -> ApiResult<axum::Json<Value>> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let kind = match q.kind.as_deref() {
         Some("") | None => None,
@@ -305,7 +305,7 @@ async fn create_blacklist<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(mut body): Json<SecurityBlacklistCreate>,
 ) -> ApiResult<(StatusCode, axum::Json<Value>)> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     body.kind = body.kind.trim().to_string();
     if body.kind.is_empty() { body.kind = "deny".into(); }
@@ -359,7 +359,7 @@ async fn update_blacklist<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(mut body): Json<SecurityBlacklistUpdate>,
 ) -> ApiResult<axum::Json<Value>> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     if let Some(ref mut c) = body.comment {
         *c = c.trim().chars().take(64).collect();
     }
@@ -386,7 +386,7 @@ async fn delete_blacklist<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_security_blacklist(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     let deleted = st
@@ -412,7 +412,7 @@ async fn delete_blacklist<C: CoreApi + Clone + Send + Sync + 'static>(
 async fn get_config<C: CoreApi + Clone>(
     State(st): State<Arc<AppState<C>>>,
 ) -> ApiResult<axum::Json<SecurityConfig>> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let cfg = st.db.get_security_config().await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     Ok(axum::Json(cfg))
@@ -427,7 +427,7 @@ async fn put_config<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<Value>,
 ) -> ApiResult<axum::Json<SecurityConfig>> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let fence_mode = body.get("fence_mode")
         .and_then(|v| v.as_i64())

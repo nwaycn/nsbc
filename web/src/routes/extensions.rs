@@ -63,7 +63,7 @@ pub async fn list<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let enabled = match q.enabled.as_deref() {
         Some("true")  => Some(true),
@@ -93,7 +93,7 @@ pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.get_extension(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
@@ -107,7 +107,7 @@ pub async fn create<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<crate::db::ExtensionCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.create_extension(body).await.map_err(|e| {
         // UNIQUE conflict → 409 Conflict
@@ -142,7 +142,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<crate::db::ExtensionUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.update_extension(id, body).await.map_err(|e| {
         match e {
@@ -168,7 +168,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let deleted = st.db.delete_extension(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?;
@@ -191,7 +191,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
 pub async fn reload<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_extensions().await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     // ExtSyncDto: password never leaves the Web side (C side only needs HA1 for Digest verification)

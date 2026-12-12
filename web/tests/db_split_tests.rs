@@ -469,3 +469,118 @@ async fn recordings_query_tolerates_malformed_json_and_null_caller() {
     assert_eq!(r_null.caller, "");
     assert_eq!(r_null.rec_path, "/tmp/rec-null-caller.wav");
 }
+
+#[tokio::test]
+async fn ext_keys_and_webhooks_crud_encapsulated() {
+    let d = init_mem_db().await;
+    assert!(d.is_available());
+    assert!(d.require_available().is_some());
+
+    // 1. ext_api_keys 全生命周期
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let key_id = d
+        .create_ext_key(hash, "crm-bot", "readwrite")
+        .await
+        .expect("create_ext_key");
+    assert!(key_id > 0);
+
+    let found = d.lookup_active_ext_key(hash).await.unwrap();
+    assert_eq!(found, Some(("crm-bot".to_string(), "readwrite".to_string())));
+
+    d.touch_ext_key_last_used(hash).await.unwrap();
+    let list = d.list_ext_keys().await.unwrap();
+    let item = list.iter().find(|k| k.id == key_id).expect("created key in list");
+    assert!(item.active);
+    assert!(item.last_used_at.is_some());
+
+    // 吊销后不可被鉴权查到，且二次吊销返回 false
+    assert!(d.revoke_ext_key(key_id).await.unwrap());
+    assert!(!d.revoke_ext_key(key_id).await.unwrap());
+    assert_eq!(d.lookup_active_ext_key(hash).await.unwrap(), None);
+
+    // 硬删除
+    assert!(d.delete_ext_key(key_id).await.unwrap());
+    assert!(!d.delete_ext_key(key_id).await.unwrap());
+
+    // 2. ext_webhooks 全生命周期（同时验证 SQLite INTEGER active -> bool 解码）
+    let wh_id = d
+        .create_webhook("https://example.com/hook", "CALL_END")
+        .await
+        .expect("create_webhook");
+    assert!(wh_id > 0);
+    let whs = d.list_webhooks().await.expect("list_webhooks");
+    let wh = whs.iter().find(|w| w.id == wh_id).expect("created webhook in list");
+    assert_eq!(wh.url, "https://example.com/hook");
+    assert_eq!(wh.events_filter, "CALL_END");
+    assert!(wh.active);
+    assert_eq!(wh.fail_count, 0);
+
+    assert!(d.delete_webhook(wh_id).await.unwrap());
+    assert!(!d.delete_webhook(wh_id).await.unwrap());
+}
+
+#[tokio::test]
+async fn cdr_query_builder_prevents_sqli_and_escapes_like_wildcards() {
+    let d = init_mem_db().await;
+    let pool = d.pool().unwrap();
+
+    sqlx::query("INSERT INTO cdr (call_id, caller, callee, start_time, metadata) VALUES (?, ?, ?, ?, ?)")
+        .bind("c-normal")
+        .bind("1001")
+        .bind("2001")
+        .bind("2026-01-01T00:00:01Z")
+        .bind("{}")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO cdr (call_id, caller, callee, start_time, metadata) VALUES (?, ?, ?, ?, ?)")
+        .bind("c-wild")
+        .bind("vip_50%!test")
+        .bind("2002")
+        .bind("2026-01-01T00:00:02Z")
+        .bind("{}")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // 1. 常见 SQL 注入载荷必须被参数化拦截，返回 0 条而非全表
+    let (rows, total) = d
+        .query_cdrs(&db::CdrQuery {
+            caller: Some("' OR 1=1 --".to_string()),
+            sort_by: Some("caller; DROP TABLE cdr; --".to_string()),
+            sort_dir: Some("desc; DROP TABLE cdr".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .expect("sqli payload should safely return 0 rows");
+    assert_eq!(total, 0);
+    assert!(rows.is_empty());
+
+    // 2. LIKE 通配符 '%' / '_' / '!' 必须按字面量转义，不能把 "1001" 误匹配出来
+    let (rows_pct, total_pct) = d
+        .query_cdrs(&db::CdrQuery {
+            caller: Some("50%!".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(total_pct, 1);
+    assert_eq!(rows_pct[0].call_id, "c-wild");
+}
+
+#[test]
+fn dialect_validate_db_name_whitelist() {
+    assert!(db::validate_db_name("nsbc").is_ok());
+    assert!(db::validate_db_name("nsbc_prod-01").is_ok());
+    assert!(db::validate_db_name("_internal").is_ok());
+
+    assert!(db::validate_db_name("").is_err());
+    assert!(db::validate_db_name("-leading-dash").is_err());
+    assert!(db::validate_db_name("123digit").is_err());
+    assert!(db::validate_db_name("nsbc; DROP DATABASE mysql").is_err());
+    assert!(db::validate_db_name("nsbc\"test").is_err());
+    assert!(db::validate_db_name("nsbc`test").is_err());
+    assert!(db::validate_db_name(&"a".repeat(65)).is_err());
+}

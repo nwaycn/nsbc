@@ -136,7 +136,7 @@ async fn do_create(ctx: &SetupCtx, req: SetupReq) -> ApiResult<Json<Value>> {
                    "setup: testing database connection");
 
     let db = db::Db::from_dsn(&dsn).await;
-    if db.pool().is_none() {
+    if !db.is_available() {
         return Err(ApiError::BadRequest(format!(
             "无法连接 {backend} 数据库，请检查地址、端口、账号密码与服务状态"
         )));

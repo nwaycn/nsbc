@@ -191,6 +191,7 @@ pub fn parse_call_counters(body: &str) -> Result<CallCounters, CoreError> {
 pub fn parse_registrations(body: &str) -> Result<RegistrationSummary, CoreError> {
     let mut bindings = Vec::new();
     let mut total: u64 = 0;
+    let mut saw_total = false;
     let mut truncated = false;
     for line in body.lines() {
         let line = line.trim();
@@ -224,9 +225,11 @@ pub fn parse_registrations(body: &str) -> Result<RegistrationSummary, CoreError>
             });
         } else if let Some(rest) = line.strip_prefix("registrations=") {
             let mut rest = rest.split_whitespace();
-            if let Some(n) = rest.next().and_then(|v| v.parse::<u64>().ok()) {
-                total = n;
-            }
+            let Some(n) = rest.next().and_then(|v| v.parse::<u64>().ok()) else {
+                return Err(CoreError::Protocol(format!("bad registrations line: {line:?}")));
+            };
+            total = n;
+            saw_total = true;
             truncated = rest.find_map(|t| t.strip_prefix("truncated="))
                 .map(|v| v == "1").unwrap_or(false);
         } else if line.is_empty() {
@@ -235,7 +238,11 @@ pub fn parse_registrations(body: &str) -> Result<RegistrationSummary, CoreError>
         // Backward-compatible with old version that only outputs registrations=N (no reg lines)
         else if let Some(n) = kv_u64(line, "registrations") {
             total = n;
+            saw_total = true;
         }
+    }
+    if !saw_total {
+        return Err(CoreError::Protocol(format!("missing registrations summary: {body:?}")));
     }
     Ok(RegistrationSummary { bindings, registrations: total, truncated })
 }

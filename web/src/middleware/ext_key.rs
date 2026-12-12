@@ -118,22 +118,18 @@ pub async fn require_ext_key<C: crate::coreclient::CoreApi + Clone + 'static>(
 
     let key_hash = hash_key(bearer);
 
-    // 查 DB (sqlx async)
-    let pool = st
+    // 查 DB（统一收口至 db::ext）
+    if !st.db.is_available() {
+        return Err(ApiError::ServiceUnavailable("API key store unavailable".into()));
+    }
+    let row = st
         .db
-        .pool()
-        .ok_or_else(|| ApiError::ServiceUnavailable("API key store unavailable".into()))?;
-    let row: Option<(String, String)> = sqlx::query_as(&crate::db::fix_ph(
-        "SELECT label, scope FROM ext_api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1",
-        st.db.backend(),
-    ))
-    .bind(&key_hash)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "external API key lookup failed");
-        ApiError::ServiceUnavailable("API key store unavailable".into())
-    })?;
+        .lookup_active_ext_key(&key_hash)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "external API key lookup failed");
+            ApiError::ServiceUnavailable("API key store unavailable".into())
+        })?;
 
     let (label, scope_str) = row.ok_or(ApiError::Unauthenticated)?;
 
@@ -150,23 +146,8 @@ pub async fn require_ext_key<C: crate::coreclient::CoreApi + Clone + 'static>(
     let db = st.db.clone();
     let kh = key_hash.clone();
     tokio::spawn(async move {
-        if let Some(pool) = db.pool() {
-            // last_used_at: PG/SQLite 是 TEXT，MySQL 是 DATETIME，各自用本地时间表达式
-            let now_expr = match db.backend() {
-                "postgres" => "NOW()::text",
-                "mysql" => "CURRENT_TIMESTAMP",
-                _ => "datetime('now')",
-            };
-            let sql = format!(
-                "UPDATE ext_api_keys SET last_used_at = {now_expr} WHERE key_hash = $1"
-            );
-            if let Err(e) = sqlx::query(&crate::db::fix_ph(&sql, db.backend()))
-            .bind(&kh)
-            .execute(pool)
-            .await
-            {
-                tracing::warn!(error = %e, "external API key last-used update failed");
-            }
+        if let Err(e) = db.touch_ext_key_last_used(&kh).await {
+            tracing::warn!(error = %e, "external API key last-used update failed");
         }
     });
 

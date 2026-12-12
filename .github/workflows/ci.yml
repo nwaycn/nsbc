@@ -68,6 +68,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: web -> target
+      - name: SQL safety boundary check
+        run: ./scripts/dev/check-sql-safety.sh
       - name: Check sidecar build
         working-directory: web
         run: cargo check --release --locked --bin nsbc-web --features acme

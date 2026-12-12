@@ -138,7 +138,7 @@ impl AuthSvc {
         Self::from_config_inner(cfg, false)
     }
 
-    /// 无持久化存储（`db.pool()` 为 None）时的降级构造。
+    /// 无持久化存储（`!db.is_available()`）时的降级构造。
     ///
     /// 未通过 env/file 显式提供密钥时，生成进程内随机密钥并忽略 YAML 中的
     /// 内置默认值（开源仓库里的值是公共的，不应作为实际签名密钥）。

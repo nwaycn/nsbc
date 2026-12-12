@@ -286,15 +286,15 @@ mod tests {
         let text = format!("L0:ro:{};\nL2:admin.op@x:{}", phc("p1"), phc("p2"));
         let s = AccountStore::parse(&text).unwrap();
         assert!(!s.is_empty());
-        assert_eq!(s.verify("ro", "p1"), Some(Role::L0));
-        assert_eq!(s.verify("admin.op@x", "p2"), Some(Role::L2));
+        assert_eq!(s.verify("ro", "p1"), Some((Role::L0, Some(1))));
+        assert_eq!(s.verify("admin.op@x", "p2"), Some((Role::L2, None)));
     }
 
     #[test]
     fn verify_right_and_wrong_passwords() {
         let h = phc("secret-pass");
         let s = AccountStore::parse(&format!("L1:u1:{h}")).unwrap();
-        assert_eq!(s.verify("u1", "secret-pass"), Some(Role::L1));
+        assert_eq!(s.verify("u1", "secret-pass"), Some((Role::L1, Some(1))));
         assert_eq!(s.verify("u1", "wrong"), None);
         assert_eq!(s.verify("nobody", "secret-pass"), None);
     }
@@ -347,7 +347,7 @@ mod tests {
         let phc = hash_password_argon2id(pw).unwrap();
         assert!(phc.starts_with("$argon2id$"));
         let s = AccountStore::parse(&format!("L1:op:{phc}")).unwrap();
-        assert_eq!(s.verify("op", pw), Some(Role::L1));
+        assert_eq!(s.verify("op", pw), Some((Role::L1, Some(1))));
         assert_eq!(s.verify("op", "Rotate-My-Secret-8"), None);
     }
 }

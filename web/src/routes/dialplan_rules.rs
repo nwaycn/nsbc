@@ -74,7 +74,7 @@ pub async fn list<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let enabled = match q.enabled.as_deref() {
         Some("true")  => Some(true),
         Some("false") => Some(false),
@@ -97,7 +97,7 @@ pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_dialplan_rule(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("dialplan rule not found".into()))?;
@@ -108,7 +108,7 @@ pub async fn create<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<crate::db::DialplanRuleCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     // Name 非空校验（前后端双保险）
     if body.name.trim().is_empty() {
@@ -160,7 +160,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<crate::db::DialplanRuleUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     // Name 非空校验：如果传了 name 但 trim 后为空 → 拒绝
     if let Some(ref n) = body.name {
@@ -203,7 +203,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let deleted = st.db.delete_dialplan_rule(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     if !deleted {
@@ -219,7 +219,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
 pub async fn reload<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_dialplan_rules(None).await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     let json = serde_json::to_string(&rows).map_err(|e| ApiError::Db(e.to_string()))?;

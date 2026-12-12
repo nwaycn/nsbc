@@ -49,7 +49,7 @@ mod tests {
         -> (Router, Arc<std::sync::Mutex<Vec<String>>>)
     {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let core = MockCore { calls: seen.clone(), canned: Arc::new(canned) };
+        let core = MockCore { calls: seen.clone(), canned: Arc::new(std::sync::Mutex::new(canned)) };
         let st = Arc::new(AppState {
             core,
             auth: Arc::new(AuthSvc::for_test_empty()),
@@ -107,16 +107,16 @@ mod tests {
         let (s, b) = get(&app, "/calls").await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, r#"{"active":3,"total":10,"failed":2}"#);
-        let (s, b) = get(&app, "/registrations").await;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(b, r#"{"registrations":42}"#);
+        // /registrations 已迁移为查询数据库：无 DB 时返回 503
+        let (s, _) = get(&app, "/registrations").await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
         let (s, b) = get(&app, "/metrics").await;
         assert_eq!(s, StatusCode::OK);
         assert!(b.contains(r#""nsbc_up":1.0"#), "body={b}");
         // Each route must hit the matching control command (no spoofed/cached results)
         assert_eq!(
             cmds.lock().unwrap().as_slice(),
-            ["version", "show calls", "show registrations", "stats"]
+            ["version", "show calls", "stats"]
         );
     }
 
@@ -286,13 +286,13 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
                 "show calls".to_string(),
                 Err(CoreError::Connect("ECONNREFUSED".into())),
             ),
-            ("show registrations".to_string(), Err(CoreError::Timeout)),
+            ("version".to_string(), Err(CoreError::Timeout)),
         ]);
         let (app, _) = api_router(canned);
         let (s, b) = get(&app, "/calls").await;
         assert_eq!(s, StatusCode::BAD_GATEWAY);
         assert!(b.contains("CORE_UNAVAILABLE"), "body={b}");
-        let (s, b) = get(&app, "/registrations").await;
+        let (s, b) = get(&app, "/version").await;
         assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
         assert!(b.contains("CORE_TIMEOUT"), "body={b}");
     }

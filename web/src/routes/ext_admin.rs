@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use crate::auth::Identity;
 use crate::auth::Role;
+pub use crate::db::{ExtKeyRow, WebhookRow};
 use crate::error::ApiError;
 use crate::AppState;
 
@@ -47,17 +48,6 @@ fn require_l2(Identity(claims): &Identity) -> Result<(), ApiError> {
 // ======================================================================
 // API Key CRUD
 // ======================================================================
-
-#[derive(Debug, Serialize)]
-pub struct ExtKeyRow {
-    pub id: i64,
-    pub label: String,
-    pub scope: String,
-    pub created_at: String,
-    pub last_used_at: Option<String>,
-    pub revoked_at: Option<String>,
-    pub active: bool,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct ExtKeyCreate {
@@ -160,24 +150,17 @@ async fn list_ext_keys<C: crate::coreclient::CoreApi + Clone + 'static>(
     Extension(identity): Extension<Identity>,
 ) -> ApiResult<Json<Vec<ExtKeyRow>>> {
     require_l2(&identity)?;
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
 
-    let rows: Vec<(i64, String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, label, scope, created_at, last_used_at, revoked_at \
-         FROM ext_api_keys ORDER BY id DESC LIMIT 500",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| ApiError::Db("query failed".into()))?;
+    let rows = st
+        .db
+        .list_ext_keys()
+        .await
+        .map_err(|_| ApiError::Db("query failed".into()))?;
 
-    Ok(Json(
-        rows.into_iter()
-            .map(|(id, label, scope, created_at, last_used_at, revoked_at)| ExtKeyRow {
-                id, label, scope, created_at, last_used_at: last_used_at.clone(),
-                revoked_at: revoked_at.clone(), active: revoked_at.is_none(),
-            })
-            .collect(),
-    ))
+    Ok(Json(rows))
 }
 
 // --- Create（生成随机 key，返回一次）---
@@ -195,8 +178,9 @@ async fn create_ext_key<C: crate::coreclient::CoreApi + Clone + 'static>(
         return Err(ApiError::BadRequest("scope must be readonly/readwrite/admin".into()));
     }
 
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
-    let backend = st.db.backend();
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
 
     let mut random = [0u8; 32];
     getrandom::getrandom(&mut random).map_err(|_| {
@@ -205,34 +189,14 @@ async fn create_ext_key<C: crate::coreclient::CoreApi + Clone + 'static>(
     let raw_key = format!("nsbc_live_{}", hex_encode(&random));
     let key_hash = hash_key(&raw_key);
 
-    // INSERT — 分 backend：postgres/sqlite 用 RETURNING 拿 id；MySQL 用本次执行的 last_insert_id
-    let sql = match backend {
-        "postgres" =>
-            "INSERT INTO ext_api_keys (key_hash, label, scope) VALUES ($1, $2, $3) RETURNING id",
-        "sqlite" =>
-            "INSERT INTO ext_api_keys (key_hash, label, scope) VALUES (?, ?, ?) RETURNING id",
-        _ =>
-            "INSERT INTO ext_api_keys (key_hash, label, scope) VALUES (?, ?, ?)",
-    };
-
-    let id: i64 = match backend {
-        "postgres" | "sqlite" => sqlx::query_as::<_, (i64,)>(sql)
-            .bind(&key_hash).bind(&body.label).bind(&body.scope)
-            .fetch_one(pool).await
-            .map_err(|e| { tracing::error!("create_ext_key insert error: {e}");
-                ApiError::Db("insert failed".into()) })?
-            .0,
-        _ => {
-            // LAST_INSERT_ID() 是连接级的：从本次 execute 的 Result 取，避免换连接查错 id
-            let res = sqlx::query(sql)
-                .bind(&key_hash).bind(&body.label).bind(&body.scope)
-                .execute(pool).await
-                .map_err(|e| { tracing::error!("create_ext_key insert error: {e}");
-                    ApiError::Db("insert failed".into()) })?;
-            res.last_insert_id()
-                .ok_or_else(|| ApiError::Db("insert id unavailable".into()))?
-        }
-    };
+    let id = st
+        .db
+        .create_ext_key(&key_hash, &body.label, &body.scope)
+        .await
+        .map_err(|e| {
+            tracing::error!("create_ext_key insert error: {e}");
+            ApiError::Db("insert failed".into())
+        })?;
 
     tracing::warn!(
         "🔑 new ext-api-key id={id} scope={} label='{}' raw_key=*** (shown once to caller)",
@@ -250,22 +214,17 @@ async fn revoke_ext_key<C: crate::coreclient::CoreApi + Clone + 'static>(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     require_l2(&identity)?;
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
-    let backend = st.db.backend();
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
 
-    let now_expr = match backend {
-        "postgres" => "NOW()::text",
-        "mysql" => "CURRENT_TIMESTAMP",
-        _ => "datetime('now')",
-    };
-    let sql = crate::db::fix_ph(&format!(
-        "UPDATE ext_api_keys SET revoked_at = {now_expr} WHERE id = $1 AND revoked_at IS NULL"
-    ), backend);
-
-    let rc = sqlx::query(&sql).bind(id).execute(pool).await
+    let affected = st
+        .db
+        .revoke_ext_key(id)
+        .await
         .map_err(|_| ApiError::Db("revoke failed".into()))?;
 
-    if rc.rows_affected() == 0 { return Err(ApiError::NotFound("ext_api_key".into())); }
+    if !affected { return Err(ApiError::NotFound("ext_api_key".into())); }
     Ok(StatusCode::OK)
 }
 
@@ -277,30 +236,23 @@ async fn delete_ext_key<C: crate::coreclient::CoreApi + Clone + 'static>(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     require_l2(&identity)?;
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
-    let backend = st.db.backend();
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
 
-    let sql = crate::db::fix_ph("DELETE FROM ext_api_keys WHERE id = $1", backend);
-    let rc = sqlx::query(&sql).bind(id).execute(pool).await
+    let deleted = st
+        .db
+        .delete_ext_key(id)
+        .await
         .map_err(|_| ApiError::Db("delete failed".into()))?;
 
-    if rc.rows_affected() == 0 { return Err(ApiError::NotFound("ext_api_key".into())); }
+    if !deleted { return Err(ApiError::NotFound("ext_api_key".into())); }
     Ok(StatusCode::OK)
 }
 
 // ======================================================================
 // Webhook 管理（P1 dispatcher 后续加，先建表 + CRUD）
 // ======================================================================
-
-#[derive(Debug, Serialize)]
-pub struct WebhookRow {
-    pub id: i64,
-    pub url: String,
-    pub events_filter: String,
-    pub active: bool,
-    pub last_ok_at: Option<String>,
-    pub fail_count: i64,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct WebhookCreate {
@@ -425,19 +377,17 @@ async fn list_webhooks<C: crate::coreclient::CoreApi + Clone + 'static>(
     Extension(identity): Extension<Identity>,
 ) -> ApiResult<Json<Vec<WebhookRow>>> {
     require_l2(&identity)?;
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
 
-    let rows: Vec<(i64, String, String, bool, Option<String>, i64)> = sqlx::query_as(
-        "SELECT id, url, events_filter, active, last_ok_at, fail_count \
-         FROM ext_webhooks ORDER BY id DESC LIMIT 500",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| ApiError::Db("query failed".into()))?;
+    let rows = st
+        .db
+        .list_webhooks()
+        .await
+        .map_err(|_| ApiError::Db("query failed".into()))?;
 
-    Ok(Json(rows.into_iter().map(|(id, url, events_filter, active, last_ok_at, fail_count)| {
-        WebhookRow { id, url, events_filter, active, last_ok_at, fail_count }
-    }).collect()))
+    Ok(Json(rows))
 }
 
 async fn create_webhook<C: crate::coreclient::CoreApi + Clone + 'static>(
@@ -457,36 +407,18 @@ async fn create_webhook<C: crate::coreclient::CoreApi + Clone + 'static>(
         return Err(ApiError::BadRequest(reason.into()));
     }
 
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
-    let backend = st.db.backend();
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
 
-    let id: i64 = match backend {
-        "postgres" => {
-            sqlx::query_as::<_, (i64,)>(
-                "INSERT INTO ext_webhooks (url, events_filter) VALUES ($1, $2) RETURNING id",
-            )
-            .bind(&body.url).bind(&body.events_filter)
-            .fetch_one(pool).await
-            .map_err(|e| { tracing::error!("create_webhook insert error: {e}");
-                ApiError::Db("insert failed".into()) })?
-            .0
-        }
-        _ => {
-            sqlx::query("INSERT INTO ext_webhooks (url, events_filter) VALUES (?, ?)")
-                .bind(&body.url).bind(&body.events_filter)
-                .execute(pool).await
-                .map_err(|e| { tracing::error!("create_webhook insert error: {e}");
-                    ApiError::Db("insert failed".into()) })?;
-            let (v,): (i64,) = if backend == "mysql" {
-                sqlx::query_as("SELECT LAST_INSERT_ID()").fetch_one(pool).await
-                    .map_err(|_| ApiError::Db("id lookup failed".into()))?
-            } else {
-                sqlx::query_as("SELECT last_insert_rowid()").fetch_one(pool).await
-                    .map_err(|_| ApiError::Db("id lookup failed".into()))?
-            };
-            v
-        }
-    };
+    let id = st
+        .db
+        .create_webhook(&body.url, &body.events_filter)
+        .await
+        .map_err(|e| {
+            tracing::error!("create_webhook insert error: {e}");
+            ApiError::Db("insert failed".into())
+        })?;
 
     Ok(Json(WebhookRow {
         id, url: body.url, events_filter: body.events_filter,
@@ -500,13 +432,16 @@ async fn delete_webhook<C: crate::coreclient::CoreApi + Clone + 'static>(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     require_l2(&identity)?;
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
-    let backend = st.db.backend();
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
 
-    let sql = crate::db::fix_ph("DELETE FROM ext_webhooks WHERE id = $1", backend);
-    let rc = sqlx::query(&sql).bind(id).execute(pool).await
+    let deleted = st
+        .db
+        .delete_webhook(id)
+        .await
         .map_err(|_| ApiError::Db("delete failed".into()))?;
 
-    if rc.rows_affected() == 0 { return Err(ApiError::NotFound("webhook".into())); }
+    if !deleted { return Err(ApiError::NotFound("webhook".into())); }
     Ok(StatusCode::OK)
 }
