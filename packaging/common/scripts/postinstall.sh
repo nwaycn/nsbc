@@ -29,7 +29,7 @@ fi
 install -d -o "$NSBC_USER" -g "$NSBC_GROUP" -m 0750 \
     "$VAR" "$VAR/tls" "$VAR/db" "$VAR/recordings" \
     "$VAR/data" "$VAR/data/snapshots" "$VAR/geo" "$VAR/acme-cache" \
-    "$LOG" /var/cache/nsbc-geoip
+    /usr/lib/nsbc/geo "$LOG" /var/cache/nsbc-geoip
 install -d -o "$NSBC_USER" -g "$NSBC_GROUP" -m 0750 "$RUN"
 
 # 3) 配置属主与首次 TLS SAN 自动填充

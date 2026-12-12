@@ -1036,4 +1036,3 @@ impl Db {
         ).fetch_all(pool).await
     }
 }
-

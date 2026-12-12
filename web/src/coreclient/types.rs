@@ -392,4 +392,3 @@ pub struct BridgeList {
     pub sessions: Vec<BridgeSession>,
     pub total: i64,
 }
-

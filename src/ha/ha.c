@@ -813,11 +813,16 @@ static void *ha_main(void *arg)
                 snprintf(h->peer_node, sizeof(h->peer_node), "%s", pnode);
                 h->have_peer = 1;
                 /* 回 DISCOVER-ACK — 对方 discover 窗口正在等这个 */
-                char apkt[256];
-                int an = snprintf(apkt, sizeof(apkt),
-                                  "NSBC-DISCOVER-ACK/1 %s %d %d\n",
-                                  h->node_id, h->my_prio, 5070);
-                sendto(h->fd, apkt, an, MSG_NOSIGNAL,
+                char abody[192], apkt[256];
+                int an;
+                snprintf(abody, sizeof(abody), "NSBC-DISCOVER-ACK/1 %s %d %d",
+                         h->node_id, h->my_prio, 5070);
+                if (h->secret[0])
+                    an = snprintf(apkt, sizeof(apkt), "%s mac=%016llx\n", abody,
+                                  (unsigned long long)hb_mac(abody, h->secret));
+                else
+                    an = snprintf(apkt, sizeof(apkt), "%s\n", abody);
+                sendto(h->fd, apkt, (size_t)an, MSG_NOSIGNAL,
                        (struct sockaddr *)&src.ss, src.len);
                 llog(LOG_NOTICE, "ha",
                      "P2-9 passive discover: got DISCOVER from peer %s prio=%d node=%s",
@@ -1011,11 +1016,16 @@ static void ha_broadcast_discover(ha_t *h)
         return;
     }
 
-    /* 发 DISCOVER 广播包 */
-    char pkt[256];
-    int n = snprintf(pkt, sizeof(pkt),
-                     "NSBC-DISCOVER/1 %s %d %d\n",
-                     h->node_id, h->my_prio, 5070);
+    /* 发 DISCOVER 广播包（配置 ha.peer_secret 时附带 MAC，与接收端校验对称） */
+    char body[192], pkt[256];
+    int n;
+    snprintf(body, sizeof(body), "NSBC-DISCOVER/1 %s %d %d",
+             h->node_id, h->my_prio, 5070);
+    if (h->secret[0])
+        n = snprintf(pkt, sizeof(pkt), "%s mac=%016llx\n", body,
+                     (unsigned long long)hb_mac(body, h->secret));
+    else
+        n = snprintf(pkt, sizeof(pkt), "%s\n", body);
     ssize_t sent = sendto(h->fd, pkt, (size_t)n, MSG_NOSIGNAL,
                           (struct sockaddr *)&ba, sizeof(ba));
     if (sent < 0) {
@@ -1055,11 +1065,27 @@ static void ha_broadcast_discover(ha_t *h)
         if (r <= 0) continue;
         in[r] = '\0';
 
+        /* 安全修复：配置 ha.peer_secret 时，对端回复同样必须通过 MAC 校验 */
+        if (h->secret[0]) {
+            char *mp = strstr(in, " mac=");
+            if (!mp) {
+                llog(LOG_WARN, "ha",
+                     "P2-9 discover: drop reply without MAC (ha.peer_secret set)");
+                continue;
+            }
+            unsigned long long pmac = strtoull(mp + 5, NULL, 16);
+            *mp = '\0';
+            if (hb_mac(in, h->secret) != pmac) {
+                llog(LOG_WARN, "ha", "P2-9 discover: drop reply with bad MAC");
+                continue;
+            }
+        }
+
         /* 解析 DISCOVER-ACK — 对端在它的 discover 窗口收到 DISCOVER 后回的 */
         char ack[24], pnode[64];
         int pprio = 0, pport = 0;
         int matched = sscanf(in, "%23s %63s %d %d", ack, pnode, &pprio, &pport);
-        if (matched < 4 || strncmp(ack, "NSBC-DISCOVER-ACK", 18) != 0) {
+        if (matched < 4 || strncmp(ack, "NSBC-DISCOVER-ACK", 17) != 0) {
             /* 不是 ACK — 可能是老版本 nsbcd 发的普通心跳包（兼容旧对端） */
             if (strncmp(ack, "NSBC-HB/1", 9) == 0) {
                 /* 普通心跳里也带 hostname + prio — 当成 discover 结果 */
@@ -1102,11 +1128,16 @@ static void ha_broadcast_discover(ha_t *h)
 
         /* 也回一个 ACK — 对方那边可能也在 discover 窗口等我的回复
          * （避免对方 discover 超时） */
-        char ack_pkt[256];
-        int an = snprintf(ack_pkt, sizeof(ack_pkt),
-                          "NSBC-DISCOVER-ACK/1 %s %d %d\n",
-                          h->node_id, h->my_prio, 5070);
-        sendto(h->fd, ack_pkt, an, MSG_NOSIGNAL,
+        char abody[192], ack_pkt[256];
+        int an;
+        snprintf(abody, sizeof(abody), "NSBC-DISCOVER-ACK/1 %s %d %d",
+                 h->node_id, h->my_prio, 5070);
+        if (h->secret[0])
+            an = snprintf(ack_pkt, sizeof(ack_pkt), "%s mac=%016llx\n", abody,
+                          (unsigned long long)hb_mac(abody, h->secret));
+        else
+            an = snprintf(ack_pkt, sizeof(ack_pkt), "%s\n", abody);
+        sendto(h->fd, ack_pkt, (size_t)an, MSG_NOSIGNAL,
                (struct sockaddr *)&src.ss, src.len);
 
         {

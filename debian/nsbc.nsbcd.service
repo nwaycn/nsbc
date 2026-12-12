@@ -29,7 +29,7 @@ Restart=always
 RestartSec=3s
 LimitNOFILE=65536
 RuntimeDirectory=nsbc
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 
 # 优雅退出留出活跃通话的 BYE 清理窗口

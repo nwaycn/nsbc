@@ -636,7 +636,7 @@ nsbc_cli metrics             # dump 内部 metric registry
 | | `make build` | 三件套全量编译（`build-core` + `build-sidecar` + `build-webui`） |
 | **开发调试** | `make dev-docker` | 启动本地容器化开发栈（`https://127.0.0.1:8443`，`dev-docker-logs` / `dev-docker-down` 查看日志/停止） |
 | | `make dev-webui` | 启动 UI2 Vite 热更新服务（前端开发详见 [web/ui2/README.md](web/ui2/README.md)） |
-| | `make check` | 运行 C 核心单元测试（另支持 `make asan check`、`make tsan check`、`make debug`） |
+| | `make check` | 运行 C 核心单元测试（另支持 `make asan`、`make tsan`、`make debug`） |
 | **交付打包** | `make pkg-deb` / `make pkg-rpm` | 构建 Debian 12 `.deb` / EL9 `.rpm` 安装包（输出至 `dist/`，自动内置 UI2） |
 | | `make pkg-tar` | 构建通用 Linux 离线包（`dist/nsbc-<ver>-linux-<arch>.tar.gz`） |
 | | `make pkg-docker` | 构建生产运行镜像（宿主机防火墙集成版使用 `make pkg-docker-hostfw`） |

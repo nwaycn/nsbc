@@ -1261,4 +1261,3 @@ async fn connect_and_migrate(dsn: &str) -> Result<Pool<Any>, sqlx::Error> {
     run_migrations(&pool, backend).await?;
     Ok(pool)
 }
-

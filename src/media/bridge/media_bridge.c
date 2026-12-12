@@ -5459,4 +5459,3 @@ video_plan_done: ;
     pthread_mutex_unlock(&s->lock);
     return NSBC_OK;
 }
-

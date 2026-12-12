@@ -115,9 +115,9 @@ install -d -o root -g root -m 0755 \
     "$PREFIX" "$PREFIX/conf" "$PREFIX/web" "$PREFIX/mod" "$PREFIX/web/static"
 install -d -o nsbc -g nsbc -m 0750 \
     "$PREFIX/tls" "$PREFIX/logs" "$PREFIX/db" "$PREFIX/data" "$PREFIX/data/snapshots" \
-    "$STATE_DIR" "$STATE_DIR/recordings" "$STATE_DIR/acme-cache" \
+    "$PREFIX/geo" "$STATE_DIR" "$STATE_DIR/recordings" "$STATE_DIR/acme-cache" \
     /var/log/nsbc /var/cache/nsbc-geoip
-install -d -o nsbc -g nsbc -m 0755 "$RUN_DIR"
+install -d -o nsbc -g nsbc -m 0750 "$RUN_DIR"
 install -d -o root -g nsbc -m 0750 "$ETC_DIR"
 
 # ---- 2. 二进制、动态模块与控制台静态资源 ----

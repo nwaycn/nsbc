@@ -32,8 +32,9 @@ configure)
     #   recordings/ 录音
     install -d -o "$NSBC_USER" -g "$NSBC_GROUP" -m 0750 \
         "$VAR" "$VAR/tls" "$VAR/db" "$VAR/recordings" \
-        "$VAR/data" "$VAR/data/snapshots" "$VAR/geo" "$VAR/acme-cache" "$LOG"
-    install -d -o "$NSBC_USER" -g "$NSBC_GROUP" -m 0755 "$RUN"
+        "$VAR/data" "$VAR/data/snapshots" "$VAR/geo" "$VAR/acme-cache" \
+        "$PREFIX/geo" "$LOG" /var/cache/nsbc-geoip
+    install -d -o "$NSBC_USER" -g "$NSBC_GROUP" -m 0750 "$RUN"
 
     # ---- 3) 配置 ----
     # /etc/nsbc/nsbc.yaml 由包直接下发（conffile），路径已是绝对路径。

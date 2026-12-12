@@ -134,8 +134,10 @@ RUN groupadd --system --gid 1000 nsbc \
     && chmod 0640 /opt/nsbc/conf/nsbc.yaml \
     && mkdir -p /var/run/nsbc /var/lib/nsbc/recordings \
                 /opt/nsbc/logs /opt/nsbc/db /opt/nsbc/tls /opt/nsbc/data/snapshots \
+                /opt/nsbc/acme-cache \
     && chown -R nsbc:nsbc /var/run/nsbc /var/lib/nsbc \
                           /opt/nsbc/logs /opt/nsbc/db /opt/nsbc/tls /opt/nsbc/data \
+                          /opt/nsbc/acme-cache \
     && chmod 0750 /var/run/nsbc \
     && setcap cap_net_bind_service=+ep /opt/nsbc/nsbc-web
 
