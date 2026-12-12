@@ -1,0 +1,99 @@
+# ============================================================
+# NSBC RPM 打包描述（nfpm 模板）
+# 由 scripts/build/pkg-rpm.sh 渲染占位符并在 EL9 原生环境下打包
+# ============================================================
+name: nsbc
+arch: "@RPM_ARCH@"
+platform: linux
+version: "@VERSION@"
+release: "1"
+section: net
+priority: optional
+maintainer: "Li Hao <1354608370@qq.com>"
+description: |
+  NSBC — unified SIP stack / media switch / call control daemon.
+  Contains C core (nsbcd / nsbc_cli), Rust management sidecar (nsbc-web),
+  and Vue3 management console. Runs under unprivileged system account "nsbc".
+homepage: "https://github.com/nwaycn/nsbc"
+license: "Apache-2.0"
+
+rpm:
+  group: System Environment/Daemons
+  compression: gzip
+
+depends:
+  - openssl-libs
+  - libsrtp
+  - pcre2
+  - libedit
+  - libatomic
+  - shadow-utils
+
+recommends:
+  - nftables
+
+contents:
+  # ---- core (C) ----
+  - src: "@STAGE_DIR@/bin/nsbcd"
+    dst: /usr/lib/nsbc/nsbcd
+    file_info:
+      mode: 0750
+  - src: "@STAGE_DIR@/bin/nsbc_cli"
+    dst: /usr/lib/nsbc/nsbc_cli
+    file_info:
+      mode: 0750
+  - src: "@STAGE_DIR@/mod/"
+    dst: /usr/lib/nsbc/mod
+    type: tree
+
+  # ---- sidecar (Rust) + console (Vue3) ----
+  - src: "@STAGE_DIR@/bin/nsbc-web"
+    dst: /usr/lib/nsbc/nsbc-web
+    file_info:
+      mode: 0750
+  - src: "@STAGE_DIR@/web/static/"
+    dst: /usr/lib/nsbc/web/static
+    type: tree
+
+  # ---- 配置（config|noreplace：升级严格保留管理员修改）----
+  - src: "@RENDER_DIR@/nsbc.yaml"
+    dst: /etc/nsbc/nsbc.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+
+  # ---- 辅助模板与脚本 ----
+  - src: "@STAGE_DIR@/conf/nsbc.yaml"
+    dst: /usr/share/nsbc/nsbc.yaml.template
+    file_info:
+      mode: 0644
+  - src: "@STAGE_DIR@/share/patch_config.py"
+    dst: /usr/share/nsbc/patch_config.py
+    file_info:
+      mode: 0755
+  - src: "@STAGE_DIR@/share/geoip-update.sh"
+    dst: /usr/share/nsbc/geoip-update.sh
+    file_info:
+      mode: 0755
+  - src: "@STAGE_DIR@/manifest.json"
+    dst: /usr/share/nsbc/manifest.json
+    file_info:
+      mode: 0644
+
+  # ---- systemd 单元与 tmpfiles ----
+  - src: "@RENDER_DIR@/nsbcd.service"
+    dst: /usr/lib/systemd/system/nsbcd.service
+    file_info:
+      mode: 0644
+  - src: "@RENDER_DIR@/nsbc-web.service"
+    dst: /usr/lib/systemd/system/nsbc-web.service
+    file_info:
+      mode: 0644
+  - src: "@REPO_DIR@/packaging/common/systemd/nsbc-tmpfiles.conf"
+    dst: /usr/lib/tmpfiles.d/nsbc.conf
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: "@REPO_DIR@/packaging/common/scripts/postinstall.sh"
+  preremove: "@REPO_DIR@/packaging/common/scripts/preremove.sh"

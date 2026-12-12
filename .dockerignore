@@ -1,18 +1,35 @@
-# Docker 构建上下文裁剪（注意：不是 .gitignore，Docker 只认这个文件）
+# Docker 构建上下文裁剪（只放编译 core / sidecar / console 必需的文件）
 
+# 版本控制与本地工作文件
 .git
 .gitignore
-web/target
+.worktrees
+.local
+.pnpm-store
+**/._*
+**/.DS_Store
+
+# 各类构建产物与运行态目录
+build
+dist
 db
 logs
 tls
-build
-.local
-# Vue3 前端：node_modules 由镜像内 pnpm install 安装；web/static/ui2 是构建产物，
-# 不入版本库也不进构建上下文（镜像构建期由 webui 阶段生成）
+web/target
 web/ui2/node_modules
 web/static/ui2
-deploy/docker/compose.yml
-deploy/docker/compose.dev.yml
-**/._*
-**/.DS_Store
+
+# 与容器镜像编译无关的目录（大幅减小构建上下文）
+debian
+ops
+client
+examples
+testing
+test_logs
+manuals
+docs
+审计报告
+go-ai-engine
+packaging/rpm
+packaging/tarball
+packaging/common

@@ -1,163 +1,164 @@
-# NSBC 打包与部署形态
+# NSBC 构建、打包与部署体系
 
-本文说明 NSBC 的三种交付形态，以及它们共同的运行账号模型。
+本文说明 NSBC 的整体构建架构、四种交付形态以及统一的运行账号与权限模型。
 
-## 1. 三种形态对照
+---
 
-| 形态 | 构建入口 | 产物 | 运行账号 |
-|------|---------|------|---------|
-| Debian 包 | `make deb` | `dist/nsbc_1.0.0-1_amd64.deb` | `nsbc`（系统账号） |
-| Docker 镜像 | `docker build -f deploy/docker/Dockerfile .` | `nsbc:local` | `nsbc`（uid 1000） |
-| 源码 + systemd | `make && ./deploy/systemd/install.sh` | `/opt/nsbc` | `nsbc`（系统账号） |
+## 1. 构建层三组件与目录分工
 
-三者跑的是同一套二进制，**运行账号模型完全一致**：核心 `nsbcd` 与边车
-`nsbc-web` 都以非特权的 `nsbc` 账号运行。
+为避免 `web` 的语义歧义，构建体系统一使用 **`core` / `sidecar` / `console`** 命名（不改变既有源码目录 `src/`、`web/`、`web/ui2/`）：
 
-## 2. 运行账号约束
+| 构建逻辑名 | 源码路径 | 产物 | Make 目标 |
+|---|---|---|---|
+| **`core`** | `src/` + `3rd/` | `nsbcd`、`nsbc_cli`、`mod/*.so` | `make build-core` |
+| **`sidecar`** | `web/` (Rust) | `nsbc-web` | `make build-sidecar` |
+| **`console`** | `web/ui2/` (Vue3 + Vite) | `web/static/ui2/` | `make build-console` |
 
-核心与边车之间靠 Unix Domain Socket 通信（`/run/nsbc`）：
+构建与运维目录按生命周期正交切分：
 
+- **`VERSION`**：单一版本真相源（通过 `scripts/release/bump-version.sh --check` 与 `debian/changelog` 强校验）。
+- **`packaging/`**：所有打包与镜像构建定义：
+  - `packaging/common/`：唯一 systemd 单元模板（`*.service.in`、`nsbc-tmpfiles.conf`）及共享脚本（`patch_config.py`、`geoip-update.sh`、`postinstall.sh`、`preremove.sh`）。
+  - `packaging/docker/`：4 阶段并行生产 `Dockerfile`（`runtime` / `runtime-hostfw`）与两个发行版构建底座（`builder-deb.Dockerfile`、`builder-rpm.Dockerfile`）。
+  - `packaging/rpm/`：`nfpm.yaml.in`（基于原生 EL9 Staging 树出 `.rpm`）。
+  - `packaging/tarball/`：自包含离线 `install.sh` / `uninstall.sh`。
+- **`debian/`**：Debian 官方打包目录（`dpkg-buildpackage` 根目录约定），引用 `packaging/common/`，systemd 单元由 `scripts/build/render-systemd.sh --sync-debian` 渲染同步。
+- **`ops/compose/`**：面向运维的纯运行编排（`compose.yml`、`compose.dev.yml`、`compose.prod.yml`）。
+- **`scripts/{build,dev,release}/`**：构建驱动、开发辅助与发版工具。
+
+---
+
+## 2. 四种交付形态对照
+
+| 形态 | 适用场景 | 构建入口 | 产物 | 运行账号 |
+|---|---|---|---|---|
+| **Docker / OCI 镜像** | 开发、评估、容器化生产（支持 `runtime` 与 `runtime-hostfw`） | `make pkg-docker` / `make pkg-docker-hostfw` | `nsbc:local` / `ghcr.io/<org>/nsbc:<ver>` | `nsbc` (uid 1000) |
+| **Debian `.deb`** | Debian 12+ / Ubuntu 22.04+ 生产宿主机 | `make pkg-deb ARCH=amd64\|arm64` | `dist/nsbc_<ver>-1_<arch>.deb` | `nsbc`（系统账号） |
+| **RPM `.rpm`** | Rocky / AlmaLinux / RHEL 9 / openEuler | `make pkg-rpm ARCH=amd64\|arm64` | `dist/nsbc-<ver>-1.<rpm_arch>.rpm` | `nsbc`（系统账号） |
+| **通用离线 Tarball** | 任意 Linux / 内网断网机房 / 快速灰度 | `make pkg-tar DISTRO=debian12\|el9 ARCH=amd64\|arm64` | `dist/nsbc-<ver>-linux-<distro>-<arch>.tar.gz` | `nsbc`（系统账号） |
+
+### 统一特性开关
+
+所有打包形态默认统一开启 `NSBC_SIDECAR_FEATURES=acme`（支持公网 ACME 自动证书）。如需打纯内网精简包：
+
+```bash
+make pkg-deb NSBC_SIDECAR_FEATURES=
+make pkg-rpm NSBC_SIDECAR_FEATURES=
+make pkg-tar NSBC_SIDECAR_FEATURES=
+make pkg-docker NSBC_SIDECAR_FEATURES= DOCKER_TAG=nsbc:minimal
 ```
-边车(nsbc-web)                        核心(nsbcd)
+
+---
+
+## 3. 运行账号与最小权限模型
+
+核心与边车通过 `/run/nsbc/` 的 Unix Domain Socket 通信：
+
+```text
+边车 (nsbc-web)                       核心 (nsbcd)
   bind data_push.sock / data_cmd.sock ──connect──▶
   bind control.sock  ◀──accept──┐
                                 │
                     nsbc_cli ───┘ connect
 ```
 
-两条约束：
+- **同账号非 root**：`nsbcd` 与 `nsbc-web` 均以非特权系统账号 `nsbc` 运行（`nsbcd` 对 UDS 对端放行同 uid 或 root）。
+- **`nsbc_cli`**：以 `root` 或 `nsbc` 账号执行。
 
-1. **核心与边车必须同一个账号**。边车要连核心的数据通道，对端身份与核心
-   不一致时核心会丢帧 —— 表现为边车拉不到配置（`cfg.pull_all` 拿不到数据）、
-   核心收不到边车下发的指令。两者都跑在 `nsbc` 账号下即可，全程不需要 root。
-   （原先核心只认 root 对端，等于逼着整套服务以 root 运行，独立账号模型就没法成立。）
-2. **`nsbc_cli` 要以 root 或 `nsbc` 账号执行**。核心控制口
-   `/run/nsbc/control.sock` 权限 0600、属主为服务账号，身份不对直接连不上。
-
-## 3. 端口与能力
-
-| 端口 | 用途 | 是否特权 | 处理 |
-|------|------|---------|------|
-| 443 | Web 控制台 HTTPS | 是（<1024） | `CAP_NET_BIND_SERVICE` |
-| 5060/5061/5062 | SIP UDP/TCP/TLS | 否 | 无需能力 |
-| 5080/5081 | 外部 profile | 否 | 无需能力 |
-| 9100 | Prometheus 指标 | 否 | 无需能力 |
-
-SIP 与指标端口都 >1024，不需要任何额外能力。
-
-### 3.1 边车需要的两项能力（都不是 root）
+### 边车的两项 Linux Capability（均非 root）
 
 | 能力 | 作用 | 缺失后果 |
-|------|------|---------|
-| `CAP_NET_BIND_SERVICE` | Web 控制台 bind 0.0.0.0:443（特权端口） | 边车起不来，443 绑不上 |
-| `CAP_NET_ADMIN` | 边车的 nftables 自动封禁同步器通过 `nft` 改内核 netlink | nft 一律报 `Operation not permitted (you must be root)`，**内核层 DROP 封禁这一层加固失效** |
+|---|---|---|
+| `CAP_NET_BIND_SERVICE` | Web 控制台监听 `0.0.0.0:443` | 边车绑定 443 失败 |
+| `CAP_NET_ADMIN` | nftables 自动封禁同步器（`web/src/fw.rs`）维护 `inet nsbc_ban` 表 | 内核层 DROP 加固失效（fail-open，应用层动态封禁仍正常） |
 
-`CAP_NET_ADMIN` 的作用范围：只用于 `inet nsbc_ban` 这张自有的 nftables 表
-（`input` 链 + `banned_ips` / `banned_ips6` 两个集合 + 两条 `drop` 规则）。
-`nft` 是边车的子进程，ambient capability 会随 `execve` 传给它，
-所以 **nft 二进制本身不需要 file capability，账号也不需要是 root**。
-
-> 缺 `CAP_NET_ADMIN` 时是 fail-open：nsbc 内部动态封禁、CDR、审计照常工作，
-> 只是「内核层丢包」这层加固失效（Security Center 的 nftables 封禁页会报错）。
-> 核心 `nsbcd` 不需要这项能力 —— 它不碰 nftables，单元里也不给。
-
-**不需要以 root 手工执行 nft**：表、链、集合、drop 规则全部由边车自己创建与维护
-（`web/src/fw.rs`，`ensure_table()` 幂等），每 60s 与核心封禁表同步一次。
-运维只负责把 `CAP_NET_ADMIN` 授给边车，不要手工 `nft add`/`flush` 这张表 ——
-手工加的规则会被下一轮同步冲掉（同步语义是全量替换）。
-
-两种交付形态各用一种方式授予：
-
-- **systemd**（Debian 包 / 源码部署）：
+授予方式：
+- **systemd（`.deb` / `.rpm` / 离线 Tarball）**：由唯一模板 [nsbc-web.service.in](../packaging/common/systemd/nsbc-web.service.in) 统一声明：
   ```ini
   AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
   CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
   ```
-  目标机 systemd ≥ 227 支持一行多值（systemd 257 已实测通过）；
-  只给这两项，不给完整 root 能力集，其余沙箱项（NoNewPrivileges、ProtectSystem、
-  ProtectKernelTunables 等）保持不变。
+- **Docker**：
+  - `runtime`（默认 bridge 形态）：仅授予 `cap_net_bind_service=+ep`，不含 `nftables`。
+  - `runtime-hostfw`（生产宿主机网络形态）：安装 `nftables` 并授予 `cap_net_bind_service,cap_net_admin=+ep`，搭配 [ops/compose/compose.prod.yml](../ops/compose/compose.prod.yml) 的 `network_mode: host` 与 `cap_add: [NET_BIND_SERVICE, NET_ADMIN]` 使用。
 
-- **Docker**：在镜像里给二进制打 file capability
-  ```dockerfile
-  setcap cap_net_bind_service=+ep /opt/nsbc/nsbc-web
-  ```
-  （需要 `libcap2-bin`，已在 Dockerfile 里装。）
-  注意：**当前镜像没有装 `nftables`** —— 容器里没有 `nft` 二进制，
-  边车的 firewall 同步层直接 fail-open（`fw.rs` 检测到 nft 缺失就禁用该层，
-  nsbc 内部动态封禁不受影响）。本地开发栈用默认 bridge 网络，
-  容器有自己的 netns，即使装上 nftables 也只作用于容器网络栈，
-  不影响宿主机。要在容器里启用这一层，需要同时满足：
-  镜像内装 `nftables` + 二进制打上 `cap_net_admin` + `network_mode: host`。
-  **宿主机部署请走 systemd 形态** —— 见上面 3.1 的 `CAP_NET_ADMIN` 授予方式。
+---
 
-## 4. 目录与属主
+## 4. 目录布局对照
 
-### Debian 包
+### FHS 布局（`.deb` / `.rpm`）
 
-```
-/usr/lib/nsbc/nsbcd           核心（root:nsbc 0750）
-/usr/lib/nsbc/nsbc_cli        运维 CLI
-/usr/lib/nsbc/mod/*.so        动态模块（与 nsbcd 同级 —— 核心按 exe_dir/mod 找）
+```text
+/usr/lib/nsbc/nsbcd            核心（root:nsbc 0750）
+/usr/lib/nsbc/nsbc_cli         运维 CLI
+/usr/lib/nsbc/mod/*.so         动态模块（与 nsbcd 同级）
 /usr/lib/nsbc/nsbc-web         边车
-/usr/lib/nsbc/web/static/     SPA 静态资源
-/etc/nsbc/nsbc.yaml           配置（conffile，升级保留）
-/etc/nsbc/jwt.secret          JWT 密钥（postinst 生成，root:nsbc 0640）
-/var/lib/nsbc/{db,tls,recordings,data}   运行期状态（nsbc:nsbc 0750）
-/var/log/nsbc/                日志（nsbc:nsbc 0750）
-/run/nsbc/                    UDS socket 目录（systemd RuntimeDirectory）
+/usr/lib/nsbc/web/static/      控制台静态资源（含 ui2）
+/etc/nsbc/nsbc.yaml            配置（conffile / config|noreplace，升级保留）
+/etc/nsbc/jwt.secret           JWT 密钥（首次安装自动生成，root:nsbc 0640）
+/var/lib/nsbc/{db,tls,recordings,data,acme-cache}  运行期状态（nsbc:nsbc 0750）
+/var/log/nsbc/                 日志（nsbc:nsbc 0750）
+/run/nsbc/                     UDS socket（systemd RuntimeDirectory）
 ```
 
-`nsbcd` 与 `mod/` 必须同级 —— 核心运行期按 `<exe_dir>/mod/mod.load` 找动态模块
-（`src/core/main.c`）。
+### 独立前缀布局（离线 Tarball / Docker）
 
-### Docker
-
-```
-/opt/nsbc/{nsbcd,nsbc_cli,mod,conf,web,logs,db,tls}   （nsbc:nsbc）
-/var/run/nsbc/                UDS socket 目录
-/var/lib/nsbc/recordings/     录音目录
+```text
+/opt/nsbc/{nsbcd,nsbc_cli,nsbc-web,mod,conf,web,logs,db,tls,data}
+/etc/nsbc/jwt.secret
+/var/lib/nsbc/recordings/
+/run/nsbc/
 ```
 
-容器以 `USER nsbc`（uid 1000）启动。
+---
 
-## 5. 构建 Debian 包
+## 5. 常用构建与发布命令
 
 ```bash
-make deb              # amd64
-make deb ARCH=arm64   # arm64
+# 1. 本地开发容器栈
+make dev-docker                  # 一键编译并启动（https://127.0.0.1:8443）
+make dev-docker-logs             # 看日志
+make dev-docker-down             # 停止
+
+# 2. 打包模板与版本一致性检查
+make verify-packaging            # 检查 VERSION == debian/changelog & systemd 模板无漂移
+make sync-systemd                # 修改 packaging/common/systemd/*.service.in 后同步到 debian/
+
+# 3. 各形态构建（均采用隔离容器 + 持久化 Cargo/pnpm 缓存卷，不污染源码工作区）
+make pkg-deb                     # dist/nsbc_<ver>-1_amd64.deb
+make pkg-deb ARCH=arm64          # dist/nsbc_<ver>-1_arm64.deb
+make pkg-rpm                     # dist/nsbc-<ver>-1.x86_64.rpm（EL9 原生 glibc 2.34）
+make pkg-rpm ARCH=arm64          # dist/nsbc-<ver>-1.aarch64.rpm
+make pkg-tar                     # dist/nsbc-<ver>-linux-debian12-amd64.tar.gz
+make pkg-tar DISTRO=el9          # dist/nsbc-<ver>-linux-el9-amd64.tar.gz
+make pkg-docker                  # nsbc:local (runtime)
+make pkg-docker-hostfw DOCKER_TAG=nsbc:hostfw
+make checksums                   # 生成 dist/SHA256SUMS
+
+# 4. 升级版本号并触发自动发版（GitHub Actions）
+./scripts/release/bump-version.sh 1.1.0
+git commit -am "chore(release): bump version to 1.1.0"
+git tag v1.1.0 && git push origin main v1.1.0
 ```
 
-产物在 `dist/`（`.changes` / `.buildinfo` 一并收集）。
+---
 
-**为什么构建要跑在容器里**：
-
-1. C 核心是 Linux 专用（`epoll`/`eventfd`/`accept4`），macOS 上编不了；
-2. `dpkg-buildpackage` 只在 Debian 系存在。
-
-`scripts/build-deb.sh` 用 `debian:bookworm` 系基础镜像完成
-configure → make → cargo → npm 三段构建，然后跑 `dpkg-buildpackage`。
-
-### 打包期的两个坑
-
-- **`cargo`/`rustc` 必须是 dpkg 包**：`dpkg-checkbuilddeps` 只认 dpkg 数据库，
-  而 rust 镜像里的 cargo 是 rustup 装的 → 会被判为"缺构建依赖"。
-- **`hardening=+all` 与项目 `-Werror` 冲突**：hardening 加 `-D_FORTIFY_SOURCE=2`，
-  glibc 随即把 `write()` 标成 `warn_unused_result`；项目 Makefile 写死 `-Werror`，
-  于是既有的一批"忽略 write() 返回值"调用点全部变成错误。
-  `debian/rules` 里只放掉这一类（`export CFLAGS := -Wno-error=unused-result`），
-  保留其余 `-Werror` 与全部 hardening 加固。
-
-## 6. 安装与运维
+## 6. 各形态安装命令
 
 ```bash
+# Debian / Ubuntu
 sudo apt install ./dist/nsbc_1.0.0-1_amd64.deb
 
-systemctl status nsbcd nsbc-web
-journalctl -u nsbcd -u nsbc-web -f
+# Rocky / AlmaLinux / RHEL 9（需先启用 EPEL 以提供 libsrtp）
+sudo dnf install -y epel-release
+sudo dnf install ./dist/nsbc-1.0.0-1.x86_64.rpm
+
+# 通用离线 Tarball（升级自动保留现有 /opt/nsbc/conf/nsbc.yaml）
+tar -xzf nsbc-1.0.0-linux-debian12-amd64.tar.gz
+cd nsbc-1.0.0-linux-debian12-amd64
+sudo ./install.sh
+
+# 查看服务
+systemctl status nsbc-web nsbcd
+journalctl -u nsbc-web -u nsbcd -f
 ```
-
-包安装时自动完成：创建 `nsbc` 系统账号 → 建目录并分配属主 → 生成 JWT 密钥 →
-安装并 enable systemd 单元 → 首次安装直接拉起服务。
-
-Web 控制台默认 `https://<host-ip>/`，默认账号 `admin / Admin123`
-（生产必须改）。

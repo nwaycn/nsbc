@@ -1,3 +1,4 @@
+# GENERATED FROM packaging/common/systemd/nsbc-web.service.in — DO NOT EDIT DIRECTLY
 [Unit]
 Description=NSBC management sidecar (Rust) - HTTP API, event receiver
 Documentation=file:///etc/nsbc/nsbc.yaml
@@ -8,28 +9,25 @@ Wants=network-online.target
 Type=simple
 
 # ---- 运行账号：独立的非特权系统账号 ----
-# 与核心同一个系统账号 nsbc：核心对 UDS 对端的校验要求"同 uid 或 root"
-# （src/oam/uds_client.c uds_peer_uid_trusted），同账号才能互相驱动。
+# 与核心 nsbcd 跑在同一个账号下，通过 /run/nsbc/ 的三条 UDS socket 互通。
 User=nsbc
 Group=nsbc
 
 # 二进制与 nsbcd / nsbc_cli 同级（/usr/lib/nsbc/nsbc-web）；
-# 静态资源单独放 /usr/lib/nsbc/web/，边车按 CWD 下的 static/ 读（web/src/static_files.rs）
+# 静态资源放 /usr/lib/nsbc/web/static/，边车按 CWD 读 static/（web/src/static_files.rs）
 WorkingDirectory=/usr/lib/nsbc/web
 ExecStart=/usr/lib/nsbc/nsbc-web -c /etc/nsbc/nsbc.yaml
 
 Restart=always
 RestartSec=3s
-TimeoutStopSec=20s
-KillSignal=SIGTERM
-
-# 与核心共享的 UDS 运行目录（/run/nsbc）；Preserve=yes 保证边车重启不会删掉核心已绑定的 control.sock
+LimitNOFILE=65536
 RuntimeDirectory=nsbc
-RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 
-# ---- 沙箱 ----
+# ---- 沙箱加固（与非 root 账号配合）----
 NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=full
 ProtectKernelTunables=yes
@@ -43,31 +41,24 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 UMask=0077
 
 # ---- 能力（两项，都不是 root）----
-# CAP_NET_BIND_SERVICE：Web 控制台默认监听 0.0.0.0:443 —— 1024 以下属特权端口，
-#   非 root 进程需要它才能 bind。
-# CAP_NET_ADMIN：nftables 自动封禁同步器（web/src/fw.rs，main.rs 里 fw::spawn 每 60s
-#   跑一次）通过 nft 二进制改内核 netlink 里的 inet nsbc_ban 表/链/集合与两条 drop 规则，
-#   没有它 nft 一律报 "Operation not permitted (you must be root)"，
-#   内核层 DROP 这一层加固静默失效（nsbc 内部动态封禁仍生效，firewall 同步只是加固层）。
-# 边车是 nft 的父进程，ambient capability 会随 execve 传给 nft 子进程，
-#   所以 nft 二进制本身不需要 file capability，账号也不需要是 root。
-# 只给这两项（不是全量 CAP_NET_RAW 等），且配合上面的沙箱项使用。
+# CAP_NET_BIND_SERVICE：Web 控制台默认监听 0.0.0.0:443（<1024 特权端口）。
+# CAP_NET_ADMIN：nftables 自动封禁同步器（web/src/fw.rs）调用 nft 修改内核 netlink，
+#   ambient capability 会随 execve 传给 nft 子进程，无需 root 与 file capability。
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 
-# 运维可覆盖的额外变量放这里（- 前缀 = 文件不存在时不报错）
+# 允许运维在 /etc/nsbc/nsbc-web.env 里覆盖环境变量（可选文件，不存在不报错）
 EnvironmentFile=-/etc/nsbc/nsbc-web.env
 
 # 数据库：绝对路径，跳过首次运行初始化向导
 Environment=NSBC_DB_DSN=sqlite:///var/lib/nsbc/db/web.db
 # JWT 签名密钥走文件而非环境变量，避免出现在 systemctl show / ps 输出里
 Environment=NSBC_JWT_SECRET_FILE=/etc/nsbc/jwt.secret
-# Web 侧安全审计日志（YAML 的 audit.file 是死配置，只认这个环境变量）
+# Web 侧安全审计日志
 Environment=NSBC_AUDIT_FILE=/var/log/nsbc/audit.jsonl
-# 边车自己的运行日志默认写在 exe_dir/logs/（web/src/main.rs），
-# 而 Debian 的程序目录 /usr/lib/nsbc 在 ProtectSystem=full 下是只读的 ⇒ 指到 /var/log/nsbc
+# 边车运行日志目录（FHS 下 /usr/lib/nsbc 只读，显式指到可写日志目录）
 Environment=NSBC_LOG_DIR=/var/log/nsbc
-# 录音目录用绝对路径，避免 C/Rust 两侧 exe_dir 基准不一致
+# 录音目录统一绝对路径
 Environment=NSBC_RECORDING_PATH=/var/lib/nsbc/recordings
 # 核心/边车共用的部署根（C 侧 geoip 种子路径 NSBC_HOME/geo/cn_cidrs.txt）
 Environment=NSBC_HOME=/usr/lib/nsbc

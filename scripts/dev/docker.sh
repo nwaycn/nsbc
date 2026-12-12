@@ -1,26 +1,24 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ============================================================
 # NSBC Docker 开发模式一键启动（macOS / Linux 通用）
 #
-#   ./scripts/docker.sh up      构建镜像并启动（首次会编译，耗时几分钟）
-#   ./scripts/docker.sh down    停止
-#   ./scripts/docker.sh logs    看日志
-#   ./scripts/docker.sh status  看状态
+#   ./scripts/dev/docker.sh up      构建镜像并启动（首次会编译）
+#   ./scripts/dev/docker.sh down    停止
+#   ./scripts/dev/docker.sh logs    查看日志
+#   ./scripts/dev/docker.sh status  查看状态
 #
 # 为什么走 Docker：C 核心 nsbcd 是 Linux 专用（epoll/eventfd/accept4），
 # 且核心与边车之间靠 Unix Domain Socket 通信，必须同处一个 OS 命名空间。
-# 所以容器不是单纯的打包形式，而是我们开发时的运行环境 —— 整套进容器，
-# 两个进程自然同处一个命名空间。
 # ============================================================
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-COMPOSE="$ROOT/deploy/docker/compose.yml"
-COMPOSE_DEV="$ROOT/deploy/docker/compose.dev.yml"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+COMPOSE="$ROOT/ops/compose/compose.yml"
+COMPOSE_DEV="$ROOT/ops/compose/compose.dev.yml"
 ACTION="${1:-up}"
 
 # 开发态 JWT 密钥：放宿主机 ~/.nsbc（不在仓库内、不进 git、无需 sudo）。
-# compose.yml 的部署形态挂 /etc/nsbc/jwt.secret（与 systemd 一致），开发时由 compose.dev.yml 覆盖成这个路径。
+# compose.yml 默认挂 /etc/nsbc/jwt.secret，开发时由 compose.dev.yml 覆盖。
 export NSBC_DEV_SECRET_FILE="${NSBC_DEV_SECRET_FILE:-$HOME/.nsbc/jwt.secret}"
 
 ensure_secret() {
@@ -40,7 +38,7 @@ compose() { docker compose -f "$COMPOSE" -f "$COMPOSE_DEV" "$@"; }
 case "$ACTION" in
   up)
     ensure_secret
-    echo "==> 构建镜像 nsbc:local（首次构建需编译 C 核心 + Rust 边车）"
+    echo "==> 构建镜像 nsbc:local（core / sidecar / console 三阶段并行编译）"
     compose build
     echo "==> 启动"
     compose up -d

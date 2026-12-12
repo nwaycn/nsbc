@@ -254,7 +254,7 @@ make -j$(nproc)
 > **Docker 开发模式**：`nsbcd` 是 Linux 专用二进制（需要 `epoll`/`eventfd`/`accept4`），
 > 且核心与 Rust 边车之间靠 Unix Domain Socket 通信，必须同处一个 OS 命名空间 ——
 > 所以容器就是我们的开发运行环境，不只是打包形式：
-> `./scripts/docker.sh up` → `https://127.0.0.1:8443`。
+> `./scripts/dev/docker.sh up`（或 `make dev-docker`）→ `https://127.0.0.1:8443`。
 
 ### 3. 构建 nsbc-web（Rust 边车）
 
@@ -342,7 +342,7 @@ nohup ./nsbcd &
 > **运行账号**：核心与边车必须跑在**同一个**账号下 —— 边车要连核心的 UDS，
 > 对端身份对不上时核心会丢帧（表现为边车拉不到配置、核心收不到指令）。
 > 生产部署用 `nsbc` 这个独立系统账号（无登录 shell），见下面的
-> [Debian 包部署](#debian-包部署) 与 `deploy/systemd/install.sh`。
+> [Debian 包部署](#debian-包部署) 与离线包安装器 `packaging/tarball/install.sh`。
 > `nsbc_cli` 直连核心控制口 `/run/nsbc/control.sock`（0600，属主为服务账号）时，
 > 也要以 root 或该账号执行。
 

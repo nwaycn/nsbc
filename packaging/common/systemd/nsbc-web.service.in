@@ -1,0 +1,70 @@
+# GENERATED FROM packaging/common/systemd/nsbc-web.service.in — DO NOT EDIT DIRECTLY
+[Unit]
+Description=NSBC management sidecar (Rust) - HTTP API, event receiver
+Documentation=file://@CONF_FILE@
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# ---- 运行账号：独立的非特权系统账号 ----
+# 与核心 nsbcd 跑在同一个账号下，通过 /run/nsbc/ 的三条 UDS socket 互通。
+User=nsbc
+Group=nsbc
+
+# 二进制与 nsbcd / nsbc_cli 同级（@BIN_DIR@/nsbc-web）；
+# 静态资源放 @WEB_WORKDIR@/static/，边车按 CWD 读 static/（web/src/static_files.rs）
+WorkingDirectory=@WEB_WORKDIR@
+ExecStart=@BIN_DIR@/nsbc-web -c @CONF_FILE@
+
+Restart=always
+RestartSec=3s
+LimitNOFILE=65536
+RuntimeDirectory=nsbc
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+# ---- 沙箱加固（与非 root 账号配合）----
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+# ---- 能力（两项，都不是 root）----
+# CAP_NET_BIND_SERVICE：Web 控制台默认监听 0.0.0.0:443（<1024 特权端口）。
+# CAP_NET_ADMIN：nftables 自动封禁同步器（web/src/fw.rs）调用 nft 修改内核 netlink，
+#   ambient capability 会随 execve 传给 nft 子进程，无需 root 与 file capability。
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+
+# 允许运维在 /etc/nsbc/nsbc-web.env 里覆盖环境变量（可选文件，不存在不报错）
+EnvironmentFile=-/etc/nsbc/nsbc-web.env
+
+# 数据库：绝对路径，跳过首次运行初始化向导
+Environment=NSBC_DB_DSN=@DB_DSN@
+# JWT 签名密钥走文件而非环境变量，避免出现在 systemctl show / ps 输出里
+Environment=NSBC_JWT_SECRET_FILE=/etc/nsbc/jwt.secret
+# Web 侧安全审计日志
+Environment=NSBC_AUDIT_FILE=@AUDIT_FILE@
+# 边车运行日志目录（FHS 下 /usr/lib/nsbc 只读，显式指到可写日志目录）
+Environment=NSBC_LOG_DIR=@LOG_DIR@
+# 录音目录统一绝对路径
+Environment=NSBC_RECORDING_PATH=/var/lib/nsbc/recordings
+# 核心/边车共用的部署根（C 侧 geoip 种子路径 NSBC_HOME/geo/cn_cidrs.txt）
+Environment=NSBC_HOME=@BIN_DIR@
+Environment=RUST_LOG=info
+
+ReadWritePaths=@READ_WRITE_PATHS@
+
+[Install]
+WantedBy=multi-user.target

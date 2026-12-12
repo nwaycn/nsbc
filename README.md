@@ -257,7 +257,7 @@ make -j$(nproc)
 > `eventfd`, `accept4`), and the core and the Rust web sidecar talk to each other over
 > Unix Domain Sockets — so both have to live in the same OS namespace. That is why the
 > container *is* our development environment, not merely a packaging format:
-> `./scripts/docker.sh up` → `https://127.0.0.1:8443`.
+> `./scripts/dev/docker.sh up` (or `make dev-docker`) → `https://127.0.0.1:8443`.
 
 ### 3. Build nsbc-web (Rust sidecar)
 
@@ -338,7 +338,7 @@ nohup ./nsbcd &
 > the core receives no commands). Production deployments use the dedicated
 > `nsbc` system account (no login shell); see
 > [Debian package deployment](#debian-package-deployment) and
-> `deploy/systemd/install.sh`. `nsbc_cli` talks to the core control socket
+> `packaging/tarball/install.sh` (shipped inside the offline tarball). `nsbc_cli` talks to the core control socket
 > `/run/nsbc/control.sock` (0600, owned by the service account), so run it as
 > root or as that account.
 

@@ -1,0 +1,52 @@
+# ============================================================
+# NSBC 生产宿主机网络栈（host network + nftables 内核封禁加固）
+#
+# 适用场景：Linux 生产服务器以容器方式运行 NSBC（支持 RTP 大端口池 + nftables 自动封禁）。
+# 宿主机前置准备：
+#   sudo mkdir -p /etc/nsbc /var/lib/nsbc/{db,tls,recordings,data/snapshots} /var/log/nsbc
+#   sudo sh -c "openssl rand -hex 32 | tr -d '\n' > /etc/nsbc/jwt.secret && chmod 640 /etc/nsbc/jwt.secret"
+#   sudo chown -R 1000:1000 /var/lib/nsbc /var/log/nsbc /etc/nsbc/jwt.secret
+#
+# 启动：
+#   NSBC_IMAGE=ghcr.io/wwek/nsbc:1.0.0-hostfw docker compose -f ops/compose/compose.prod.yml up -d
+# ============================================================
+name: nsbc-prod
+
+services:
+  nsbc:
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+      target: runtime-hostfw
+    image: ${NSBC_IMAGE:-nsbc:hostfw}
+    container_name: nsbc
+    restart: unless-stopped
+    # 生产 SBC 强烈推荐 host 网络：避免 Docker NAT 对海量 SIP/RTP 端口的性能与源 IP 损耗，
+    # 且边车调用 nft 写入 inet nsbc_ban 表可直接作用于宿主机网络栈。
+    network_mode: host
+    # 仅授予两项最小权限能力，配合 runtime-hostfw 镜像里的 file capability 生效（非 root 运行）
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - NET_ADMIN
+    environment:
+      - NSBC_DB_DSN=sqlite:///opt/nsbc/db/web.db
+      - NSBC_JWT_SECRET_FILE=/etc/nsbc/jwt.secret
+      - NSBC_AUDIT_FILE=/opt/nsbc/logs/audit.jsonl
+      - NSBC_RECORDING_PATH=/var/lib/nsbc/recordings
+      - RUST_LOG=info
+    volumes:
+      - /etc/nsbc/nsbc.yaml:/opt/nsbc/conf/nsbc.yaml
+      - /etc/nsbc/jwt.secret:/etc/nsbc/jwt.secret:ro
+      - /var/lib/nsbc/db:/opt/nsbc/db
+      - /var/lib/nsbc/tls:/opt/nsbc/tls
+      - /var/lib/nsbc/data:/opt/nsbc/data
+      - /var/lib/nsbc/recordings:/var/lib/nsbc/recordings
+      - /var/log/nsbc:/opt/nsbc/logs
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /var/run/nsbc/control.sock && test -S /var/run/nsbc/data_push.sock && test -S /var/run/nsbc/data_cmd.sock"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s

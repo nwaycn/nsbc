@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      sidecar_features:
+        description: 'Sidecar Cargo features (acme or empty for minimal)'
+        required: false
+        default: 'acme'
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  NSBC_SIDECAR_FEATURES: ${{ inputs.sidecar_features || 'acme' }}
+
+jobs:
+  prepare:
+    name: Validate Version & Packaging
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      image_name: ${{ steps.ver.outputs.image_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify packaging consistency
+        run: |
+          ./scripts/release/bump-version.sh --check
+          ./scripts/build/render-systemd.sh --check
+      - name: Resolve version & image name
+        id: ver
+        run: |
+          VERSION="$(tr -d ' \t\r\n' < VERSION)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$TAG_VER" != "$VERSION" ]; then
+              echo "ERROR: Git tag (${GITHUB_REF_NAME}) 与 VERSION (${VERSION}) 不一致" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "image_name=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+  pkg-debian:
+    name: Deb & Debian12 Tarball (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build .deb
+        run: ./scripts/build/pkg-deb.sh --arch "${{ matrix.arch }}" --features "${NSBC_SIDECAR_FEATURES}"
+      - name: Build Debian 12 offline tarball
+        run: ./scripts/build/pkg-tar.sh --distro debian12 --arch "${{ matrix.arch }}" --features "${NSBC_SIDECAR_FEATURES}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-debian-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+
+  pkg-el9:
+    name: RPM & EL9 Tarball (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Stage EL9 binaries once
+        run: ./scripts/build/stage.sh --distro el9 --arch "${{ matrix.arch }}" --features "${NSBC_SIDECAR_FEATURES}"
+      - name: Build .rpm (reuse stage)
+        run: ./scripts/build/pkg-rpm.sh --arch "${{ matrix.arch }}" --skip-stage --features "${NSBC_SIDECAR_FEATURES}"
+      - name: Build EL9 offline tarball (reuse stage)
+        run: ./scripts/build/pkg-tar.sh --distro el9 --arch "${{ matrix.arch }}" --skip-stage --features "${NSBC_SIDECAR_FEATURES}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-el9-${{ matrix.arch }}
+          path: |
+            dist/*.rpm
+            dist/*.tar.gz
+
+  docker-publish:
+    name: Publish Multi-Arch OCI Images (GHCR)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & push standard runtime (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.ref_type == 'tag' }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ needs.prepare.outputs.image_name }}:${{ needs.prepare.outputs.version }}
+            ${{ env.REGISTRY }}/${{ needs.prepare.outputs.image_name }}:latest
+          build-args: |
+            NSBC_VERSION=${{ needs.prepare.outputs.version }}
+            NSBC_GIT_SHA=${{ github.sha }}
+            NSBC_SIDECAR_FEATURES=${{ env.NSBC_SIDECAR_FEATURES }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build & push host-fw runtime (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          target: runtime-hostfw
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.ref_type == 'tag' }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ needs.prepare.outputs.image_name }}:${{ needs.prepare.outputs.version }}-hostfw
+            ${{ env.REGISTRY }}/${{ needs.prepare.outputs.image_name }}:hostfw
+          build-args: |
+            NSBC_VERSION=${{ needs.prepare.outputs.version }}
+            NSBC_GIT_SHA=${{ github.sha }}
+            NSBC_SIDECAR_FEATURES=${{ env.NSBC_SIDECAR_FEATURES }}
+          cache-from: type=gha
+
+  publish-release:
+    name: Create GitHub Release & SHA256SUMS
+    needs: [prepare, pkg-debian, pkg-el9, docker-publish]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: ./scripts/release/checksums.sh dist
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+            dist/SHA256SUMS

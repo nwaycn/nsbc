@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-packaging:
+    name: Verify Packaging & Scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check VERSION vs debian/changelog
+        run: ./scripts/release/bump-version.sh --check
+      - name: Check systemd templates sync
+        run: ./scripts/build/render-systemd.sh --check
+      - name: Shell & Python syntax check
+        run: |
+          bash -n scripts/build/*.sh scripts/dev/*.sh scripts/release/*.sh \
+                  packaging/common/scripts/*.sh packaging/docker/entrypoint.sh \
+                  packaging/tarball/*.sh
+          python3 -m py_compile packaging/common/scripts/patch_config.py
+
+  core:
+    name: Core (C) Build & Test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install C build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libssl-dev libsrtp2-dev libpcre2-dev libedit-dev
+      - name: Configure & Build
+        run: |
+          bash configure
+          make -j"$(nproc)"
+      - name: Unit tests
+        run: make check
+      - name: AddressSanitizer tests
+        run: make asan
+
+  sidecar:
+    name: Sidecar (Rust) Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libsqlite3-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web -> target
+      - name: Check default (acme) feature
+        working-directory: web
+        run: cargo check --release --locked --bin nsbc-web --features acme
+      - name: Check minimal (no acme) feature
+        working-directory: web
+        run: cargo check --release --locked --bin nsbc-web
+
+  console:
+    name: Console (Vue3) Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Enable corepack & pnpm
+        run: corepack enable
+      - name: Install & Build console
+        working-directory: web/ui2
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          test -f ../static/ui2/index.html
+
+  docker-smoke:
+    name: Docker Build & Smoke
+    needs: [verify-packaging, core, sidecar, console]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          target: runtime
+          load: true
+          tags: nsbc:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build runtime-hostfw image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          target: runtime-hostfw
+          load: true
+          tags: nsbc:ci-hostfw
+          cache-from: type=gha
+      - name: Smoke test container startup & UDS sockets
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          openssl rand -hex 32 | tr -d '\n' > "$TMP_DIR/jwt.secret"
+          mkdir -p "$TMP_DIR/db" "$TMP_DIR/tls" "$TMP_DIR/logs"
+          sudo chown -R 1000:1000 "$TMP_DIR"
+          docker run -d --name nsbc-smoke \
+            -e NSBC_DB_DSN=sqlite:///opt/nsbc/db/web.db \
+            -e NSBC_JWT_SECRET_FILE=/etc/nsbc/jwt.secret \
+            -e NSBC_AUDIT_FILE=/opt/nsbc/logs/audit.jsonl \
+            -v "$TMP_DIR/jwt.secret:/etc/nsbc/jwt.secret:ro" \
+            -v "$TMP_DIR/db:/opt/nsbc/db" \
+            -v "$TMP_DIR/tls:/opt/nsbc/tls" \
+            -v "$TMP_DIR/logs:/opt/nsbc/logs" \
+            -p 18443:443 \
+            nsbc:ci-test
+          trap 'docker logs nsbc-smoke || true; docker rm -f nsbc-smoke || true; sudo rm -rf "$TMP_DIR"' EXIT
+          for i in $(seq 1 30); do
+            if docker exec nsbc-smoke sh -c 'test -S /var/run/nsbc/control.sock && test -S /var/run/nsbc/data_push.sock && test -S /var/run/nsbc/data_cmd.sock' \
+               && curl -skf https://127.0.0.1:18443/ >/dev/null; then
+              echo "Smoke test passed!"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Smoke test timed out" >&2
+          exit 1

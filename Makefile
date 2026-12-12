@@ -58,16 +58,20 @@ endif
 
 # =====================================================================
 # Auto-configure: if config.mk missing and configure script exists, run it.
-# Skip for 'make clean' — cleaning should not regenerate config.
+# Skip for clean / container packaging / console / verification goals so
+# macOS or container-driven packaging never requires host Linux headers.
 # =====================================================================
 HAVE_CONFIGURE := $(wildcard ./configure)
 HAVE_CONFIG_MK := $(wildcard $(CONFIG_MK))
+NO_AUTOCONF_GOALS := clean web-clean build-console dev-docker dev-docker-down dev-docker-logs \
+                     verify-packaging sync-systemd stage pkg-deb pkg-rpm pkg-tar \
+                     pkg-docker pkg-docker-hostfw deb rpm tarball checksums
 
-ifneq ($(filter clean,$(MAKECMDGOALS)),clean)
+ifeq ($(filter $(NO_AUTOCONF_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(HAVE_CONFIG_MK),)
 ifeq ($(HAVE_CONFIGURE),./configure)
-$(info [Makefile] $(CONFIG_MK) not found — auto-running ./configure ...)
-_configure_rc := $(shell mkdir -p $(CONFIG_DIR) && ./configure >&2; echo $$?)
+$(info [Makefile] $(CONFIG_MK) not found — auto-running bash ./configure ...)
+_configure_rc := $(shell mkdir -p $(CONFIG_DIR) && bash ./configure >&2; echo $$?)
 $(if $(filter 0,$(_configure_rc)),,$(error ./configure failed (exit $(_configure_rc)) — fix dependencies or run manually))
 endif
 endif
@@ -291,7 +295,13 @@ CLI_CPPFLAGS =
 CLI_LDLIBS   = -lpthread -ledit
 endif
 
-.PHONY: all check clean asan tsan ubsan debug install cli modules sync-mod web web-acme web-check web-clean build-acme
+.PHONY: all check clean asan tsan ubsan debug install cli modules sync-mod \
+        web web-acme web-check web-clean build-acme \
+        build build-core build-sidecar build-console \
+        dev-docker dev-docker-down dev-docker-logs \
+        verify-packaging sync-systemd stage \
+        pkg-deb pkg-rpm pkg-tar pkg-docker pkg-docker-hostfw \
+        deb rpm tarball checksums
 
 # mod.load must be generated before .so build — configure always writes it,
 # but as a safety net we also add an explicit Make fallback here.
@@ -484,24 +494,43 @@ DESTDIR ?=
 WITH_WEB ?= 1
 
 # ============================================================
-# nsbc-web 快捷目标（根目录直接调 web/Makefile 对应 target）
-#   make web          → cd web && make build         (默认带 acme)
-#   make web-acme     → cd web && make build-acme     (显式 acme，等价)
-#   make web-check    → cd web && make check
-#   make web-clean    → cd web && make clean
-#   make build-acme   → C core all + web-acme (一键全编译 + 产物到根目录)
-# 注意: web-acme/build-acme 都会把 nsbc-web + static 复制到项目根，
-#       和 nsbcd/nsbc_cli 并列，这样 ./nsbc-web -c conf/nsbc.yaml 直接跑
+# 统一构建体系入口（core / sidecar / console 命名消歧，保留旧目标兼容）
+#   NSBC_SIDECAR_FEATURES ?= acme   # 内网精简构建传空：NSBC_SIDECAR_FEATURES=
+#   ARCH                  ?= amd64  # amd64 | arm64
+#   DISTRO                ?= debian12 # debian12 | el9（stage / pkg-tar 用）
 # ============================================================
+NSBC_SIDECAR_FEATURES ?= acme
+ARCH                  ?= amd64
+DISTRO                ?= debian12
+DOCKER_TAG            ?= nsbc:local
+
+build-core: all
+
+build-sidecar:
+	@echo "=== [sidecar] cargo build --release (features: $(if $(NSBC_SIDECAR_FEATURES),$(NSBC_SIDECAR_FEATURES),minimal)) ==="
+	@cd web && \
+	  if [ -n "$(NSBC_SIDECAR_FEATURES)" ]; then \
+	    cargo build --release --locked --bin nsbc-web --features "$(NSBC_SIDECAR_FEATURES)"; \
+	  else \
+	    cargo build --release --locked --bin nsbc-web; \
+	  fi
+
+build-console:
+	@echo "=== [console] pnpm build (web/ui2 -> web/static/ui2) ==="
+	@cd web/ui2 && CI=true pnpm install --frozen-lockfile && pnpm run build
+
+build: build-core build-sidecar build-console
+
+# 兼容既有开发快捷目标（指向 sidecar）
 web:
-	@echo "=== [nsbc-web] build (acme mode) ==="
+	@echo "=== [sidecar] build (acme mode) ==="
 	$(MAKE) -C web build
 	cp -f web/target/release/nsbc-web .
 	cp -rf web/static .
 	@echo "✅ nsbc-web + static → ./ (和 nsbcd/nsbc_cli 并列)"
 
 web-acme:
-	@echo "=== [nsbc-web] build-acme (public ACME TLS-ALPN-01) ==="
+	@echo "=== [sidecar] build-acme (public ACME TLS-ALPN-01) ==="
 	$(MAKE) -C web build-acme
 	cp -f web/target/release/nsbc-web .
 	cp -rf web/static .
@@ -513,14 +542,13 @@ web-check:
 web-clean:
 	$(MAKE) -C web clean
 
-# build-acme: 一键编 C core + web-acme (公网部署最常用)
 build-acme: all web-acme
 
 install: $(TARGET) $(CLI_TARGET)
 	install -d $(DESTDIR)$(PREFIX)/sbin $(DESTDIR)/etc/nsbc
 	install -m 0755 $(TARGET) $(DESTDIR)$(PREFIX)/sbin/nsbcd
 	install -m 0755 $(CLI_TARGET) $(DESTDIR)$(PREFIX)/sbin/nsbc_cli
-	install -m 0644 configs/nsbc.yaml $(DESTDIR)/etc/nsbc/nsbc.yaml
+	install -m 0644 conf/nsbc.yaml $(DESTDIR)/etc/nsbc/nsbc.yaml
 ifeq ($(NSBC_WITH_DLOPEN),1)
 	install -d $(DESTDIR)$(PREFIX)/lib/nsbc
 	@if [ -d $(BUILD)/mod ]; then \
@@ -544,13 +572,66 @@ clean:
 	$(MAKE) -C web clean
 
 # ============================================================
-# deb: 构建 Debian 包（.deb）
-#   make deb          → 容器内 dpkg-buildpackage（amd64）
-#   make deb ARCH=arm64
-# 产物：dist/nsbc_<version>_<arch>.deb
-# 为什么走容器：C 核心是 Linux 专用（epoll/eventfd），且 dpkg-buildpackage
-# 只在 Debian 系存在 —— macOS 开发机上两者都没有。
+# 本地开发容器栈（ops/compose）
 # ============================================================
-deb:
-	@bash scripts/build-deb.sh $(ARCH)
+dev-docker:
+	@bash scripts/dev/docker.sh up
+
+dev-docker-down:
+	@bash scripts/dev/docker.sh down
+
+dev-docker-logs:
+	@bash scripts/dev/docker.sh logs
+
+# ============================================================
+# 打包一致性检查与模板同步
+# ============================================================
+sync-systemd:
+	@bash scripts/build/render-systemd.sh --sync-debian
+
+verify-packaging:
+	@bash scripts/release/bump-version.sh --check
+	@bash scripts/build/render-systemd.sh --check
+
+# ============================================================
+# 全形态构建与打包（产物统一输出到 dist/，不污染源码根目录）
+#   make stage        DISTRO=debian12|el9 ARCH=amd64|arm64
+#   make pkg-deb      ARCH=amd64|arm64    NSBC_SIDECAR_FEATURES=acme|""
+#   make pkg-rpm      ARCH=amd64|arm64    NSBC_SIDECAR_FEATURES=acme|""
+#   make pkg-tar      DISTRO=debian12|el9 ARCH=amd64|arm64
+#   make pkg-docker   DOCKER_TAG=nsbc:local
+#   make pkg-docker-hostfw DOCKER_TAG=nsbc:hostfw
+#   make checksums
+# ============================================================
+stage:
+	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/stage.sh --distro "$(DISTRO)" --arch "$(ARCH)"
+
+pkg-deb:
+	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-deb.sh --arch "$(ARCH)"
+
+pkg-rpm:
+	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-rpm.sh --arch "$(ARCH)"
+
+pkg-tar:
+	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-tar.sh --distro "$(DISTRO)" --arch "$(ARCH)"
+
+pkg-docker:
+	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-docker.sh --target runtime --tag "$(DOCKER_TAG)"
+
+pkg-docker-hostfw:
+	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-docker.sh --target runtime-hostfw --tag "$(DOCKER_TAG)"
+
+checksums:
+	@bash scripts/release/checksums.sh
+
+# 简写别名（兼容历史 `make deb`）
+deb: pkg-deb
+rpm: pkg-rpm
+tarball: pkg-tar
 
