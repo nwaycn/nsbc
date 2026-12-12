@@ -27,11 +27,17 @@ int digest_init(digest_cfg_t *d, const char *realm, const char *secret,
     } else {
         d->realm = NULL;
     }
-    if (secret) {
+    if (secret && secret[0]) {
         d->server_secret = (const char *)strdup(secret);
         if (!d->server_secret) goto nomem_secret;
     } else {
-        d->server_secret = NULL;
+        /* 安全修复：禁止回退硬编码弱密钥 "nsbc"，自动生成进程级 32 hex 随机密钥 */
+        char rand_sec[33];
+        if (nsbc_rand_token(rand_sec, sizeof(rand_sec), 32) != NSBC_OK)
+            goto nomem_secret;
+        d->server_secret = (const char *)strdup(rand_sec);
+        if (!d->server_secret) goto nomem_secret;
+        llog(LOG_WARN, "dig", "digest_init: empty server_secret, generated ephemeral random secret");
     }
     d->nonce_ttl_ms = ttl_ms ? ttl_ms : 300000;
     d->ha1_cb = cb;
@@ -59,9 +65,19 @@ void digest_free(digest_cfg_t *d)
 #define DIGEST_NONCE_SIG_HEX   16
 #define DIGEST_NONCE_LEN       (DIGEST_NONCE_EXP_HEX + 1 + DIGEST_NONCE_RAND_HEX + 1 + DIGEST_NONCE_SIG_HEX)
 
+static int ct_memeq(const char *a, const char *b, size_t n)
+{
+    unsigned char diff = 0;
+    for (size_t i = 0; i < n; ++i)
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 int digest_make_nonce(const digest_cfg_t *d, uint64_t now_ms, char *out,
                       size_t outsz)
 {
+    if (!d || !d->server_secret || !d->server_secret[0])
+        return NSBC_ERR;
     char randhex[DIGEST_NONCE_RAND_HEX + 1];
     if (nsbc_rand_token(randhex, sizeof(randhex), DIGEST_NONCE_RAND_HEX) != NSBC_OK)
         return NSBC_ERR;
@@ -73,8 +89,7 @@ int digest_make_nonce(const digest_cfg_t *d, uint64_t now_ms, char *out,
                           DIGEST_NONCE_EXP_HEX, (unsigned long long)exp, randhex);
         if (nb < 0 || (size_t)nb >= sizeof(base)) return NSBC_NOSPC;
     }
-    nsbc_md5_hex_n(sig33, 3, base, ".", d->server_secret ?
-                   d->server_secret : "nsbc");
+    nsbc_md5_hex_n(sig33, 3, base, ".", d->server_secret);
     int n = snprintf(out, outsz, "%s.%.*s", base, DIGEST_NONCE_SIG_HEX, sig33);
     return (n > 0 && (size_t)n < outsz) ? NSBC_OK : NSBC_NOSPC;
 }
@@ -82,6 +97,8 @@ int digest_make_nonce(const digest_cfg_t *d, uint64_t now_ms, char *out,
 int digest_check_nonce(const digest_cfg_t *d, const char *nonce, size_t nlen,
                        uint64_t now_ms)
 {
+    if (!d || !d->server_secret || !d->server_secret[0])
+        return NSBC_AUTH;
     /* ★ 用宏替代硬编码 nlen != 50 */
     if (nlen != DIGEST_NONCE_LEN ||
         nonce[DIGEST_NONCE_EXP_HEX] != '.' ||
@@ -91,11 +108,10 @@ int digest_check_nonce(const digest_cfg_t *d, const char *nonce, size_t nlen,
     memcpy(base, nonce, DIGEST_NONCE_EXP_HEX + 1 + DIGEST_NONCE_RAND_HEX);
     base[DIGEST_NONCE_EXP_HEX + 1 + DIGEST_NONCE_RAND_HEX] = '\0';
     char expect33[SIP_RESP_LEN];
-    nsbc_md5_hex_n(expect33, 3, base, ".", d->server_secret ?
-                   d->server_secret : "nsbc");
-    if (strncmp(expect33,
-                nonce + DIGEST_NONCE_EXP_HEX + 1 + DIGEST_NONCE_RAND_HEX + 1,
-                DIGEST_NONCE_SIG_HEX) != 0)
+    nsbc_md5_hex_n(expect33, 3, base, ".", d->server_secret);
+    if (!ct_memeq(expect33,
+                  nonce + DIGEST_NONCE_EXP_HEX + 1 + DIGEST_NONCE_RAND_HEX + 1,
+                  DIGEST_NONCE_SIG_HEX))
         return NSBC_AUTH;
     char ex[DIGEST_NONCE_EXP_HEX + 1];
     memcpy(ex, nonce, DIGEST_NONCE_EXP_HEX);
@@ -378,12 +394,12 @@ int digest_parse_challenge(const char *hdr_value, digest_challenge_t *out)
             char list[64];
             int nl = snprintf(list, sizeof(list), "%s", out->qop);
             if (nl < 0 || (size_t)nl >= sizeof(list)) {
-                /* 长到溢出 → 只用第一个 token（逗号之前） */
-                list[0] = '\0';
-                for (size_t i = 0; i < sizeof(list)-1 && out->qop[i]
+                /* 长到溢出 → 只取第一个 token（逗号之前）并正确写终止符 */
+                size_t i = 0;
+                for (; i < sizeof(list) - 1 && out->qop[i]
                          && out->qop[i] != ','; ++i)
                     list[i] = out->qop[i];
-                list[list[0] ? strlen(list) : 0] = '\0';
+                list[i] = '\0';
             }
             char *tok = list;
             char *best = NULL;

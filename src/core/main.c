@@ -264,6 +264,8 @@ static void on_signal(int fd, uint32_t ev, void *arg)
     (void)n;
     if (nsbcd_signal_reload_pending()) {
         nsbcd_signal_reload_clear();
+        /* 配合 logrotate：nsbcd_signal_init 接管了 SIGHUP，这里显式重开日志文件 */
+        log_reopen();
         const char *bad = NULL;
         int rc = cfg_reload_file(g_ctx->cfg, g_cfgpath, &bad);
         if (rc == NSBC_OK) {

@@ -61,7 +61,7 @@ int xml_element_text(const char *buf, size_t len, const char *element,
             break;
         }
     }
-    if (!e)
+    if (!e || !out || outsz == 0)
         return NSBC_PROTO;
     size_t n2 = (size_t)(e - gt);
     if (n2 + 1 > outsz)

@@ -4881,7 +4881,7 @@ static int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
                 if (!sp) break;
                 tok = sp + 1;
             }
-            /* 扫剩余的 PT token，全部标记 used */
+            /* 扫剩余的 PT token，全部标记 used（只读解析，不修改 const sdp 缓冲） */
             int safety2 = 0;
             while (tok < lend && safety2++ < 128) {
                 while (tok < lend && (*tok == ' ' || *tok == '\r' || *tok == '\n')) ++tok;
@@ -4889,11 +4889,13 @@ static int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
                 const char *next = tok;
                 while (next < lend && *next != ' ' && *next != '\r' && *next != '\n') ++next;
                 if (next == tok) break;  /* 零长度 token → 死循环保护 */
-                char pend = *next;
-                *(char *)next = '\0';
-                int pt_val = atoi(tok);
-                *(char *)next = pend;
-                if (pt_val >= 0 && pt_val < 128) video_used[pt_val] = 1;
+                int pt_val = 0;
+                const char *dig = tok;
+                while (dig < next && *dig >= '0' && *dig <= '9') {
+                    if (pt_val < 1000) pt_val = pt_val * 10 + (*dig - '0');
+                    ++dig;
+                }
+                if (dig == next && pt_val >= 0 && pt_val < 128) video_used[pt_val] = 1;
                 tok = next;
             }
         }
@@ -4983,7 +4985,7 @@ static int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
         }
 
         if (is_audio_m && nadd > 0) {
-            /* parse + 去重 + 重建 fmt-list，与 video 分支保持一致的防御性处理 */
+            /* parse + 去重 + 重建 fmt-list；严格检查 snprintf 截断，防止 size_t 无符号下溢写 */
             char rebuilt[1024]; size_t rb = 0;
             int first_tok = 1;
             const char *tok = p, *line_end = p + cl;
@@ -4992,36 +4994,49 @@ static int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
                 if (tok >= line_end) break;
                 const char *next = tok;
                 while (next < line_end && *next != ' ') ++next;
-                if (!first_tok) rb += snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " ");
-                rb += snprintf(rebuilt + rb, sizeof(rebuilt) - rb, "%.*s",
-                               (int)(next - tok), tok);
+                if (!first_tok) {
+                    int n = snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " ");
+                    if (n < 0 || (size_t)n >= sizeof(rebuilt) - rb) { overflow = 1; break; }
+                    rb += (size_t)n;
+                }
+                int n = snprintf(rebuilt + rb, sizeof(rebuilt) - rb, "%.*s",
+                                 (int)(next - tok), tok);
+                if (n < 0 || (size_t)n >= sizeof(rebuilt) - rb) { overflow = 1; break; }
+                rb += (size_t)n;
                 tok = next;
                 first_tok = 0;
             }
             int seen[128] = {0};
             int safety3 = 0;
-            while (tok < line_end && safety3++ < 128) {
+            while (!overflow && tok < line_end && safety3++ < 128) {
                 while (tok < line_end && (*tok == ' ' || *tok == '\r' || *tok == '\n')) ++tok;
                 if (tok >= line_end) break;
                 const char *next = tok;
                 while (next < line_end && *next != ' ' && *next != '\r' && *next != '\n') ++next;
                 if (next == tok) break;
-                char pend = *next;
-                *(char *)next = '\0';
-                int pv = atoi(tok);
-                *(char *)next = pend;
-                if (pv >= 0 && pv < 128 && !seen[pv]) {
+                int pv = 0;
+                const char *dig = tok;
+                while (dig < next && *dig >= '0' && *dig <= '9') {
+                    if (pv < 1000) pv = pv * 10 + (*dig - '0');
+                    ++dig;
+                }
+                if (dig == next && pv >= 0 && pv < 128 && !seen[pv]) {
                     seen[pv] = 1;
-                    rb += snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " %d", pv);
+                    int n = snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " %d", pv);
+                    if (n < 0 || (size_t)n >= sizeof(rebuilt) - rb) { overflow = 1; break; }
+                    rb += (size_t)n;
                 }
                 tok = next;
             }
-            for (int i = 0; i < nadd; ++i) {
+            for (int i = 0; !overflow && i < nadd; ++i) {
                 if (seen[add_pt[i]]) continue;
                 seen[add_pt[i]] = 1;
-                rb += snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " %d", add_pt[i]);
+                int n = snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " %d", add_pt[i]);
+                if (n < 0 || (size_t)n >= sizeof(rebuilt) - rb) { overflow = 1; break; }
+                rb += (size_t)n;
             }
-            rebuilt[sizeof(rebuilt) - 1] = '\0';
+            if (overflow) break;
+            rebuilt[rb] = '\0';
             if (put_line(nb, cap, &used, rebuilt, rb) != NSBC_OK) {
                 overflow = 1;
                 break;
@@ -5066,44 +5081,57 @@ static int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
             char rebuilt[1024]; size_t rb = 0;
             int first_tok = 1;
             const char *tok = p, *line_end = p + cl;
-            /* 1. 先复制前三个 token（m=video、port、proto）不去重 */
+            /* 1. 先复制前三个 token（m=video、port、proto）不去重；检查截断防下溢 */
             for (int skip = 0; skip < 3 && tok < line_end; ++skip) {
                 while (tok < line_end && *tok == ' ') ++tok;
                 if (tok >= line_end) break;
                 const char *next = tok;
                 while (next < line_end && *next != ' ') ++next;
-                if (!first_tok) rb += snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " ");
-                rb += snprintf(rebuilt + rb, sizeof(rebuilt) - rb, "%.*s",
-                               (int)(next - tok), tok);
+                if (!first_tok) {
+                    int n = snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " ");
+                    if (n < 0 || (size_t)n >= sizeof(rebuilt) - rb) { overflow = 1; break; }
+                    rb += (size_t)n;
+                }
+                int n = snprintf(rebuilt + rb, sizeof(rebuilt) - rb, "%.*s",
+                                 (int)(next - tok), tok);
+                if (n < 0 || (size_t)n >= sizeof(rebuilt) - rb) { overflow = 1; break; }
+                rb += (size_t)n;
                 tok = next;
                 first_tok = 0;
             }
-            /* 2. 收集所有原始 fmt PT，保持原顺序 + seen[] 去重 */
+            /* 2. 收集所有原始 fmt PT，保持原顺序 + seen[] 去重（只读解析） */
             int seen2[128] = {0};
             int safety4 = 0;
-            while (tok < line_end && safety4++ < 128) {
+            while (!overflow && tok < line_end && safety4++ < 128) {
                 while (tok < line_end && (*tok == ' ' || *tok == '\r' || *tok == '\n')) ++tok;
                 if (tok >= line_end) break;
                 const char *next = tok;
                 while (next < line_end && *next != ' ' && *next != '\r' && *next != '\n') ++next;
                 if (next == tok) break;
-                char pend = *next;
-                *(char *)next = '\0';
-                int pv = atoi(tok);
-                *(char *)next = pend;
-                if (pv >= 0 && pv < 128 && !seen2[pv]) {
+                int pv = 0;
+                const char *dig = tok;
+                while (dig < next && *dig >= '0' && *dig <= '9') {
+                    if (pv < 1000) pv = pv * 10 + (*dig - '0');
+                    ++dig;
+                }
+                if (dig == next && pv >= 0 && pv < 128 && !seen2[pv]) {
                     seen2[pv] = 1;
-                    rb += snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " %d", pv);
+                    int n = snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " %d", pv);
+                    if (n < 0 || (size_t)n >= sizeof(rebuilt) - rb) { overflow = 1; break; }
+                    rb += (size_t)n;
                 }
                 tok = next;
             }
             /* 3. 追加 add_vpt 里未出现的 */
-            for (int i = 0; i < nvadd; ++i) {
+            for (int i = 0; !overflow && i < nvadd; ++i) {
                 if (seen2[add_vpt[i]]) continue;  /* 原始 fmt-list 里已经有了，跳过 */
                 seen2[add_vpt[i]] = 1;
-                rb += snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " %d", add_vpt[i]);
+                int n = snprintf(rebuilt + rb, sizeof(rebuilt) - rb, " %d", add_vpt[i]);
+                if (n < 0 || (size_t)n >= sizeof(rebuilt) - rb) { overflow = 1; break; }
+                rb += (size_t)n;
             }
-            rebuilt[sizeof(rebuilt) - 1] = '\0';
+            if (overflow) break;
+            rebuilt[rb] = '\0';
             if (put_line(nb, cap, &used, rebuilt, rb) != NSBC_OK) {
                 overflow = 1;
                 break;

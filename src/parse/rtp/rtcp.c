@@ -96,7 +96,8 @@ nsbc_rc_t rtcp_sdes_cname(const rtcp_pkt_t *p, uint32_t *ssrc,
 {
     if (p->pt != 202)
         return NSBC_INVAL;
-    if (p->total < 4)
+    /* 需要 4B RTCP 公共头 + 4B SSRC */
+    if (p->total < 8)
         return NSBC_ERR;
     const uint8_t *b = p->body;
     *ssrc = rtp_rd32(b);
@@ -142,8 +143,8 @@ nsbc_rc_t rtcp_nack_get(const rtcp_pkt_t *p, int idx, uint16_t *pid,
 {
     if (p->pt != 205 || p->rc != 1)
         return NSBC_INVAL;
-    /* ★ P1 边界修复：FCI 可用长度 = total - 4(头) - 8(固定字段) */
-    if (p->total < 12 || (size_t)(idx + 1) * 4 > p->total - 12)
+    /* ★ P1 边界修复：idx 不能为负，且 FCI 可用长度 = total - 4(头) - 8(固定字段) */
+    if (idx < 0 || p->total < 12 || (size_t)(idx + 1) * 4 > p->total - 12)
         return NSBC_INVAL;
     const uint8_t *q = p->body + 8 + (size_t)idx * 4;
     *pid = rtp_rd16(q);
@@ -157,8 +158,8 @@ nsbc_rc_t rtcp_fir_get(const rtcp_pkt_t *p, int idx, uint32_t *ssrc,
 {
     if (p->pt != 206 || p->rc != 4)
         return NSBC_INVAL;
-    /* ★ P1 边界修复：FCI 可用长度 = total - 4(头) - 8(固定字段) */
-    if (p->total < 12 || (size_t)(idx + 1) * 8 > p->total - 12)
+    /* ★ P1 边界修复：idx 不能为负，且 FCI 可用长度 = total - 4(头) - 8(固定字段) */
+    if (idx < 0 || p->total < 12 || (size_t)(idx + 1) * 8 > p->total - 12)
         return NSBC_INVAL;
     const uint8_t *q = p->body + 8 + (size_t)idx * 8;
     *ssrc = rtp_rd32(q);

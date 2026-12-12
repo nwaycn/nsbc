@@ -21,6 +21,7 @@
 
 #ifdef NSBC_WITH_OPENSSL
 #include "openssl_compat.h"   /* 版本兼容层（自动 include evp.h/sha.h + new/free 回退）*/
+#include <openssl/crypto.h>   /* OPENSSL_cleanse */
 
 static pthread_mutex_t key_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_key[256];
@@ -90,14 +91,26 @@ static int b64_decode(const char *in, uint8_t *out, size_t outsz, size_t *n)
 
 int cfg_secret_decrypt_gcm(const char *b64, char *out, size_t outsz)
 {
-    static uint8_t raw[8192];
+    /* 安全修复：取消 static 缓冲区，避免多线程并发解密数据竞态与密钥残留 */
+    uint8_t *raw = (uint8_t *)malloc(8192);
+    if (!raw)
+        return NSBC_NOMEM;
     size_t raw_n = 0;
-    if (b64_decode(b64, raw, sizeof(raw) - 1, &raw_n) != NSBC_OK)
+    if (b64_decode(b64, raw, 8192 - 1, &raw_n) != NSBC_OK) {
+        OPENSSL_cleanse(raw, 8192);
+        free(raw);
         return NSBC_PROTO;
-    if (raw_n < V1_HDR + V1_SALT + V1_IV + V1_TAG + 1)
+    }
+    if (raw_n < V1_HDR + V1_SALT + V1_IV + V1_TAG + 1) {
+        OPENSSL_cleanse(raw, 8192);
+        free(raw);
         return NSBC_PROTO;
-    if (raw[0] != 1)
+    }
+    if (raw[0] != 1) {
+        OPENSSL_cleanse(raw, 8192);
+        free(raw);
         return NSBC_NOTSUP;
+    }
     const uint8_t *salt = raw + V1_HDR;
     const uint8_t *iv = salt + V1_SALT;
     size_t ct_n = raw_n - V1_HDR - V1_SALT - V1_IV - V1_TAG;
@@ -105,11 +118,19 @@ int cfg_secret_decrypt_gcm(const char *b64, char *out, size_t outsz)
     const uint8_t *tag = ct + ct_n;
 
     const char *mk = cfg_master_key();
-    if (!mk)
+    if (!mk) {
+        OPENSSL_cleanse(raw, 8192);
+        free(raw);
         return NSBC_AUTH;
+    }
     uint8_t dk[32];
     {
         EVP_MD_CTX *m = EVP_MD_CTX_new();
+        if (!m) {
+            OPENSSL_cleanse(raw, 8192);
+            free(raw);
+            return NSBC_NOMEM;
+        }
         EVP_DigestInit_ex(m, EVP_sha256(), NULL);
         EVP_DigestUpdate(m, mk, strlen(mk));
         EVP_DigestUpdate(m, salt, V1_SALT);
@@ -119,8 +140,12 @@ int cfg_secret_decrypt_gcm(const char *b64, char *out, size_t outsz)
     }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
     int rc = NSBC_ERR;
-    if (!c)
+    if (!c) {
+        OPENSSL_cleanse(dk, sizeof(dk));
+        OPENSSL_cleanse(raw, 8192);
+        free(raw);
         return NSBC_NOMEM;
+    }
     if (ct_n + 1 > outsz) {
         rc = NSBC_NOSPC;
         goto out;
@@ -145,6 +170,9 @@ int cfg_secret_decrypt_gcm(const char *b64, char *out, size_t outsz)
     }
 out:
     EVP_CIPHER_CTX_free(c);
+    OPENSSL_cleanse(dk, sizeof(dk));
+    OPENSSL_cleanse(raw, 8192);
+    free(raw);
     return rc;
 }
 

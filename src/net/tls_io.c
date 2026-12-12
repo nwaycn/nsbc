@@ -104,11 +104,7 @@ tls_ctx_t *tls_ctx_server_new(const tls_cfg_t *cfg)
         "ECDHE-ECDSA-AES128-SHA:"
         "ECDHE-RSA-AES128-SHA:"
         "ECDHE-ECDSA-AES256-SHA:"
-        "ECDHE-RSA-AES256-SHA:"
-        "AES128-GCM-SHA256:"
-        "AES256-GCM-SHA384:"
-        "AES128-SHA:"
-        "AES256-SHA");
+        "ECDHE-RSA-AES256-SHA");
 
     /* ---------- Forward Secrecy：自动选 ECDHE 曲线 ---------- */
     SSL_CTX_set_ecdh_auto(c->ssl, 1);   /* 1.0.2 原生支持 */
@@ -140,7 +136,11 @@ tls_ctx_t *tls_ctx_server_new(const tls_cfg_t *cfg)
     }
 
     if (cfg->ca_pem) {
-        SSL_CTX_load_verify_locations(c->ssl, cfg->ca_pem, NULL);
+        if (SSL_CTX_load_verify_locations(c->ssl, cfg->ca_pem, NULL) != 1) {
+            llog(LOG_ERR, "tls", "SSL_CTX_load_verify_locations failed (ca=%s)", cfg->ca_pem);
+            tls_log_openssl_err("SSL_CTX_load_verify_locations");
+            goto fail_ssl;
+        }
         SSL_CTX_set_verify(c->ssl,
             cfg->require_client_cert
                 ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
@@ -181,6 +181,10 @@ tls_conn_t *tls_conn_accept(tls_ctx_t *ctx, int fd)
     if (!c)
         return NULL;
     c->ssl = SSL_new(ctx->ssl);
+    if (!c->ssl) {
+        free(c);
+        return NULL;
+    }
     c->fd = fd;
     SSL_set_fd(c->ssl, fd);
     return c;

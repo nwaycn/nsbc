@@ -48,10 +48,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* sig_bridge_instance() 定义在 signaling.c（core 层），无独立 header ——
- * extern 声明让这个 dlopen 模块能 link 到（主二进制 -export-dynamic 已加）*/
-struct nsbc_ctx;
-extern bridge_mgr_t *sig_bridge_instance(struct nsbc_ctx *ctx);
+/* sig_bridge_instance() 定义在 signaling.c（0 参数），保持严格 ABI 一致 */
+extern bridge_mgr_t *sig_bridge_instance(void);
 
 /* ================================================================== */
 /* 数据结构                                                             */
@@ -295,7 +293,7 @@ static int bug_init(struct nsbc_ctx *ctx)
     pthread_mutex_init(&g_bug.lock, NULL);
 
     /* 拿全局 bridge_mgr（core/signaling 层导出）*/
-    g_bug.bridge = sig_bridge_instance(ctx);
+    g_bug.bridge = sig_bridge_instance();
     if (!g_bug.bridge) {
         llog(LOG_WARN, "bug", "sig_bridge_instance() null — media_bug disabled");
         return -1;   /* 非 REQUIRED 模块：init 失败只禁用，不阻断启动 */

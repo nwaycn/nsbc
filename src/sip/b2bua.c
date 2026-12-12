@@ -10021,7 +10021,8 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                 /* ---- audio codecs ---- */
                 if (o && o->audio_codecs[0]) {
                     char tmp[256]; snprintf(tmp, sizeof(tmp), "%s", o->audio_codecs);
-                    char *tok = strtok(tmp, ",");
+                    char *saveptr = NULL;
+                    char *tok = strtok_r(tmp, ",", &saveptr);
                     while (tok && audio_n < 6) {
                         /* trim 前后空白 */
                         while (*tok == ' ') tok++;
@@ -10029,7 +10030,7 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                         while (end > tok && *(end-1) == ' ') *(--end) = '\0';
                         /* 大小写规范化：转大写方便匹配 */
                         char up[24]; int ui = 0;
-                        for (; tok[ui] && ui < 23; ui++) up[ui] = (char)toupper(tok[ui]);
+                        for (; tok[ui] && ui < 23; ui++) up[ui] = (char)toupper((unsigned char)tok[ui]);
                         up[ui] = '\0';
                         strncpy(audio_list[audio_n], up, 23); audio_list[audio_n][23] = '\0';
                         /* 标准 PT 映射 */
@@ -10041,25 +10042,27 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                         else if (!strcasecmp(up, "ILBC"))  audio_pt[audio_n] = 112;
                         else audio_pt[audio_n] = 100 + audio_n; /* 动态 PT */
                         audio_n++;
-                        tok = strtok(NULL, ",");
+                        tok = strtok_r(NULL, ",", &saveptr);
                     }
                 }
                 /* 默认：没指定 audio_codecs → PCMU 单 codec */
                 if (audio_n == 0) {
-                    strcpy(audio_list[0], "PCMU"); audio_pt[0] = 0; audio_n = 1;
+                    snprintf(audio_list[0], sizeof(audio_list[0]), "PCMU");
+                    audio_pt[0] = 0; audio_n = 1;
                 }
 
                 /* ---- video codecs ---- */
                 if (o && o->video_codecs[0]) {
                     char tmp[256]; snprintf(tmp, sizeof(tmp), "%s", o->video_codecs);
-                    char *tok = strtok(tmp, ",");
+                    char *saveptr = NULL;
+                    char *tok = strtok_r(tmp, ",", &saveptr);
                     int dyn = 96;  /* video 动态 PT 起始 96 */
                     while (tok && video_n < 6) {
                         while (*tok == ' ') tok++;
                         char *end = tok + strlen(tok);
                         while (end > tok && *(end-1) == ' ') *(--end) = '\0';
                         char up[24]; int ui = 0;
-                        for (; tok[ui] && ui < 23; ui++) up[ui] = (char)toupper(tok[ui]);
+                        for (; tok[ui] && ui < 23; ui++) up[ui] = (char)toupper((unsigned char)tok[ui]);
                         up[ui] = '\0';
                         strncpy(video_list[video_n], up, 23); video_list[video_n][23] = '\0';
                         if      (!strcasecmp(up, "H264")) video_pt[video_n] = 96;
@@ -10068,7 +10071,7 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                         else if (!strcasecmp(up, "H265")) video_pt[video_n] = 99;
                         else video_pt[video_n] = dyn++;
                         video_n++;
-                        tok = strtok(NULL, ",");
+                        tok = strtok_r(NULL, ",", &saveptr);
                     }
                 }
 

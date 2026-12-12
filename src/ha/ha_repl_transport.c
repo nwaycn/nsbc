@@ -377,13 +377,14 @@ static void transport_send_full_snapshot(ha_repl_trans_t *t)
         }
     }
 
-    /* 最后一发 ACK 帧（payload_len=snap_seq）告诉备端可以对齐 applied_seq */
+    /* 最后一发 ACK 帧（seq=snap_seq，payload_len 恒为 0）告诉备端可以对齐 applied_seq */
     {
         ha_repl_frame_hdr_t ah; memset(&ah, 0, sizeof(ah));
         ah.magic = htons(HA_REPL_FRAME_MAGIC);
         ah.ver   = htons(HA_REPL_FRAME_VER);
+        ah.seq   = htobe64(snap_seq);
         ah.type  = HA_REPL_FRAME_ACK_TYPE;
-        ah.payload_len = htonl((uint32_t)snap_seq); /* 跨协议约定：FULL push 结束信号 */
+        ah.payload_len = htonl(0);
         (void)send_all(t->peer_fd, (const char *)&ah, sizeof(ah));
     }
 
@@ -443,9 +444,8 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
     if (frame_decode_hdr(frame, &hdr) != 0) return;
 
     if (hdr.type == HA_REPL_FRAME_ACK_TYPE) {
-        /* ACK：payload_len = 对端 applied_seq（跨协议约定）；ACK 帧 seq 恒 0，
-         * 不能再用它 clamp，否则 ack 永远被压成 0、复制环永不回收 */
-        uint64_t ack = hdr.payload_len;
+        /* ACK 帧将 64 位 applied_seq 放在 hdr.seq，payload_len 恒为 0（避免重组帧长错位与 4096 断连） */
+        uint64_t ack = hdr.seq;
         repl_ack(t->repl, ack);
         t->last_ack_seq = ack;
         /* FULL resync 收尾：主端快照发完后最后一个 ACK 携带 snap_seq */
@@ -517,14 +517,15 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
         (void)repl_ingest(t->repl, &rec);
     }
 
-    /* 每收一帧回推 ACK（payload_len = applied_seq） */
+    /* 每收一帧回推 ACK（seq = applied_seq，payload_len 恒为 0） */
     {
         ha_repl_frame_hdr_t ah;
         memset(&ah, 0, sizeof(ah));
         ah.magic = htons(HA_REPL_FRAME_MAGIC);
         ah.ver   = htons(HA_REPL_FRAME_VER);
+        ah.seq   = htobe64(repl_applied_seq(t->repl));
         ah.type  = HA_REPL_FRAME_ACK_TYPE;
-        ah.payload_len = htonl((uint32_t)repl_applied_seq(t->repl));
+        ah.payload_len = htonl(0);
         (void)send_all(t->peer_fd, (const char *)&ah, sizeof(ah));
     }
 }
@@ -544,6 +545,14 @@ static void *ha_repl_trans_thread(void *arg)
                 nsbc_sa_t peer; memset(&peer, 0, sizeof(peer));
                 int afd = net_tcp_accept(t->listen_fd, &peer);
                 if (afd >= 0) {
+                    /* 安全修复：若已配置对端地址，强制校验源 IP，拒绝非对端主机清库/窃听/抢占连接 */
+                    if (t->have_peer && !nsbc_sa_eq_addr(&peer, &t->peer_addr)) {
+                        llog(LOG_WARN, "ha-repl",
+                             "ACTIVE rejected unauthorized repl tcp connection on port=%u",
+                             t->port);
+                        close(afd);
+                        continue;
+                    }
                     tcp_set_nonblock_cloexec(afd);
                     t->peer_fd = afd;
                     t->rxlen = 0;   /* 新连接：重组缓冲从空开始 */

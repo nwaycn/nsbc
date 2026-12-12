@@ -789,8 +789,22 @@ static void *ha_main(void *arg)
          * 一端才启动）也能发现对方。只接受 DISCOVER 包 — 普通心跳包在没配
          * peer 时继续走上面的 `!h->have_peer` 宽松分支（got_hb=1）。 */
         if (!h->have_peer && r > 0 &&
-            strncmp(in, "NSBC-DISCOVER/1", 16) == 0) {
+            strncmp(in, "NSBC-DISCOVER/1", 15) == 0) {
             in[r] = '\0';
+            /* 安全修复：配置了 ha.peer_secret 时，被动 DISCOVER 同样必须通过 MAC 校验 */
+            if (h->secret[0]) {
+                char *mp = strstr(in, " mac=");
+                if (!mp) {
+                    llog(LOG_WARN, "ha", "drop DISCOVER without MAC (ha.peer_secret set)");
+                    continue;
+                }
+                unsigned long long pmac = strtoull(mp + 5, NULL, 16);
+                *mp = '\0';
+                if (hb_mac(in, h->secret) != pmac) {
+                    llog(LOG_WARN, "ha", "drop DISCOVER with bad MAC");
+                    continue;
+                }
+            }
             char ack[24], pnode[64];
             int pprio = 0, pport = 0;
             if (sscanf(in, "%23s %63s %d %d", ack, pnode, &pprio, &pport) >= 3) {
