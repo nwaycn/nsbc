@@ -80,10 +80,15 @@ for cmd in curl awk sort nc; do
     command -v "$cmd" &>/dev/null || err "缺少依赖: $cmd（apt install -y curl awk coreutils netcat-openbsd）"
 done
 
-# ---- 2. 多源降级下载 ----
+# ---- 2. 多源降级下载（使用私有 0700 临时目录，避免固定文件名竞态与符号链接攻击）----
 mkdir -p "$CACHE_DIR"
-RAW_FILE="${CACHE_DIR}/apnic_latest.raw"    # APNIC raw 才会写这个
-DL_FILE="${CACHE_DIR}/downloaded.txt"        # 所有源统一下载到这里
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nsbc-geoip.XXXXXX")"
+chmod 0700 "$WORK_DIR"
+trap 'rm -rf "$WORK_DIR"' EXIT
+RAW_FILE="${WORK_DIR}/apnic_latest.raw"
+DL_FILE="${WORK_DIR}/downloaded.txt"
+TMP_OUT="${WORK_DIR}/cn_cidrs.tmp"
+CLEAN_OUT="${WORK_DIR}/cn_cidrs.clean"
 
 download_source() {
     local url="$1"
@@ -138,11 +143,11 @@ log "格式探测（首个有效行: ${FIRST_LINE:0:60}...）pure=${FMT_PURE} cl
 
 if [ "$FMT_PURE" -eq 1 ]; then
     log "格式 A（纯 CIDR）→ 去注释去空行"
-    grep -vE '^\s*#|^\s*$' "$DL_FILE" | sort -u > "${OUTPUT_FILE}.tmp"
+    grep -vE '^\s*#|^\s*$' "$DL_FILE" | sort -u > "$TMP_OUT"
 elif [ "$FMT_CLASH" -eq 1 ]; then
     log "格式 B（Clash IP-CIDR）→ grep + 剥前缀"
     grep -oE 'IP-CIDR,[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' "$DL_FILE" \
-      | sed 's/^IP-CIDR,//' | sort -u > "${OUTPUT_FILE}.tmp"
+      | sed 's/^IP-CIDR,//' | sort -u > "$TMP_OUT"
 elif [ "$FMT_APNIC" -eq 1 ]; then
     log "格式 C（APNIC raw）→ awk 转换"
     cp "$DL_FILE" "$RAW_FILE"
@@ -182,16 +187,22 @@ elif [ "$FMT_APNIC" -eq 1 ]; then
         else if (count >= 2) p=31
         else p=32
         printf "%s/%d\n", ip, p
-    }' "$RAW_FILE" | sort -u > "${OUTPUT_FILE}.tmp"
+    }' "$RAW_FILE" | sort -u > "$TMP_OUT"
 else
     err "无法识别文件格式 — 前 3 行：$(head -3 "$DL_FILE" | tr '\n' '|')"
 fi
 
-# 去掉 # 注释和空行（纯 CIDR / Clash 文件可能带）
-grep -vE '^\s*#|^\s*$' "${OUTPUT_FILE}.tmp" | sort -u > "${OUTPUT_FILE}.clean"
-mv "${OUTPUT_FILE}.clean" "${OUTPUT_FILE}.tmp"
+# 严格校验每行均为合法 IPv4 CIDR（各段 0-255，掩码 0-32），过滤非预期脏数据
+awk -F'[./]' '
+    NF == 5 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ {
+        if ($1+0 <= 255 && $2+0 <= 255 && $3+0 <= 255 && $4+0 <= 255 && $5+0 <= 32) {
+            print $0
+        }
+    }
+' "$TMP_OUT" | sort -u > "$CLEAN_OUT"
+mv "$CLEAN_OUT" "$TMP_OUT"
 
-CN_COUNT=$(wc -l < "${OUTPUT_FILE}.tmp")
+CN_COUNT=$(wc -l < "$TMP_OUT")
 if [ "$CN_COUNT" -lt 1000 ]; then
     err "CN CIDR 数量异常（${CN_COUNT} 条），可能数据源变化。中止以防清空 allowlist。"
 fi
@@ -201,14 +212,20 @@ if [ "$CN_COUNT" -gt "$BL_CIDR_MAX" ]; then
     warn "建议改 security.c 里的 BL_CIDR_MAX，或换源（ACL4SSR 仅 ~7460 条）"
 fi
 
-# ---- 4. 原子替换 ----
-mv "${OUTPUT_FILE}.tmp" "$OUTPUT_FILE"
+# ---- 4. 原子替换（同目录 mktemp + mv，防跨分区非原子与符号链接覆盖）----
+STAGED_OUT="$(mktemp "${CACHE_DIR}/.cn_cidrs.XXXXXX")"
+cp "$TMP_OUT" "$STAGED_OUT"
+chmod 0644 "$STAGED_OUT"
+mv -f "$STAGED_OUT" "$OUTPUT_FILE"
 log "✅ 生成 ${CN_COUNT} 条 CN IPv4 CIDR → ${OUTPUT_FILE}"
 
 # ---- 5. 复制到 nsbcd 默认种子路径 ----
 # security_init 会检测 $NSBC_HOME/geo/cn_cidrs.txt，nsbc.yaml 没配 allow_cidr_file 时自动加载
 mkdir -p "$(dirname "$GEO_TARGET")"
-cp -f "$OUTPUT_FILE" "$GEO_TARGET"
+STAGED_GEO="$(mktemp "$(dirname "$GEO_TARGET")/.cn_cidrs.XXXXXX")"
+cp "$OUTPUT_FILE" "$STAGED_GEO"
+chmod 0644 "$STAGED_GEO"
+mv -f "$STAGED_GEO" "$GEO_TARGET"
 log "✅ 种子已同步到 ${GEO_TARGET}"
 
 [ "$DRY_RUN" -eq 1 ] && { log "--dry-run：到此结束"; exit 0; }

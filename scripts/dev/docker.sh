@@ -28,7 +28,10 @@ ensure_secret() {
   chmod 700 "$dir"
   if [ ! -s "$NSBC_DEV_SECRET_FILE" ]; then
     echo "==> 生成开发用 JWT 密钥 $NSBC_DEV_SECRET_FILE"
-    openssl rand -hex 32 | tr -d '\n' > "$NSBC_DEV_SECRET_FILE"
+    (
+      umask 077
+      openssl rand -hex 32 | tr -d '\n' > "$NSBC_DEV_SECRET_FILE"
+    )
     chmod 600 "$NSBC_DEV_SECRET_FILE"
   fi
 }

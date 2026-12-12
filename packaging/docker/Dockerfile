@@ -124,14 +124,19 @@ COPY --from=webui-builder   /build/web/static/ui2            /opt/nsbc/web/stati
 COPY packaging/docker/entrypoint.sh                          /opt/nsbc/entrypoint.sh
 
 # 独立非特权系统账号 nsbc（uid/gid 固定 1000，便于 bind mount 属主对齐）
+# 二进制/模块/入口脚本/静态资源归 root:nsbc 只读（0750/0640），仅数据与运行目录归 nsbc 可写
 RUN groupadd --system --gid 1000 nsbc \
     && useradd --system --uid 1000 --gid 1000 --home-dir /opt/nsbc \
                --no-create-home --shell /usr/sbin/nologin nsbc \
-    && chmod +x /opt/nsbc/entrypoint.sh /opt/nsbc/nsbcd /opt/nsbc/nsbc_cli \
-                /opt/nsbc/nsbc-web \
+    && chown -R root:nsbc /opt/nsbc \
+    && chmod 0750 /opt/nsbc/entrypoint.sh /opt/nsbc/nsbcd /opt/nsbc/nsbc_cli \
+                  /opt/nsbc/nsbc-web \
+    && chmod 0640 /opt/nsbc/conf/nsbc.yaml \
     && mkdir -p /var/run/nsbc /var/lib/nsbc/recordings \
                 /opt/nsbc/logs /opt/nsbc/db /opt/nsbc/tls /opt/nsbc/data/snapshots \
-    && chown -R nsbc:nsbc /opt/nsbc /var/run/nsbc /var/lib/nsbc \
+    && chown -R nsbc:nsbc /var/run/nsbc /var/lib/nsbc \
+                          /opt/nsbc/logs /opt/nsbc/db /opt/nsbc/tls /opt/nsbc/data \
+    && chmod 0750 /var/run/nsbc \
     && setcap cap_net_bind_service=+ep /opt/nsbc/nsbc-web
 
 # Web 控制台 HTTPS / SIP UDP+TCP / SIP TLS / Prometheus

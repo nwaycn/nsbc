@@ -209,7 +209,14 @@ LIB_SRCS := $(filter-out src/core/main.c,$(SRCS))
 HDRS     := $(shell find src/include -name '*.h')
 
 CFLAGS  += -std=gnu99 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-array-bounds \
-           -Wno-missing-braces -Wno-missing-field-initializers -O2 -g -pthread
+           -Wno-missing-braces -Wno-missing-field-initializers -O2 -g -pthread \
+           -Wformat -Wformat-security
+# Linux 生产构建默认开启二进制安全加固（栈金丝雀 / FORTIFY / Full RELRO / 不可执行栈）
+UNAME_S := $(shell uname -s 2>/dev/null)
+ifeq ($(UNAME_S),Linux)
+CFLAGS  += -fstack-protector-strong -D_FORTIFY_SOURCE=2
+LDFLAGS += -Wl,-z,relro,-z,now -Wl,-z,noexecstack
+endif
 GCC_VER := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | awk -F. '{print $$1*100+$$2}')
 ifeq ($(shell test $(GCC_VER) -ge 409 && echo 1),1)
 CFLAGS += -Wno-format-truncation

@@ -18,6 +18,8 @@ import sys
 
 def build_overrides(ip, web_bind, db_dsn, recording_dir):
     return {
+        # 安全基线：生产安装强制开启 SIP REGISTER 鉴权，禁止免鉴权开放注册
+        "registrar.force_register_ok": 0,
         # 自签证书 SAN 必须覆盖实际访问 IP，否则浏览器直接报证书错误
         "web.tls.san": ip,
         "web.bind": web_bind,
@@ -61,7 +63,12 @@ def set_scalar(text, dotted_key, value):
             cm = re.search(r"\s+(#.*)$", km.group("val"))  # 保留行尾注释
             if cm:
                 comment = "  " + cm.group(1)
-            lines[i] = f"{km.group('indent')}{parts[-1]}: \"{value}\"{comment}"
+            if isinstance(value, int) and not isinstance(value, bool):
+                rendered = str(value)
+            else:
+                safe_val = str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "").replace("\r", "")
+                rendered = f'"{safe_val}"'
+            lines[i] = f"{km.group('indent')}{parts[-1]}: {rendered}{comment}"
             return "\n".join(lines), True
     return text, False
 

@@ -160,10 +160,14 @@ render_config() {
             --db-dsn "sqlite://$PREFIX/db/web.db" \
             --recording-dir "$STATE_DIR/recordings"
     else
-        # 无 python3 时的纯 sed 兜底
+        # 无 python3 时的纯 sed 兜底（先校验 IP 仅含安全字符，防 sed 分隔符注入）
+        case "$IP" in
+            ''|*[!0-9a-fA-F.:_-]*) echo "invalid --ip: $IP" >&2; exit 2 ;;
+        esac
         cp -f "$SRC/conf/nsbc.yaml" "$dst"
         sed -i "s|^\([[:space:]]*san:[[:space:]]*\)\"[^\"]*\"|\1\"$IP\"|" "$dst"
         sed -i "s|^\([[:space:]]*jwt_secret:[[:space:]]*\)\"[^\"]*\"|\1\"\"|" "$dst"
+        sed -i "s|^\([[:space:]]*force_register_ok:[[:space:]]*\)[0-9]*|\10|" "$dst"
     fi
     chown root:nsbc "$dst"
     chmod 0640 "$dst"
@@ -177,14 +181,18 @@ else
     render_config "$PREFIX/conf/nsbc.yaml"
 fi
 
-# ---- 4. JWT 签名密钥（仅不存在时生成）----
+# ---- 4. JWT 签名密钥（仅不存在时生成，umask 077 防权限竞态）----
 echo "==> ensuring JWT secret"
 if [ ! -s "$ETC_DIR/jwt.secret" ]; then
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -hex 32 | tr -d '\n' > "$ETC_DIR/jwt.secret"
-    else
-        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$ETC_DIR/jwt.secret"
-    fi
+    (
+        umask 077
+        install -o root -g nsbc -m 0640 /dev/null "$ETC_DIR/jwt.secret"
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 32 | tr -d '\n' > "$ETC_DIR/jwt.secret"
+        else
+            head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$ETC_DIR/jwt.secret"
+        fi
+    )
     echo "    generated a new secret at $ETC_DIR/jwt.secret"
 else
     echo "    keeping existing secret at $ETC_DIR/jwt.secret"

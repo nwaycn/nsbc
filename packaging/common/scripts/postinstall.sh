@@ -30,7 +30,7 @@ install -d -o "$NSBC_USER" -g "$NSBC_GROUP" -m 0750 \
     "$VAR" "$VAR/tls" "$VAR/db" "$VAR/recordings" \
     "$VAR/data" "$VAR/data/snapshots" "$VAR/geo" "$VAR/acme-cache" \
     "$LOG" /var/cache/nsbc-geoip
-install -d -o "$NSBC_USER" -g "$NSBC_GROUP" -m 0755 "$RUN"
+install -d -o "$NSBC_USER" -g "$NSBC_GROUP" -m 0750 "$RUN"
 
 # 3) 配置属主与首次 TLS SAN 自动填充
 if [ -f "$ETC/nsbc.yaml" ]; then
@@ -39,18 +39,24 @@ if [ -f "$ETC/nsbc.yaml" ]; then
     if grep -Eq '^[[:space:]]*san:[[:space:]]*""' "$ETC/nsbc.yaml"; then
         HOST_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true)"
         [ -n "$HOST_IP" ] || HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-        [ -n "$HOST_IP" ] || HOST_IP=127.0.0.1
+        case "$HOST_IP" in
+            ''|*[!0-9a-fA-F.:]*) HOST_IP=127.0.0.1 ;;
+        esac
         sed -i "s|^\([[:space:]]*san:[[:space:]]*\)\"[^\"]*\"|\1\"$HOST_IP\"|" "$ETC/nsbc.yaml"
     fi
 fi
 
-# 4) JWT 签名密钥（仅不存在时生成，升级严格保留）
+# 4) JWT 签名密钥（umask 077 先以 0640 创建，避免生成瞬间全局可读竞态）
 if [ ! -s "$ETC/jwt.secret" ]; then
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -hex 32 | tr -d '\n' > "$ETC/jwt.secret"
-    else
-        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$ETC/jwt.secret"
-    fi
+    (
+        umask 077
+        install -o root -g "$NSBC_GROUP" -m 0640 /dev/null "$ETC/jwt.secret"
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 32 | tr -d '\n' > "$ETC/jwt.secret"
+        else
+            head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$ETC/jwt.secret"
+        fi
+    )
     echo "nsbc: generated a new JWT secret at $ETC/jwt.secret"
 fi
 chown root:"$NSBC_GROUP" "$ETC/jwt.secret"
