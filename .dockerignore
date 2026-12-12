@@ -15,9 +15,22 @@ dist
 db
 logs
 tls
+acme-cache
+config.mk
+nsbcd
+nsbc_cli
+nsbc-web
+mod
+static
 web/target
 web/ui2/node_modules
 web/static/ui2
+**/target
+*.pem
+*.key
+*.secret
+.env
+.env.*
 
 # 与容器镜像编译无关的目录（大幅减小构建上下文）
 debian
@@ -28,8 +41,12 @@ testing
 test_logs
 manuals
 docs
-审计报告
+tools
+scripts
 go-ai-engine
+handoff.md
+state.md
+审计报告
 packaging/rpm
 packaging/tarball
 packaging/common

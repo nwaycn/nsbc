@@ -83,7 +83,7 @@
         <div class="bg-gray-50 border rounded-lg p-4 mb-4">
           <el-alert type="warning" :closable="false" show-icon>
             <b>{{ t('Two-node active-standby mode') }}</b> —— {{ t('The VIP failover is handled by external keepalived / HAProxy; this process only reports the role state and gates the signalling.') }}
-            {{ t('See the project documentation for the full details') }} <code>conf/ha配置.md</code>。
+            {{ t('See the project documentation for the full details') }} <code>docs/ha-guide.md</code>。
           </el-alert>
         </div>
 
@@ -227,7 +227,7 @@ vrrp_instance VI_1 {
 
 <script setup>
 // 外部 API 使用说明 + 高可用配置指南 1:1 复刻自旧版 web/static/js/pages-ext.js（ext-api-guide）
-// 外部 API 数据来自后端 GET /api/v1/ext-docs；HA 配置内容来自 conf/ha配置.md
+// 外部 API 数据来自后端 GET /api/v1/ext-docs；HA 配置内容来自 docs/ha-guide.md
 import { ref, computed, onMounted } from 'vue';
 import { ElMessage } from 'element-plus';
 import API from '@/api/client.js';
