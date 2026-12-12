@@ -552,10 +552,16 @@
         <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center shadow-lg shadow-blue-600/30">
           <i class="fa-solid fa-server text-white text-lg"></i>
         </div>
-        <div>
+        <div class="min-w-0">
           <h1 class="text-xl font-bold text-slate-800">{{ t('NSBC Console') }}</h1>
           <p class="text-xs text-slate-500">{{ t('Session Border Controller') }}</p>
         </div>
+        <!-- 登录界面新老 UI 互联入口：走 ?ui=v2 跳至新版 UI2 登录页，与已登录头像菜单对称 -->
+        <a href="?ui=v2" class="ml-auto inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full border border-blue-200 bg-blue-50 text-blue-600 hover:bg-blue-100 hover:border-blue-300 transition-colors whitespace-nowrap flex-shrink-0"
+           :title="t('New UI')">
+          <i class="fa-solid fa-code-branch text-[11px]"></i>
+          <span>{{ t('New UI') }}</span>
+        </a>
       </div>
       <div class="space-y-4">
         <div class="flex items-center gap-3">
@@ -733,8 +739,8 @@
                    空路径 + 有 query 时沿用 base 的 path 与 fragment ⇒ hash 不丢。
                    标题用中文直写，不往旧词典 lang-zh.js 加键（旧版无此元素、
                    加键会破坏「不改旧词典」的约束；旧版菜单已有 4 处同样的中文直写）。 -->
-              <a class="user-menu-item" href="?ui=v2" title="新版 UI (Vue3)">
-                <i class="fa-solid fa-code-branch"></i><span>新版 UI</span>
+              <a class="user-menu-item" href="?ui=v2" :title="t('New UI')">
+                <i class="fa-solid fa-code-branch"></i><span>{{ t('New UI') }}</span>
               </a>
               <button class="user-menu-item danger" @click="doLogout">
                 <i class="fa-solid fa-right-from-bracket"></i><span>{{ t('Logout') }}</span>

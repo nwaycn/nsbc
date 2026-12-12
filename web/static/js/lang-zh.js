@@ -112,6 +112,7 @@ window.NSBC_DICT = {
   'Change Password': '修改密码',
   'Current Password': '当前密码',
   'New Password': '新密码',
+  'New UI': '新版 UI',
   'Confirm New Password': '确认新密码',
   'Confirm': '确认',
   'Language': '语言',

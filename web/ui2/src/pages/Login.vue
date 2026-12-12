@@ -5,10 +5,16 @@
         <div class="w-10 h-10 rounded-xl flex items-center justify-center shadow-lg shadow-indigo-600/30">
           <BrandLogo :size="40" />
         </div>
-        <div>
+        <div class="min-w-0">
           <h1 class="text-xl font-bold text-slate-800">{{ t('NSBC Console') }}</h1>
           <p class="text-xs text-slate-500">{{ t('Session Border Controller') }}</p>
         </div>
+        <!-- 登录界面新老 UI 互联入口：与已登录头像菜单中的「旧版 UI」保持对称 -->
+        <a href="/" class="ml-auto inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full border border-slate-200 text-slate-500 hover:text-blue-600 hover:border-blue-300 transition-colors whitespace-nowrap flex-shrink-0"
+           :title="t('Legacy UI')">
+          <i class="fa-solid fa-code-branch text-[11px]"></i>
+          <span>{{ t('Legacy UI') }}</span>
+        </a>
       </div>
 
       <form @submit.prevent="doLogin">

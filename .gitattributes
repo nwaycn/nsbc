@@ -1,0 +1,78 @@
+# 统一仓库文本行尾为 LF，防止 Windows 检出（core.autocrlf=true）后传到 Linux 引发 Shell/Makefile CRLF 报错
+* text=auto eol=lf
+
+# Shell / 构建 / 打包 / systemd 单元（严格锁定 LF）
+*.sh text eol=lf
+configure text eol=lf
+Makefile text eol=lf
+*.mk text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.Dockerfile text eol=lf
+*.service text eol=lf
+*.service.in text eol=lf
+*.timer text eol=lf
+*.conf text eol=lf
+debian/rules text eol=lf
+debian/control text eol=lf
+debian/post* text eol=lf
+debian/pre* text eol=lf
+debian/changelog text eol=lf
+debian/nsbc.* text eol=lf
+
+# 源码与配置
+*.c text eol=lf
+*.h text eol=lf
+*.rs text eol=lf
+*.go text eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.ts text eol=lf
+*.vue text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.sql text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+.gitignore text eol=lf
+.dockerignore text eol=lf
+.gitattributes text eol=lf
+
+# Windows 专用脚本保持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件禁止行尾转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.wav binary
+*.pcm binary
+*.ogg binary
+*.mp3 binary
+*.so binary
+*.a binary
+*.o binary
+*.bin binary
+*.db binary
+*.tar.gz binary
+*.tgz binary
+*.zip binary
+*.deb binary
+*.rpm binary
+*.pdf binary
