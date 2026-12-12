@@ -60,6 +60,7 @@
 - [API Reference](#api-reference)
 - [Performance Benchmarks](#performance-benchmarks)
 - [Roadmap](#roadmap)
+- [Developer Guide](#developer-guide)
 - [Contributing](#contributing)
 - [License](#license)
 - [Acknowledgements](#acknowledgements)
@@ -274,8 +275,8 @@ cd ..
 ```
 
 > **Modern WebUI (UI2) note**: UI2 sources live in `web/ui2/` and compile to `web/static/ui2/` (gitignored).
-> - Docker (`make dev-docker`), `.deb`, `.rpm`, and offline tarballs build UI2 automatically — nothing extra required.
-> - For bare-metal source builds, `make web` / `make build-acme` builds UI2 automatically when Node or Docker is available, or run `make build-webui` directly (works even without Node installed if Docker is available). See [web/ui2/README.md](web/ui2/README.md) for a 1-minute guide.
+> - Docker (`make dev-docker`), `make pkg-deb`, `make pkg-rpm`, and `make pkg-tar` build UI2 automatically — nothing extra required.
+> - For bare-metal development, run `make build-core` / `make build-sidecar` to work on the backend without touching the frontend; run `make build-webui` when updating the UI (works even without Node installed if Docker is available), or `make build` to compile all three. See [web/ui2/README.md](web/ui2/README.md) for a 1-minute guide.
 
 ### 4. Obtain a Digital TLS Certificate (Optional but Recommended)
 
@@ -638,6 +639,27 @@ Measured on a single Intel Xeon E5-2680 v4 (2.4 GHz, 14C/28T), 64 GB RAM, 10 Gbp
 - **Q1 2027** — Redis backend for cachedb module
 - **Q2 2027** — ARM64 / Raspberry Pi OS support
 - **Q2 2027** — Kubernetes Helm chart with sidecar nsbc-web
+
+---
+
+## Developer Guide
+
+The root [Makefile](Makefile) exposes a unified set of targets across **core / sidecar / webui**, so each layer can be built independently without interfering with the others:
+
+| Category | Target | Description |
+|---|---|---|
+| **Components** | `make build-core` | Build the C core only (`nsbcd` + `nsbc_cli` + dynamic modules) |
+| | `make build-sidecar` | Build the Rust sidecar only (`web/target/release/nsbc-web`, **does not trigger frontend builds**) |
+| | `make build-webui` | Build UI2 only (`web/ui2` → `web/static/ui2/`; falls back to a Docker `node:20` container if Node is not installed) |
+| | `make build` | Build all three layers (`build-core` + `build-sidecar` + `build-webui`) |
+| **Dev & Test** | `make dev-docker` | Start the local Docker dev stack (`https://127.0.0.1:8443`; use `dev-docker-logs` / `dev-docker-down` for logs/stop) |
+| | `make dev-webui` | Start the UI2 Vite HMR dev server (see [web/ui2/README.md](web/ui2/README.md)) |
+| | `make check` | Run C core unit tests (also supports `make asan check`, `make tsan check`, `make debug`) |
+| **Packaging** | `make pkg-deb` / `make pkg-rpm` | Build Debian 12 `.deb` / EL9 `.rpm` packages into `dist/` (UI2 bundled automatically) |
+| | `make pkg-tar` | Build the generic Linux offline tarball (`dist/nsbc-<ver>-linux-<arch>.tar.gz`) |
+| | `make pkg-docker` | Build the production runtime image (use `make pkg-docker-hostfw` for host-firewall integration) |
+
+> Compatibility note: legacy shortcuts `make web` / `make build-acme` remain available and also copy `nsbc-web` and `static/` into the repository root.
 
 ---
 
