@@ -289,6 +289,7 @@ static int cmd_bug_list(cmd_ctx_t *c, int argc, char **argv, void *ud)
 
 static int bug_init(struct nsbc_ctx *ctx)
 {
+    (void)ctx;
     memset(&g_bug, 0, sizeof(g_bug));
     pthread_mutex_init(&g_bug.lock, NULL);
 

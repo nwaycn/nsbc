@@ -49,7 +49,7 @@
 ### DEBT-ARCH-01：超大上帝文件拆分
 | 文件 | 当前规模 | 建议拆分边界 |
 | :--- | :---: | :--- |
-| `src/sip/b2bua.c` | ~13,700 行 | `b2b_{call,uas,uac,sdp_nat,originate,transfer,ha_repl,cdr}.c` |
+| `src/sip/b2bua.c` | ~11,868 行（已拆出 hooks/ha/diag/xfer 4 块） | 后续可继续剥离 `b2b_{originate,ctrl,cdr,msg}.c` 及核心 `b2b_{core,uac,uas}.c` |
 | `web/src/db/mod.rs` | ~10,400 行 | `pool.rs`、`dialect.rs`、`batch.rs`、`migrations/`、`repo/<domain>.rs` |
 | `src/media/bridge/media_bridge.c` | ~9,000 行 | `bridge_{relay_io,sdp_webrtc,xcode_neg,video_rec,hooks}.c` |
 | `web/src/coreclient.rs` | ~3,130 行 | `transport.rs`、`types.rs`、`parser/`、`mock.rs` |
