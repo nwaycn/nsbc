@@ -281,13 +281,13 @@ static void transport_resend_gap(ha_repl_trans_t *t,
 
     int sent = 0;
     for (uint64_t seq = gap_start; seq < gap_end; seq++) {
-        const repl_rec_t *r = repl_at(t->repl, seq);
-        if (!r) {
+        repl_rec_t rec;
+        if (repl_copy_at(t->repl, seq, &rec) != NSBC_OK) {
             /* seq 不在 ring 范围（已被 ack 淘汰 / 没 publish）— 跳过 */
             continue;
         }
         char frame[sizeof(ha_repl_frame_hdr_t) + REPL_PAYLOAD_MAX];
-        int n = frame_encode(r, frame, sizeof(frame));
+        int n = frame_encode(&rec, frame, sizeof(frame));
         if (n < 0) continue;
         if (send_all(t->peer_fd, frame, (size_t)n) != 0) {
             llog(LOG_WARN, "ha-repl", "ACTIVE gap resend send failed errno=%d", errno);
@@ -351,10 +351,10 @@ static void transport_send_full_snapshot(ha_repl_trans_t *t)
                         : 1;
         if (from <= ring_min) from = ring_min + 1;
         for (uint64_t seq = from; seq <= snap_seq; seq++) {
-            const repl_rec_t *r = repl_at(t->repl, seq);
-            if (!r) continue;
+            repl_rec_t rec;
+            if (repl_copy_at(t->repl, seq, &rec) != NSBC_OK) continue;
             char frame[sizeof(ha_repl_frame_hdr_t) + REPL_PAYLOAD_MAX];
-            int n = frame_encode(r, frame, sizeof(frame));
+            int n = frame_encode(&rec, frame, sizeof(frame));
             if (n < 0) continue;
             if (send_all(t->peer_fd, frame, (size_t)n) != 0) {
                 llog(LOG_WARN, "ha-repl", "FULL push send failed errno=%d", errno);
@@ -364,10 +364,10 @@ static void transport_send_full_snapshot(ha_repl_trans_t *t)
         }
     } else {
         for (uint64_t seq = ring_min + 1; seq <= snap_seq; seq++) {
-            const repl_rec_t *r = repl_at(t->repl, seq);
-            if (!r) continue;
+            repl_rec_t rec;
+            if (repl_copy_at(t->repl, seq, &rec) != NSBC_OK) continue;
             char frame[sizeof(ha_repl_frame_hdr_t) + REPL_PAYLOAD_MAX];
-            int n = frame_encode(r, frame, sizeof(frame));
+            int n = frame_encode(&rec, frame, sizeof(frame));
             if (n < 0) continue;
             if (send_all(t->peer_fd, frame, (size_t)n) != 0) {
                 llog(LOG_WARN, "ha-repl", "FULL push send failed errno=%d", errno);

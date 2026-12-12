@@ -3,13 +3,13 @@
     :close-on-click-modal="false" @update:model-value="$emit('update:modelValue', $event)">
     <el-form :model="form" :rules="rules" ref="formRef" label-width="110px">
       <el-form-item :label="t('Current Password')" prop="old_password">
-        <el-input v-model="form.old_password" type="password" show-password autocomplete="current-password"></el-input>
+        <el-input v-model="form.old_password" type="password" form="nsbc-f" show-password autocomplete="current-password"></el-input>
       </el-form-item>
       <el-form-item :label="t('New Password')" prop="new_password">
-        <el-input v-model="form.new_password" type="password" show-password autocomplete="new-password"></el-input>
+        <el-input v-model="form.new_password" type="password" form="nsbc-f" show-password autocomplete="new-password"></el-input>
       </el-form-item>
       <el-form-item :label="t('Confirm New Password')" prop="confirm_password">
-        <el-input v-model="form.confirm_password" type="password" show-password autocomplete="new-password"></el-input>
+        <el-input v-model="form.confirm_password" type="password" form="nsbc-f" show-password autocomplete="new-password"></el-input>
       </el-form-item>
     </el-form>
     <template #footer>
@@ -24,10 +24,16 @@ import { reactive, ref, watch, computed } from 'vue';
 import { ElMessage } from 'element-plus';
 import API from '@/api/client.js';
 import StepUp from '@/api/stepup.js';
+import { useAuth } from '@/stores/auth.js';
 import { t } from '@/stores/i18n.js';
 
 const props = defineProps({ modelValue: { type: Boolean, default: false } });
 const emit = defineEmits(['update:modelValue']);
+
+// 改密后要强制重新登录（旧版 app-core.js:1318 走的是 logout()）。
+// 旧版 logout() 同时清了 auth.token（内存态）——只清 localStorage 的话
+// ui2 的 isAuthed 仍为 true，登录表单会渲染在仍可见的顶栏+侧栏外壳里。
+const { logout } = useAuth();
 
 const formRef = ref(null);
 const loading = ref(false);
@@ -79,7 +85,7 @@ async function submit() {
       ElMessage.success(t('Password changed. Please log in again.'));
       StepUp.clear();
       emit('update:modelValue', false);
-      setTimeout(() => { localStorage.clear(); window.location.hash = '#/login'; }, 800);
+      setTimeout(() => { logout(); }, 800);
     } else {
       const msg = (data.error && data.error.message) || data.detail || t('Password change failed');
       ElMessage.error(msg);

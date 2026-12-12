@@ -59,7 +59,7 @@
 │  Tokio + Axum · SQLite/Postgres · UDS client · SPA embed            │
 │                                                                     │
 │   ┌──────────────┐   ┌───────────────┐   ┌────────────────────┐    │
-│   │ SQLite / PG  │   │ control.sock  │   │    data.sock       │    │
+│   │ SQLite / PG  │   │ control.sock  │   │ data_push.sock     │    │
 │   │ trunks table │   │ CMD_REQ →     │   │ ← PUSH events     │    │
 │   │ dialplan     │   │ nsbcd CMD_RSP │   │ CDR · REGISTER    │    │
 │   └──────┬───────┘   └───────┬───────┘   └──────────▲─────────┘    │
@@ -92,7 +92,7 @@
 ```
 
 **Critical rule**: `nsbc-web` must start FIRST. It creates:
-- `/var/run/nsbc/data.sock` and `/var/run/nsbc/control.sock`
+- `/var/run/nsbc/control.sock`, `/var/run/nsbc/data_push.sock` and `/var/run/nsbc/data_cmd.sock`
 - SQLite DB with default tables (`trunks`, `dialplan_rules`, `sip_profiles`, `endpoints`, ...)
 - Self-signed TLS certificate for the web console
 
@@ -186,7 +186,7 @@ sleep 3
 
 # Step 3: Verify both running
 ps aux | grep -E 'nsbc-web|nsbcd' | grep -v grep
-ss -x | grep nsbc     # should show control.sock + data.sock
+ss -x | grep nsbc     # should show control.sock + data_push.sock + data_cmd.sock
 
 # Step 4: Open web console
 # Browser → https://<your-ip>:443
@@ -223,21 +223,29 @@ echo "version" | nc -U /var/run/nsbc/control.sock
 
 ## 4. Web ↔ Core Communication Deep Dive
 
-### 4.1 Two Unix Domain Sockets
+### 4.1 Three Unix Domain Sockets
 
-| Socket | Path | Direction | Owner | Purpose |
-|--------|------|-----------|-------|---------|
-| `control.sock` | `/var/run/nsbc/control.sock` | **Web → Core** (req/rsp) | nsbcd (listener) | OAM commands: `show calls`, `config.patch`, `trunks.reload <json>`, `reload`, `trunks.list`, ... |
-| `data.sock` | `/var/run/nsbc/data.sock` | **Core → Web** (push) | nsbc-web (listener) | Event push: CDR, REGISTER_OK/FAIL, SESSION_CREATE/ANSWER/BYE, runtime stats, audit logs |
+| Socket | Path | Direction | Owner (listener) | Purpose |
+|--------|------|-----------|-------------------|---------|
+| `control.sock` | `/var/run/nsbc/control.sock` | **Web / nsbc_cli → Core** (req/rsp) | nsbcd (listener) | OAM commands: `show calls`, `config.patch`, `trunks.reload <json>`, `reload`, `trunks.list`, ... |
+| `data_push.sock` | `/var/run/nsbc/data_push.sock` | **Core → Web** (push, one-way) | nsbc-web (listener) | Event push: CDR, REGISTER_OK/FAIL, SESSION_CREATE/ANSWER/BYE, runtime stats, audit logs |
+| `data_cmd.sock` | `/var/run/nsbc/data_cmd.sock` | **Core ↔ Web** (bidirectional) | nsbc-web (listener) | Handshake + control: `cfg.pull_all` config fetch, reload dispatch, HA1 queries |
 
-**Why two separate sockets?**
-- `control.sock` is a command channel (Web asks, Core answers)
-- `data.sock` is an event push channel (Core publishes, Web receives)
-- Different back-pressure and permission models
+**Why three separate sockets?**
+- `control.sock` is a command channel (Web/nsbc_cli asks, Core answers)
+- `data_push.sock` is an event push channel (Core publishes, Web receives) — one-way by design
+- `data_cmd.sock` is a bidirectional command channel (Core asks Web for config, Web pushes reloads)
+- Different back-pressure and permission models; the push channel stays unidirectional so a
+  slow Web consumer can never stall Core's event publication
+
+> The push/cmd paths are derived from the configured base path
+> (`/var/run/nsbc/data.sock` → `data_push.sock` / `data_cmd.sock`), see
+> `uds_derive_paths()` in [src/include/uDS_client.h](../src/include/uDS_client.h).
 
 ### 4.2 UDS Frame Protocol
 
-Both sockets use a unified 12-byte frame header:
+`data_push.sock` and `data_cmd.sock` use a unified 12-byte frame header
+(`AF_UNIX SOCK_DGRAM`, one frame per datagram, payload is JSON):
 
 ```
 Offset  Length  Field
@@ -257,6 +265,16 @@ CMD_RSP payload:    {"ok":true,"trunks":[...],
                        "dialplan_rules":[...],
                        "sip_profiles":[...]}
 DATA_PUSH payload:  {"kind":"cdr","payload":{...}}
+```
+
+`control.sock` is **not** framed — it is a plain-text line protocol:
+the peer writes one command terminated by `\n`, the core replies with
+line-oriented text. See the `memchr(c->buf, '\n', ...)` split in
+[src/oam/obs_control.c](../src/oam/obs_control.c).
+
+```
+$ echo "show calls" | nc -U /var/run/nsbc/control.sock
+calls=0 shown=0 truncated=0
 ```
 
 ### 4.3 Config Sync: pull_all + cfg_sync
@@ -287,7 +305,7 @@ nsbcd reload entry
 **Startup path:**
 ```
 oam_module start (MOD_L_FINAL)
-    └─ uds_client_start()          ← connect to data.sock, HELLO
+    └─ uds_client_start()          ← connect to data_push.sock + data_cmd.sock, HELLO
          └─ cfg_sync_on_startup()  ← NEW in v0.5.0
               └─ retry 10×500ms cfg.pull_all  → wait for nsbc-web to come up
 ```
@@ -678,7 +696,7 @@ Commands split into two families: **built-in** (hardcoded if-chain in obs_contro
 
 | Command | Level | Description |
 |---------|-------|-------------|
-| `test_push_cdr` | L2 | Simulated CDR → data.sock (verify write-through) |
+| `test_push_cdr` | L2 | Simulated CDR → data_push.sock (verify write-through) |
 
 ### 7.3 Diagnostic Recipes
 
@@ -913,7 +931,7 @@ hep:
 **Checklist**:
 ```bash
 # 1. Did nsbc-web start FIRST?
-ls -la /var/run/nsbc/data.sock /var/run/nsbc/control.sock
+ls -la /var/run/nsbc/control.sock /var/run/nsbc/data_push.sock /var/run/nsbc/data_cmd.sock
 
 # 2. Did nsbcd pull DB config at startup?
 grep 'cfg-sync' logs/nsbcd.log

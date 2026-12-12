@@ -3,18 +3,63 @@
 @tailwind utilities;
 
 /* ============================================================
-   设计令牌 —— 与旧版 web/static/index.html 的 :root 保持一致
+   设计令牌 —— 与旧版 web/static/index.html 的 :root 逐项一致
+   旧版靠 Tailwind Play CDN 在运行时注入，配错不会报错、只会「看着不一样」，
+   所以这里逐项照抄；对账脚本 .local/audit-style-parity.mjs
    ============================================================ */
 :root {
+  /* 语义色（Linear 语义色） */
+  --accent:         #5E6AD2;
+  --accent-hover:   #4F5BD0;
+  --accent-soft:    #EEF1FF;
+  --danger:         #E5484D;
+  --danger-soft:    #FEF1F2;
+  --success:        #007A53;
+  --success-soft:   #DBF3E8;
+  --warning:        #E0A500;
+  --warning-soft:   #FEF3C7;
+
+  /* 中性色 */
+  --bg:             #FFFFFF;
+  --bg-soft:        #FAFAFA;
+  --bg-muted:       #F5F5F5;
   --ink:            #0A0A0A;
   --ink-2:          #1F1F1F;
   --ink-3:          #525252;
   --ink-4:          #A3A3A3;
   --border:         rgba(0,0,0,0.08);
-  --bg:             #FFFFFF;
-  --bg-soft:        #F5F5F5;
-  --bg-muted:       #FAFAFA;
+  --border-strong:  rgba(0,0,0,0.15);
 
+  /* 圆角 / 阴影 */
+  --radius:         12px;
+  --shadow-card:    0 1px 2px rgba(0,0,0,0.04), 0 1px 1px rgba(0,0,0,0.03);
+  --shadow-pop:     0 8px 24px rgba(0,0,0,0.08), 0 2px 6px rgba(0,0,0,0.04);
+
+  /* ---- ui2 v2：外壳 / 表面层级 / 侧栏语义色 ----
+     旧版把侧栏写死成深色（.sidebar-dark，1:1 移植自旧版 index.html:325-336），
+     亮色模式下与白顶栏拼在一起像两个产品。这里拆成「表面层级」：
+     app-bg（页面底）< surface（卡片/顶栏）< surface-3（hover 底），
+     侧栏单独一套 token，亮/暗两套值各自成套。 */
+  --app-bg:         #F6F7F9;
+  --surface:        #FFFFFF;
+  --surface-2:      #FAFAFA;
+  --surface-3:      #F1F3F5;
+  --hairline:       rgba(16,24,40,0.09);
+  --hairline-soft:  rgba(16,24,40,0.055);
+
+  --side-bg:        #FFFFFF;
+  --side-fg:        #1F1F1F;
+  --side-fg-muted:  #6B6F76;
+  --side-hover:     rgba(16,24,40,0.045);
+  --side-active-bg: #EEF1FF;
+  --side-active-fg: #4A55C8;
+  --accent-text:    #4A55C8;
+
+  --elev-1: 0 1px 2px rgba(16,24,40,0.05), 0 1px 3px rgba(16,24,40,0.04);
+  --elev-2: 0 6px 20px rgba(16,24,40,0.07), 0 2px 6px rgba(16,24,40,0.04);
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+
+  /* ---- Element Plus 主题覆盖 ---- */
   --el-color-primary:         #5E6AD2;
   --el-color-primary-light-3: #7F92F2;
   --el-color-primary-light-5: #9FADFF;
@@ -71,6 +116,26 @@
   --ink-3:   #A3A3A3;
   --ink-4:   #525252;
   --border:  rgba(255,255,255,0.08);
+  --border-strong: rgba(255,255,255,0.18);
+
+  /* ui2 v2 暗色下的表面层级 */
+  --app-bg:         #0F0F10;
+  --surface:        #17171A;
+  --surface-2:      #1C1C20;
+  --surface-3:      #242429;
+  --hairline:       rgba(255,255,255,0.09);
+  --hairline-soft:  rgba(255,255,255,0.055);
+
+  --side-bg:        #0A0A0C;
+  --side-fg:        #E9E9EA;
+  --side-fg-muted:  #8A8F98;
+  --side-hover:     rgba(255,255,255,0.05);
+  --side-active-bg: rgba(94,106,210,0.18);
+  --side-active-fg: #B3BBFF;
+  --accent-text:    #A8B0FF;
+
+  --elev-1: 0 1px 2px rgba(0,0,0,0.4);
+  --elev-2: 0 8px 24px rgba(0,0,0,0.45);
 
   --el-text-color-primary:   #F5F5F5;
   --el-text-color-regular:   #E5E5E5;
@@ -89,59 +154,406 @@
   --el-table-row-hover-bg-color:#1F1F1F;
   --el-table-bg-color:       #171717;
   --el-table-tr-bg-color:    #171717;
+
+  --el-dropdown-menuItem-hover-fill:  #262626;
+  --el-dropdown-menuItem-hover-color: #F5F5F5;
 }
 
 /* ============================================================
-   顶栏 / 侧边栏 / 通用件
+   以下为「旧版 web/static/index.html 内联 <style>」的 1:1 移植。
+   放�� @layer components 里：与旧版「自定义 CSS 在前、Tailwind 原子类在后」的
+   层叠顺序一致 —— 同优先级时由 Tailwind 原子类胜出。
    ============================================================ */
-body { font-family: var(--el-font-family); }
+@layer components {
+  /* ===== 全局微调 ===== */
+  body {
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    color: var(--ink);
+  }
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 0.85em;
+  }
 
-.topbar { background:#FFFFFF; border-bottom:1px solid #E5E5E5; }
-.topbar-brand { color:#0A0A0A; }
-.topbar-btn {
-  display:inline-flex; align-items:center; gap:.4rem;
-  height:2.25rem; padding:0 .6rem; border-radius:.5rem;
-  color:#525252; cursor:pointer; white-space:nowrap;
-  transition:background-color .15s, color .15s;
-}
-.topbar-btn:hover { background:#F5F5F5; color:#0A0A0A; }
-.topbar-avatar {
-  width:1.75rem; height:1.75rem; border-radius:9999px;
-  background:#5E6AD2; color:#FFFFFF;
-  display:inline-flex; align-items:center; justify-content:center;
-  font-size:.7rem; font-weight:600; flex-shrink:0;
-}
-.user-panel { color:#1F1F1F; }
-.user-panel-title { color:#0A0A0A; }
-.user-menu-item {
-  display:flex; align-items:center; gap:.5rem; width:100%;
-  padding:.45rem .5rem; border-radius:.375rem;
-  color:#1F1F1F; font-size:.8125rem; text-align:left;
-  transition:background-color .15s, color .15s;
-}
-.user-menu-item:hover { background:#F5F5F5; }
-.user-menu-item.danger { color:#E5484D; }
-.user-menu-item.danger:hover { background:#FEF2F2; }
+  /* ===== Element Plus Table 更紧凑的 Linear 风 ===== */
+  .el-table { border-radius: 8px; overflow: hidden; font-size: 13px; }
+  .el-table th.el-table__cell { font-weight: 600; color: var(--ink-3); font-size: 12px; text-transform: uppercase; letter-spacing: 0.02em; }
+  .el-table td.el-table__cell { border-bottom: 1px solid rgba(0,0,0,0.05); }
+  .el-table .cell { line-height: 1.5; }
 
-[data-theme='dark'] .topbar { background:var(--bg); border-bottom-color:var(--border); }
-[data-theme='dark'] .topbar-brand { color:var(--ink); }
-[data-theme='dark'] .topbar-btn { color:#A3A3A3; }
-[data-theme='dark'] .topbar-btn:hover { background:#1F1F1F; color:#F5F5F5; }
-[data-theme='dark'] .user-panel { color:var(--ink-2); }
-[data-theme='dark'] .user-panel-title { color:var(--ink); }
-[data-theme='dark'] .user-menu-item { color:var(--ink-2); }
-[data-theme='dark'] .user-menu-item:hover { background:#262626; color:var(--ink); }
-[data-theme='dark'] .user-menu-item.danger { color:#F87171; }
-[data-theme='dark'] .user-menu-item.danger:hover { background:#2A1517; }
+  /* ===== Element Plus Button — 去掉默认厚重感 ===== */
+  .el-button { border-radius: 8px; font-weight: 500; }
+  .el-button--primary { box-shadow: none !important; }
+
+  /* ===== Element Plus Input ===== */
+  .el-input__wrapper { border-radius: 8px; box-shadow: 0 0 0 1px rgba(0,0,0,0.08) inset !important; transition: box-shadow 0.15s; }
+  .el-input__wrapper.is-focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent), 0 0 0 1px var(--accent) inset !important; }
+
+  /* ===== Element Plus Tag ===== */
+  .el-tag { border-radius: 6px; font-weight: 500; }
+
+  /* ===== 自定义组件样式 ===== */
+  .field-label { @apply block text-xs font-semibold text-gray-600 mb-1; }
+
+  /* ===== 结构化编辑器（旧版 struct-* 家族）===== */
+  .struct-editor { border: 1px solid rgba(0,0,0,0.08); border-radius: 10px; background: #FAFAFA; overflow: hidden; }
+  .struct-header { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: #F5F5F5; border-bottom: 1px solid rgba(0,0,0,0.06); font-size: 12px; font-weight: 600; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.03em; }
+  .struct-row { display: flex; align-items: center; padding: 6px 12px; border-bottom: 1px solid rgba(0,0,0,0.04); background: #fff; font-size: 13px; }
+  .struct-row:last-child { border-bottom: none; }
+  .struct-row input, .struct-row select {
+    flex: 1; padding: 4px 8px; border: 1px solid rgba(0,0,0,0.08); border-left: none; border-radius: 0 6px 6px 0;
+    font-size: 13px; background: #fff;
+  }
+  .struct-row input:focus, .struct-row select:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+  .struct-row textarea { padding: 4px 8px; border: 1px solid rgba(0,0,0,0.08); border-left: none; border-radius: 0 6px 6px 0; font-size: 13px; background: #fff; resize: none; }
+  .struct-row textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent); }
+  .struct-label {
+    display: inline-block; font-size: 11px; font-weight: 600; color: var(--ink-2);
+    background: #F5F5F5; border: 1px solid rgba(0,0,0,0.08); border-radius: 6px 0 0 6px;
+    padding: 2px 8px; white-space: nowrap; line-height: 1.4;
+  }
+  .struct-row .hint { color: var(--ink-4); font-size: 11px; margin-left: 4px; flex-shrink: 0; }
+  .struct-add { padding: 8px 12px; font-size: 12px; color: var(--accent); cursor: pointer; transition: background 0.15s; }
+  .struct-add:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  .struct-del { color: #E5484D; cursor: pointer; }
+  .struct-del:hover { color: #D13D42; }
+
+  /* ===== 编解码器网格 ===== */
+  .codec-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; padding: 8px 12px; }
+  .codec-grid label {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer;
+    background: #fff; border: 1px solid rgba(0,0,0,0.06); border-radius: 8px; padding: 4px 8px;
+    transition: border-color 0.15s;
+  }
+  .codec-grid label:hover { border-color: var(--accent); }
+
+  /* ===== 登录卡片 ===== */
+  .login-card {
+    backdrop-filter: blur(24px);
+    background: rgba(255,255,255,0.96);
+    border: 1px solid rgba(0,0,0,0.06);
+  }
+
+  /* ===== live-table — 与 el-table 统一视觉风格 ===== */
+  .live-table { border-radius: 8px; overflow: hidden; font-size: 13px; background: var(--el-table-bg-color); }
+  .live-table thead th {
+    font-weight: 600; color: var(--ink-3); font-size: 12px; text-transform: uppercase; letter-spacing: 0.02em;
+    background: var(--el-table-header-bg-color); padding: 8px 12px; text-align: left;
+  }
+  .live-table tbody td { padding: 8px 12px; border-bottom: 1px solid var(--el-table-border-color); line-height: 1.5; }
+  .live-table tbody tr:hover td { background: var(--el-table-row-hover-bg-color); }
+
+  /* ===== 顶栏（Topbar）===== */
+  .topbar { background:#FFFFFF; border-bottom:1px solid #E5E5E5; }
+  .topbar-brand { color:#0A0A0A; }
+  .topbar-btn {
+    display:inline-flex; align-items:center; gap:.4rem;
+    height:2.25rem; padding:0 .6rem; border-radius:.5rem;
+    color:#525252; cursor:pointer; white-space:nowrap;
+    transition:background-color .15s, color .15s;
+  }
+  .topbar-btn:hover { background:#F5F5F5; color:#0A0A0A; }
+  .topbar-avatar {
+    width:1.75rem; height:1.75rem; border-radius:9999px;
+    background:#5E6AD2; color:#FFFFFF;
+    display:inline-flex; align-items:center; justify-content:center;
+    font-size:.7rem; font-weight:600; flex-shrink:0;
+  }
+  /* 头像菜单面板 */
+  .user-panel { color:#1F1F1F; }
+  .user-panel-title { color:#0A0A0A; }
+  .user-menu-item {
+    display:flex; align-items:center; gap:.5rem; width:100%;
+    padding:.45rem .5rem; border-radius:.375rem;
+    color:#1F1F1F; font-size:.8125rem; text-align:left;
+    transition:background-color .15s, color .15s;
+  }
+  .user-menu-item:hover { background:#F5F5F5; }
+  .user-menu-item.danger { color:#E5484D; }
+  .user-menu-item.danger:hover { background:#FEF2F2; }
+
+  /* ===== 暗色模式：顶栏 + 弹出层 ===== */
+  [data-theme='dark'] .topbar { background:var(--bg); border-bottom-color:var(--border); }
+  [data-theme='dark'] .topbar-brand { color:var(--ink); }
+  [data-theme='dark'] .topbar-btn { color:#A3A3A3; }
+  [data-theme='dark'] .topbar-btn:hover { background:#1F1F1F; color:#F5F5F5; }
+  [data-theme='dark'] .user-panel { color:var(--ink-2); }
+  [data-theme='dark'] .user-panel-title { color:var(--ink); }
+  [data-theme='dark'] .user-menu-item { color:var(--ink-2); }
+  [data-theme='dark'] .user-menu-item:hover { background:#262626; color:var(--ink); }
+  [data-theme='dark'] .user-menu-item.danger { color:#F87171; }
+  [data-theme='dark'] .user-menu-item.danger:hover { background:#2A1517; }
+
+  /* ===== 侧边栏 Linear 深色风 =====
+     1:1 移植自旧版 web/static/index.html:325-336（.sidebar-dark / .nav-item）。
+     ui2 此前只写了 nav-item 这个类名、没移植对应的 CSS ⇒ 侧栏条目既无 hover 也无选中态
+     （旧版选中项是 accent 底色 + 白字），且字号退回 Tailwind text-sm 的 14px
+     （旧版 .nav-item 的 13px 优先级更高，会覆盖 text-sm）。 */
+  .sidebar-dark { background: #0F0F10; color: #8A8F98; }
+  .sidebar-dark .nav-item {
+    display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 8px;
+    color: #8A8F98; font-size: 13px; cursor: pointer; text-decoration: none;
+    transition: color 0.12s, background 0.12s;
+  }
+  .sidebar-dark .nav-item:hover { color: #E6E6E6; background: rgba(255,255,255,0.04); }
+  .sidebar-dark .nav-item.active {
+    color: #fff; background: var(--accent);
+    box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+  /* 收缩态（图标轨道）：清掉 .nav-item 的左右内边距并居中。
+     单独一条规则而不是靠 Tailwind px-0 —— .sidebar-dark .nav-item 的
+     特异度 (0,2,0) 高于原子类 (0,1,0)，必须同层同族才能覆盖。 */
+  .sidebar-dark .nav-item.nav-item-rail {
+    padding: 8px 0; justify-content: center;
+  }
+
+  /* ===== 暗色模式：结构化编辑器 / 网格 / 表格 ===== */
+  [data-theme='dark'] .struct-editor { background: var(--bg-soft); border-color: var(--border); }
+  [data-theme='dark'] .struct-header { background: var(--bg-muted); border-bottom-color: var(--border); }
+  [data-theme='dark'] .struct-row { background: var(--bg-soft); border-bottom-color: var(--border); }
+  [data-theme='dark'] .struct-row input,
+  [data-theme='dark'] .struct-row select,
+  [data-theme='dark'] .struct-row textarea { background: var(--bg); border-color: var(--border); color: var(--ink); }
+  [data-theme='dark'] .struct-label { background: var(--bg-muted); border-color: var(--border); color: var(--ink-3); }
+  [data-theme='dark'] .codec-grid label { background: var(--bg-soft); border-color: var(--border); }
+  [data-theme='dark'] ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); }
+  [data-theme='dark'] ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.25); }
+}
+
+/* ---- 需要 !important 的规则放在 layer 外（优先级最高）---- */
 [data-theme='dark'] .el-input__wrapper { box-shadow: 0 0 0 1px var(--border) inset !important; }
 [data-theme='dark'] main,
 [data-theme='dark'] .bg-white { background: var(--bg) !important; }
-[data-theme='dark'] ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); }
-[data-theme='dark'] ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.25); }
 
-/* 旧版结构化编辑器样式（结构化 JSON 表格） */
-.struct-editor { border:1px solid var(--border); border-radius:.5rem; overflow:hidden; }
-.struct-header { display:flex; align-items:center; justify-content:space-between; padding:8px 12px; background:var(--bg-muted); border-bottom:1px solid var(--border); font-size:12px; font-weight:600; color:var(--ink-3); text-transform:uppercase; letter-spacing:0.03em; }
-.struct-row { display:flex; align-items:center; gap:8px; padding:8px 12px; border-bottom:1px solid var(--border); }
-.struct-label { font-size:11px; font-weight:600; color:var(--ink-3); }
-.struct-row .hint { font-size:11px; color:var(--ink-4); }
+/* ============================================================
+   滚动条美化 / 选中文字颜色
+   ============================================================ */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(16,24,40,0.14); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(16,24,40,0.24); }
+/* 暗色下的滚动条覆盖必须放在 layer 外：无 layer 的规则优先级高于 @layer components，
+   否则会被上面那条浅色规则压住（之前就是这个问题，暗色侧栏右侧一直挂着一道亮线）。 */
+[data-theme='dark'] ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); }
+[data-theme='dark'] ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.26); }
+
+::selection { background: var(--accent); color: #fff; }
+
+/* ============================================================
+   ui2 v2 设计系统 —— 外壳 / 共享 UI 类
+   取向：克制质感（Linear / Vercel 一路）—— 一套表面层级、发丝描边、
+   单一强调色、微阴影。不做炫技动画。
+   ============================================================ */
+@layer components {
+  /* ===== 应用外壳 ===== */
+  .shell { display: flex; height: 100vh; overflow: hidden; background: var(--app-bg); }
+  .shell-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+  .shell-content { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 20px 24px 32px; }
+
+  /* ===== 侧边栏 ===== */
+  .shell-side {
+    flex: 0 0 auto; width: 240px;
+    display: flex; flex-direction: column;
+    background: var(--side-bg);
+    border-right: 1px solid var(--hairline);
+    /* 折叠时的宽度动画：原来 240px↔56px 是瞬移，顶栏按钮跟着「飞出」200px，
+       主内容整块跳变。改成 220ms 的宽度过渡后，位移是连续滑过去的。 */
+    transition: width 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+    overflow: hidden;
+  }
+  .shell-side.is-collapsed { width: 56px; }
+
+  .side-head { flex: 0 0 auto; height: 52px; display: flex; align-items: center; gap: 10px; padding: 0 10px 0 12px; }
+  .side-logo {
+    width: 28px; height: 28px; flex: 0 0 auto; border-radius: 8px;
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0; border: none; background: transparent;
+    box-shadow: 0 2px 8px rgba(94, 106, 210, 0.32);
+  }
+  button.side-logo { cursor: pointer; }
+  .side-brand { font-size: 14px; font-weight: 650; color: var(--side-fg); letter-spacing: -0.01em; white-space: nowrap; }
+  .side-toggle {
+    margin-left: auto; width: 26px; height: 26px; flex: 0 0 auto; border-radius: 7px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--side-fg-muted); cursor: pointer; border: none; background: transparent;
+    transition: background-color 0.15s, color 0.15s;
+  }
+  .side-toggle:hover { background: var(--side-hover); color: var(--side-fg); }
+  .side-collapse-stack { display: none; flex-direction: column; align-items: center; gap: 4px; }
+  .shell-side.is-collapsed .side-head { height: 60px; flex-direction: column; justify-content: center; gap: 6px; padding: 0; }
+  .shell-side.is-collapsed .side-collapse-stack { display: flex; }
+  .shell-side.is-collapsed .side-toggle { margin-left: 0; width: 22px; height: 20px; font-size: 10px; }
+
+  .side-nav { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 4px 10px 14px; }
+  .side-group { margin-bottom: 2px; }
+  .side-group-btn {
+    width: 100%; display: flex; align-items: center; gap: 6px;
+    padding: 10px 8px 6px; border: none; background: transparent; cursor: pointer;
+    font-size: 10.5px; font-weight: 650; letter-spacing: 0.07em; text-transform: uppercase;
+    color: var(--side-fg-muted); opacity: 0.85;
+    transition: color 0.15s, opacity 0.15s;
+  }
+  .side-group-btn:hover { color: var(--side-fg); opacity: 1; }
+  .side-group-btn i { font-size: 8px; transition: transform 0.18s ease; }
+  .side-group-btn.is-closed i { transform: rotate(-90deg); }
+
+  .side-item {
+    position: relative;
+    display: flex; align-items: center; gap: 9px;
+    height: 34px; padding: 0 10px; margin-bottom: 1px;
+    border-radius: 8px;
+    font-size: 13px; font-weight: 450; line-height: 1;
+    color: var(--side-fg-muted); text-decoration: none;
+    transition: background-color 0.14s, color 0.14s;
+  }
+  .side-item i { width: 16px; flex: 0 0 auto; text-align: center; font-size: 12px; }
+  .side-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .side-item:hover { background: var(--side-hover); color: var(--side-fg); }
+  .side-item.is-active { background: var(--side-active-bg); color: var(--side-active-fg); font-weight: 560; }
+  .side-item.is-active::before {
+    content: ''; position: absolute; left: -10px; top: 50%; transform: translateY(-50%);
+    width: 3px; height: 16px; border-radius: 0 3px 3px 0; background: var(--accent);
+  }
+  .side-item.is-rail { justify-content: center; width: 36px; margin-left: auto; margin-right: auto; padding: 0; }
+  .side-item.is-rail.is-active::before { display: none; }
+
+  /* ===== 顶栏 ===== */
+  .shell-topbar {
+    flex: 0 0 auto; height: 52px; display: flex; align-items: center; gap: 10px;
+    padding: 0 16px; background: var(--surface); border-bottom: 1px solid var(--hairline);
+  }
+  .topbar-scope {
+    display: inline-flex; align-items: center; gap: 8px;
+    height: 32px; padding: 0 10px; border-radius: 8px;
+    background: var(--surface-2); border: 1px solid var(--hairline-soft);
+    color: var(--ink-3);
+  }
+  .topbar-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 32px; padding: 0 10px; border-radius: 8px;
+    color: var(--ink-3); cursor: pointer; white-space: nowrap; border: none; background: transparent;
+    transition: background-color 0.15s, color 0.15s;
+  }
+  .topbar-btn:hover { background: var(--surface-3); color: var(--ink); }
+  .topbar-avatar {
+    width: 26px; height: 26px; border-radius: 9999px;
+    background: linear-gradient(135deg, #6E79E0, #4F5BD0); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 600; flex-shrink: 0;
+  }
+
+  /* ===== 页面标题区（全站统一）===== */
+  .ui-page-head { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+  .ui-page-icon {
+    width: 32px; height: 32px; flex: 0 0 auto; border-radius: 9px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--side-active-bg); color: var(--side-active-fg); font-size: 13px;
+  }
+  .ui-page-title { font-size: 17px; font-weight: 600; color: var(--ink); letter-spacing: -0.015em; line-height: 1.25; margin: 0; }
+  .ui-page-sub { font-size: 12px; color: var(--ink-4); margin-top: 2px; }
+
+  /* ===== 数据表：列宽保护 =====
+     病根：表格列多 + 容器窄时，浏览器会把列压到 1 个字宽；
+     而 CJK 可以任意两字之间断行 ⇒ "传输方式" 竖成一列、"在线" 也竖排。
+     统一处置：① 表外套 .table-scroll（横向滚动只发生在表内，不带动整页）
+               ② 表体给 min-width（列有可读的最小宽度）
+               ③ 单元格不逐字换行；长内容用省略号 + title 兜底 */
+  .table-scroll { width: 100%; overflow-x: auto; overflow-y: hidden; }
+  /* 注意：不要在这里给 table 定 min-width —— 那会盖掉各表自己声明的
+     min-w-[Npx]（特异度 0,1,1 > 原子类 0,1,0），列宽下限就失效了。 */
+  .live-table th, .live-table td { white-space: nowrap; }
+  .live-table td.cell-clip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+  .live-table tbody tr:hover td { background: var(--el-table-row-hover-bg-color); }
+  /* Element Plus 的 .cell 默认 word-break: break-all —— 同一个病根，
+     表头窄了同样会竖排。表头不许断行，窄了让 el-table 横向滚。 */
+  .el-table th .cell { white-space: nowrap; word-break: normal; }
+  .el-table td .cell { word-break: normal; }
+
+  /* ===== 卡片 ===== */
+  .ui-card {
+    background: var(--surface); border: 1px solid var(--hairline);
+    border-radius: 12px; box-shadow: var(--elev-1);
+  }
+
+  /* ===== 指标卡（stat card）===== */
+  .ui-stat {
+    display: flex; align-items: center; gap: 14px;
+    padding: 16px 18px; border-radius: 12px;
+    background: var(--surface); border: 1px solid var(--hairline);
+    box-shadow: var(--elev-1);
+    transition: box-shadow 0.18s, transform 0.18s;
+  }
+  .ui-stat:hover { box-shadow: var(--elev-2); }
+  .ui-stat-icon {
+    width: 40px; height: 40px; flex: 0 0 auto; border-radius: 10px;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 15px;
+  }
+  .ui-stat-label { font-size: 12px; font-weight: 500; color: var(--ink-3); }
+  .ui-stat-value {
+    font-size: 26px; font-weight: 600; color: var(--ink); line-height: 1.15;
+    letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
+  }
+  .ui-stat-hint { font-size: 11px; color: var(--ink-4); margin-top: 2px; }
+
+  /* ===== 色调底（指标卡 / 徽标）===== */
+  .tint-accent  { background: color-mix(in srgb, var(--accent) 12%, transparent);  color: var(--accent-text); }
+  .tint-success { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success); }
+  .tint-danger  { background: color-mix(in srgb, var(--danger) 13%, transparent);  color: var(--danger); }
+  .tint-warning { background: color-mix(in srgb, var(--warning) 18%, transparent); color: #94650A; }
+  .tint-muted   { background: var(--surface-3); color: var(--ink-3); }
+  [data-theme='dark'] .tint-warning { color: #EFB530; }
+  [data-theme='dark'] .tint-success { color: #4FC79B; }
+  [data-theme='dark'] .tint-danger  { color: #F87C80; }
+}
+
+/* ============================================================
+   暗色模式下「硬编码浅色」的兜底
+   页面里共有 500+ 处写死的 Tailwind 浅色类（bg-blue-50 / text-slate-800 …），
+   逐个改 30 个页面风险高；这里在暗色主题下统一压暗 —— 属于全局兜底，
+   改一个主题就能让所有页面在暗色下不再「贴着一块浅色」。
+   ============================================================ */
+[data-theme='dark'] .bg-white   { background: var(--surface) !important; }
+[data-theme='dark'] .bg-gray-50,
+[data-theme='dark'] .bg-slate-50,
+[data-theme='dark'] .bg-neutral-50,
+[data-theme='dark'] .bg-zinc-50 { background: var(--surface-2) !important; }
+[data-theme='dark'] .bg-gray-100,
+[data-theme='dark'] .bg-slate-100,
+[data-theme='dark'] .bg-neutral-100 { background: var(--surface-3) !important; }
+[data-theme='dark'] .bg-blue-50,
+[data-theme='dark'] .bg-indigo-50,
+[data-theme='dark'] .bg-purple-50,
+[data-theme='dark'] .bg-violet-50 { background: color-mix(in srgb, var(--accent) 15%, transparent) !important; }
+[data-theme='dark'] .bg-green-50,
+[data-theme='dark'] .bg-emerald-50 { background: color-mix(in srgb, var(--success) 15%, transparent) !important; }
+[data-theme='dark'] .bg-red-50,
+[data-theme='dark'] .bg-rose-50 { background: color-mix(in srgb, var(--danger) 15%, transparent) !important; }
+[data-theme='dark'] .bg-yellow-50,
+[data-theme='dark'] .bg-amber-50,
+[data-theme='dark'] .bg-orange-50 { background: color-mix(in srgb, var(--warning) 17%, transparent) !important; }
+[data-theme='dark'] .text-slate-800,
+[data-theme='dark'] .text-slate-900,
+[data-theme='dark'] .text-gray-800,
+[data-theme='dark'] .text-gray-900 { color: var(--ink) !important; }
+[data-theme='dark'] .text-slate-700,
+[data-theme='dark'] .text-gray-700 { color: var(--ink-2) !important; }
+[data-theme='dark'] .text-slate-600,
+[data-theme='dark'] .text-gray-600 { color: var(--ink-3) !important; }
+[data-theme='dark'] .text-slate-500,
+[data-theme='dark'] .text-gray-500 { color: #8A8F98 !important; }
+[data-theme='dark'] .text-slate-400,
+[data-theme='dark'] .text-gray-400 { color: #6E737B !important; }
+[data-theme='dark'] .border-gray-200,
+[data-theme='dark'] .border-gray-300,
+[data-theme='dark'] .border-slate-200,
+[data-theme='dark'] .border-slate-300 { border-color: var(--hairline) !important; }
+[data-theme='dark'] .border-red-200 { border-color: color-mix(in srgb, var(--danger) 35%, transparent) !important; }
+[data-theme='dark'] .border-blue-200,
+[data-theme='dark'] .border-indigo-200 { border-color: color-mix(in srgb, var(--accent) 35%, transparent) !important; }
+[data-theme='dark'] .border-green-200 { border-color: color-mix(in srgb, var(--success) 35%, transparent) !important; }
+

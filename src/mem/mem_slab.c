@@ -140,16 +140,19 @@ static mem_obj_hdr_t *obj_hdr(void *obj)
     return (mem_obj_hdr_t *)((uint8_t *)obj - MEM_OBJ_HDR_SIZE);
 }
 
+static void slab_log_exhausted(mem_slab_t *s)
+{
+    /* 诊断输出移到锁外，避免 fprintf(stderr) 的系统调用/全局锁拖住热路径 */
+    fprintf(stderr, "[slab POP_FAIL] slab=%p name='%s' capacity=%d nfree=%d nalloc=%lu nrelease=%lu nfail=%lu\n",
+            (void *)s, s->name, s->capacity, s->nfree,
+            (unsigned long)s->nalloc, (unsigned long)s->nrelease,
+            (unsigned long)s->nfail);
+}
+
 static void *pop_one(mem_slab_t *s)
 {
-    if (s->nfree == 0) {
-        /* slab 耗尽 — 打 stat */
-        fprintf(stderr, "[slab POP_FAIL] slab=%p name='%s' capacity=%d nfree=%d nalloc=%lu nrelease=%lu nfail=%lu\n",
-                (void *)s, s->name, s->capacity, s->nfree,
-                (unsigned long)s->nalloc, (unsigned long)s->nrelease,
-                (unsigned long)s->nfail);
+    if (s->nfree == 0)
         return NULL;
-    }
     int slot = s->stack[--s->nfree];
     mem_obj_hdr_t *h = (mem_obj_hdr_t *)(s->mem + (size_t)slot * s->stride);
     h->slot = (uint32_t)slot;
@@ -173,6 +176,7 @@ void *mem_slab_alloc_direct(mem_slab_t *s)
         __atomic_add_fetch(&s->nalloc, 1, __ATOMIC_RELAXED);
     } else {
         __atomic_add_fetch(&s->nfail, 1, __ATOMIC_RELAXED);
+        slab_log_exhausted(s);   /* 锁外诊断 */
     }
     return obj;
 }
@@ -268,8 +272,10 @@ void *mem_mag_alloc(mem_mag_t *m, mem_slab_t *s)
         pthread_mutex_unlock(&s->lock);
         if (obj)
             __atomic_add_fetch(&s->nalloc, 1, __ATOMIC_RELAXED);
-        else
+        else {
             __atomic_add_fetch(&s->nfail, 1, __ATOMIC_RELAXED);
+            slab_log_exhausted(s);
+        }
         return obj;
     }
 
@@ -288,6 +294,7 @@ void *mem_mag_alloc(mem_mag_t *m, mem_slab_t *s)
         pthread_mutex_unlock(&s->lock);
         if (c->n == 0) {
             __atomic_add_fetch(&s->nfail, 1, __ATOMIC_RELAXED);
+            slab_log_exhausted(s);
             return NULL;
         }
     }

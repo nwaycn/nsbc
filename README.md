@@ -1,63 +1,70 @@
-# NSBC — The All-in-One SIP Powerhouse
+<div align="center">
+  <img src="docs/assets/nsbc-logo.svg" alt="NSBC Logo" width="104" height="104" />
 
-[![Build Status](https://img.shields.io/github/actions/workflow/status/nsbc/nsbc/ci.yml?branch=main)](https://github.com/nsbc/nsbc/actions)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![C](https://img.shields.io/badge/C11-nobody-c11?logo=c)](https://isocpp.org/std/the-standard)
-[![Rust](https://img.shields.io/badge/Rust-stable-dea584?logo=rust)](https://www.rust-lang.org/)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/nsbc/nsbc/pulls)
+  <h1>NSBC</h1>
 
-**SBC security, PBX features, and SIP proxy performance — unified in a single daemon.**
+  <p><strong>The All-in-One SIP Powerhouse</strong></p>
+
+  <p>
+    SBC security, PBX features, and SIP proxy performance — unified in a single daemon.
+  </p>
+
+  <p>
+    <a href="https://github.com/nsbc/nsbc/actions"><img src="https://img.shields.io/github/actions/workflow/status/nsbc/nsbc/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white" alt="Build Status" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-5E6AD2?style=flat-square" alt="License" /></a>
+    <a href="https://en.cppreference.com/w/c/11"><img src="https://img.shields.io/badge/Core-C11-3E47A8?style=flat-square&logo=c&logoColor=white" alt="C11" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Sidecar-Rust-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust" /></a>
+    <a href="https://github.com/nsbc/nsbc/pulls"><img src="https://img.shields.io/badge/PRs-welcome-007A53?style=flat-square" alt="PRs Welcome" /></a>
+  </p>
+
+  <p>
+    <strong>English</strong> · <a href="README_CN.md">简体中文</a>
+  </p>
+
+  <p>
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="docs/cookbook.md">Cookbook</a> ·
+    <a href="docs/architecture.md">Architecture</a> ·
+    <a href="docs/call-flows.md">Call Flows</a> ·
+    <a href="docs/user-guide.md">User Guide</a>
+  </p>
+</div>
 
 ---
 
-## Table of Contents
+<details>
+<summary><strong>Table of Contents</strong></summary>
 
-- [NSBC — The All-in-One SIP Powerhouse](#nsbc--the-all-in-one-sip-powerhouse)
-  - [Table of Contents](#table-of-contents)
-  - [Architecture Overview](#architecture-overview)
-    - [System Architecture](#system-architecture)
-    - [B2BUA Call Flow](#b2bua-call-flow)
-  - [Key Features](#key-features)
-  - [System Requirements](#system-requirements)
-  - [Quick Start](#quick-start)
-    - [1. Install dependencies (Debian/Ubuntu)](#1-install-dependencies-debianubuntu)
-    - [2. Clone, configure and build](#2-clone-configure-and-build)
-    - [3. Build nsbc-web (Rust sidecar)](#3-build-nsbc-web-rust-sidecar)
-    - [4. Obtain a Digital TLS Certificate (Optional but Recommended)](#4-obtain-a-digital-tls-certificate-optional-but-recommended)
-      - [4.1 Install acme.sh](#41-install-acmesh)
-        - [Install acme.sh (automatically sets up a cron job for renewal)](#install-acmesh-automatically-sets-up-a-cron-job-for-renewal)
-        - [Or install manually](#or-install-manually)
-        - [Verify the installation](#verify-the-installation)
-      - [4.2 Issue a Certificate](#42-issue-a-certificate)
-        - [Issue a certificate for your domain using the Let's Encrypt staging server](#issue-a-certificate-for-your-domain-using-the-lets-encrypt-staging-server)
-        - [(Use the production server https://acme-v02.api.letsencrypt.org/directory for real certificates)](#use-the-production-server-httpsacme-v02apiletsencryptorgdirectory-for-real-certificates)
-    - [4.3 Deploy the Certificate](#43-deploy-the-certificate)
-    - [5. Run](#5-run)
-    - [6. Open and test](#6-open-and-test)
-  - [For the management platform, the default database uses SQLite. The account is admin:Admin123, and you can access the management platform at https://:443.](#for-the-management-platform-the-default-database-uses-sqlite-the-account-is-adminadmin123-and-you-can-access-the-management-platform-at-https443)
-  - [Configuration](#configuration)
-  - [Web Management Console](#web-management-console)
-  - [Architecture](#architecture)
-    - [Core Components](#core-components)
-    - [Module System](#module-system)
-      - [mod.load — The Dynamic Module Manifest](#modload--the-dynamic-module-manifest)
-  - [Module List](#module-list)
-    - [Statically linked (built into `nsbcd`)](#statically-linked-built-into-nsbcd)
-    - [Dynamically loaded (`mod_*.so`)](#dynamically-loaded-mod_so)
-  - [Observability](#observability)
-    - [Prometheus metrics](#prometheus-metrics)
-    - [Structured logging](#structured-logging)
-    - [HEPv3 capture](#hepv3-capture)
-  - [API Reference](#api-reference)
-    - [`nsbc_cli` (local Esl/JSON-RPC)](#nsbc_cli-local-esljson-rpc)
-    - [Web management API](#web-management-api)
-  - [Performance Benchmarks](#performance-benchmarks)
-  - [Roadmap](#roadmap)
-  - [Contributing](#contributing)
-  - [License](#license)
-  - [Acknowledgements](#acknowledgements)
+- [Architecture Overview](#architecture-overview)
+  - [System Architecture](#system-architecture)
+  - [B2BUA Call Flow](#b2bua-call-flow)
+- [Key Features](#key-features)
+- [System Requirements](#system-requirements)
+- [Quick Start](#quick-start)
+  - [1. Install dependencies (Debian/Ubuntu)](#1-install-dependencies-debianubuntu)
+  - [2. Clone, configure and build](#2-clone-configure-and-build)
+  - [3. Build nsbc-web (Rust sidecar)](#3-build-nsbc-web-rust-sidecar)
+  - [4. Obtain a Digital TLS Certificate (Optional but Recommended)](#4-obtain-a-digital-tls-certificate-optional-but-recommended)
+  - [5. Run](#5-run)
+  - [6. Debian package deployment](#6-debian-package-deployment)
+  - [7. Open and test](#7-open-and-test)
+- [Configuration](#configuration)
+- [Web Management Console](#web-management-console)
+- [Architecture](#architecture)
+  - [Core Components](#core-components)
+  - [Module System](#module-system)
+- [Module List](#module-list)
+  - [Statically linked (built into `nsbcd`)](#statically-linked-built-into-nsbcd)
+  - [Dynamically loaded (`mod_*.so`)](#dynamically-loaded-mod_so)
+- [Observability](#observability)
+- [API Reference](#api-reference)
+- [Performance Benchmarks](#performance-benchmarks)
+- [Roadmap](#roadmap)
+- [Contributing](#contributing)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
 
-> In-depth docs: **[Cookbook](docs/cookbook.md)** (operation recipes, dialplan patterns, control socket command reference) · [Architecture Reference](docs/architecture.md) · [Call-Flow Reference (SIP & WebRTC)](docs/call-flows.md) · [User Guide](docs/user-guide.md)
+</details>
 
 ---
 
@@ -220,10 +227,6 @@ apt-get update && apt-get install -y \
     libsqlite3-dev libpq-dev libmysqlclient-dev libopus-dev \
     libavcodec-dev libavutil-dev libswresample-dev libswscale-dev pkg-config
 
-
-
-
-
 # Rust toolchain (for nsbc-web sidecar)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source $HOME/.cargo/env
@@ -271,49 +274,56 @@ cd ..
 ```
 
 ### 4. Obtain a Digital TLS Certificate (Optional but Recommended)
-By default, nsbc-web generates a self-signed TLS certificate on first startup. For production use, you should replace it with a trusted certificate from Let’s Encrypt using acme.sh.
-#### 4.1 Install acme.sh
-##### Install acme.sh (automatically sets up a cron job for renewal)
+
+By default, `nsbc-web` generates a self-signed TLS certificate on first startup. For production use, replace it with a trusted certificate from Let's Encrypt using `acme.sh`.
+
+#### 4.1 Install `acme.sh`
+
+```bash
+# Install acme.sh (automatically sets up a cron job for renewal)
 curl https://get.acme.sh | sh
 
-##### Or install manually
-
+# Or install manually
 wget -O - https://get.acme.sh | bash
 
-##### Verify the installation
-
+# Verify the installation
 acme.sh --version
+```
 
 #### 4.2 Issue a Certificate
-##### Issue a certificate for your domain using the Let's Encrypt staging server
-##### (Use the production server https://acme-v02.api.letsencrypt.org/directory for real certificates)
-```
+
+```bash
+# Issue a certificate using the Let's Encrypt staging server
+# (Use https://acme-v02.api.letsencrypt.org/directory for production certificates)
 acme.sh --issue \
   --domain nsbc.opensips.net.cn \
   --server https://acme-staging-v02.api.letsencrypt.org/directory \
   --standalone
-Command parameter breakdown:
-Parameter	Description
---issue	Issue a new certificate
---domain <domain>	The domain name to issue the certificate for
---server <URL>	The ACME server to use (staging for testing, production for real certs)
---standalone	Use standalone mode (starts a temporary HTTP server on port 80 for domain validation)
 ```
 
-### 4.3 Deploy the Certificate
-After the certificate is issued, copy the generated cert.pem and key.pem files into your nsbc TLS directory (e.g., $NSBC/tls/):
-```
+| Parameter | Description |
+|---|---|
+| `--issue` | Issue a new certificate |
+| `--domain <domain>` | The domain name to issue the certificate for |
+| `--server <URL>` | The ACME server to use (staging for testing, production for real certs) |
+| `--standalone` | Use standalone mode (starts a temporary HTTP server on port 80 for domain validation) |
+
+#### 4.3 Deploy the Certificate
+
+After the certificate is issued, copy the generated `cert.pem` and `key.pem` files into your NSBC TLS directory (e.g., `$NSBC/tls/`):
+
+```bash
 # Check the contents of the tls directory
-ll tls
-total 12
-
--rw-r--r-- 1 root root 652 Oct 28 10:17 cert.pem
--rw------- 1 root root 241 Oct 28 10:17 key.pem
-Make sure to configure nsbc-web to use these certificates instead of the self-signed ones.
+ls -l tls
+# -rw-r--r-- 1 root root 652 Oct 28 10:17 cert.pem
+# -rw------- 1 root root 241 Oct 28 10:17 key.pem
 ```
+
+Make sure to configure `nsbc-web` to use these certificates instead of the self-signed ones.
 
 ### 5. Run
-```
+
+```bash
 # nsbc-web MUST start FIRST — it auto-creates SQLite DB and self-signed TLS cert
 nohup ./nsbc-web &
 sleep 3
@@ -321,7 +331,51 @@ sleep 3
 # Then start nsbcd
 nohup ./nsbcd &
 ```
-### 6. Open and test
+
+> **Runtime account**: the core and the sidecar must run under the **same**
+> account — the sidecar connects to the core over UDS, and the core drops
+> frames from a mismatched peer (the sidecar then pulls no configuration and
+> the core receives no commands). Production deployments use the dedicated
+> `nsbc` system account (no login shell); see
+> [Debian package deployment](#debian-package-deployment) and
+> `deploy/systemd/install.sh`. `nsbc_cli` talks to the core control socket
+> `/run/nsbc/control.sock` (0600, owned by the service account), so run it as
+> root or as that account.
+
+### 6. Debian package deployment
+
+The repo ships a standard `debian/` packaging tree that produces an installable
+`.deb`:
+
+```bash
+# Build (dpkg-buildpackage inside a container — the C core is Linux-only,
+# so this also works from macOS)
+make deb              # amd64
+make deb ARCH=arm64   # arm64
+# artifact: dist/nsbc_1.0.0-1_amd64.deb
+
+# Install
+sudo apt install ./dist/nsbc_1.0.0-1_amd64.deb
+```
+
+After installation:
+
+| Item | Location |
+|------|----------|
+| Core `nsbcd` | `/usr/lib/nsbc/nsbcd` |
+| Dynamic modules | `/usr/lib/nsbc/mod/` |
+| Sidecar `nsbc-web` | `/usr/lib/nsbc/nsbc-web` |
+| Ops CLI | `/usr/lib/nsbc/nsbc_cli` |
+| Config | `/etc/nsbc/nsbc.yaml` |
+| Runtime account | `nsbc` (system account, no login shell) |
+| systemd units | `nsbcd.service`, `nsbc-web.service` |
+
+```bash
+systemctl status nsbcd nsbc-web
+journalctl -u nsbcd -u nsbc-web -f
+```
+
+### 7. Open and test
 
 Open `https://<your-ip>:443/webrtc.html` in your browser.
 Register with default extensions:

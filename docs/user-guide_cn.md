@@ -148,11 +148,43 @@ cargo build --release
 cargo build --features acme --release
 ```
 
-Rust 旁车进程（`nsbc-web`）是一个独立进程，提供管理控制台并将配置存储在 SQLite/Postgres/MySQL 中。它通过 Unix 域套接字与 `nsbcd` 通信（`/var/run/nsbc/control.sock` 用于命令，`/var/run/nsbc/data.sock` 用于实时事件）。
+Rust 旁车进程（`nsbc-web`）是一个独立进程，提供管理控制台并将配置存储在 SQLite/Postgres/MySQL 中。它通过三条 Unix 域套接字与 `nsbcd` 通信：`/var/run/nsbc/control.sock` 用于命令（明文行协议）、`/var/run/nsbc/data_push.sock` 用于实时事件推送（单向）、`/var/run/nsbc/data_cmd.sock` 用于配置拉取与重载下发（双向）。
 
 ---
 
 ## 3. 安装
+
+### 3.1 Debian 包（推荐）
+
+仓库带标准 `debian/` 打包目录：
+
+```bash
+make deb              # 容器内 dpkg-buildpackage，产物在 dist/
+sudo apt install ./dist/nsbc_1.0.0-1_amd64.deb
+```
+
+安装布局：
+
+```
+/usr/lib/nsbc/nsbcd           — SIP 守护进程（核心）
+/usr/lib/nsbc/nsbc_cli        — 交互式 CLI
+/usr/lib/nsbc/mod/*.so        — 动态模块（+ mod.load）
+/usr/lib/nsbc/nsbc-web        — Rust 边车
+/usr/lib/nsbc/web/static/     — SPA 静态资源
+/etc/nsbc/nsbc.yaml           — 配置（conffile，升级保留）
+/etc/nsbc/jwt.secret          — JWT 签名密钥（postinst 生成）
+/var/lib/nsbc/                — db / tls / recordings / data
+/var/log/nsbc/                — nsbcd.log + audit.jsonl
+```
+
+包安装时自动完成：
+
+- 创建系统账号 `nsbc`（系统账号，无登录 shell、无家目录）
+- 建立上述目录并把运行期可写目录属主交给 `nsbc`
+- 生成 JWT 密钥（`root:nsbc` 0640）
+- 安装并 enable `nsbcd.service` / `nsbc-web.service`
+
+### 3.2 源码安装
 
 ```bash
 sudo make install
@@ -170,16 +202,23 @@ sudo make install
 /opt/nsbc/
 ├── nsbcd
 ├── nsbc_cli
+├── nsbc-web                 # Rust 边车（与 nsbcd/nsbc_cli 同级）
 ├── conf/
 │   └── nsbc.yaml
 ├── web/
-│   ├── nsbc-web
-│   └── static/            # SPA 静态资源
+│   └── static/              # SPA 静态资源（边车按 CWD 读 static/）
 ├── tls/                   # cert.pem + key.pem（由 nsbc-web 自动生成）
 ├── logs/                  # nsbcd.log + audit.jsonl
 ├── run/                   # /var/run/nsbc/ 软链接至此或作为实际 UDS 目录
 ├── recordings/
 └── data/snapshots/
+```
+
+也可以直接用仓库里的安装脚本（建账号 + 装 systemd 单元）：
+
+```bash
+# 把示例 IP 换成目标机自己的地址；不传 --ip 时脚本会自动取默认路由的源地址
+sudo ./deploy/systemd/install.sh --ip 192.168.1.10
 ```
 
 创建运行用户（推荐）：
@@ -189,6 +228,30 @@ sudo useradd -r -s /usr/sbin/nologin nsbc
 sudo mkdir -p /var/run/nsbc /var/log/nsbc /var/lib/nsbc
 sudo chown -R nsbc:nsbc /var/run/nsbc /var/log/nsbc /var/lib/nsbc
 ```
+
+> **为什么核心与边车必须同账号**：边车要连核心的 UDS 数据通道，对端身份
+> 与核心不一致时核心会丢帧（边车拉不到配置、核心收不到指令）。
+> 两者用同一个 `nsbc` 账号即可互相驱动，全程不需要 root。
+>
+> **nsbc_cli 的运行身份**：核心控制口 `/run/nsbc/control.sock` 权限 0600、
+> 属主为服务账号，所以 `nsbc_cli` 要以 root 或 `nsbc` 账号执行。
+>
+> **443 是特权端口**：Web 控制台默认绑 `0.0.0.0:443`，非 root 运行需要
+> `CAP_NET_BIND_SERVICE`（systemd 单元已配 `AmbientCapabilities=`；
+> Docker 镜像用 file capability）。SIP 端口 5060/5061/5062 与指标口 9100
+> 都 >1024，不需要额外能力。
+>
+> **内核层封禁（nftables）需要 `CAP_NET_ADMIN`**：边车每 60s 把核心的动态封禁表
+> 同步进内核 nftables 的 `inet nsbc_ban` 表（`input` 链 + `banned_ips` / `banned_ips6`
+> 两个集合 + 两条 drop 规则），让被封 IP 在网卡层就丢包。
+> systemd 单元已把 `CAP_NET_ADMIN` 与 `CAP_NET_BIND_SERVICE` 一起授予边车，
+> **不需要以 root 手工执行 nft**，也不需要把账号改成 root ——
+> `nft` 是边车的子进程，ambient capability 会自动传给它。
+> 缺这项能力时 nft 会报 `Operation not permitted (you must be root)`，
+> 表现为 Security Center 的「nftables 防火墙」页报错、被封 IP 不在内核层丢包
+> （nsbc 内部动态封禁、CDR、审计仍然正常 —— 这一层是加固，缺失时 fail-open）。
+> 核心 `nsbcd` 不需要这项能力。作用范围与两种形态的授予方式详见
+> [打包与部署形态](packaging-and-deployment.md#31-边车需要的两项能力都不是-root)。
 
 ---
 
@@ -296,7 +359,7 @@ After=network.target
 Type=simple
 User=nsbc
 Group=nsbc
-ExecStart=/opt/nsbc/web/nsbc-web -c /opt/nsbc/conf/nsbc.yaml
+ExecStart=/opt/nsbc/nsbc-web -c /opt/nsbc/conf/nsbc.yaml
 WorkingDirectory=/opt/nsbc
 Restart=on-failure
 RestartSec=3
@@ -405,7 +468,7 @@ Web 控制台提供以下实时面板：
 - **安全中心** — 动态封禁列表、围栏规则、全局配置
 - **指标** — Prometheus 抓取端点显示
 
-数据通过 `data.sock` 使用广播通道从 nsbcd → nsbc-web 传输，默认轮询间隔为 5 秒。
+数据通过 `data_push.sock` 使用广播通道从 nsbcd → nsbc-web 传输，默认轮询间隔为 5 秒。
 
 ---
 
@@ -553,7 +616,7 @@ nsbc_cli help                         # 显示所有命令
 
 ### 10.3 事件总线 / 订阅
 
-C 核心在事件总线上发布结构化事件，客户端可通过 ESL 或 data.sock 订阅。
+C 核心在事件总线上发布结构化事件，客户端可通过 ESL 或 data_push.sock 订阅。
 
 核心事件类型：
 

@@ -13,6 +13,7 @@ SIP方法实现完整性审计.md
 /.vscode
 /configs
 /config/
+.worktrees/
 
 # Rust 构建产物
 /web/target
@@ -71,6 +72,22 @@ dist/
 .local/
 client/android/.gradle/
 
+# Debian 打包的中间产物（构建时生成，不入库）
+# debian/nsbc/ 是二进制包的暂存目录（dh_install 落点），内容随源码变
+/debian/nsbc/
+/debian/tmp/
+/debian/files
+/debian/debhelper-build-stamp
+/debian/*.debhelper.log
+/debian/*.substvars
+/debian/*.buildinfo
+/debian/*.changes
+/debian/.debhelper/
+/debian/*.debhelper
+/debian/postinst.d/
+/debian/prerm.d/
+
 # Vue3 构建式前端（web/ui2）
+.pnpm-store/
 web/ui2/node_modules/
 web/static/ui2/

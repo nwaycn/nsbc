@@ -542,3 +542,15 @@ endif
 clean:
 	rm -rf build
 	$(MAKE) -C web clean
+
+# ============================================================
+# deb: 构建 Debian 包（.deb）
+#   make deb          → 容器内 dpkg-buildpackage（amd64）
+#   make deb ARCH=arm64
+# 产物：dist/nsbc_<version>_<arch>.deb
+# 为什么走容器：C 核心是 Linux 专用（epoll/eventfd），且 dpkg-buildpackage
+# 只在 Debian 系存在 —— macOS 开发机上两者都没有。
+# ============================================================
+deb:
+	@bash scripts/build-deb.sh $(ARCH)
+

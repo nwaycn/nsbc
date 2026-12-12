@@ -93,6 +93,10 @@ uint64_t repl_gap_count(ha_repl_t *r);
  * 主端 on_gap 收到备端 GAP_REQ 时用此函数重发 gap_start..gap_end */
 const repl_rec_t *repl_at(ha_repl_t *r, uint64_t seq);
 
+/* 加锁复制：发送线程使用此接口，避免 publish 覆盖 ring 槽位导致数据撕裂。
+ * 返回 NSBC_OK / NSBC_NOENT（seq 不在 ring 范围）。 */
+int repl_copy_at(ha_repl_t *r, uint64_t seq, repl_rec_t *out);
+
 const char *repl_type_name(repl_type_t t);
 
 #ifdef __cplusplus

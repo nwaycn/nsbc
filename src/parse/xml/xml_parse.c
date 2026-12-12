@@ -38,7 +38,9 @@ int xml_element_text(const char *buf, size_t len, const char *element,
     const char *end = buf + len;
     const char *s = NULL;
     size_t ol = strlen(open);
-    for (; p + ol <= end; ++p) {
+    /* ★ P1 越界修复：循环条件保证 p+ol<=end 后仍访问 p[ol]，
+     * 需预留 1 字节给定界符，否则 p+ol==end 时 p[ol] 越界读。 */
+    for (; p + ol < end; ++p) {
         if (!strncmp(p, open, ol) &&
             (p[ol] == '>' || p[ol] == ' ' || p[ol] == '\t')) {
             s = p + ol;

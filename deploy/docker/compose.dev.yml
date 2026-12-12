@@ -1,0 +1,16 @@
+# NSBC 开发态覆盖（macOS / Linux）
+#   ./scripts/docker.sh up      # 脚本会自动生成密钥并带上本文件
+#
+# 只覆盖一件事：JWT 密钥文件来源。
+# compose.yml（部署形态）要求宿主机 /etc/nsbc/jwt.secret（需 sudo，路径与 systemd 一致）；
+# 开发机上一键启动不该被 sudo 卡住，所以改挂到 $NSBC_DEV_SECRET_FILE
+# （scripts/docker.sh 默认 ~/.nsbc/jwt.secret，不在仓库内、不进 git）。
+# 容器内路径不变，边车读的仍是 /etc/nsbc/jwt.secret。
+#
+# 手动使用时必须先导出变量：
+#   export NSBC_DEV_SECRET_FILE="$HOME/.nsbc/jwt.secret"
+#   docker compose -f deploy/docker/compose.yml -f deploy/docker/compose.dev.yml up -d
+services:
+  nsbc:
+    volumes:
+      - ${NSBC_DEV_SECRET_FILE}:/etc/nsbc/jwt.secret:ro

@@ -17,12 +17,16 @@
   <!-- 主题初始化 — Vue 渲染前设 data-theme 防暗色首屏闪烁（三态：system/light/dark） -->
   <script>try{var m=localStorage.getItem('nsbc_theme')||'system';var d=(m==='dark')||(m==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);if(d)document.documentElement.dataset.theme='dark';}catch(e){}</script>
   <!-- 新版 UI 入口开关：?ui=v2 跳到 /ui2/（Vue3+Vite 构建式，源码在 web/ui2/）
-       旧版纯静态 UI 默认保留，本页不做任何改动即可继续使用 —— 两版并存互为对照 -->
+       旧版纯静态 UI 默认保留，本页不做任何改动即可继续使用 —— 两版并存互为对照。
+       新版是 history 模式的 SPA（干净地址 /ui2/realtime），服务端 static_files.rs
+       对 /ui2/<route> 一律回落 index.html ⇒ 这里把旧版的 hash 路由翻译成路径。 -->
   <script>
     (function () {
       try {
         if (new URLSearchParams(location.search).get('ui') === 'v2') {
-          location.replace('/ui2/index.html' + location.hash);
+          var h = location.hash || '';
+          var r = (h.charAt(0) === '#') ? h.slice(1) : '';
+          location.replace('/ui2/' + r.replace(/^\/+/, ''));
         }
       } catch (e) {}
     })();
@@ -722,6 +726,16 @@
               <button class="user-menu-item" @click="openChangePassword">
                 <i class="fa-solid fa-key"></i><span>{{ t('Change Password') }}</span>
               </button>
+              <!-- 新版 UI 入口（Vue3+Vite 构建式，源码在 web/ui2/）
+                   用 ?ui=v2 走本页 <head> 里已有的跳转脚本（index.html:19-28），
+                   该跳转保留当前 hash ⇒ 与 ui2 → 旧版方向对称，往返不丢当前页。
+                   链接是相对引用 "?ui=v2"：按 RFC 3986 §5.2.2，
+                   空路径 + 有 query 时沿用 base 的 path 与 fragment ⇒ hash 不丢。
+                   标题用中文直写，不往旧词典 lang-zh.js 加键（旧版无此元素、
+                   加键会破坏「不改旧词典」的约束；旧版菜单已有 4 处同样的中文直写）。 -->
+              <a class="user-menu-item" href="?ui=v2" title="新版 UI (Vue3)">
+                <i class="fa-solid fa-code-branch"></i><span>新版 UI</span>
+              </a>
               <button class="user-menu-item danger" @click="doLogout">
                 <i class="fa-solid fa-right-from-bracket"></i><span>{{ t('Logout') }}</span>
               </button>
@@ -812,9 +826,9 @@
 </div>
 
 <!-- 应用核心（API、编辑器、工厂、App 创建） -->
-<script src="js/app-core.js?v=20261210a"></script>
+<script src="js/app-core.js?v=20261211b"></script>
 <!-- CRUD 实体页面（extensions/gateways/trunks 等） -->
-<script src="js/pages-crud.js?v=20261121a"></script>
+<script src="js/pages-crud.js?v=20261211b"></script>
 <!-- 实时监控面板（realtime/channels/cdrs 等） -->
 <script src="js/pages-live.js?v=20261124a"></script>
 <script src="js/pages-security.js?v=20261023d"></script>

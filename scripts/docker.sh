@@ -16,12 +16,30 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMPOSE="$ROOT/deploy/docker/compose.yml"
+COMPOSE_DEV="$ROOT/deploy/docker/compose.dev.yml"
 ACTION="${1:-up}"
 
-compose() { docker compose -f "$COMPOSE" "$@"; }
+# 开发态 JWT 密钥：放宿主机 ~/.nsbc（不在仓库内、不进 git、无需 sudo）。
+# compose.yml 的部署形态挂 /etc/nsbc/jwt.secret（与 systemd 一致），开发时由 compose.dev.yml 覆盖成这个路径。
+export NSBC_DEV_SECRET_FILE="${NSBC_DEV_SECRET_FILE:-$HOME/.nsbc/jwt.secret}"
+
+ensure_secret() {
+  local dir
+  dir="$(dirname "$NSBC_DEV_SECRET_FILE")"
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  if [ ! -s "$NSBC_DEV_SECRET_FILE" ]; then
+    echo "==> 生成开发用 JWT 密钥 $NSBC_DEV_SECRET_FILE"
+    openssl rand -hex 32 | tr -d '\n' > "$NSBC_DEV_SECRET_FILE"
+    chmod 600 "$NSBC_DEV_SECRET_FILE"
+  fi
+}
+
+compose() { docker compose -f "$COMPOSE" -f "$COMPOSE_DEV" "$@"; }
 
 case "$ACTION" in
   up)
+    ensure_secret
     echo "==> 构建镜像 nsbc:local（首次构建需编译 C 核心 + Rust 边车）"
     compose build
     echo "==> 启动"

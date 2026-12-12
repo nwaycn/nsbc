@@ -1,0 +1,10 @@
+nsbc (1.0.0-1) unstable; urgency=medium
+
+  * Initial Debian package.
+    - C core (nsbcd), Rust sidecar (nsbc-web), ops CLI (nsbc_cli).
+    - Modules installed under /usr/lib/nsbc/mod, config under /etc/nsbc.
+    - Core and sidecar run as the dedicated unprivileged system account
+      "nsbc" (system user, no login shell).
+    - systemd units nsbcd.service / nsbc-web.service ship in the package.
+
+ -- Li Hao <1354608370@qq.com>  Fri, 11 Dec 2026 09:00:00 +0800

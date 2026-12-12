@@ -6,7 +6,7 @@
  * 没找到就跳过转码。
  *
  * 新增 codec 只需在本模块加一个 .c 实现文件（编译系统用
- * find src/mod/codecs/*.c 自动收集），在文件里写
+ * find src/mod/codecs 下的 .c 自动收集），在文件里写
  *     NSBC_CODEC_REGISTRAR(my_register)
  * 即可，不需要改本文件。 */
 #include "module.h"

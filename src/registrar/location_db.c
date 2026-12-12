@@ -316,6 +316,7 @@ int loc_sweep(loc_db_t *db, uint64_t now_ms, loc_expunge_cb cb, void *ud)
     int removed = 0;
     for (int i = 0; i < LOC_SHARDS; ++i) {
         loc_shard_t *s = &db->sh[i];
+        loc_node_t *pending = NULL;   /* 已摘链、待锁外回调/释放 */
         pthread_mutex_lock(&s->lock);
         for (int b = 0; b < LOC_AOR_BUCKETS; ++b) {
             loc_aor_t **ap = &s->aors[b];
@@ -326,9 +327,10 @@ int loc_sweep(loc_db_t *db, uint64_t now_ms, loc_expunge_cb cb, void *ud)
                     loc_node_t *p = *pp;
                     if (p->b.expire_ms && p->b.expire_ms <= now_ms) {
                         *pp = p->next;
-                        /* ★ 回调通知上层（如 registrar）—— 上层负责推 Rust 侧 DELETE */
-                        if (cb) cb(&p->b, ud);
-                        mem_obj_release(p);
+                        /* ★ P1：不在分片锁内回调上层（可能触发 Rust DELETE/IO，
+                         * 长时间持锁阻塞同分片注册）。先挂到 pending，锁外处理。 */
+                        p->next = pending;
+                        pending = p;
                         ++removed;
                         --s->n;
                         --aor->n;
@@ -345,6 +347,12 @@ int loc_sweep(loc_db_t *db, uint64_t now_ms, loc_expunge_cb cb, void *ud)
             }
         }
         pthread_mutex_unlock(&s->lock);
+        while (pending) {
+            loc_node_t *q = pending;
+            pending = q->next;
+            if (cb) cb(&q->b, ud);
+            mem_obj_release(q);
+        }
     }
     return removed;
 }

@@ -503,10 +503,21 @@ int cfg_create(cfg_t **out, int strict_unknown_keys, int allow_plain_secret)
     cfg_t *c = calloc(1, sizeof(*c));
     if (!c)
         return NSBC_NOMEM;
+    /* ★ P1：避免读优先 rwlock 在热发布时饿死写者（配置热更持写锁）。
+     * glibc 默认 PREFER_READER；这里显式改为写者优先。 */
+    pthread_rwlockattr_t attr;
+    int have_attr = (pthread_rwlockattr_init(&attr) == 0);
+#ifdef __GLIBC__
+    if (have_attr)
+        pthread_rwlockattr_setkind_np(
+            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+#endif
     for (int i = 0; i < CFG_L__COUNT; ++i) {
-        pthread_rwlock_init(&c->ly[i].lock, NULL);
+        pthread_rwlock_init(&c->ly[i].lock, have_attr ? &attr : NULL);
         c->ly[i].root = node_new(N_MAP, NULL);
     }
+    if (have_attr)
+        pthread_rwlockattr_destroy(&attr);
     c->strict = strict_unknown_keys;
     c->allow_plain = allow_plain_secret;
     *out = c;

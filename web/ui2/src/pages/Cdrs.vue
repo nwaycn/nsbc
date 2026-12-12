@@ -1,11 +1,345 @@
 <template>
-  <div class="text-center text-gray-500 py-20">
-    <i class="fa-solid fa-code-branch text-4xl mb-4"></i>
-    <p>{{ t('Call Record') }}</p>
-    <p class="text-xs text-gray-400 mt-2">{{ t('Migrating to Vue3 UI (this module)') }}</p>
+  <div>
+    <!-- 标题栏 + Tab 切换（全部/正常/恶意） -->
+    <div class="ui-page-head">
+      <span class="ui-page-icon"><i class="fa-solid fa-file-lines"></i></span><h2 class="ui-page-title">{{ t(' Recent call records') }}</h2>
+      <div class="flex items-center gap-4">
+        <!-- Tab 切换 -->
+        <div class="flex gap-1 bg-gray-100 rounded-lg p-1" role="tablist">
+          <button v-for="tab in tabs" :key="tab.key"
+            @click="activeTab = tab.key; currentPage = 1; load()"
+            :class="[
+              'px-3 py-1 text-xs rounded-md transition-colors',
+              activeTab === tab.key ? 'bg-white shadow text-blue-700 font-medium' : 'text-gray-500 hover:text-gray-700'
+            ]">
+            {{ tab.icon }} {{ tab.label }}
+          </button>
+        </div>
+        <!-- 总数 & 自动刷新 -->
+        <div class="text-xs text-gray-500">
+          {{ t('Total') }} {{ total }} · {{ t('refresh every 10s') }}
+        </div>
+      </div>
+    </div>
+
+    <!-- 搜索面板 -->
+    <div class="flex flex-wrap gap-2 mb-3 p-3 bg-gray-50 rounded-lg text-xs">
+      <input v-model="q.caller" @keyup.enter="currentPage = 1; load()"
+        :placeholder="t('Caller')" class="px-2 py-1 border rounded w-28">
+      <input v-model="q.callee" @keyup.enter="currentPage = 1; load()"
+        :placeholder="t('Callee')" class="px-2 py-1 border rounded w-28">
+      <input v-model="q.call_id" @keyup.enter="currentPage = 1; load()"
+        :placeholder="t('Call-ID')" class="px-2 py-1 border rounded w-40">
+      <input v-model="q.from_ip" @keyup.enter="currentPage = 1; load()"
+        :placeholder="t('Source IP')" class="px-2 py-1 border rounded w-32">
+      <select v-model="q.disposition" @change="currentPage = 1; load()" class="px-2 py-1 border rounded">
+        <option value="">{{ t('All disposition') }}</option>
+        <option value="answered">{{ t('Answered') }}</option>
+        <option value="failed">{{ t('Failed') }}</option>
+        <option value="busy">{{ t('Busy') }}</option>
+        <option value="noanswer">{{ t('No Answer') }}</option>
+      </select>
+      <span class="flex items-center gap-1">
+        <input type="number" v-model.number="q.duration_min" :placeholder="t('min')" class="px-2 py-1 border rounded w-16 text-center">
+        <span class="text-gray-400">s</span>
+        <span class="text-gray-300">-</span>
+        <input type="number" v-model.number="q.duration_max" :placeholder="t('max')" class="px-2 py-1 border rounded w-16 text-center">
+        <span class="text-gray-400">s</span>
+      </span>
+      <select v-model="sortBy" @change="currentPage = 1; load()" class="px-2 py-1 border rounded">
+        <option value="start_time">{{ t('Sort by start time') }}</option>
+        <option value="duration">{{ t('Sort by duration') }}</option>
+        <option value="answer_time">{{ t('Sort by answer time') }}</option>
+        <option value="caller">{{ t('Sort by caller') }}</option>
+        <option value="callee">{{ t('Sort by callee') }}</option>
+      </select>
+      <select v-model="sortDir" @change="currentPage = 1; load()" class="px-2 py-1 border rounded">
+        <option value="desc">{{ t('Descending') }}</option>
+        <option value="asc">{{ t('Ascending') }}</option>
+      </select>
+      <el-button type="primary" size="small" @click="currentPage = 1; load()">
+        <i class="fa-solid fa-magnifying-glass"></i> {{ t('Search') }}
+      </el-button>
+      <button @click="resetFilters" class="px-3 py-1 border rounded hover:bg-gray-100">
+        <i class="fa-solid fa-rotate-left"></i> {{ t('Reset') }}
+      </button>
+    </div>
+
+    <!-- 加载/错误/空状态 -->
+    <div v-if="loading" class="text-gray-400">{{ t('Loading...') }}</div>
+    <div v-else-if="error" class="text-red-500">⚠ {{ error }}</div>
+    <div v-else-if="!rows.length" class="text-center text-gray-400 py-12">{{ t('No CDRs yet') }}</div>
+
+    <!-- 表格 -->
+        <div v-else class="table-scroll">
+      <table class="live-table w-full text-sm border-collapse min-w-[1600px]">
+      <thead><tr class="bg-gray-50 border-b">
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Caller') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Callee') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Source IP') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('A-Codec') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('B-Codec') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Call-ID') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Start time') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Answer time') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Ringing time') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('End time') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Total duration') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Billing duration') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Disposition') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Threat') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Recording') }}</th>
+      </tr></thead>
+      <tbody>
+        <tr v-for="(row, idx) in rows" :key="idx"
+            :class="[
+              'border-b ',
+              row.is_malicious ? 'bg-red-50/40' : ''
+            ]">
+          <td class="px-3 py-2 font-mono text-xs">{{ row.caller || '-' }}</td>
+          <td class="px-3 py-2 font-mono text-xs">{{ row.callee || '-' }}</td>
+          <td class="px-3 py-2 font-mono text-xs"
+              :class="row.is_malicious ? 'text-red-600 font-semibold' : 'text-blue-600'">
+            {{ row.from_ip || getMeta(row, 'from_ip') || '-' }}
+          </td>
+          <td class="px-3 py-2 font-mono text-xs">{{ getMeta(row, 'codec_a') || '-' }}</td>
+          <td class="px-3 py-2 font-mono text-xs">{{ getMeta(row, 'codec_b') || '-' }}</td>
+          <td class="px-3 py-2 font-mono text-[10px] text-gray-400 max-w-[120px] truncate" :title="row.call_id">{{ row.call_id || '-' }}</td>
+          <td class="px-3 py-2 text-xs">{{ fmtIso(row.start_time) }}</td>
+          <td class="px-3 py-2 text-xs">{{ fmtIso(row.answer_time) }}</td>
+          <td class="px-3 py-2 text-xs text-gray-600">{{ ringTime(row.start_time, row.answer_time) }}</td>
+          <td class="px-3 py-2 text-xs">{{ fmtIso(row.end_time) }}</td>
+          <td class="px-3 py-2 text-xs">{{ row.duration_sec != null ? row.duration_sec + 's' : '-' }}</td>
+          <td class="px-3 py-2 text-xs font-medium text-blue-700">{{ formatBillsec(row) }}</td>
+          <td class="px-3 py-2 text-xs">
+            <span :class="{
+              'text-green-600': row.cause_text === 'answered' || row.cause_text === 'NORMAL_CLEARING',
+              'text-yellow-600': row.cause_text === 'noanswer',
+              'text-red-600': ['busy','failed'].includes(row.cause_text),
+            }">{{ row.cause_text || '-' }}</span>
+          </td>
+          <!-- Threat 标记（REQ-SEC-005） -->
+          <td class="px-3 py-2 text-xs">
+            <template v-if="row.is_malicious">
+              <span class="inline-flex items-center gap-1 px-2 py-0.5 bg-red-100 text-red-700 rounded-full text-[10px] font-medium">
+                <i class="fa-solid fa-triangle-exclamation"></i>
+                {{ row.threat_reason || t('malicious') }}
+              </span>
+            </template>
+            <template v-else>
+              <span class="text-gray-300">-</span>
+            </template>
+          </td>
+          <td class="px-3 py-2 text-xs">
+            <template v-if="getRecUrl(row)">
+              <template v-if="recUrls[getRecUrl(row)]">
+                <video v-if="isVideoRec(row)" :src="recUrls[getRecUrl(row)]" controls preload="none" class="h-20 align-middle"></video>
+                <audio v-else :src="recUrls[getRecUrl(row)]" controls preload="none" class="h-6 align-middle"></audio>
+                <a :href="recUrls[getRecUrl(row)]" :download="recName(row)" class="ml-2 text-blue-600 hover:underline">
+                  <i class="fa-solid fa-download"></i>
+                </a>
+              </template>
+              <button v-else @click="loadRec(row)" class="px-2 py-1 text-xs border rounded hover:bg-gray-50">
+                <i class="fa-solid fa-volume-high"></i> {{ t('Recording') }}
+              </button>
+            </template>
+            <template v-else>-</template>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    </div>
+
+    <!-- Pagination -->
+    <div v-if="total > pageSize" class="flex items-center justify-between mt-3 text-xs text-gray-500">
+      <div>{{ t('Total') }} {{ total }} · {{ t('Page size') }} {{ pageSize }}</div>
+      <div class="flex items-center gap-1">
+        <button @click="goPage(1)" :disabled="currentPage === 1" class="px-2 py-1 border rounded disabled:opacity-30">«</button>
+        <button @click="goPage(currentPage - 1)" :disabled="currentPage === 1" class="px-2 py-1 border rounded disabled:opacity-30">‹</button>
+        <span class="px-2">{{ currentPage }} / {{ totalPages }}</span>
+        <button @click="goPage(currentPage + 1)" :disabled="currentPage === totalPages" class="px-2 py-1 border rounded disabled:opacity-30">›</button>
+        <button @click="goPage(totalPages)" :disabled="currentPage === totalPages" class="px-2 py-1 border rounded disabled:opacity-30">»</button>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue';
+import { ElMessage } from 'element-plus';
+import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
+import { fmtIso, isoMs, isCoreOfflineError } from '@/utils/formatters.js';
+
+// 旧版：web/static/js/pages-live.js:293 app.component('cdrs-live', {...})
+const rows = ref([]);
+const total = ref(0);
+const loading = ref(false);
+const error = ref(null);
+const pageSize = ref(20);
+const currentPage = ref(1);
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
+let timer = null;
+let inflight = false; // in-flight 互斥
+let pendingReload = false;    // 在途期间又来了新请求 → 记下来，当前这次跑完补一次
+let pendingSilent = true;     // 补跑是否静默：只要有一次是非静默（用户操作），就必须显示 loading
+
+// Tab 切换（REQ-SEC-005: malicious filter）
+const tabs = computed(() => [
+  { key: 'all', label: t('All records'), icon: '📋' },
+  { key: 'normal', label: t('Normal'), icon: '✅' },
+  { key: 'malicious', label: t('Malicious'), icon: '⚠️' },
+]);
+const activeTab = ref('all');
+
+// 搜索条件
+const q = reactive({
+  caller: '',
+  callee: '',
+  call_id: '',
+  from_ip: '',
+  disposition: '',
+  duration_min: null,
+  duration_max: null,
+});
+
+// 排序
+const sortBy = ref('start_time');
+const sortDir = ref('desc');
+
+function resetFilters() {
+  q.caller = ''; q.callee = ''; q.call_id = ''; q.from_ip = '';
+  q.disposition = ''; q.duration_min = null; q.duration_max = null;
+  activeTab.value = 'all';
+  sortBy.value = 'start_time'; sortDir.value = 'desc';
+  currentPage.value = 1;
+  load();
+}
+
+function goPage(p) {
+  currentPage.value = p;
+  load();
+}
+
+function getMeta(row, key) {
+  if (!row.metadata) return null;
+  try {
+    const m = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata;
+    return m[key] || null;
+  } catch (e) { return null; }
+}
+
+function getRecUrl(row) {
+  if (!row.metadata) return null;
+  let recPath = null;
+  try {
+    const m = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata;
+    recPath = m.rec_path || null;
+  } catch (e) { return null; }
+  if (!recPath) return null;
+  return '/recordings/' + recPath.replace(/^\/+/, '');
+}
+
+function isVideoRec(row) {
+  const url = getRecUrl(row);
+  return !!url && url.toLowerCase().endsWith('.mp4');
+}
+
+// /recordings/* 需要 JWT：fetch 带 Authorization → Blob → object URL。
+// 用户点「Recording」前不下载（preload="none"）。
+const recUrls = reactive({});
+const recLoading = reactive({});
+
+async function loadRec(row) {
+  const url = getRecUrl(row);
+  if (!url || recUrls[url] || recLoading[url]) return;
+  recLoading[url] = true;
+  try {
+    const res = await fetch(url, { headers: API.headers(false) });
+    if (!res.ok) throw new Error(t('Recording not found'));
+    recUrls[url] = URL.createObjectURL(await res.blob());
+  } catch (e) {
+    ElMessage.error(e.message || String(e));
+  } finally {
+    delete recLoading[url];
+  }
+}
+
+function recName(row) {
+  const url = getRecUrl(row) || '';
+  return url.split('/').pop() || 'recording';
+}
+
+function ringTime(startIso, answerIso) {
+  if (!answerIso) return '-';
+  const d = Math.round((isoMs(answerIso) - isoMs(startIso)) / 1000);
+  return d >= 0 ? d + 's' : '-';
+}
+
+function formatBillsec(row) {
+  if (row.billsec != null) return row.billsec + 's';
+  if (row.duration_sec != null && row.answer_time) {
+    const ring = Math.round((isoMs(row.answer_time) - isoMs(row.start_time)) / 1000);
+    return Math.max(0, row.duration_sec - ring) + 's';
+  }
+  return row.duration_sec != null ? row.duration_sec + 's' : '-';
+}
+
+async function load(silent) {
+  // ★ 不要直接丢弃在途期间到来的新请求：翻页/切 Tab 时正好撞上上一轮拉取，
+  //   旧实现 `if (inflight) return;` 会让这次翻页永远不生效，界面停在旧页。
+  //   改成记一个 pending：当前这轮跑完立刻补一轮，按最新状态（页码/筛选）取数。
+  if (inflight) {
+    pendingReload = true;
+    if (silent !== true) pendingSilent = false;
+    return;
+  }
+  inflight = true;
+  if (silent !== true) loading.value = true;
+  error.value = null;
+  try {
+    const offset = (currentPage.value - 1) * pageSize.value;
+    const params = new URLSearchParams();
+    params.set('limit', pageSize.value);
+    params.set('offset', offset);
+    // 搜索条件
+    if (q.caller) params.set('caller', q.caller);
+    if (q.callee) params.set('callee', q.callee);
+    if (q.call_id) params.set('call_id', q.call_id);
+    if (q.from_ip) params.set('from_ip', q.from_ip);
+    if (q.disposition) params.set('disposition', q.disposition);
+    if (q.duration_min != null && q.duration_min !== '') params.set('duration_min', q.duration_min);
+    if (q.duration_max != null && q.duration_max !== '') params.set('duration_max', q.duration_max);
+    // Tab 切换 → malicious= filter
+    if (activeTab.value === 'malicious') params.set('malicious', '1');
+    else if (activeTab.value === 'normal') params.set('malicious', '0');
+    // 排序
+    if (sortBy.value !== 'start_time') params.set('sort_by', sortBy.value);
+    if (sortDir.value !== 'desc') params.set('sort_dir', sortDir.value);
+
+    const data = await API.get('/cdrs?' + params.toString());
+    rows.value = data.items || [];
+    total.value = data.total || 0;
+  } catch (e) {
+    if (isCoreOfflineError(e.message)) console.warn('[live] core offline:', e.message);
+    else error.value = e.message;
+  } finally {
+    inflight = false;
+    if (silent !== true) loading.value = false;
+    if (pendingReload) {
+      const s = pendingSilent;
+      pendingReload = false; pendingSilent = true;
+      load(s);
+    }
+  }
+}
+
+onMounted(() => {
+  load();
+  timer = setInterval(() => load(true), 10000);
+});
+onBeforeUnmount(() => {
+  clearInterval(timer);
+  Object.values(recUrls).forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
+});
 </script>

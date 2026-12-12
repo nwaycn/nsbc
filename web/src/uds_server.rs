@@ -71,6 +71,29 @@ static CORE_CMD_WAITERS: Mutex<Option<HashMap<u32, oneshot::Sender<Vec<u8>>>>> =
 static CORE_CMD_SOCK: Mutex<Option<Arc<tokio::net::UnixDatagram>>> = Mutex::new(None);
 /* C 侧 peer 的 bind 路径（/tmp/nsbc_client_PID_cmd.sock），sendto 目标 */
 static CORE_PEER_CMD_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/* "核心尚未握手"错误的固定前缀 —— coreclient 用它把该错误分类成
+ * CoreError::NotHandshaked（软故障：等 HELLO 即可）而不是 CoreError::Io
+ * （硬故障：触发全局熔断）。见 coreclient.rs reload_via_uds。 */
+pub const CORE_NOT_HANDSHAKED_ERR: &str = "CORE_PEER_CMD_PATH not known";
+
+/* C 侧是否已经完成握手（cmd 通道上已收到过 C 侧的一帧 ⇒ peer 路径已知）。
+ *
+ * false ⇒ 核心还没 connect（或连了但还没发帧）⇒ 现在往核心下发命令必然失败。
+ * 这是**前置状态未就绪**，不是链路故障 —— 边车启动竞态靠它区分二者：
+ *   周期推送在核心 HELLO 之前跑 ⇒ 拿到 NotHandshaked ⇒ 跳过这一轮，
+ *   等 on_hello → push_all 补一次全量；真断链仍然是硬故障 ⇒ 熔断。
+ *
+ * 非 unix 平台没有 UDS 控制通道（走 control.sock），没有握手概念 ⇒ 恒 true。 */
+#[cfg(unix)]
+pub fn core_peer_cmd_path_known() -> bool {
+    CORE_PEER_CMD_PATH.lock().map(|pp| pp.is_some()).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+pub fn core_peer_cmd_path_known() -> bool {
+    true
+}
 /* 分片重组状态（cmd_recv_loop 内部持有，每次 loop 重置） */
 struct FragState {
     ticket: u32,

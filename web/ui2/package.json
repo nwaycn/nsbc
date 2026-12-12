@@ -4,14 +4,21 @@
   "version": "2.5.5",
   "type": "module",
   "description": "NSBC 管理控制台 — Vue3 + Vite 构建式前端（旧版纯静态 UI 保留在 web/static 作对照）",
+  "packageManager": "pnpm@10.33.0",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview --port 5173"
   },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",
     "element-plus": "2.9.7",
+    "pinia": "^4.1.0",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0"
   },
