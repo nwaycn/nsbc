@@ -10,14 +10,8 @@
 
 #include "b2bua.h"
 #include "ha.h"
+#include "srtp_session.h"
 #include <pthread.h>
-
-#ifndef B2B_SDP_MAX
-#define B2B_SDP_MAX 8192
-#endif
-#ifndef B2B_HDR_MAX
-#define B2B_HDR_MAX 256
-#endif
 
 #define B2B_CALL_SHARDS         1024
 #define B2B_WS_GRACE_MS         8000u
@@ -33,6 +27,15 @@ typedef struct {
     b2b_sdp_hook_fn fn;
     void *ud;
 } b2b_sdp_hook_slot_t;
+
+/* RFC 3264 SDP 媒体方向（b2b_ctrl.c 实现，b2bua.c re-INVITE 复用） */
+typedef enum {
+    SDP_DIR_NONE = 0,
+    SDP_DIR_SENDRECV,
+    SDP_DIR_SENDONLY,
+    SDP_DIR_RECVONLY,
+    SDP_DIR_INACTIVE
+} sdp_dir_t;
 
 typedef struct {
     pthread_mutex_t lock;
@@ -78,7 +81,60 @@ int  b2b__run_media_view_hooks(b2b_call_t *c, int leg, b2b_media_view_t *mv);
 int  b2b__buf_put(char *out, size_t cap, size_t *pos, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));
 
-/* ---------- b2b_ha.c 内部回调 ---------- */
+/* ---------- b2b_ha.c 内部回调与复制载荷布局 ---------- */
+typedef struct {
+    uint8_t  action;
+    uint8_t  media_done;
+    uint8_t  hangup_by;
+    uint8_t  hold_legs;
+    char callid_a[80];
+    char callid_b[80];
+    char loc_tag_a[32];
+    char rem_tag_a[32];
+    char loc_tag_b[32];
+    char rem_tag_b[32];
+    char aor[256];
+    char prof_name[128];
+    char orig_to[128];
+    char clip[48];
+    char dst_number[48];
+    uint32_t cseq_a;
+    uint32_t cseq_b;
+    uint64_t start_ms;
+    uint8_t  leg0_state;
+    uint8_t  leg1_state;
+    uint8_t  a_final;
+    uint16_t a_rtp, a_rtcp;
+    uint16_t b_rtp, b_rtcp;
+    uint8_t  relay_latched_a;
+    uint8_t  relay_latched_b;
+    uint8_t  relay_mode;
+    char peer_a_ip[INET6_ADDRSTRLEN];
+    char peer_b_ip[INET6_ADDRSTRLEN];
+    uint16_t peer_a_port;
+    uint16_t peer_b_port;
+    uint8_t  codec_pt_a;
+    uint8_t  codec_pt_b;
+    uint16_t codec_cr_a;
+    uint16_t codec_cr_b;
+    uint32_t ssrc_a;
+    uint32_t ssrc_b;
+    uint32_t ssrc_in_a;
+    uint32_t ssrc_in_b;
+    uint8_t  srtp_cipher_a;
+    uint8_t  srtp_keylen_a;
+    uint8_t  srtp_out_a[SRTP_KEY_MAX];
+    uint8_t  srtp_in_a[SRTP_KEY_MAX];
+    uint8_t  srtp_cipher_b;
+    uint8_t  srtp_keylen_b;
+    uint8_t  srtp_out_b[SRTP_KEY_MAX];
+    uint8_t  srtp_in_b[SRTP_KEY_MAX];
+    uint64_t srtp_roc_send_a;
+    uint64_t srtp_roc_recv_a;
+    uint64_t srtp_roc_send_b;
+    uint64_t srtp_roc_recv_b;
+} b2b_repl_dlg_confirm_t;
+
 int  b2b__repl_apply(void *ud, const repl_rec_t *rec);
 void b2b__repl_on_role_switch(void *ud, ha_role_t role);
 
@@ -91,7 +147,34 @@ void b2b__xfer_adopt(b2b_call_t *c);
 void b2b__xfer_fail(b2b_call_t *c, int status, const char *substate);
 int  b2b__attended_transfer(b2b_call_t *c, int ua_leg);
 
+/* ---------- b2b_ctrl.c 内部接口 ---------- */
+void      b2b__call_aor_of(const b2b_call_t *c, int li, char *out, size_t outsz);
+void      b2b__disarm_ws_lost_timer(b2b_call_t *c);
+int       b2b__em_pick_play_pt(const char *sdp);
+int       b2b__em_pick_ring_pt(const char *sdp);
+int       b2b__em_sdp_audio_single_pt(const char *in, int in_len, char *out,
+                                      size_t outsz, int pt);
+void      b2b__early_media_start(b2b_call_t *c);
+sdp_dir_t b2b__sdp_get_direction(const char *sdp, size_t len);
+int       b2b__sdp_set_direction(char *buf, size_t *len, size_t cap, sdp_dir_t d);
+sdp_dir_t b2b__sdp_answer_dir(sdp_dir_t offer);
+
 /* ---------- b2bua.c 提供给拆分子模块的内部原语 ---------- */
+void        b2b__add_atomic(uint64_t *p, int64_t v);
+int         b2b__concurrent_try_inc(b2b_core_t *co);
+void        b2b__concurrent_dec(b2b_core_t *co);
+size_t      b2b__nat_sdp_rewrite(char *sdp, size_t sdp_len, size_t cap,
+                                 const char *new_rtp_ip, const char *new_sip_ip);
+int         b2b__arm_noanswer_timer(b2b_call_t *c);
+int         b2b__respond_txn(b2b_core_t *co, sip_txn_t *t, int status,
+                             const char *contact, const char *extra,
+                             const char *body, size_t bodylen);
+void        b2b__respond_a(b2b_call_t *c, int status, const char *body,
+                           size_t bodylen);
+int         b2b__send_preanswer_183(b2b_call_t *c);
+void        b2b__send_cancel_req(b2b_call_t *c, int leg);
+void        b2b__start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
+                             const char *nruri, const char *bto);
 void        b2b__strip_tag_str(char *dst, size_t cap, const char *src);
 void        b2b__tbl_link(b2b_core_t *co, b2b_call_t *c, int leg);
 b2b_call_t *b2b__tbl_find(b2b_core_t *co, const char *callid, size_t len,
@@ -99,8 +182,6 @@ b2b_call_t *b2b__tbl_find(b2b_core_t *co, const char *callid, size_t len,
 b2b_call_t *b2b__tbl_find_ref(b2b_core_t *co, const char *callid, size_t len,
                               int *leg_out);
 void        b2b__leg_txn_store(sip_txn_t **slot, sip_txn_t *t);
-void        b2b__leg_txn_drop(sip_txn_t **slot, sip_txn_t *t);
-void        b2b__leg_txn_detach(sip_txn_t **slot);
 void        b2b__call_put(b2b_call_t *c);
 void        b2b__call_destroy(b2b_call_t *c);
 void        b2b__new_branch(char *out, size_t outsz);

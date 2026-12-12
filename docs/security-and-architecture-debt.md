@@ -38,7 +38,7 @@
 - **SIP Digest 防重放与算法升级**：`src/sip/sip_digest.c` 需补充 `nonce + nc` 滑动窗口防重放表、配置项禁止无 `qop` 降级、支持 RFC 8760 SHA-256。
 - **HA 复制与心跳加密**：`src/ha/ha.c` 将 FNV-1a MAC 升级为 HMAC-SHA256 + `pseq` 单调递增防重放；`src/ha/ha_repl_transport.c` 升级为 mTLS/认证通道，并将 `notify_role`/`force_full_push` 全部收敛至 transport 单线程消除跨线程写 socket 竞态。
 - **WebSocket 连接生命周期**：`src/net/ws_listener.c` 引入原子引用计数与句柄代号替代裸指针，断连及时回收 `ws_conn_t`（消除 OOM DoS）并补齐 RFC 6455 MASK 与控制帧长度校验。
-- **B2BUA Originate 与录音转码异步化**：`src/sip/b2bua.c` `originate` 移除 60s 裸指针阻塞轮询改事件回调；`src/mod/recording/recording.c` 改用 `posix_spawn` + 后台转码队列消除信令阻塞与 `fork` 后非安全调用。
+- **B2BUA Originate、转接与录音转码并发债务**：`src/sip/b2b_originate.c` 需移除 60s 无额外引用计数轮询改事件回调；`src/sip/b2b_xfer.c` `b2b_transfer_call` 需提前置位 `xfer_active` 消除并发 REFER 窗口；`src/sip/b2b_diag.c` 与 `src/sip/b2b_ctrl.c` 需拆分共用 `dump_gen`/`dump_mark` 避免并发列表与 WS 清理互相干扰；`src/mod/recording/recording.c` 改用 `posix_spawn` + 后台转码队列消除信令阻塞与 `fork` 后非安全调用。
 - **C 层热换表 RCU 化**：`src/core/stub_mods.c` 用现有 `mem_rcu.c` 替代 3 槽位固定数组延迟释放，避免高频 reload UAF。
 - **客户端凭据安全存储**：`client/` Android 改用 `EncryptedSharedPreferences`、iOS 改用 Keychain、Desktop 改用 Electron `safeStorage`，并支持证书指纹钉扎（Certificate Pinning）。
 
@@ -49,7 +49,7 @@
 ### DEBT-ARCH-01：超大上帝文件拆分
 | 文件 | 当前规模 | 建议拆分边界 |
 | :--- | :---: | :--- |
-| `src/sip/b2bua.c` | ~11,868 行（已拆出 hooks/ha/diag/xfer 4 块） | 后续可继续剥离 `b2b_{originate,ctrl,cdr,msg}.c` 及核心 `b2b_{core,uac,uas}.c` |
+| `src/sip/b2bua.c` | ~9,576 行（已完成 Phase 1：`b2b_{hooks,ha,diag,xfer,originate,ctrl}.c` 6 块，附 `t_b2b_split.c` 单测） | Phase 2 可继续按需拆分 `b2b_{cdr,uac,uas,msg}.c` |
 | `web/src/db/mod.rs` | ~10,400 行 | `pool.rs`、`dialect.rs`、`batch.rs`、`migrations/`、`repo/<domain>.rs` |
 | `src/media/bridge/media_bridge.c` | ~9,000 行 | `bridge_{relay_io,sdp_webrtc,xcode_neg,video_rec,hooks}.c` |
 | `web/src/coreclient.rs` | ~3,130 行 | `transport.rs`、`types.rs`、`parser/`、`mock.rs` |

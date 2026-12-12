@@ -17,7 +17,6 @@
 
 #include "b2b_internal.h"
 #include "log.h"
-#include <string.h>
 
 /* ---- 1. call_destroy 多槽链 ---- */
 static struct {
@@ -133,7 +132,7 @@ int b2b_sdp_hook_add(b2b_sdp_hook_kind_t kind, b2b_sdp_hook_fn fn, void *ud)
     }
     g_sdp_hooks[kind][g_sdp_hook_n[kind]].fn = fn;
     g_sdp_hooks[kind][g_sdp_hook_n[kind]].ud = ud;
-    ++g_sdp_hook_n[kind];
+    __atomic_store_n(&g_sdp_hook_n[kind], g_sdp_hook_n[kind] + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_sdp_hook_lock);
     return NSBC_OK;
 }
@@ -148,7 +147,7 @@ void b2b_sdp_hook_rm(b2b_sdp_hook_kind_t kind, b2b_sdp_hook_fn fn, void *ud)
         if (out != i) g_sdp_hooks[kind][out] = g_sdp_hooks[kind][i];
         ++out;
     }
-    g_sdp_hook_n[kind] = out;
+    __atomic_store_n(&g_sdp_hook_n[kind], out, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_sdp_hook_lock);
 }
 
@@ -167,7 +166,7 @@ int b2b_register_hook_add(b2b_register_fn fn, void *ud)
     }
     g_reg_hooks[g_reg_hook_n].fn = fn;
     g_reg_hooks[g_reg_hook_n].ud = ud;
-    ++g_reg_hook_n;
+    __atomic_store_n(&g_reg_hook_n, g_reg_hook_n + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_reg_hook_lock);
     return NSBC_OK;
 }
@@ -182,7 +181,7 @@ void b2b_register_hook_rm(b2b_register_fn fn, void *ud)
         if (out != i) g_reg_hooks[out] = g_reg_hooks[i];
         ++out;
     }
-    g_reg_hook_n = out;
+    __atomic_store_n(&g_reg_hook_n, out, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_reg_hook_lock);
 }
 
@@ -271,7 +270,7 @@ int b2b_resp_hook_add(b2b_resp_hook_fn fn, void *ud)
     }
     g_resp_hooks[g_resp_hook_n].fn = fn;
     g_resp_hooks[g_resp_hook_n].ud = ud;
-    ++g_resp_hook_n;
+    __atomic_store_n(&g_resp_hook_n, g_resp_hook_n + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_resp_hook_lock);
     return NSBC_OK;
 }
@@ -286,7 +285,7 @@ void b2b_resp_hook_rm(b2b_resp_hook_fn fn, void *ud)
         if (out != i) g_resp_hooks[out] = g_resp_hooks[i];
         ++out;
     }
-    g_resp_hook_n = out;
+    __atomic_store_n(&g_resp_hook_n, out, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_resp_hook_lock);
 }
 
@@ -305,7 +304,7 @@ int b2b_cdr_hook_add(b2b_cdr_hook_fn fn, void *ud)
     }
     g_cdr_hooks[g_cdr_hook_n].fn = fn;
     g_cdr_hooks[g_cdr_hook_n].ud = ud;
-    ++g_cdr_hook_n;
+    __atomic_store_n(&g_cdr_hook_n, g_cdr_hook_n + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_cdr_hook_lock);
     return NSBC_OK;
 }
@@ -320,7 +319,7 @@ void b2b_cdr_hook_rm(b2b_cdr_hook_fn fn, void *ud)
         if (out != i) g_cdr_hooks[out] = g_cdr_hooks[i];
         ++out;
     }
-    g_cdr_hook_n = out;
+    __atomic_store_n(&g_cdr_hook_n, out, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_cdr_hook_lock);
 }
 
@@ -339,7 +338,7 @@ int b2b_media_view_hook_add(b2b_media_view_fn fn, void *ud)
     }
     g_mv_hooks[g_mv_hook_n].fn = fn;
     g_mv_hooks[g_mv_hook_n].ud = ud;
-    ++g_mv_hook_n;
+    __atomic_store_n(&g_mv_hook_n, g_mv_hook_n + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_mv_hook_lock);
     return NSBC_OK;
 }
@@ -354,7 +353,7 @@ void b2b_media_view_hook_rm(b2b_media_view_fn fn, void *ud)
         if (out != i) g_mv_hooks[out] = g_mv_hooks[i];
         ++out;
     }
-    g_mv_hook_n = out;
+    __atomic_store_n(&g_mv_hook_n, out, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_mv_hook_lock);
 }
 
@@ -381,7 +380,7 @@ void b2b__run_end_hooks(b2b_call_t *c, int a_final)
 int b2b__sdp_hook_count(b2b_sdp_hook_kind_t kind)
 {
     if (kind < 0 || kind >= B2B_SDP_HOOK_KINDS) return 0;
-    return g_sdp_hook_n[kind];
+    return __atomic_load_n(&g_sdp_hook_n[kind], __ATOMIC_ACQUIRE);
 }
 
 int b2b__sdp_hooks_snapshot(b2b_sdp_hook_kind_t kind,
@@ -399,63 +398,95 @@ int b2b__sdp_hooks_snapshot(b2b_sdp_hook_kind_t kind,
 
 int b2b__reg_hook_count(void)
 {
-    return g_reg_hook_n;
+    return __atomic_load_n(&g_reg_hook_n, __ATOMIC_ACQUIRE);
 }
 
 int b2b__run_reg_hooks(sip_tr_proto_t proto, const nsbc_sa_t *peer,
                        sip_msg_t *m, sip_txn_t *t)
 {
-    int handled = 0;
+    b2b_register_fn fns[B2B_REGISTER_HOOK_MAX];
+    void *uds[B2B_REGISTER_HOOK_MAX];
+    int n = 0;
     pthread_mutex_lock(&g_reg_hook_lock);
-    for (int i = 0; i < g_reg_hook_n; ++i) {
-        int rc = g_reg_hooks[i].fn(proto, peer, m, NULL, 0, t, g_reg_hooks[i].ud);
+    for (int i = 0; i < g_reg_hook_n && n < B2B_REGISTER_HOOK_MAX; ++i) {
+        fns[n] = g_reg_hooks[i].fn;
+        uds[n] = g_reg_hooks[i].ud;
+        ++n;
+    }
+    pthread_mutex_unlock(&g_reg_hook_lock);
+    int handled = 0;
+    for (int i = 0; i < n; ++i) {
+        int rc = fns[i](proto, peer, m, NULL, 0, t, uds[i]);
         llog(LOG_DEBUG, "b2b", "REGISTER hook[%d] rc=%d", i, rc);
         if (rc == NSBC_PERM_DENIED) { handled = 1; break; }
         if (rc == NSBC_OK) handled = 1;
     }
-    pthread_mutex_unlock(&g_reg_hook_lock);
     return handled;
 }
 
 int b2b__resp_hook_count(void)
 {
-    return g_resp_hook_n;
+    return __atomic_load_n(&g_resp_hook_n, __ATOMIC_ACQUIRE);
 }
 
 void b2b__run_resp_hooks(const char *callid, int status, const char *www_val)
 {
+    b2b_resp_hook_fn fns[B2B_RESP_HOOK_MAX];
+    void *uds[B2B_RESP_HOOK_MAX];
+    int n = 0;
     pthread_mutex_lock(&g_resp_hook_lock);
-    for (int i = 0; i < g_resp_hook_n; ++i)
-        g_resp_hooks[i].fn(callid, status, www_val, g_resp_hooks[i].ud);
+    for (int i = 0; i < g_resp_hook_n && n < B2B_RESP_HOOK_MAX; ++i) {
+        fns[n] = g_resp_hooks[i].fn;
+        uds[n] = g_resp_hooks[i].ud;
+        ++n;
+    }
     pthread_mutex_unlock(&g_resp_hook_lock);
+    for (int i = 0; i < n; ++i)
+        fns[i](callid, status, www_val, uds[i]);
 }
 
 int b2b__cdr_hook_count(void)
 {
-    return g_cdr_hook_n;
+    return __atomic_load_n(&g_cdr_hook_n, __ATOMIC_ACQUIRE);
 }
 
 void b2b__run_cdr_hooks(const cdr_event_t *ev)
 {
+    b2b_cdr_hook_fn fns[B2B_CDR_HOOK_MAX];
+    void *uds[B2B_CDR_HOOK_MAX];
+    int n = 0;
     pthread_mutex_lock(&g_cdr_hook_lock);
-    for (int i = 0; i < g_cdr_hook_n; ++i)
-        g_cdr_hooks[i].fn(g_cdr_hooks[i].ud, ev);
+    for (int i = 0; i < g_cdr_hook_n && n < B2B_CDR_HOOK_MAX; ++i) {
+        fns[n] = g_cdr_hooks[i].fn;
+        uds[n] = g_cdr_hooks[i].ud;
+        ++n;
+    }
     pthread_mutex_unlock(&g_cdr_hook_lock);
+    for (int i = 0; i < n; ++i)
+        fns[i](uds[i], ev);
 }
 
 int b2b__media_view_hook_count(void)
 {
-    return g_mv_hook_n;
+    return __atomic_load_n(&g_mv_hook_n, __ATOMIC_ACQUIRE);
 }
 
 int b2b__run_media_view_hooks(b2b_call_t *c, int leg, b2b_media_view_t *mv)
 {
-    int any_ok = 0;
+    b2b_media_view_fn fns[B2B_REGISTER_HOOK_MAX];
+    void *uds[B2B_REGISTER_HOOK_MAX];
+    int n = 0;
     pthread_mutex_lock(&g_mv_hook_lock);
-    for (int k = 0; k < g_mv_hook_n; ++k) {
-        if (g_mv_hooks[k].fn(c, leg, mv, g_mv_hooks[k].ud) == NSBC_OK)
-            any_ok = 1;
+    for (int k = 0; k < g_mv_hook_n && n < B2B_REGISTER_HOOK_MAX; ++k) {
+        fns[n] = g_mv_hooks[k].fn;
+        uds[n] = g_mv_hooks[k].ud;
+        ++n;
     }
     pthread_mutex_unlock(&g_mv_hook_lock);
+    int any_ok = 0;
+    for (int k = 0; k < n; ++k) {
+        if (fns[k](c, leg, mv, uds[k]) == NSBC_OK)
+            any_ok = 1;
+    }
     return any_ok;
 }

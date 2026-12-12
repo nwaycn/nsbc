@@ -11,7 +11,6 @@
 #include "log.h"
 #include "media_bridge.h"
 #include "sip_profile.h"
-#include "srtp_session.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -64,73 +63,7 @@ int b2b__repl_apply(void *ud, const repl_rec_t *rec)
  * 线程安全：role_switch_proxy 在 ha 心跳线程调用 — co 内部 shard 锁 + slab 内部锁
  * 保证 b2b__tbl_link 和 mem_slab_alloc_direct 安全。ha_dlg_lock 保护 buf 遍历。 */
 
-/* CONFIRMED payload 扁平布局（v3，对应 publish 的 repl_dialog_v3_t）
- * profile + relay + codec 完整字段 — rebuild 能重建对话 + 媒体 anchor */
-typedef struct {
-    uint8_t  action;
-    uint8_t  media_done;
-    uint8_t  hangup_by;
-    uint8_t  hold_legs;
-    char callid_a[80];
-    char callid_b[80];
-    char loc_tag_a[32];
-    char rem_tag_a[32];
-    char loc_tag_b[32];
-    char rem_tag_b[32];
-    char aor[256];
-    char prof_name[128];
-    char orig_to[128];
-    char clip[48];
-    char dst_number[48];
-    uint32_t cseq_a;
-    uint32_t cseq_b;
-    uint64_t start_ms;
-    uint8_t  leg0_state;
-    uint8_t  leg1_state;
-    uint8_t  a_final;
-    /* ★ v3: media anchor */
-    uint16_t a_rtp, a_rtcp;
-    uint16_t b_rtp, b_rtcp;
-    uint8_t  relay_latched_a;
-    uint8_t  relay_latched_b;
-    uint8_t  relay_mode;
-    char peer_a_ip[INET6_ADDRSTRLEN];
-    char peer_b_ip[INET6_ADDRSTRLEN];
-    uint16_t peer_a_port;
-    uint16_t peer_b_port;
-    uint8_t  codec_pt_a;
-    uint8_t  codec_pt_b;
-    uint16_t codec_cr_a;
-    uint16_t codec_cr_b;
-    /* ★ v4: payload v4 codec+SSRC — publish 从 bridge_call_view 打平 out SSRC
-     * ★ v5: payload v5 再加 in SSRC — 让 rebuild 时能预填 relay smap，
-     *       UA 侧不感知 SSRC 漂移。兼容 v4 ACTIVE → v5 STANDBY 同编译 */
-    uint32_t ssrc_a;          /* v4 out[0]: 发往 B 的 SSRC（relay 重写后） */
-    uint32_t ssrc_b;          /* v4 out[1]: 发往 A 的 SSRC */
-    uint32_t ssrc_in_a;       /* v5 in[0]: UA-A 发给 nsbc 的 SSRC（入向学习主源） */
-    uint32_t ssrc_in_b;       /* v5 in[1]: UA-B 发给 nsbc 的 SSRC */
-
-    /* ★ v6: SRTP session material — P3-3 failover 恢复 SRTP。
-     * 两侧各自独立：side=0 朝 A（我们发给 A 的 SRTP 用 outbound_a 加密，
-     * 我们收到 A 的 SRTP 用 inbound_a 解密）；side=1 朝 B 同理。
-     *
-     * material 全 0（keylen==0）→ 该侧明文降级（bypass 或旧版 payload）。
-     * ROC（Roll-Over Counter）也带过来 — 备节点 rebuild 时把 srtp session
-     * 的 send_ctx ROC 跳到 ACTIVE 侧最后发的值，避免 UA replay 丢包
-     * （libsrtp replay window 默认 64）。 */
-    uint8_t  srtp_cipher_a;           /* nsbc_srtp_cipher_t */
-    uint8_t  srtp_keylen_a;           /* 0=无 SRTP（明文侧） */
-    uint8_t  srtp_out_a[SRTP_KEY_MAX]; /* outbound 发给 A 的 SRTP material */
-    uint8_t  srtp_in_a[SRTP_KEY_MAX];  /* inbound 从 A 收的 SRTP material */
-    uint8_t  srtp_cipher_b;
-    uint8_t  srtp_keylen_b;
-    uint8_t  srtp_out_b[SRTP_KEY_MAX];
-    uint8_t  srtp_in_b[SRTP_KEY_MAX];
-    uint64_t srtp_roc_send_a;         /* send_ctx.roc 朝 A */
-    uint64_t srtp_roc_recv_a;         /* recv_ctx.roc 从 A */
-    uint64_t srtp_roc_send_b;
-    uint64_t srtp_roc_recv_b;
-} b2b_repl_dlg_confirm_t;
+/* CONFIRMED payload 扁平布局 b2b_repl_dlg_confirm_t 定义于 b2b_internal.h */
 
 static int b2b_repl_rebuild_from_buf(b2b_core_t *co)
 {
@@ -168,6 +101,18 @@ static int b2b_repl_rebuild_from_buf(b2b_core_t *co)
         pthread_mutex_init(&c->lock, NULL);
         c->refcnt = 1;   /* P0-3：创建引用 */
         c->magic = B2B_CALL_MAGIC;
+        c->core = co;    /* 归属核心，销毁/挂断路径必需 */
+        sip_upd_guard_init(&c->leg[0].guard);
+        sip_upd_guard_init(&c->leg[1].guard);
+        tw_node_init(&c->noanswer_node);
+        tw_node_init(&c->rel1xx_node);
+        tw_node_init(&c->call_limit_node);
+        tw_node_init(&c->sched_hangup_node);
+        tw_node_init(&c->ws_lost_node);
+        tw_node_init(&c->leg[0].refresh_node);
+        tw_node_init(&c->leg[0].expire_node);
+        tw_node_init(&c->leg[1].refresh_node);
+        tw_node_init(&c->leg[1].expire_node);
 
         /* leg[0] 主叫侧 */
         snprintf(c->leg[0].callid, sizeof(c->leg[0].callid), "%s", dlg->callid_a);
@@ -314,6 +259,8 @@ static int b2b_repl_rebuild_from_buf(b2b_core_t *co)
         /* 挂进 shard hash — b2b__tbl_link 内部自己拿 shard->lock */
         b2b__tbl_link(co, c, 0);  /* callid_a shard */
         b2b__tbl_link(co, c, 1);  /* callid_b shard */
+        b2b__add_atomic(&co->active, 1);
+        b2b__add_atomic(&co->total, 1);
 
         rebuilt++;
     }

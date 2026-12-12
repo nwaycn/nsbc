@@ -353,7 +353,9 @@ int b2b_list_calls(b2b_core_t *co, char *out, size_t outsz)
     }
     /* 汇总在尾行（行数先渲染后才知道，避免两遍持锁）；缓冲不足时
      * truncated=1，channels 为实际写出的呼叫行数。 */
-    buf_put(out, outsz, &pos, "channels=%u truncated=%d\n", shown, truncated);
+    if (buf_put(out, outsz, &pos, "channels=%u truncated=%d\n",
+                shown, truncated) != NSBC_OK)
+        return NSBC_NOSPC;
     return NSBC_OK;
 }
 

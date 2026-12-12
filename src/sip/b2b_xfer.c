@@ -178,9 +178,10 @@ int b2b_transfer_call(b2b_call_t *call, int b_leg, const char *dest,
     int ua_leg = (b_leg == -1) ? 0 : b_leg;
     b2b_leg_t *ul = &call->leg[ua_leg];
     if (!ul->dlg || (ul->state != LEG_CONFIRMED && ul->state != LEG_EARLY)) {
+        int st = ul->state;
         pthread_mutex_unlock(&call->lock);
         llog(LOG_WARN, "b2b",
-             "transfer API abort: ua_leg=%d no dlg state=%d", ua_leg, ul->state);
+             "transfer API abort: ua_leg=%d no dlg state=%d", ua_leg, st);
         return NSBC_NOENT;
     }
 

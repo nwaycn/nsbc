@@ -462,6 +462,10 @@ $(BUILD)/%.o: %.c $(HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 
+# B2BUA 内部共享头文件不在 src/include/ 下，显式补齐增量构建依赖
+$(BUILD)/src/sip/b2b%.o: src/sip/b2b_internal.h
+$(BUILD)/tests/unit/t_b2b_split: src/sip/b2b_internal.h
+
 $(BUILD)/tests/unit/%: tests/unit/%.c $(OBJS) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I src/core $(LDFLAGS) -o $@ $< $(OBJS) $(LDLIBS)
