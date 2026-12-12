@@ -2243,13 +2243,8 @@ sqlx::query(acct_ddl).execute(pool).await?;
     };
     sqlx::query(wu_ddl).execute(pool).await?;
 
-    /* ★ P1-32: 老库 migration — 为已存在的 web_users 补齐 tenant_id 列 */
-    let mig_sql = match backend {
-        "postgres" => "ALTER TABLE web_users ADD COLUMN IF NOT EXISTS tenant_id BIGINT",
-        "mysql"    => "ALTER TABLE web_users ADD COLUMN IF NOT EXISTS tenant_id BIGINT",
-        _          => "ALTER TABLE web_users ADD COLUMN tenant_id INTEGER",
-    };
-    let _ = sqlx::query(mig_sql).execute(pool).await;
+    /* ★ P1-32: 老库 migration — 复用跨后端 ensure_column，兼容 MySQL 8.0（不支持 ADD COLUMN IF NOT EXISTS） */
+    ensure_column(pool, backend, "web_users", "tenant_id", "INTEGER", "BIGINT", "BIGINT").await;
 
     // ================ security_blacklist (static security fence: NIP 3-layer + deny/allow dual mode) ================
     // rule_type: 'ip_cidr' | 'ua' | 'called_prefix' | 'caller_prefix'

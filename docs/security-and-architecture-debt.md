@@ -8,8 +8,8 @@
 
 ### DEBT-SEC-01：Web 控制面多租户隔离未全覆盖（高优先级 / 架构级）
 - **现状**：
-  - 合入上游 `9139596` 后，`web_users` 表（`web/src/db/schema.rs`）、JWT `Claims`（`web/src/auth/tokens.rs`）及 `cdrs`/`recordings` 列表查询已补齐基础 `tenant_id` 携带与过滤。
-  - 但其余核心业务路由（`extensions`、`trunks`、`billing`、`queues`、`dialplan_rules`、`ivr_menus`、`ha_groups`、`time_groups` 等）仍按自增 `id` 或客户端传入参数查询/写库，尚未在服务端全线强绑定登录账号所属租户。
+  - 合入上游 `9139596` 后，`web_users` 表（`web/src/db/schema.rs`）、JWT `Claims`（`web/src/auth/tokens.rs`）及 `cdrs`/`recordings` 列表查询已补齐基础 `tenant_id` 携带与过滤（已修正 L2 平台管理员跨租户 / L0·L1 绑定租户方向）。
+  - 但 `GET /recordings/*path` 录音下载接口尚未校验租户归属，CDR 写入侧 `metadata` 当前仅写入 `"tenant"` 字符串而未与 `"tenant_id"` 对齐，且其余核心业务路由（`extensions`、`trunks`、`billing`、`queues`、`dialplan_rules`、`ivr_menus`、`ha_groups`、`time_groups` 等）仍未在服务端全线强绑定租户。
   - 当前控制面仅作为**单运营方内部运维后台（按 L0/L1/L2 角色分级）**部署时风险可控；**严禁在完成全路由租户强隔离前直接向多租户客户开放登录**。
 - **目标改造方案**：
   1. `web_users` 新增 `tenant_id`（`NULL` 表示平台超管，非空表示租户管理员），签发 JWT `Claims` 携带 `tenant_id`。

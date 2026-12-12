@@ -190,10 +190,11 @@ async fn login<C: CoreApi + Clone + 'static>(
                                     ));
                                 }
                             };
-                            /* ★ P1-32: tenant_id 与 role 一起确定，避免 L0 账号带 tenant 越权。 */
+                            /* 安全修复（P1-32 方向纠正）：L0(只读) < L1(操作员) < L2(平台最高管理员)。
+                             * 仅 L2 平台管理员跨租户（None）；L0/L1 严格绑定账号所属 tenant_id，防止最低权限 L0 越权跨租户。 */
                             let tenant_id = match role {
-                                crate::auth::Role::L0 => None, // L0 强制跨租户
-                                _ => u.tenant_id,               // L1/L2 取用户声明值
+                                crate::auth::Role::L2 => None,
+                                _ => u.tenant_id,
                             };
                             Some((role, tenant_id))
                         } else {
@@ -315,13 +316,13 @@ async fn refresh_token<C: CoreApi + Clone + 'static>(
         }
     };
     // 安全修复 + P1-32：refresh 续期时重新查 DB，阻止已禁用/已删除账号续期，
-    // 同时同步最新角色与租户归属（权限降级与租户调整立即生效，L0 强制租户为 None）
+    // 同时同步最新角色与租户归属（仅 L2 平台管理员跨租户为 None，L0/L1 严格绑定 u.tenant_id）
     let (active_role, active_tenant_id) = match st.db.get_web_user(&entry.sub).await {
         Ok(Some(u)) if u.enabled == 1 => {
             match crate::auth::Role::parse(&u.role) {
                 Some(r) => {
                     let tid = match r {
-                        crate::auth::Role::L0 => None,
+                        crate::auth::Role::L2 => None,
                         _ => u.tenant_id,
                     };
                     (r.as_u8(), tid)

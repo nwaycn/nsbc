@@ -30,6 +30,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #ifdef NSBC_WITH_OPENSSL
+#include <openssl/crypto.h> /* CRYPTO_memcmp 常量时间 MAC 比较 */
 #include <openssl/hmac.h>   /* STUN MESSAGE-INTEGRITY HMAC-SHA1 */
 #endif
 
@@ -627,22 +628,39 @@ int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
         return NSBC_OK;
     }
 
-    /* ★ P0-4 FIX: 校验 MESSAGE-INTEGRITY（HMAC-SHA1 over pkt[0..mi_off]，key=ice_pwd）。
-     * RFC 5389 §15.4：HMAC 输入是"up to (but not including) MI attr"，
-     * 也就是 pkt 开头到 MI attr type 字节的位置 = pkt[mi_off] 之前。
-     * 出站用同样的 ice_pwd 算 HMAC，入站必须严格匹配。 */
+    /* ★ P0-4 FIX（RFC 5389 §15.4 精确口径）：
+     * 计算 MESSAGE-INTEGRITY HMAC-SHA1 时，STUN 头部 bytes[2..3] 必须调整为
+     * "含 MI 属性（+24B）但不含后续属性（如 FINGERPRINT 8B）"的长度，
+     * 否则所有携带 FINGERPRINT 的标准 WebRTC 客户端（Chrome/Firefox/Safari）将 100% 校验失败。 */
 #ifdef NSBC_WITH_OPENSSL
     if (d->cfg.ice_pwd[0]) {
         static unsigned stun_mi_fail = 0;
+        if (mi_off < 20 || (mi_off - 20) + 24 > 0xffffu) {
+            if (stun_mi_fail++ % 100 == 0)
+                llog(LOG_WARN, "dtls", "STUN RX: invalid MI offset (%zu) — dropped", mi_off);
+            return NSBC_OK;
+        }
+        uint8_t stack_buf[1500];
+        uint8_t *hmac_buf = (mi_off <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(mi_off);
+        if (!hmac_buf)
+            return NSBC_OK;
+        memcpy(hmac_buf, pkt, mi_off);
+        uint16_t mi_len = (uint16_t)((mi_off - 20) + 24);
+        hmac_buf[2] = (uint8_t)(mi_len >> 8);
+        hmac_buf[3] = (uint8_t)(mi_len & 0xffu);
+
         uint8_t expect[20] = {0};
         unsigned int mac_len = 0;
-        if (!HMAC(EVP_sha1(), d->cfg.ice_pwd, (int)strlen(d->cfg.ice_pwd),
-                  pkt, mi_off, expect, &mac_len) || mac_len != 20) {
+        int ok = (HMAC(EVP_sha1(), d->cfg.ice_pwd, (int)strlen(d->cfg.ice_pwd),
+                       hmac_buf, mi_off, expect, &mac_len) != NULL && mac_len == 20);
+        if (hmac_buf != stack_buf)
+            free(hmac_buf);
+        if (!ok) {
             if (stun_mi_fail++ % 100 == 0)
                 llog(LOG_WARN, "dtls", "STUN RX: HMAC compute failed");
             return NSBC_OK;
         }
-        if (memcmp(expect, mi_hmac, 20) != 0) {
+        if (CRYPTO_memcmp(expect, mi_hmac, 20) != 0) {
             if (stun_mi_fail++ % 100 == 0)
                 llog(LOG_WARN, "dtls", "STUN RX: MESSAGE-INTEGRITY mismatch — dropped");
             return NSBC_OK;

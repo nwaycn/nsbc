@@ -257,12 +257,16 @@ static int exec_api(esl_conn_t *c, const char *line)
 
 static int parse_event_cmd(esl_conn_t *c, const char *line)
 {
-    /* ★ P1-25 FIX: event/noevents 命令必须 auth 之后才能执行 */
+    int is_event = (strncmp(line, "event plain", 11) == 0);
+    int is_noevents = (strncmp(line, "noevents", 8) == 0);
+    if (!is_event && !is_noevents)
+        return -1;
+    /* ★ P1-25 FIX: 仅针对 event/noevents 拦截未认证连接，避免越界截胡其他命令 */
     if (!c->authed) {
         conn_send(c, "-ERR authentication required\n\n", 30);
         return 0;
     }
-    if (strncmp(line, "event plain", 11) == 0) {
+    if (is_event) {
         uint32_t bits = 0;
         const char *p = line + 11;
         while (*p) {

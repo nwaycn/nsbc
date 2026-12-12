@@ -348,15 +348,17 @@ fn recvmsg_with_cred(
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
         iov_len: buf.len(),
     };
-    /* SCM_CREDENTIALS 只有一条 cmsghdr + ucred，128B 足够 */
-    let mut ctrl = [0u8; 128];
+    /* SCM_CREDENTIALS 只有一条 cmsghdr + ucred，按 8 字节对齐避免 Rust 未对齐引用 UB */
+    #[repr(C, align(8))]
+    struct CmsgBuf([u8; 128]);
+    let mut ctrl = CmsgBuf([0u8; 128]);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = &mut sa as *mut _ as *mut libc::c_void;
     msg.msg_namelen = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = ctrl.len() as _;
+    msg.msg_control = ctrl.0.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = ctrl.0.len() as _;
 
     let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
     if n < 0 {
@@ -392,7 +394,11 @@ fn recvmsg_with_cred(
         let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
         while !cmsg.is_null() {
             let hdr = unsafe { &*cmsg };
-            if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_CREDENTIALS {
+            if hdr.cmsg_level == libc::SOL_SOCKET
+                && hdr.cmsg_type == libc::SCM_CREDENTIALS
+                && (hdr.cmsg_len as usize)
+                    >= (unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) } as usize)
+            {
                 let cred = unsafe {
                     std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::ucred)
                 };

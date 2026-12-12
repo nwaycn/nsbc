@@ -995,23 +995,12 @@ int txn_server_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
          * 内网 UDP 压测几乎无丢包（InErrors=0），replay 无意义。
          * 生产如果真要应对丢包，应靠 UDS 应用层可靠性，不靠 txn 重放。
          * RFC 3261 §17.1.1 也没强制 NIST 重传响应。 */
-        /* ★ P1-1 FIX: NIST 终响应也重放。原条件 t->kind == TXN_NIST
-         * 让 NIST COMPLETED 后吸收所有 retrans，RFC 3261 §17.1.1 明确要求
-         * 服务端 INVITE/NON-INVITE 事务都必须重放终响应直到 Timer J 到期。
-         * 之前注释担心 sipp Pause 收到重复 200 OK → sipp 只在同 branch 上
-         * 对同一个请求重传重放，Pause 后客户端不会再发同 branch 的东西，
-         * 所以不会炸。BYE 仍特判（replay 无副作用，吸收反而让 BYE 挂不断）。 */
-        if (t->kind == TXN_NIST && t->method == SIP_M_BYE &&
-            t->state >= TXN_NIST_COMPLETED) {
-            __atomic_add_fetch(&m->rin, 1, __ATOMIC_RELAXED);
-            pthread_mutex_unlock(&s->lock);
-        } else {
-            /* IST/NICT/ICT/NIST 照常 replay（RFC 合规） */
-            t_send(t, t->resp, t->resp_len);
-            __atomic_add_fetch(&m->rin, 1, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&m->rout, 1, __ATOMIC_RELAXED);
-            pthread_mutex_unlock(&s->lock);
-        }
+        /* ★ P1-1 FIX: RFC 3261 §17.2.2 要求所有 NIST（含 BYE）在 COMPLETED 态
+         * 收到同事务重传时均应重放终响应直到 Timer J 到期，避免 UDP 丢包导致呼叫挂不断。 */
+        t_send(t, t->resp, t->resp_len);
+        __atomic_add_fetch(&m->rin, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&m->rout, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&s->lock);
     } else {
         /* 尚无响应可重发：说明 registrar 还在处理中，吸收重传，避免重复 TU */
         __atomic_add_fetch(&m->rin, 1, __ATOMIC_RELAXED);

@@ -2048,11 +2048,14 @@ int sig_reload_tls_certs(struct nsbc_ctx *ctx)
         return NSBC_ERR;
     }
 
-    /* 原子替换：所有引用点一次性切到新 ctx */
+    /* 串行保护 s->tls 指针替换与旧 ctx 释放，避免 SIGHUP worker 与控制面并发 reload 触发 Double-Free */
+    static pthread_mutex_t g_tls_reload_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&g_tls_reload_lock);
     tls_ctx_t *old = s->tls;
     s->tls = new_tls;
     sip_tr_set_tls_ctx(s->tr, new_tls);
     ws_listener_set_tls_ctx(new_tls);
+    pthread_mutex_unlock(&g_tls_reload_lock);
 
     /* 释放旧 ctx（OpenSSL 1.1+ 引用计数：老连接还活着就延迟 free） */
     tls_ctx_free(old);

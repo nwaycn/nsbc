@@ -84,10 +84,35 @@ fn required_level(method: &Method, path: &str) -> Role {
         });
     let billing_toggle_write =
         method == Method::PUT && (item == "billing/enabled" || action == "enabled");
+    // 常规 PBX 业务资源写操作（排除上方已拦截的高危资源）：允许 L1 操作员维护日常配置。
+    let l1_resource_write = !matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS)
+        && item.split('/').any(|s| {
+            matches!(
+                s,
+                "extensions"
+                    | "trunks"
+                    | "gateways"
+                    | "rates"
+                    | "queues"
+                    | "ivr-menus"
+                    | "sip-profiles"
+                    | "dialplan-rules"
+                    | "sounds"
+                    | "time-groups"
+                    | "route-groups"
+                    | "ha-groups"
+                    | "codecs"
+                    | "transcode"
+                    | "registrations"
+            )
+        });
     match (method, action) {
         // Read-only L0: nested read-only resources (priority over action whitelist,
         // last-segment is literal)
         _ if get_nested_readonly => Role::L0,
+        // 已登录用户的自管理认证端点（logout/change-password/step-up）：
+        // 绝不可落入 L2 兜底，否则 POST /auth/step-up 自身反索要 X-Nsbc-Step-Up 形成永久死锁
+        (&Method::POST, "logout" | "change-password" | "step-up") => Role::L0,
         // 密钥/Webhook 写操作：与证书、ACL 同级，需 step-up
         _ if ext_admin_write => Role::L2,
         // 防火墙/安全围栏/封禁/安全配置变更：改规则即改攻击面，需 step-up
@@ -121,11 +146,10 @@ fn required_level(method: &Method, path: &str) -> Role {
            | "send-dtmf" | "send-msg" | "originate"
            // 资金类：POST /balances/:id/{topup,refund}
            | "topup" | "refund") => Role::L2,
-        // ★ P1-31 FIX: 写操作兜底从 L1 升到 L2（fail-closed）。
-        // 原实现 `_ => Role::L1` 让任何未显式列举的写操作（新 endpoint、
-        // 漏项、core 命令被转发到 web 但 web 侧没匹配到）自动对 L1 开放 ——
-        // 操作员可执行未预料的危险操作。改为：GET/HEAD/OPTIONS 兜底 L0，
-        // 写方法（POST/PUT/PATCH/DELETE）兜底 L2 —— 必须显式降级才能让 L1 操作。
+        // L1 日常运维与非高危业务资源写操作白名单
+        (&Method::POST, "hangup" | "reload" | "kick" | "sync" | "test") => Role::L1,
+        _ if l1_resource_write => Role::L1,
+        // ★ P1-31 FIX: 其余未知写操作兜底 L2（fail-closed）
         _ => if matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS) {
             Role::L0
         } else {

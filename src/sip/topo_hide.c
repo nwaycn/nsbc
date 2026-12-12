@@ -899,9 +899,9 @@ int topo_egress_strip_raw(const char *in, size_t in_len,
             }
         }
 
+        next_line:;  /* ★ P1-10 FIX: 单行 rewrite 失败 fallback 跳到这里先推进游标再继续下一行 */
         i += total_line_len;
         line_idx++;
-        next_line:;  /* ★ P1-10 FIX: 单行 rewrite 失败 fallback 跳到这里继续下一行 */
     }
 
     /* 尾部清理：只作用于 header 区（body 尚未写入） */
