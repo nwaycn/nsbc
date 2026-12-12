@@ -49,7 +49,7 @@ pub async fn list<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let limit  = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
     let (items, total) = st.db
@@ -64,7 +64,7 @@ pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let t = st.db.get_tenant(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("tenant not found".into()))?;
@@ -77,7 +77,7 @@ pub async fn create<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Json(c): Json<TenantCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     if c.tenant_name.trim().is_empty() {
         return Err(ApiError::BadRequest("tenant_name required".into()));
     }
@@ -103,7 +103,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync>(
     Path(id): Path<i64>,
     Json(u): Json<TenantUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let t = st.db.update_tenant(id, u).await
         .map_err(|e| match e {
             sqlx::Error::RowNotFound => ApiError::NotFound("tenant not found".into()),
@@ -118,7 +118,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     if id == 1 {
         return Err(ApiError::BadRequest("default tenant (id=1) cannot be deleted".into()));
     }

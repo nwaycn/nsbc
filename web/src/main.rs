@@ -523,7 +523,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Auth domain: use cfg.auth instead of from_env (includes default account injection)
     // 无 DB 时忽略 YAML 内置 JWT 密钥，改用进程内随机值（开源默认值不能当签名密钥用）；
     // 显式设置的 NSBC_JWT_SECRET 仍优先。
-    let auth = Arc::new(if db.pool().is_none() {
+    let auth = Arc::new(if !db.is_available() {
         AuthSvc::from_config_ephemeral(&cfg.auth)?
     } else {
         AuthSvc::from_config(&cfg.auth)?

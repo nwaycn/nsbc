@@ -174,12 +174,14 @@ where C: CoreApi + Clone + 'static
         .filter(|s| !s.is_empty())
         .or_else(|| q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .ok_or(ApiError::Unauthenticated)?;
-    let db = st.db.pool().ok_or(ApiError::ServiceUnavailable("API key store".into()))?;
+    if !st.db.is_available() {
+        return Err(ApiError::ServiceUnavailable("API key store".into()));
+    }
     let key_hash = hash_key(raw_token);
-    let row: Option<(String, String)> = sqlx::query_as(&crate::db::fix_ph(
-        "SELECT label, scope FROM ext_api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1",
-        st.db.backend(),
-    )).bind(&key_hash).fetch_optional(&*db).await
+    let row = st
+        .db
+        .lookup_active_ext_key(&key_hash)
+        .await
         .map_err(|e| ApiError::Db(format!("key lookup: {}", e)))?;
     let (label, scope_str) = row.ok_or(ApiError::Unauthenticated)?;
     let scope = match scope_str.as_str() {

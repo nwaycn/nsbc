@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::Identity;
-use crate::db::{self, RecordingQuery};
+use crate::db::RecordingQuery;
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, CoreApi};
 
@@ -74,8 +74,9 @@ async fn list_recordings<C: CoreApi + Clone + 'static>(
     Extension(Identity(access)): Extension<Identity>,
     Query(p): Query<RecordingQueryParams>,
 ) -> ApiResult<Json<Value>> {
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
-    let backend = st.db.backend();
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
 
     let q = RecordingQuery {
         caller: p.caller,
@@ -88,7 +89,9 @@ async fn list_recordings<C: CoreApi + Clone + 'static>(
         tenant_id: access.tenant_id,
     };
 
-    let (rows, total) = db::query_recordings(pool, &q, backend)
+    let (rows, total) = st
+        .db
+        .query_recordings(&q)
         .await
         .map_err(|e| ApiError::Db(e.to_string()))?;
 
