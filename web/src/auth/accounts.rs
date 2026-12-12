@@ -5,9 +5,9 @@
 //!   - `NSBC_AUTH_ACCOUNTS`: same format, accounts separated by `;`
 //!     (PHC parameter segments contain commas, so comma separation must NOT be used)
 //!
-//! ★ P1-32: tenant_id 可选第 4 段。
-//!   L0（平台管理员）→ tenant_id 强制 None（跨租户可见）；
-//!   L1/L2（租户内账号）→ 省略时默认 Some(1)，显式写数字则取该值。
+//! ★ P1-32: tenant_id 可选第 4 段（L0 只读 < L1 操作员 < L2 平台管理员）。
+//!   L2（平台管理员）→ tenant_id 强制 None（跨租户可见）；
+//!   L0/L1（租户内账号）→ 省略时默认 Some(1)，显式写数字则取该值。
 //! PHC must be `$argon2id$...`: explicitly reject hashes from other algorithms (including argon2i/d).
 //! No account source = empty table = all logins fail (no fallback to dev tokens).
 
@@ -20,7 +20,7 @@ use super::Role;
 
 pub struct Account {
     pub role: Role,
-    /// ★ P1-32: None=平台管理员（L0），Some(id)=租户内账号（L1/L2）。
+    /// ★ P1-32: None=平台管理员（L2），Some(id)=租户内账号（L0/L1）。
     pub tenant_id: Option<i64>,
     phc: String,
 }
@@ -56,13 +56,12 @@ impl AccountStore {
             }
             // Parse PHC with argon2 ahead of time so invalid hashes surface at startup instead of causing 500s at login.
             PasswordHash::new(phc).map_err(|e| format!("account #{idx}: bad PHC: {e}"))?;
-            /* ★ P1-32: tenant_id 解析
-             *   - L0 → 强制 None（跨租户平台管理员）
-             *   - 没写 → L1/L2 默认 Some(1)
-             *   - 写了数字 → 取该值；非数字报错 */
+            /* ★ P1-32: tenant_id 解析（与 RBAC 等级一致：L0 < L1 < L2）
+             *   - L2 → 强制 None（跨租户平台管理员）
+             *   - L0/L1 → 没写默认 Some(1)，写了数字取该值，非数字报错 */
             let tenant_id = match role {
-                Role::L0 => None,
-                Role::L1 | Role::L2 => {
+                Role::L2 => None,
+                Role::L0 | Role::L1 => {
                     if tenant_s.is_empty() {
                         Some(1)
                     } else {
@@ -115,7 +114,7 @@ impl AccountStore {
         let mut by_name = HashMap::new();
         by_name.insert("admin".to_string(), Account {
             role: Role::L2,
-            tenant_id: Some(1), // ★ P1-32: 默认租户
+            tenant_id: None, // L2 平台管理员跨租户
             phc: admin_phc,
         });
         by_name.insert("dev".to_string(), Account {

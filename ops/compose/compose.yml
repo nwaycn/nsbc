@@ -1,0 +1,54 @@
+# NSBC 本地栈（核心 nsbcd + 边车 nsbc-web + 控制台在同容器内）
+#   docker compose -f ops/compose/compose.yml up -d --build
+#   docker compose -f ops/compose/compose.yml logs -f
+#   docker compose -f ops/compose/compose.yml down
+# conf/tls/db/logs 直接挂仓库本机目录：容器里改的配置、跑出的 DB 和日志都留在工作区。
+name: nsbc-local
+
+services:
+  nsbc:
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+      target: runtime
+    image: nsbc:local
+    container_name: nsbc-local
+    restart: unless-stopped
+    environment:
+      # 显式指定 DSN 跳过「首次运行 Web 初始化向导」（必须绝对路径）
+      - NSBC_DB_DSN=sqlite:///opt/nsbc/db/web.db
+      # JWT 签名密钥走文件而非环境变量，避免暴露在 docker inspect / ps 中
+      - NSBC_JWT_SECRET_FILE=/etc/nsbc/jwt.secret
+      # Web 侧安全审计日志
+      - NSBC_AUDIT_FILE=/opt/nsbc/logs/audit.jsonl
+      # 录音目录统一绝对路径
+      - NSBC_RECORDING_PATH=/var/lib/nsbc/recordings
+      - RUST_LOG=info
+    ports:
+      # Web 控制台：容器内 443，宿主映射 8443
+      - "8443:443"
+      # SIP 内部 profile
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      # SIP TLS
+      - "5061:5061/tcp"
+      # SIP 外部 profile
+      - "5080:5080/udp"
+      - "5080:5080/tcp"
+      - "5081:5081/tcp"
+      # Prometheus 指标
+      - "9100:9100"
+    volumes:
+      # 容器内以 uid 1000（nsbc）运行，Linux 宿主机需：sudo chown -R 1000:1000 conf tls db logs
+      - ../../conf:/opt/nsbc/conf
+      - ../../tls:/opt/nsbc/tls
+      - ../../db:/opt/nsbc/db
+      - ../../logs:/opt/nsbc/logs
+      # JWT 密钥只读挂载
+      - /etc/nsbc/jwt.secret:/etc/nsbc/jwt.secret:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /var/run/nsbc/control.sock && test -S /var/run/nsbc/data_push.sock && test -S /var/run/nsbc/data_cmd.sock"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s

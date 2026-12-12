@@ -71,27 +71,66 @@ fn required_level(method: &Method, path: &str) -> Role {
     // 数字 id，无法按 action 匹配，因此按路径段识别。
     let ext_admin_write = !matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS)
         && item.split('/').any(|s| s == "ext-keys" || s == "webhooks");
-    // ACL/防火墙规则变更（POST /security/firewall/{add,del,sync}）与证书、监听
-    // 同级：必须 L2 + step-up。按路径识别（"del"/"sync" 不放入通用 action 表，
-    // 否则会误伤其他资源的同名动作）。
-    let firewall_write = method == Method::POST && {
-        let segs: Vec<&str> = item.split('/').collect();
-        segs.windows(2).any(|w| w[0] == "security" && w[1] == "firewall")
-    };
+    // ACL/防火墙/安全策略变更（security/{firewall,bans,blacklist,config} 写操作）：
+    // 改安全围栏或解封攻击 IP 直接改变攻击面，必须 L2 + step-up。
+    let security_write = !matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS)
+        && item.split('/').any(|s| s == "security");
+    // 系统核心配置热改（POST /config/set，不含只读 POST /config/validate）必须 L2 + step-up。
+    let config_set_write = method == Method::POST && item == "config/set";
+    // 计费开关、资金账户余额、租户、AI 后端写操作属于高危资产/攻击面变更，必须 L2 + step-up。
+    let high_risk_resource_write = !matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS)
+        && item.split('/').any(|s| {
+            matches!(s, "ai-backends" | "tenants" | "balances")
+        });
+    let billing_toggle_write =
+        method == Method::PUT && (item == "billing/enabled" || action == "enabled");
+    // 常规 PBX 业务资源写操作（排除上方已拦截的高危资源）：允许 L1 操作员维护日常配置。
+    let l1_resource_write = !matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS)
+        && item.split('/').any(|s| {
+            matches!(
+                s,
+                "extensions"
+                    | "trunks"
+                    | "gateways"
+                    | "rates"
+                    | "queues"
+                    | "ivr-menus"
+                    | "sip-profiles"
+                    | "dialplan-rules"
+                    | "sounds"
+                    | "time-groups"
+                    | "route-groups"
+                    | "ha-groups"
+                    | "codecs"
+                    | "transcode"
+                    | "registrations"
+            )
+        });
     match (method, action) {
         // Read-only L0: nested read-only resources (priority over action whitelist,
         // last-segment is literal)
         _ if get_nested_readonly => Role::L0,
+        // 已登录用户的自管理认证端点（logout/change-password/step-up）：
+        // 绝不可落入 L2 兜底，否则 POST /auth/step-up 自身反索要 X-Nsbc-Step-Up 形成永久死锁
+        (&Method::POST, "logout" | "change-password" | "step-up") => Role::L0,
         // 密钥/Webhook 写操作：与证书、ACL 同级，需 step-up
         _ if ext_admin_write => Role::L2,
-        // 防火墙/ACL 变更：改规则即改攻击面，需 step-up
-        _ if firewall_write => Role::L2,
+        // 防火墙/安全围栏/封禁/安全配置变更：改规则即改攻击面，需 step-up
+        _ if security_write => Role::L2,
+        // 核心配置热修改：需 L2 + step-up
+        _ if config_set_write => Role::L2,
+        // AI 后端/租户/余额账户写操作与计费开关：需 L2 + step-up
+        _ if high_risk_resource_write || billing_toggle_write => Role::L2,
         // Read-only L0
         (
             &Method::GET,
             "version" | "config" | "listens" | "calls" | "channels"
             | "registrations" | "metrics" | "cdrs" | "recordings" | "bans"
-            | "blacklist",
+            | "blacklist" | "tenants" | "extensions" | "trunks" | "gateways"
+            | "rates" | "balances" | "queues" | "ivr-menus" | "sip-profiles"
+            | "dialplan-rules" | "sounds" | "ai-backends" | "time-groups"
+            | "route-groups" | "ha-groups" | "codecs" | "transcode"
+            | "dialplan-apps" | "ext-docs" | "firewall" | "enabled",
         ) => Role::L0,
         // Write-operation dry-run is still read-only (does not change core state)
         (&Method::POST, "validate") => Role::L0,
@@ -99,20 +138,18 @@ fn required_level(method: &Method, path: &str) -> Role {
         (&Method::PUT | &Method::PATCH | &Method::DELETE, "config")
         | (&Method::POST, "restart")
         // W-02 安全修复：呼叫控制命令端点（REQ-CCMD-001 新增的 L2 命令）
-        // POST /calls/:id/{kill,answer,hold,mute,broadcast,vad-start,vad-stop,
-        //                  transfer,record,send-dtmf,send-msg,originate}
-        // 这些端点之前因为 action 名不在显式 L2 表中，会 fall-through 到默认 L1，
-        // 导致 L1 JWT 可以执行杀通话、转移、录音等高风险操作。
+        // POST /calls/:id/{kill,answer,hold,mute,broadcast,playback,playback-stop,
+        //                  vad-start,vad-stop,transfer,record,send-dtmf,send-msg,originate}
         | (&Method::POST, "kill" | "answer" | "hold" | "mute" | "broadcast"
+           | "playback" | "playback-stop"
            | "vad-start" | "vad-stop" | "transfer" | "record"
            | "send-dtmf" | "send-msg" | "originate"
            // 资金类：POST /balances/:id/{topup,refund}
            | "topup" | "refund") => Role::L2,
-        // ★ P1-31 FIX: 写操作兜底从 L1 升到 L2（fail-closed）。
-        // 原实现 `_ => Role::L1` 让任何未显式列举的写操作（新 endpoint、
-        // 漏项、core 命令被转发到 web 但 web 侧没匹配到）自动对 L1 开放 ——
-        // 操作员可执行未预料的危险操作。改为：GET/HEAD/OPTIONS 兜底 L0，
-        // 写方法（POST/PUT/PATCH/DELETE）兜底 L2 —— 必须显式降级才能让 L1 操作。
+        // L1 日常运维与非高危业务资源写操作白名单
+        (&Method::POST, "hangup" | "reload" | "kick" | "sync" | "test") => Role::L1,
+        _ if l1_resource_write => Role::L1,
+        // ★ P1-31 FIX: 其余未知写操作兜底 L2（fail-closed）
         _ => if matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS) {
             Role::L0
         } else {

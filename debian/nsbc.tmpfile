@@ -1,2 +1,0 @@
-d /run/nsbc 0755 nsbc nsbc -
-d /var/cache/nsbc-geoip 0755 nsbc nsbc -

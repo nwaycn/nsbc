@@ -1,20 +1,20 @@
+# GENERATED FROM packaging/common/systemd/nsbcd.service.in — DO NOT EDIT DIRECTLY
 [Unit]
 Description=NSBC SIP/Media core (C) - SIP stack, media bridge, call control
 Documentation=file:///etc/nsbc/nsbc.yaml
 After=network-online.target nsbc-web.service
 Wants=network-online.target
 # 边车绑 data_push.sock / data_cmd.sock，核心是它们的客户端；
-# 边车挂了要连带停核心，避免核心对着死 socket 空转。
-Requires=nsbc-web.service
+# 边车重启时核心也跟着重启，避免数据通道长期断连
+PartOf=nsbc-web.service
 
 [Service]
 Type=simple
 
 # ---- 运行账号：独立的非特权系统账号 ----
-# 核心与边车跑在同一个系统账号 nsbc 下（postinst 创建）。
-# 2026-12 起不再要求 root：核心对 UDS 对端的校验从"uid 必须为 0"放宽为
-# "uid 为 0 或与自身同 uid"（src/oam/uds_client.c uds_peer_uid_trusted），
-# 因此同账号的核心↔边车互通不再依赖 root 身份。
+# 核心与边车跑在同一个系统账号 nsbc 下（无需 root）：
+# 核心对 UDS 对端的校验放宽为“uid 为 0 或与自身同 uid”（src/oam/uds_client.c），
+# 因此同账号的核心↔边车互通不依赖 root 身份。
 User=nsbc
 Group=nsbc
 
@@ -27,15 +27,18 @@ ExecStartPre=/bin/sh -c 'for i in $(seq 1 150); do [ -S /run/nsbc/data_push.sock
 
 Restart=always
 RestartSec=3s
-TimeoutStopSec=20s
-KillSignal=SIGTERM
-
+LimitNOFILE=65536
 RuntimeDirectory=nsbc
+RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
-RuntimeDirectoryMode=0755
 
-# ---- 沙箱 ----
+# 优雅退出留出活跃通话的 BYE 清理窗口
+TimeoutStopSec=15s
+KillMode=mixed
+
+# ---- 沙箱加固（与非 root 账号配合）----
 NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=full
 ProtectKernelTunables=yes
@@ -48,8 +51,7 @@ SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 UMask=0027
 
-# SIP 信令端口在 1024 以上（5060/5061/5062），无需特权端口能力。
-# 指标端口 9100 同样 >1024。
+# SIP 信令端口（5060/5061/5062）与指标端口（9100）均 >1024，无需特权能力
 ReadWritePaths=/var/lib/nsbc /var/log/nsbc /run/nsbc
 
 [Install]

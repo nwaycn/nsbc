@@ -499,21 +499,28 @@ static int uds_io_printf(void *io_ud, const char *fmt, ...)
 {
     uds_io_ctx_t *io = (uds_io_ctx_t *)io_ud;
     if (!io || !fmt) return -1;
-    char tmp[1024];
-    va_list ap;
+    va_list ap, ap2;
     va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (n < 0) return -1;
+    if (n < 0) {
+        va_end(ap2);
+        return -1;
+    }
     size_t need = io->len + (size_t)n + 1;
     if (need > io->cap) {
         size_t newcap = need < 4096 ? 4096 : need;
         char *nb = (char *)realloc(io->buf, newcap);
-        if (!nb) return -1;
+        if (!nb) {
+            va_end(ap2);
+            return -1;
+        }
         io->buf = nb;
         io->cap = newcap;
     }
-    memcpy(io->buf + io->len, tmp, (size_t)n);
+    vsnprintf(io->buf + io->len, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
     io->len += (size_t)n;
     io->buf[io->len] = '\0';
     return n;

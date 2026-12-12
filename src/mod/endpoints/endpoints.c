@@ -284,11 +284,13 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
     llog(LOG_INFO, "ep", "ha1 lookup L1 MISS user=%s realm=%s → L2 UDS query", u, rlm);
 
     /* L2：UDS 实时查询 Web DB（锁外阻塞，最长 g_ep_uds_timeout_ms） */
+    char u_esc[128];
     char rlm_esc[64];
+    ep_json_escape(u, strlen(u), u_esc, sizeof(u_esc));
     ep_json_escape(rlm, strlen(rlm), rlm_esc, sizeof(rlm_esc));
-    char req[256];
+    char req[384];
     snprintf(req, sizeof(req),
-             "{\"cmd\":\"ext.ha1\",\"user\":\"%s\",\"realm\":\"%s\"}", u, rlm_esc);
+             "{\"cmd\":\"ext.ha1\",\"user\":\"%s\",\"realm\":\"%s\"}", u_esc, rlm_esc);
 
     char rsp[512];
     int rc = uds_request(req, g_ep_uds_timeout_ms, rsp, sizeof(rsp));
@@ -303,7 +305,9 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
         ep_neg_cache_put(e, u, rlm, g_ep_neg_ttl_err_ms);
         return NULL;
     }
-    llog(LOG_INFO, "ep", "ha1 lookup L2 rsp user=%s realm=%s: %s", u, rlm, rsp);
+    /* 安全：严禁在日志打印含 HA1 的完整响应原文 */
+    llog(LOG_DEBUG, "ep", "ha1 lookup L2 rsp received user=%s realm=%s len=%zu",
+         u, rlm, strlen(rsp));
 
     cJSON *r = cJSON_Parse(rsp);
     if (!r) {

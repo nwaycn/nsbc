@@ -1,34 +1,16 @@
 #!/usr/bin/make -f
 # NSBC Debian package build rules.
 #
-# 构建分三段（与 deploy/docker/Dockerfile 的多阶段构建同构）：
-#   1) C 核心   —— configure + make，产出 nsbcd / nsbc_cli / mod/*.so
-#   2) Rust 边车 —— cargo build --release，产出 nsbc-web
-#   3) Vue3 前端 —— pnpm run build，产出 web/static/ui2
+# 构建分三段（与 packaging/docker/Dockerfile 的三阶段并行构建同构）：
+#   1) core (C 核心)        —— configure + make，产出 nsbcd / nsbc_cli / mod/*.so
+#   2) sidecar (Rust 边车)  —— cargo build --release，产出 nsbc-web（默认启用 acme）
+#   3) webui (Vue3 前端)    —— pnpm run build，产出 web/static/ui2
 #
-# 前端产物不入库（web/static/ui2 在 .gitignore 中），必须在打包期生成，
-# 否则包内 nsbc-web 读不到 static/ 目录。
+# 前端产物不入库（web/static/ui2 在 .gitignore 中），必须在打包期生成。
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
-# =====================================================================
-# 构建 flag：显式取 dpkg-buildflags，不能依赖环境继承
-# ---------------------------------------------------------------------
-# 踩过的坑：debhelper 在 dh_auto_configure 阶段会把 dpkg-buildflags 的
-# CFLAGS/CPPFLAGS/LDFLAGS 塞进环境。但 debian/rules 里只要自己写了
-# `export CFLAGS := ...`，make 的赋值优先级高于继承来的环境变量 ——
-# 于是 dpkg 的 -g -O2 -fstack-protector-strong -ffile-prefix-map 等
-# hardening flag 会被整段顶掉，编出来的二进制等于没加固。
-# 所以这里三个变量都自己从 dpkg-buildflags 取，取完再 export。
-#
-# 另外 debhelper 那套 env 里 CPPFLAGS = "-Wdate-time -D_FORTIFY_SOURCE=2"，
-# -Wdate-time 撞上项目 Makefile 写死的 -Werror ⇒ 源码里的 __DATE__ 直接
-# 变成编译错误。这里把构建时间戳改成从外部注入（SOURCE_DATE_EPOCH），
-# 源码侧用 #ifndef NSBC_BUILD_DATE 兜底，于是 TU 里不再出现 __DATE__，
-# 既过了 -Wdate-time，又满足 Debian 可复现构建要求。
-#
-# 仍然保留项目原生的 -Werror（只放掉下面这一类，见 CFLAGS 注释）。
-# =====================================================================
+NSBC_WITH_CURL ?= 0
 
 # 可复现构建：dpkg-buildpackage 会按 changelog 时间导出 SOURCE_DATE_EPOCH；
 # 没有时退回到 changelog 的时间戳。
@@ -36,11 +18,8 @@ SOURCE_DATE_EPOCH ?= $(shell date -u -d "$(shell dpkg-parsechangelog -STimestamp
 BUILD_DATE := $(shell date -u -d "@$(SOURCE_DATE_EPOCH)" +%Y-%m-%d 2>/dev/null || date -u +%Y-%m-%d)
 BUILD_TIME := $(shell date -u -d "@$(SOURCE_DATE_EPOCH)" +%H:%M:%S 2>/dev/null || date -u +%H:%M:%S)
 
-# -Wno-error=unused-result：hardening 打开 _FORTIFY_SOURCE 后 glibc 把
-# write() 标成 warn_unused_result，而项目里有一批「忽略 write() 返回值」
-# 的既有调用点，配上项目的 -Werror 就会中断构建。
-# 只放掉这一类（仍是警告），其余 -Werror 与全部 hardening 保持不变。
-# 不能用 -Wno-error 一把关掉，那等于放弃项目的 -Werror 约束。
+# 显式取 dpkg-buildflags，避免 export CFLAGS 覆盖 hardening；
+# 仅放掉 _FORTIFY_SOURCE 触发的 write() unused-result 报错，保留其余 -Werror 与全量 hardening。
 export CFLAGS := $(shell DEB_BUILD_MAINT_OPTIONS=hardening=+all dpkg-buildflags --get CFLAGS) -Wno-error=unused-result
 export LDFLAGS := $(shell DEB_BUILD_MAINT_OPTIONS=hardening=+all dpkg-buildflags --get LDFLAGS)
 export CPPFLAGS := $(shell DEB_BUILD_MAINT_OPTIONS=hardening=+all dpkg-buildflags --get CPPFLAGS) -DNSBC_BUILD_DATE=\"$(BUILD_DATE)\" -DNSBC_BUILD_TIME=\"$(BUILD_TIME)\"
@@ -53,49 +32,40 @@ override_dh_auto_configure:
 	bash configure --prefix=/usr
 
 override_dh_auto_build:
-	$(MAKE) -j"$(nproc)"
-	# Rust 边车：web/Makefile 的 build 目标会额外 cp 到项目根，
-	# 这里直接用 cargo 以免污染源码树
-	cd web && cargo build --release --locked
-	# Vue3 前端：产物落在 web/static/ui2
-	# 前端包管理器跟仓库走（web/ui2/package.json 的 packageManager = pnpm），
-	# Debian 仓库里没有 pnpm 包，构建脚本里用 npm -g 装固定版本（见 scripts/build-deb.sh）。
-	# lockfile 在库里就用 --frozen-lockfile（可复现），不在则退回普通 install。
-	# CI=true：pnpm 在非交互环境下才允许直接清掉旧的 node_modules
-	# （否则报 ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY）。
+	# 1) core (C 核心)
+	$(MAKE) -j"$(nproc)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)"
+	# 2) sidecar (Rust 边车)：标准版统一编入 acme（运行期由 nsbc.yaml 控制是否启用）
+	cd web && cargo build --release --locked --bin nsbc-web --features acme
+	# 3) webui (Vue3 前端)：产物落在 web/static/ui2
 	cd web/ui2 && export CI=true && \
+	    if [ -n "$${PNPM_STORE_DIR:-}" ]; then pnpm config set store-dir "$$PNPM_STORE_DIR"; fi && \
 	    { if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi; } && \
 	    pnpm run build
 
 override_dh_auto_test:
-	# 测试不在打包期跑（需要网络与运行时环境），见 tests/
+	# 测试不在打包期跑（由 CI 独立执行）
 	true
 
 override_dh_auto_install:
 	# ---- 全部先暂存到 debian/tmp，落位交给 dh_install / dh_installdocs ----
-	# 这样目录结构、权限、conffile 都由标准 .install/.docs 文件描述，
-	# 而不是直接往 debian/nsbc/ 里手工堆文件。
-	# ---- C 核心 ----
+	# ---- core ----
 	install -d debian/tmp/usr/lib/nsbc/mod
-	install -m 0755 nsbcd           debian/tmp/usr/lib/nsbc/nsbcd
-	install -m 0755 nsbc_cli        debian/tmp/usr/lib/nsbc/nsbc_cli
+	install -m 0755 nsbcd              debian/tmp/usr/lib/nsbc/nsbcd
+	install -m 0755 nsbc_cli           debian/tmp/usr/lib/nsbc/nsbc_cli
 	install -m 0644 build/mod/mod.load debian/tmp/usr/lib/nsbc/mod/mod.load
-	install -m 0644 build/mod/*.so  debian/tmp/usr/lib/nsbc/mod/
-	# ---- Rust 边车 ----
+	install -m 0644 build/mod/*.so     debian/tmp/usr/lib/nsbc/mod/
+	# ---- sidecar + webui ----
 	install -d debian/tmp/usr/lib/nsbc/web
 	install -m 0755 web/target/release/nsbc-web debian/tmp/usr/lib/nsbc/nsbc-web
 	cp -a web/static debian/tmp/usr/lib/nsbc/web/static
 	# ---- 辅助脚本 / 原始模板 ----
 	install -d debian/tmp/usr/share/nsbc
-	install -m 0644 conf/nsbc.yaml debian/tmp/usr/share/nsbc/nsbc.yaml.template
-	install -m 0755 deploy/systemd/patch_config.py debian/tmp/usr/share/nsbc/patch_config.py
-	install -m 0755 scripts/geoip-update.sh debian/tmp/usr/share/nsbc/geoip-update.sh
-	# ---- Debian 布局的正式配置（绝对路径），随包下发并登记为 conffile ----
-	# 仓库默认配置里的相对路径是按 conf/ 目录解析的（../logs、../tls …），
-	# 而 Debian 把配置放在 /etc/nsbc/nsbc.yaml，基准目录不同 ⇒ 必须全部
-	# 改写成绝对路径，否则日志会落到 /etc/logs、证书会找 /etc/tls。
+	install -m 0644 conf/nsbc.yaml                          debian/tmp/usr/share/nsbc/nsbc.yaml.template
+	install -m 0755 packaging/common/scripts/patch_config.py debian/tmp/usr/share/nsbc/patch_config.py
+	install -m 0755 packaging/common/scripts/geoip-update.sh debian/tmp/usr/share/nsbc/geoip-update.sh
+	# ---- Debian FHS 布局的正式配置（绝对路径），随包下发并登记为 conffile ----
 	install -d debian/tmp/etc/nsbc
-	python3 deploy/systemd/patch_config.py \
+	python3 packaging/common/scripts/patch_config.py \
 	    conf/nsbc.yaml debian/tmp/etc/nsbc/nsbc.yaml \
 	    --ip "" \
 	    --web-bind "0.0.0.0:443" \
@@ -112,20 +82,11 @@ override_dh_auto_install:
 	    --set "system.config_snapshot_dir=/var/lib/nsbc/data/snapshots"
 
 override_dh_installsystemd:
-	# 单元文件放在 debian/nsbc.nsbcd.service / debian/nsbc.nsbc-web.service：
-	# dh_installsystemd 只认 debian/<包名>.<单元名>.service 这种命名，
-	# 装出来是 /lib/systemd/system/nsbcd.service 与 nsbc-web.service。
-	#
-	# --name 只能给一个：实测 `--name=a --name=b` 只有 b 生效（选项是标量，
-	# 后一个覆盖前一个），所以两个单元必须分两趟调用。仍然是同一个二进制包，
-	# 两个单元一起进 /lib/systemd/system。
-	# --no-restart-on-upgrade：升级时不自动重启服务，留给管理员决定。
+	# --name 是标量选项，两个单元必须分两趟调用；升级时不自动重启服务
 	dh_installsystemd --name=nsbcd --no-restart-on-upgrade
 	dh_installsystemd --name=nsbc-web --no-restart-on-upgrade
 
 override_dh_fixperms:
-	# 配置收紧到 0640 root:nsbc（web 初始化向导会写回它）；
-	# 二进制 0750 root:nsbc —— 只有服务账号能跑。
 	chmod 0640 debian/nsbc/etc/nsbc/nsbc.yaml
 	chmod 0750 debian/nsbc/usr/lib/nsbc/nsbcd debian/nsbc/usr/lib/nsbc/nsbc_cli
 	chmod 0755 debian/nsbc/usr/lib/nsbc/nsbc-web

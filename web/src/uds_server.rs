@@ -156,19 +156,16 @@ pub fn start<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'static>(
 
     let push_sock = tokio::net::UnixDatagram::bind(&push_path)?;
     let cmd_sock  = tokio::net::UnixDatagram::bind(&cmd_path)?;
-    /* ★ SO_PASSCRED：后续 recvmsg 才能取到 SCM_CREDENTIALS 的发送方 uid */
+    /* ★ SO_PASSCRED（Linux）：后续 recvmsg 才能取到 SCM_CREDENTIALS 的发送方 uid */
     enable_passcred(&push_sock);
     enable_passcred(&cmd_sock);
 
-    /* ★ P0-10 FIX: chmod 0600 —— 只有属主和 root 能访问 socket 文件。
-     * 默认 bind 后 socket 权限是 0o777 被 umask 截断，但 umask 在不同环境
-     * 下可能宽松（systemd 用户服务 umask=0022 → 0o755 → 任何用户可 sendto）。
-     * 直接 chmod 到 0o600 消除 umask 差异。 */
+    // 安全加固（P0-10）：严格收紧两条 UDS 通道权限为 0600，失败直接返回错误（fail-closed）
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         for p in [&push_path, &cmd_path] {
-            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
             tracing::debug!(path = %p.display(), "UDS socket chmod 0600");
         }
     }
@@ -310,9 +307,9 @@ struct UdsDatagram {
     uid: Option<u32>,
 }
 
-/// 开 SO_PASSCRED：此后每次 recvmsg 都会附带 SCM_CREDENTIALS（发送方真实 uid/gid/pid）。
+/// 开 SO_PASSCRED（仅 Linux 支持）：此后每次 recvmsg 都会附带 SCM_CREDENTIALS（发送方真实 uid/gid/pid）。
 /// 失败只告警不阻断 —— 拿不到凭据时 uds_peer_uid_trusted 走 fail-open（chmod 0600 兜底）。
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn enable_passcred(sock: &tokio::net::UnixDatagram) {
     use std::os::unix::io::AsRawFd;
@@ -334,10 +331,13 @@ fn enable_passcred(sock: &tokio::net::UnixDatagram) {
     }
 }
 
-/// recvmsg + SCM_CREDENTIALS：取发送方 uid 与对端 bind 路径。
+#[cfg(all(unix, not(target_os = "linux")))]
+fn enable_passcred(_sock: &tokio::net::UnixDatagram) {}
+
+/// recvmsg + SCM_CREDENTIALS（Linux）：取发送方 uid 与对端 bind 路径。
 /// tokio UnixDatagram 只暴露 recv_from（拿不到 SCM_CREDENTIALS）；
 /// SO_PEERCRED 在未 connect() 的 DGRAM server socket 上返回 uid=-1，不可用。
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn recvmsg_with_cred(
     fd: std::os::unix::io::RawFd,
@@ -348,15 +348,17 @@ fn recvmsg_with_cred(
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
         iov_len: buf.len(),
     };
-    /* SCM_CREDENTIALS 只有一条 cmsghdr + ucred，128B 足够 */
-    let mut ctrl = [0u8; 128];
+    /* SCM_CREDENTIALS 只有一条 cmsghdr + ucred，按 8 字节对齐避免 Rust 未对齐引用 UB */
+    #[repr(C, align(8))]
+    struct CmsgBuf([u8; 128]);
+    let mut ctrl = CmsgBuf([0u8; 128]);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = &mut sa as *mut _ as *mut libc::c_void;
     msg.msg_namelen = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = ctrl.len() as _;
+    msg.msg_control = ctrl.0.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = ctrl.0.len() as _;
 
     let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
     if n < 0 {
@@ -392,7 +394,11 @@ fn recvmsg_with_cred(
         let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
         while !cmsg.is_null() {
             let hdr = unsafe { &*cmsg };
-            if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_CREDENTIALS {
+            if hdr.cmsg_level == libc::SOL_SOCKET
+                && hdr.cmsg_type == libc::SCM_CREDENTIALS
+                && (hdr.cmsg_len as usize)
+                    >= (unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) } as usize)
+            {
                 let cred = unsafe {
                     std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::ucred)
                 };
@@ -406,9 +412,8 @@ fn recvmsg_with_cred(
     Ok(UdsDatagram { n: n as usize, peer, uid })
 }
 
-/// 收发一体：先等可读，再用 recvmsg 取回 datagram（async_io 负责 EAGAIN 重试与
-/// readiness 清除，避免绕过 tokio 驱动的忙等）。
-#[cfg(unix)]
+/// 收发一体：Linux 走 recvmsg + SCM_CREDENTIALS；非 Linux Unix（如 macOS）退回 recv_from + chmod 0600。
+#[cfg(target_os = "linux")]
 async fn recv_uds_datagram(
     sock: &tokio::net::UnixDatagram,
     buf: &mut [u8],
@@ -419,6 +424,16 @@ async fn recv_uds_datagram(
         recvmsg_with_cred(fd, &mut *buf)
     })
     .await
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn recv_uds_datagram(
+    sock: &tokio::net::UnixDatagram,
+    buf: &mut [u8],
+) -> std::io::Result<UdsDatagram> {
+    let (n, addr) = sock.recv_from(buf).await?;
+    let peer = addr.as_pathname().map(|p| p.to_path_buf());
+    Ok(UdsDatagram { n, peer, uid: None })
 }
 
 /// 校验发送方 uid：同 uid 或 root 可信。拿不到凭据（None）时 fail-open ——

@@ -60,6 +60,7 @@
 - [API 参考](#api-参考)
 - [性能基准](#性能基准)
 - [路线图](#路线图)
+- [开发者指南](#开发者指南)
 - [贡献指南](#贡献指南)
 - [许可证](#许可证)
 - [致谢](#致谢)
@@ -254,7 +255,7 @@ make -j$(nproc)
 > **Docker 开发模式**：`nsbcd` 是 Linux 专用二进制（需要 `epoll`/`eventfd`/`accept4`），
 > 且核心与 Rust 边车之间靠 Unix Domain Socket 通信，必须同处一个 OS 命名空间 ——
 > 所以容器就是我们的开发运行环境，不只是打包形式：
-> `./scripts/docker.sh up` → `https://127.0.0.1:8443`。
+> `./scripts/dev/docker.sh up`（或 `make dev-docker`）→ `https://127.0.0.1:8443`。
 
 ### 3. 构建 nsbc-web（Rust 边车）
 
@@ -276,9 +277,13 @@ rm Cargo.lock # 按自己的依赖版本管理
 make vendor
 
 make build-acme
-# 会自动把 static/ 和 target/release/nsbc-web 复制到上级目录
+# 会自动把 static/（含 UI2）和 target/release/nsbc-web 复制到上级目录
 cd ..
 ```
+
+> **新版 WebUI（UI2）说明**：UI2 源码在 `web/ui2/`，属于构建式前端（编译产物 `web/static/ui2/` 不入库）。
+> - 使用 `make dev-docker`、`make pkg-deb`、`make pkg-rpm`、`make pkg-tar` 时 **UI2 会自动构建打包，无需手动处理**；
+> - 裸机源码开发时，只编后端运行 `make build-core` / `make build-sidecar`（不会触发前端）；需要更新前端时运行 `make build-webui`（**没装 Node.js 也没关系，有 Docker 会自动用容器编好**），或直接 `make build` 全量编译。更多说明见 [web/ui2/README.md](web/ui2/README.md)。
 
 ### 4. 获取数字 TLS 证书（可选但推荐）
 
@@ -342,7 +347,7 @@ nohup ./nsbcd &
 > **运行账号**：核心与边车必须跑在**同一个**账号下 —— 边车要连核心的 UDS，
 > 对端身份对不上时核心会丢帧（表现为边车拉不到配置、核心收不到指令）。
 > 生产部署用 `nsbc` 这个独立系统账号（无登录 shell），见下面的
-> [Debian 包部署](#debian-包部署) 与 `deploy/systemd/install.sh`。
+> [Debian 包部署](#debian-包部署) 与离线包安装器 `packaging/tarball/install.sh`。
 > `nsbc_cli` 直连核心控制口 `/run/nsbc/control.sock`（0600，属主为服务账号）时，
 > 也要以 root 或该账号执行。
 
@@ -616,6 +621,27 @@ nsbc_cli metrics             # dump 内部 metric registry
 - **2027 Q1** —— cachedb 模块 Redis 后端
 - **2027 Q2** —— ARM64 / Raspberry Pi OS 支持
 - **2027 Q2** —— Kubernetes Helm Chart，含 sidecar nsbc-web
+
+---
+
+## 开发者指南
+
+项目根 [Makefile](Makefile) 统一收敛了 **核心（core）/ 边车（sidecar）/ 前端（webui）** 三层构建与打包命令，日常开发可直接按模块独立编译，互不干扰：
+
+| 类别 | 命令 | 说明 |
+|---|---|---|
+| **组件编译** | `make build-core` | 仅编译 C 核心（`nsbcd` + `nsbc_cli` + 动态模块） |
+| | `make build-sidecar` | 仅编译 Rust 边车（`web/target/release/nsbc-web`，**不触发前端构建**） |
+| | `make build-webui` | 仅编译新版前端 UI2（`web/ui2` → `web/static/ui2/`；未装 Node.js 时有 Docker 自动降级容器编译） |
+| | `make build` | 三件套全量编译（`build-core` + `build-sidecar` + `build-webui`） |
+| **开发调试** | `make dev-docker` | 启动本地容器化开发栈（`https://127.0.0.1:8443`，`dev-docker-logs` / `dev-docker-down` 查看日志/停止） |
+| | `make dev-webui` | 启动 UI2 Vite 热更新服务（前端开发详见 [web/ui2/README.md](web/ui2/README.md)） |
+| | `make check` | 运行 C 核心单元测试（另支持 `make asan`、`make tsan`、`make debug`） |
+| **交付打包** | `make pkg-deb` / `make pkg-rpm` | 构建 Debian 12 `.deb` / EL9 `.rpm` 安装包（输出至 `dist/`，自动内置 UI2） |
+| | `make pkg-tar` | 构建通用 Linux 离线包（`dist/nsbc-<ver>-linux-<arch>.tar.gz`） |
+| | `make pkg-docker` | 构建生产运行镜像（宿主机防火墙集成版使用 `make pkg-docker-hostfw`） |
+
+> 兼容提示：历史快捷命令 `make web` / `make build-acme` 仍保留，会在编完边车后将 `nsbc-web` 与 `static/` 复制到项目根目录。
 
 ---
 

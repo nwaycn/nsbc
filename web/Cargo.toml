@@ -67,17 +67,14 @@ rustls-pemfile = "2"
 # Certificate validity computation (time::OffsetDateTime::now_utc() + Duration::days)
 time = { version = ">=0.3.34, <0.4", default-features = false, features = ["std"] }
 
-# ---- Public ACME certificate auto-renewal (experimental, feature-gated) ----
-# Enable: cargo build --features acme
-# Disabled by default: does not affect offline builds (no new crate in vendor/)
-# Before enabling, run on a machine with internet: temporarily comment out replace-with in
-# .cargo/config.toml → cargo generate-lockfile → cargo vendor
-certon = { version = "0.3", optional = true }
+# ---- Public ACME certificate auto-renewal (TLS-ALPN-01 via rustls-acme + ring) ----
+# 复用现有 ring + rustls 0.23 + rcgen 0.13 栈，禁用默认 aws-lc-rs 避免引入 CMake/C 密码库
+rustls-acme = { version = "0.15", default-features = false, features = ["ring", "tls12", "webpki-roots"], optional = true }
 
 [features]
-# Public HTTPS: certon automatically requests certificates from Let's Encrypt/ZeroSSL +
-# background renewal
-acme = ["certon"]
+# Public HTTPS: rustls-acme automatically requests certificates from Let's Encrypt +
+# background renewal via TLS-ALPN-01
+acme = ["rustls-acme"]
 
 [profile.release]
 # 低内存服务器 (2-4GB RAM) 必须这样改:

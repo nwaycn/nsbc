@@ -91,7 +91,7 @@ async fn list_cdrs<C: CoreApi + Clone + 'static>(
         is_malicious: p.malicious,
         sort_by: p.sort_by,
         sort_dir: p.sort_dir,
-        /* ★ P1-32: tenant_id 进查询；None = 不追加过滤（L0 跨租户）*/
+        /* ★ P1-32: tenant_id 进查询；None = 不追加过滤（L2 平台管理员跨租户）*/
         tenant_id: access.tenant_id,
     };
     let (rows, total) = db::query_cdrs(pool, &q, backend)

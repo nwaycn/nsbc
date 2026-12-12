@@ -79,11 +79,9 @@ data class NsbcConfig(
     /** ICE 传输策略 */
     val icePolicy: IceTransportPolicy = IceTransportPolicy.ALL,
     /**
-     * 是否允许自签名证书。
-     * 内网 NSBC 首次启动自动生成自签证书，必须开启才能握手；
-     * 生产接入 CA 证书后建议关闭。
+     * 是否允许自签名证书（默认关闭以防中间人攻击；仅内网测试环境按需显式开启）。
      */
-    val allowSelfSignedCert: Boolean = true,
+    val allowSelfSignedCert: Boolean = false,
     /** 日志级别 */
     val logLevel: LogLevel = LogLevel.INFO
 ) {

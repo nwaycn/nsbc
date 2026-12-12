@@ -18,7 +18,12 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': { target: 'https://127.0.0.1:443', changeOrigin: true, secure: false },
+      // 可通过 NSBC_API_TARGET=https://127.0.0.1:8443 指定对接 Docker 开发栈
+      '/api': {
+        target: process.env.NSBC_API_TARGET || 'https://127.0.0.1:443',
+        changeOrigin: true,
+        secure: false,
+      },
     },
   },
 });

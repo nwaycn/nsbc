@@ -46,11 +46,23 @@ fn valid_config_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
-/// 敏感配置键（P2-14）：直接改变攻击面的键，写操作需 L2。
-/// RBAC 中间件拿不到请求体，无法按 key 分级，故在 handler 内按角色复检。
+/// 敏感配置键：直接改变攻击面或含凭据的键，写操作需 L2，且审计历史脱敏。
 fn is_sensitive_config_key(key: &str) -> bool {
-    const PREFIXES: [&str; 3] = ["security.", "tls.", "sip.listen"];
-    PREFIXES.iter().any(|p| key.starts_with(p))
+    const PREFIXES: [&str; 8] = [
+        "security.",
+        "tls.",
+        "sip.listen",
+        "db.",
+        "auth.",
+        "oam.",
+        "web.",
+        "recording.",
+    ];
+    let lower = key.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("token")
 }
 
 /// Request body (value allows empty-string delete semantics; route layer does not truncate,
@@ -128,14 +140,19 @@ async fn post_config_set<C: CoreApi + Clone + 'static>(
     // identity already recorded independently by the rbac middleware auditor).
     // Silently skipped when DB is not configured; degraded on write failure (do NOT
     // block API success response, avoid audit back-pressure on business flow).
+    let recorded_val = if is_sensitive_config_key(&result.key) {
+        "****"
+    } else {
+        body.value.as_str()
+    };
     if let Err(e) = st
         .db
         .insert_config_history(
-            "api",
+            &id.0.sub,
             if result.changed { "set" } else { "set-noop" },
             &result.key,
             None, // Atomic set cannot pre-read old_value — leave empty
-            &body.value,
+            recorded_val,
         )
         .await
     {

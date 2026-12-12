@@ -256,6 +256,12 @@ static void wake_logger(void)
     pthread_mutex_unlock(&g_wake);
 }
 
+void log_reopen(void)
+{
+    g_reopen_pending = 1;
+    wake_logger();
+}
+
 static void *logger_main(void *arg)
 {
     (void)arg;

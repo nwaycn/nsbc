@@ -60,6 +60,7 @@
 - [API Reference](#api-reference)
 - [Performance Benchmarks](#performance-benchmarks)
 - [Roadmap](#roadmap)
+- [Developer Guide](#developer-guide)
 - [Contributing](#contributing)
 - [License](#license)
 - [Acknowledgements](#acknowledgements)
@@ -257,7 +258,7 @@ make -j$(nproc)
 > `eventfd`, `accept4`), and the core and the Rust web sidecar talk to each other over
 > Unix Domain Sockets — so both have to live in the same OS namespace. That is why the
 > container *is* our development environment, not merely a packaging format:
-> `./scripts/docker.sh up` → `https://127.0.0.1:8443`.
+> `./scripts/dev/docker.sh up` (or `make dev-docker`) → `https://127.0.0.1:8443`.
 
 ### 3. Build nsbc-web (Rust sidecar)
 
@@ -269,9 +270,13 @@ rm Cargo.lock # let each toolchain pick its own dependency versions
 make vendor
 
 make build-acme
-# This copies static/ and target/release/nsbc-web to the parent directory automatically
+# This copies static/ (including UI2) and target/release/nsbc-web to the parent directory automatically
 cd ..
 ```
+
+> **Modern WebUI (UI2) note**: UI2 sources live in `web/ui2/` and compile to `web/static/ui2/` (gitignored).
+> - Docker (`make dev-docker`), `make pkg-deb`, `make pkg-rpm`, and `make pkg-tar` build UI2 automatically — nothing extra required.
+> - For bare-metal development, run `make build-core` / `make build-sidecar` to work on the backend without touching the frontend; run `make build-webui` when updating the UI (works even without Node installed if Docker is available), or `make build` to compile all three. See [web/ui2/README.md](web/ui2/README.md) for a 1-minute guide.
 
 ### 4. Obtain a Digital TLS Certificate (Optional but Recommended)
 
@@ -338,7 +343,7 @@ nohup ./nsbcd &
 > the core receives no commands). Production deployments use the dedicated
 > `nsbc` system account (no login shell); see
 > [Debian package deployment](#debian-package-deployment) and
-> `deploy/systemd/install.sh`. `nsbc_cli` talks to the core control socket
+> `packaging/tarball/install.sh` (shipped inside the offline tarball). `nsbc_cli` talks to the core control socket
 > `/run/nsbc/control.sock` (0600, owned by the service account), so run it as
 > root or as that account.
 
@@ -634,6 +639,27 @@ Measured on a single Intel Xeon E5-2680 v4 (2.4 GHz, 14C/28T), 64 GB RAM, 10 Gbp
 - **Q1 2027** — Redis backend for cachedb module
 - **Q2 2027** — ARM64 / Raspberry Pi OS support
 - **Q2 2027** — Kubernetes Helm chart with sidecar nsbc-web
+
+---
+
+## Developer Guide
+
+The root [Makefile](Makefile) exposes a unified set of targets across **core / sidecar / webui**, so each layer can be built independently without interfering with the others:
+
+| Category | Target | Description |
+|---|---|---|
+| **Components** | `make build-core` | Build the C core only (`nsbcd` + `nsbc_cli` + dynamic modules) |
+| | `make build-sidecar` | Build the Rust sidecar only (`web/target/release/nsbc-web`, **does not trigger frontend builds**) |
+| | `make build-webui` | Build UI2 only (`web/ui2` → `web/static/ui2/`; falls back to a Docker `node:20` container if Node is not installed) |
+| | `make build` | Build all three layers (`build-core` + `build-sidecar` + `build-webui`) |
+| **Dev & Test** | `make dev-docker` | Start the local Docker dev stack (`https://127.0.0.1:8443`; use `dev-docker-logs` / `dev-docker-down` for logs/stop) |
+| | `make dev-webui` | Start the UI2 Vite HMR dev server (see [web/ui2/README.md](web/ui2/README.md)) |
+| | `make check` | Run C core unit tests (also supports `make asan`, `make tsan`, `make debug`) |
+| **Packaging** | `make pkg-deb` / `make pkg-rpm` | Build Debian 12 `.deb` / EL9 `.rpm` packages into `dist/` (UI2 bundled automatically) |
+| | `make pkg-tar` | Build the generic Linux offline tarball (`dist/nsbc-<ver>-linux-<arch>.tar.gz`) |
+| | `make pkg-docker` | Build the production runtime image (use `make pkg-docker-hostfw` for host-firewall integration) |
+
+> Compatibility note: legacy shortcuts `make web` / `make build-acme` remain available and also copy `nsbc-web` and `static/` into the repository root.
 
 ---
 

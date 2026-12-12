@@ -144,6 +144,24 @@ pub(crate) fn valid_cmd_arg(s: &str, max_len: usize, extra: &[char]) -> bool {
         })
 }
 
+/// 严格音频/录音路径参数校验：禁止 `..`、反斜杠、首部 `/` 绝对路径或驱动器盘符，防止路径穿越。
+fn valid_safe_rel_media_path(p: &str, max_len: usize) -> bool {
+    if !valid_cmd_arg(p, max_len, &[]) {
+        return false;
+    }
+    if p.starts_with('/') || p.contains('\\') || p.contains("..") || p.contains(':') {
+        return false;
+    }
+    true
+}
+
+/// 支持管道符 `|` 分隔的播放链，每段均须通过安全相对路径校验。
+fn valid_safe_media_chain(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.split('|').all(|seg| valid_safe_rel_media_path(seg, max_len))
+}
+
 /// Generic L2 action success response (shared by all uuid_* write operations).
 #[derive(Debug, Serialize)]
 struct ActionResponse {
@@ -492,9 +510,9 @@ async fn broadcast<C: CoreApi + Clone + 'static>(
     if !valid_call_id(&id) {
         return Err(ApiError::BadRequest("invalid call id".into()));
     }
-    if !valid_cmd_arg(&body.wav_path, 512, &['|']) {
+    if !valid_safe_media_chain(&body.wav_path, 512) {
         return Err(ApiError::BadRequest(
-            "invalid wav_path (allowed: alnum @ . : - _ + / \\ |)".into(),
+            "invalid wav_path (relative safe path required, no '..' or leading '/')".into(),
         ));
     }
     st.core.call_action(&id, "broadcast", &[&body.wav_path]).await?;
@@ -552,7 +570,7 @@ struct PlaybackBody {
 }
 
 fn valid_playback_wav(w: &str) -> bool {
-    valid_cmd_arg(w, 1024, &['|'])
+    valid_safe_media_chain(w, 1024)
 }
 
 async fn playback<C: CoreApi + Clone + 'static>(
@@ -675,8 +693,12 @@ async fn record<C: CoreApi + Clone + 'static>(
     match act.as_str() {
         "start" => {
             let path = body.path
-                .filter(|p| valid_cmd_arg(p, 512, &[]))
-                .ok_or_else(|| ApiError::BadRequest("path required for start".into()))?;
+                .filter(|p| valid_safe_rel_media_path(p, 512))
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "valid relative path required for start (no '..' or leading '/')".into(),
+                    )
+                })?;
             st.core.call_action(&id, "record", &["start", &path]).await?;
         }
         "stop" => {

@@ -1,0 +1,34 @@
+# GENERATED FROM packaging/common/systemd/nsbc-geoip-update.service.in — DO NOT EDIT DIRECTLY
+# NSBC GeoIP CN 白名单 —— 每日自动更新（配合 nsbc-geoip-update.timer）
+
+[Unit]
+Description=NSBC GeoIP CN whitelist daily update (multi-source fallback + hot-reload)
+After=network-online.target nsbc-web.service nsbcd.service
+Wants=network-online.target
+Requires=nsbcd.service
+
+[Service]
+Type=oneshot
+# 以最小权限服务账号运行，避免 root 操作 nsbc 可写目录导致本地提权
+User=nsbc
+Group=nsbc
+Environment=NSBC_HOME=@BIN_DIR@
+ExecStart=@BIN_DIR@/geoip-update.sh
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=180
+
+# 沙箱加固
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/cache/nsbc-geoip @BIN_DIR@/geo /run/nsbc
+
+[Install]
+WantedBy=multi-user.target

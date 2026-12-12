@@ -32,6 +32,14 @@ async fn static_handler(uri: Uri) -> Response {
     }
     // Prevent directory traversal: strip all ../
     let clean = path.replace("..", "");
+    // 访问 /ui2 时补全尾斜杠，确保 Vite base="/ui2/" 资源路径解析正确
+    if clean == "ui2" {
+        return (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, "/ui2/")],
+        )
+            .into_response();
+    }
     // ui2 是 Vue Router history 模式的 SPA：/ui2/<route> 这类深链在磁盘上没有
     // 对应文件，直接 404 会让「收藏 / 直接贴地址」都用不了 ⇒ 回落到 ui2/index.html，
     // 由前端路由接管。带扩展名的路径（assets/*、*.js）照常按真实文件返回，
@@ -44,6 +52,48 @@ async fn static_handler(uri: Uri) -> Response {
     serve(&clean).await
 }
 
+/// 当 web/static/ui2/index.html 尚未构建时返回友好的自解释提示页，
+/// 避免不熟悉构建式前端的开发者遇到冷冰冰的纯文本 404。
+fn ui2_not_built_response() -> Response {
+    const HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NSBC UI2 尚未构建</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:48px 20px;line-height:1.6}
+  .card{max-width:640px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px 32px;box-shadow:0 4px 16px rgba(15,23,42,.06)}
+  h1{margin:0 0 8px;font-size:20px}
+  p{margin:8px 0;color:#334155}
+  pre{background:#0f172a;color:#e2e8f0;padding:12px 16px;border-radius:8px;overflow:auto;font-size:13px}
+  .btn{display:inline-block;margin-top:12px;padding:8px 16px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:500}
+  .muted{font-size:13px;color:#64748b;margin-top:16px}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>新版控制台（UI2）尚未构建 / UI2 Not Built Yet</h1>
+    <p>UI2 是构建式前端（源码在 <code>web/ui2/</code>，编译产物 <code>web/static/ui2/</code> 不入 Git 仓库）。</p>
+    <p>请在仓库根目录执行以下命令完成编译（<strong>无需安装 Node，有 Docker 也会自动编好</strong>）：</p>
+    <pre>make build-webui</pre>
+    <p>如果使用 <code>make dev-docker</code>、<code>.deb</code>、<code>.rpm</code> 或离线 Tarball，UI2 已自动内置，无需手动编译。</p>
+    <a class="btn" href="/">先访问旧版控制台 / Open Legacy UI</a>
+    <p class="muted">详细说明见仓库 <code>web/ui2/README.md</code></p>
+  </div>
+</body>
+</html>"#;
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        HTML,
+    )
+        .into_response()
+}
+
 async fn serve(rel: &str) -> Response {
     let dir = Path::new(STATIC_DIR);
     let full: PathBuf = dir.join(rel);
@@ -51,7 +101,12 @@ async fn serve(rel: &str) -> Response {
     // Only allow paths inside static/ directory
     let canonical = match full.canonicalize() {
         Ok(p) => p,
-        Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(_) => {
+            if rel == "ui2/index.html" {
+                return ui2_not_built_response();
+            }
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
     };
     let dir_canonical = match dir.canonicalize() {
         Ok(p) => p,

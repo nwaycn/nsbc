@@ -57,7 +57,8 @@ async fn require_loopback(req: Request, next: Next) -> Response {
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .copied();
     let allowed = match peer {
-        Some(addr) => addr.ip().is_loopback(),
+        // 使用 to_canonical 兼容双栈监听下 IPv4-mapped IPv6（::ffff:127.0.0.1）
+        Some(addr) => addr.ip().to_canonical().is_loopback(),
         // ConnectInfo 缺失（oneshot 测试 / 非 TCP 接入）一律拒绝——setup 是管理面
         None => false,
     };

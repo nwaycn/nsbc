@@ -158,25 +158,29 @@ fn run(stmt: &str) -> Result<String, FwError> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Add ONE ip to the nsbc_ban set (v4 or v6 determined by the literal).
+/// 严格校验单 IP 地址，防止任意字符进入 nftables 语句引发命令/语法注入。
+fn parse_valid_ip(ip: &str) -> Result<std::net::IpAddr, FwError> {
+    ip.trim()
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| FwError::nft_failed("validate_ip", "invalid IP address literal".into()))
+}
+
+/// Add ONE ip to the nsbc_ban set (v4 or v6 determined by parsed IpAddr).
 /// No-op if already present.
 pub fn add_ip(ip: &str) -> Result<(), FwError> {
-    if !ipv4(ip) {
-        // assume v6; no prefix-range handling (we only hand single IPs)
-        run(&format!("add element {NFT_SET_V6} {{ {ip} }}"))?;
-    } else {
-        run(&format!("add element {NFT_SET_V4} {{ {ip} }}"))?;
-    }
+    match parse_valid_ip(ip)? {
+        std::net::IpAddr::V4(v4) => run(&format!("add element {NFT_SET_V4} {{ {v4} }}"))?,
+        std::net::IpAddr::V6(v6) => run(&format!("add element {NFT_SET_V6} {{ {v6} }}"))?,
+    };
     Ok(())
 }
 
 /// Remove ONE ip from the nsbc_ban set.
 /// No-op if absent.
 pub fn remove_ip(ip: &str) -> Result<(), FwError> {
-    let r = if !ipv4(ip) {
-        run(&format!("delete element {NFT_SET_V6} {{ {ip} }}"))
-    } else {
-        run(&format!("delete element {NFT_SET_V4} {{ {ip} }}"))
+    let r = match parse_valid_ip(ip)? {
+        std::net::IpAddr::V4(v4) => run(&format!("delete element {NFT_SET_V4} {{ {v4} }}")),
+        std::net::IpAddr::V6(v6) => run(&format!("delete element {NFT_SET_V6} {{ {v6} }}")),
     };
     // "No such file" on delete means IP wasn't in set — silent.
     match r {

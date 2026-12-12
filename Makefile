@@ -58,16 +58,20 @@ endif
 
 # =====================================================================
 # Auto-configure: if config.mk missing and configure script exists, run it.
-# Skip for 'make clean' — cleaning should not regenerate config.
+# Skip for clean / container packaging / webui / verification goals so
+# macOS or container-driven packaging never requires host Linux headers.
 # =====================================================================
 HAVE_CONFIGURE := $(wildcard ./configure)
 HAVE_CONFIG_MK := $(wildcard $(CONFIG_MK))
+NO_AUTOCONF_GOALS := clean web-clean build-webui dev-webui dev-docker dev-docker-down dev-docker-logs \
+                     verify-packaging sync-systemd stage pkg-deb pkg-rpm pkg-tar \
+                     pkg-docker pkg-docker-hostfw deb rpm tarball checksums
 
-ifneq ($(filter clean,$(MAKECMDGOALS)),clean)
+ifeq ($(filter $(NO_AUTOCONF_GOALS),$(MAKECMDGOALS)),)
 ifeq ($(HAVE_CONFIG_MK),)
 ifeq ($(HAVE_CONFIGURE),./configure)
-$(info [Makefile] $(CONFIG_MK) not found — auto-running ./configure ...)
-_configure_rc := $(shell mkdir -p $(CONFIG_DIR) && ./configure >&2; echo $$?)
+$(info [Makefile] $(CONFIG_MK) not found — auto-running bash ./configure ...)
+_configure_rc := $(shell mkdir -p $(CONFIG_DIR) && bash ./configure >&2; echo $$?)
 $(if $(filter 0,$(_configure_rc)),,$(error ./configure failed (exit $(_configure_rc)) — fix dependencies or run manually))
 endif
 endif
@@ -205,7 +209,14 @@ LIB_SRCS := $(filter-out src/core/main.c,$(SRCS))
 HDRS     := $(shell find src/include -name '*.h')
 
 CFLAGS  += -std=gnu99 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-array-bounds \
-           -Wno-missing-braces -Wno-missing-field-initializers -O2 -g -pthread
+           -Wno-missing-braces -Wno-missing-field-initializers -O2 -g -pthread \
+           -Wformat -Wformat-security
+# Linux 生产构建默认开启二进制安全加固（栈金丝雀 / FORTIFY / Full RELRO / 不可执行栈）
+UNAME_S := $(shell uname -s 2>/dev/null)
+ifeq ($(UNAME_S),Linux)
+CFLAGS  += -fstack-protector-strong -Wno-unused-result
+LDFLAGS += -Wl,-z,relro,-z,now -Wl,-z,noexecstack
+endif
 GCC_VER := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | awk -F. '{print $$1*100+$$2}')
 ifeq ($(shell test $(GCC_VER) -ge 409 && echo 1),1)
 CFLAGS += -Wno-format-truncation
@@ -246,6 +257,12 @@ endif
 ifeq ($(NSBC_WITH_BCG729),1)
 CPPFLAGS += -DHAVE_BCG729 -I3rd/bcg729/include -I3rd/bcg729/src
 $(BUILD)/3rd/bcg729/src/%.o: CFLAGS += -Wno-error -Wno-unused-parameter -Wno-maybe-uninitialized
+endif
+
+# Linux 生产构建在 CPPFLAGS 末尾统一覆写 _FORTIFY_SOURCE=2，
+# 兼容 GCC 13+ 内置 _FORTIFY_SOURCE=3 及 dpkg-buildflags 外部传入的 CPPFLAGS
+ifeq ($(UNAME_S),Linux)
+override CPPFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 endif
 
 # sanitizer variants
@@ -291,7 +308,13 @@ CLI_CPPFLAGS =
 CLI_LDLIBS   = -lpthread -ledit
 endif
 
-.PHONY: all check clean asan tsan ubsan debug install cli modules sync-mod web web-acme web-check web-clean build-acme
+.PHONY: all check clean asan tsan ubsan debug install cli modules sync-mod \
+        web web-acme web-check web-clean build-acme \
+        build build-core build-sidecar build-webui dev-webui \
+        dev-docker dev-docker-down dev-docker-logs \
+        verify-packaging sync-systemd stage \
+        pkg-deb pkg-rpm pkg-tar pkg-docker pkg-docker-hostfw \
+        deb rpm tarball checksums
 
 # mod.load must be generated before .so build — configure always writes it,
 # but as a safety net we also add an explicit Make fallback here.
@@ -445,6 +468,16 @@ $(BUILD)/%.o: %.c $(HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 
+# 内部共享头文件不在 src/include/ 下，显式补齐增量构建依赖
+$(BUILD)/src/sip/b2b%.o: src/sip/b2b_internal.h
+$(BUILD)/tests/unit/t_b2b_split: src/sip/b2b_internal.h
+$(BUILD)/src/media/bridge/media_bridge.o: src/media/bridge/bridge_internal.h
+$(BUILD)/src/media/bridge/bridge_%.o: src/media/bridge/bridge_internal.h
+$(BUILD)/tests/unit/t_media_bridge_split: src/media/bridge/bridge_internal.h
+$(BUILD)/src/mod/security/security.o: src/mod/security/sec_internal.h
+$(BUILD)/src/mod/security/sec_%.o: src/mod/security/sec_internal.h
+$(BUILD)/tests/unit/t_security_split: src/mod/security/sec_internal.h
+
 $(BUILD)/tests/unit/%: tests/unit/%.c $(OBJS) $(HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I src/core $(LDFLAGS) -o $@ $< $(OBJS) $(LDLIBS)
@@ -476,7 +509,7 @@ debug:
 	@echo "   clean: rm -rf build-debug"
 
 
-PREFIX ?= /usr/local
+PREFIX ?= /opt/nsbc
 DESTDIR ?=
 
 # WITH_WEB=1 (default)  → install 同时构建安装 nsbc-web (需要 Rust stable toolchain)
@@ -484,28 +517,46 @@ DESTDIR ?=
 WITH_WEB ?= 1
 
 # ============================================================
-# nsbc-web 快捷目标（根目录直接调 web/Makefile 对应 target）
-#   make web          → cd web && make build         (默认带 acme)
-#   make web-acme     → cd web && make build-acme     (显式 acme，等价)
-#   make web-check    → cd web && make check
-#   make web-clean    → cd web && make clean
-#   make build-acme   → C core all + web-acme (一键全编译 + 产物到根目录)
-# 注意: web-acme/build-acme 都会把 nsbc-web + static 复制到项目根，
-#       和 nsbcd/nsbc_cli 并列，这样 ./nsbc-web -c conf/nsbc.yaml 直接跑
+# 统一构建体系入口（core / sidecar / webui，统一标准版构建）
+#   ARCH       ?= amd64     # amd64 | arm64
+#   DISTRO     ?= debian12  # debian12 | el9（stage / pkg-tar 用）
+#   WITH_WEBUI ?= 1         # 0 可显式跳过前端构建
 # ============================================================
+WITH_WEBUI            ?= 1
+ARCH                  ?= amd64
+DISTRO                ?= el9
+DOCKER_TAG            ?= nsbc:local
+
+build-core: all
+
+build-sidecar:
+	@echo "=== [sidecar] cargo build --release --locked --bin nsbc-web --features acme ==="
+	@cd web && cargo build --release --locked --bin nsbc-web --features acme
+
+build-webui:
+	@bash scripts/build/build-webui.sh
+
+dev-webui:
+	@bash scripts/build/build-webui.sh --dev
+
+build: build-core build-sidecar build-webui
+
+# 兼容既有开发快捷目标（指向 sidecar；WITH_WEBUI=1 时顺带编 UI2，缺 Node/Docker 仅警告不中断）
 web:
-	@echo "=== [nsbc-web] build (acme mode) ==="
-	$(MAKE) -C web build
+	@echo "=== [sidecar] build (acme mode) ==="
+	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
+	$(MAKE) -C web build WITH_WEBUI=0
 	cp -f web/target/release/nsbc-web .
 	cp -rf web/static .
-	@echo "✅ nsbc-web + static → ./ (和 nsbcd/nsbc_cli 并列)"
+	@echo "✅ nsbc-web + static（含 ui2）→ ./ (和 nsbcd/nsbc_cli 并列)"
 
 web-acme:
-	@echo "=== [nsbc-web] build-acme (public ACME TLS-ALPN-01) ==="
-	$(MAKE) -C web build-acme
+	@echo "=== [sidecar] build-acme (public ACME TLS-ALPN-01) ==="
+	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
+	$(MAKE) -C web build-acme WITH_WEBUI=0
 	cp -f web/target/release/nsbc-web .
 	cp -rf web/static .
-	@echo "✅ nsbc-web + static → ./ (和 nsbcd/nsbc_cli 并列)"
+	@echo "✅ nsbc-web + static（含 ui2）→ ./ (和 nsbcd/nsbc_cli 并列)"
 
 web-check:
 	$(MAKE) -C web check
@@ -513,30 +564,34 @@ web-check:
 web-clean:
 	$(MAKE) -C web clean
 
-# build-acme: 一键编 C core + web-acme (公网部署最常用)
 build-acme: all web-acme
 
+# install: 与运行期约定一致的同级布局（nsbcd 与 mod/ 同级，默认装入 /opt/nsbc）
+# 生产宿主机部署建议直接使用 `make pkg-deb` / `make pkg-rpm` / `make pkg-tar` + install.sh
 install: $(TARGET) $(CLI_TARGET)
-	install -d $(DESTDIR)$(PREFIX)/sbin $(DESTDIR)/etc/nsbc
-	install -m 0755 $(TARGET) $(DESTDIR)$(PREFIX)/sbin/nsbcd
-	install -m 0755 $(CLI_TARGET) $(DESTDIR)$(PREFIX)/sbin/nsbc_cli
-	install -m 0644 configs/nsbc.yaml $(DESTDIR)/etc/nsbc/nsbc.yaml
-ifeq ($(NSBC_WITH_DLOPEN),1)
-	install -d $(DESTDIR)$(PREFIX)/lib/nsbc
-	@if [ -d $(BUILD)/mod ]; then \
-	  for so in $(BUILD)/mod/*.so; do install -m 0644 $$so $(DESTDIR)$(PREFIX)/lib/nsbc/; done; \
+	install -d $(DESTDIR)$(PREFIX)/conf $(DESTDIR)$(PREFIX)/mod $(DESTDIR)$(PREFIX)/web
+	install -m 0755 $(TARGET) $(DESTDIR)$(PREFIX)/nsbcd
+	install -m 0755 $(CLI_TARGET) $(DESTDIR)$(PREFIX)/nsbc_cli
+	@if [ ! -f $(DESTDIR)$(PREFIX)/conf/nsbc.yaml ]; then \
+	  install -m 0644 conf/nsbc.yaml $(DESTDIR)$(PREFIX)/conf/nsbc.yaml; \
 	fi
-	install -d $(DESTDIR)$(PREFIX)/etc/nsbc/mod
-	@if [ -f $(BUILD)/mod/mod.load ]; then install -m 0644 $(BUILD)/mod/mod.load $(DESTDIR)$(PREFIX)/etc/nsbc/mod/mod.load; fi
+ifeq ($(NSBC_WITH_DLOPEN),1)
+	@if [ -d $(BUILD)/mod ]; then \
+	  for so in $(BUILD)/mod/*.so; do install -m 0644 $$so $(DESTDIR)$(PREFIX)/mod/; done; \
+	fi
+	@if [ -f $(BUILD)/mod/mod.load ]; then install -m 0644 $(BUILD)/mod/mod.load $(DESTDIR)$(PREFIX)/mod/mod.load; fi
 endif
 ifeq ($(WITH_WEB),1)
 	@echo ""
-	@echo "=== WITH_WEB=1 → build + install nsbc-web ==="
-	$(MAKE) -C web build
-	$(MAKE) -C web install PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)
-	@echo "✅ nsbc-web 已安装到 $(DESTDIR)$(PREFIX)/web/  (二进制 + static/)"
+	@echo "=== WITH_WEB=1 → build + install sidecar & webui ==="
+	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
+	$(MAKE) build-sidecar
+	install -m 0755 web/target/release/nsbc-web $(DESTDIR)$(PREFIX)/nsbc-web
+	rm -rf $(DESTDIR)$(PREFIX)/web/static
+	cp -a web/static $(DESTDIR)$(PREFIX)/web/static
+	@echo "✅ NSBC 已安装到 $(DESTDIR)$(PREFIX)/ (nsbcd + mod/ + nsbc-web + web/static/)"
 else
-	@echo "WITH_WEB=0 → 跳过 nsbc-web。如需安装: cd web && make install"
+	@echo "WITH_WEB=0 → 跳过 sidecar。如需安装边车: make build-sidecar"
 endif
 
 clean:
@@ -544,13 +599,66 @@ clean:
 	$(MAKE) -C web clean
 
 # ============================================================
-# deb: 构建 Debian 包（.deb）
-#   make deb          → 容器内 dpkg-buildpackage（amd64）
-#   make deb ARCH=arm64
-# 产物：dist/nsbc_<version>_<arch>.deb
-# 为什么走容器：C 核心是 Linux 专用（epoll/eventfd），且 dpkg-buildpackage
-# 只在 Debian 系存在 —— macOS 开发机上两者都没有。
+# 本地开发容器栈（ops/compose）
 # ============================================================
-deb:
-	@bash scripts/build-deb.sh $(ARCH)
+dev-docker:
+	@bash scripts/dev/docker.sh up
+
+dev-docker-down:
+	@bash scripts/dev/docker.sh down
+
+dev-docker-logs:
+	@bash scripts/dev/docker.sh logs
+
+# ============================================================
+# 打包一致性检查与模板同步
+# ============================================================
+sync-systemd:
+	@bash scripts/build/render-systemd.sh --sync-debian
+
+verify-packaging:
+	@bash scripts/release/bump-version.sh --check
+	@bash scripts/build/render-systemd.sh --check
+
+# ============================================================
+# 全形态构建与打包（产物统一输出到 dist/，不污染源码根目录）
+#   make stage        DISTRO=debian12|el9 ARCH=amd64|arm64
+#   make pkg-deb      ARCH=amd64|arm64
+#   make pkg-rpm      ARCH=amd64|arm64
+#   make pkg-tar      DISTRO=debian12|el9 ARCH=amd64|arm64
+#   make pkg-docker   DOCKER_TAG=nsbc:local
+#   make pkg-docker-hostfw DOCKER_TAG=nsbc:hostfw
+#   make checksums
+# ============================================================
+stage:
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/stage.sh --distro "$(DISTRO)" --arch "$(ARCH)"
+
+pkg-deb:
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-deb.sh --arch "$(ARCH)"
+
+pkg-rpm:
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-rpm.sh --arch "$(ARCH)"
+
+pkg-tar:
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-tar.sh --distro "$(DISTRO)" --arch "$(ARCH)"
+
+pkg-docker:
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-docker.sh --target runtime --tag "$(DOCKER_TAG)"
+
+pkg-docker-hostfw:
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	  bash scripts/build/pkg-docker.sh --target runtime-hostfw --tag "$(DOCKER_TAG)"
+
+checksums:
+	@bash scripts/release/checksums.sh
+
+# 简写别名（兼容历史 `make deb`）
+deb: pkg-deb
+rpm: pkg-rpm
+tarball: pkg-tar
 

@@ -214,9 +214,14 @@ int sig_reload_tls_certs(struct nsbc_ctx *ctx);
  * 原 on_signal 在 reactor 线程内联执行 cfg_reload_file + TLS 重载 +
  * cfg_sync_after_reload（UDS 最长 2s）→ epoll 停转 → UDP 队列溢出。
  * 改后：reactor 只投递，worker 线程做完整 reload。 */
-static void reload_worker_job(void *arg)
+/* 原子串行化 SIGHUP reload：防止连续 SIGHUP 并发投递同一静态 g_reload_job 引发数据竞争/Double-Free */
+static int g_reload_inflight = 0;
+static int g_reload_pending  = 0;
+
+static void reload_exec_once(void)
 {
-    (void)arg;
+    /* 配合 logrotate：nsbcd_signal_init 接管了 SIGHUP，这里显式重开日志文件 */
+    log_reopen();
     const char *bad = NULL;
     int rc = cfg_reload_file(g_ctx->cfg, g_cfgpath, &bad);
     if (rc == NSBC_OK) {
@@ -233,7 +238,23 @@ static void reload_worker_job(void *arg)
         llog(LOG_WARN, "core", "reload rejected rc=%d bad=%s", rc, bad ? bad : "-");
     }
 }
-/* 静态 job — 零 malloc，reactor 线程可安全持有到 worker 取走 */
+
+static void reload_worker_job(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        __atomic_store_n(&g_reload_pending, 0, __ATOMIC_RELEASE);
+        reload_exec_once();
+        if (!__atomic_load_n(&g_reload_pending, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&g_reload_inflight, 0, __ATOMIC_RELEASE);
+            /* 释放后复检一次，防止释放前瞬间新到的 SIGHUP 被漏掉 */
+            if (!__atomic_load_n(&g_reload_pending, __ATOMIC_ACQUIRE) ||
+                __atomic_exchange_n(&g_reload_inflight, 1, __ATOMIC_ACQ_REL) != 0)
+                break;
+        }
+    }
+}
+/* 静态 job — 零 malloc，受 g_reload_inflight 保护，同一时刻最多在途 1 份 */
 static worker_job_t g_reload_job = { reload_worker_job, NULL };
 
 /* reload/UDS 线程取全局上下文（app_ctx.h 声明）。
@@ -291,11 +312,11 @@ static void on_signal(int fd, uint32_t ev, void *arg)
     (void)n;
     if (nsbcd_signal_reload_pending()) {
         nsbcd_signal_reload_clear();
-        /* ★ P1-24 FIX: reload 投递到 wpool worker，reactor 线程不阻塞 ~2s。
-         * 静态 job（零 malloc），reactor 持有的只是指针；reload_worker_job
-         * 内部做 YAML parse + TLS 重载 + UDS 同步。cfg_sync.c 512KB 栈缓冲
-         * 已单独改堆分配。wpool 未就绪时 fallback 内联。 */
-        if (g_ctx && g_ctx->wpool && wpool_size(g_ctx->wpool) > 0 &&
+        /* ★ P1-24 FIX + 串行去重：已有 reload 在途时仅标记 pending，避免并发重入静态 g_reload_job */
+        if (__atomic_exchange_n(&g_reload_inflight, 1, __ATOMIC_ACQ_REL) != 0) {
+            __atomic_store_n(&g_reload_pending, 1, __ATOMIC_RELEASE);
+            llog(LOG_INFO, "core", "SIGHUP reload already in flight; coalesced");
+        } else if (g_ctx && g_ctx->wpool && wpool_size(g_ctx->wpool) > 0 &&
             wpool_submit_any(g_ctx->wpool, &g_reload_job) == NSBC_OK) {
             log_audit("system", "config-reload", "SIGHUP scheduled on wpool");
         } else {

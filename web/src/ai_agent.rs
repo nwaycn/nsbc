@@ -36,8 +36,6 @@ where
     // Skip history when subscribing (only care about future events) to avoid burst
     // processing at startup.
     let mut rx = state.vad_tx.subscribe();
-    // Drop the Lagged history (only care about real-time VAD state changes)
-    let _ = rx.recv();
 
     tokio::spawn(async move {
         info!("ai_agent: barge-in listener started (P0: VAD_EVENT → uuid_mute)");

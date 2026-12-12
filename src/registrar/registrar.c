@@ -1422,14 +1422,11 @@ reg_auth_ok:
                 static __thread char last_pub[256];
                 static __thread uint64_t last_log_ms;
                 uint64_t now_ms = now * 1000ULL;
-                /* 先更新缓存 → 再比较，保证终止符总是有效 */
-                strncpy(last_aor, b.aor, sizeof(last_aor) - 1);
-                last_aor[sizeof(last_aor) - 1] = '\0';
-                strncpy(last_pub, b.public_contact, sizeof(last_pub) - 1);
-                last_pub[sizeof(last_pub) - 1] = '\0';
+                /* 先比较再更新缓存（snprintf 保证 '\0' 终止，避免先覆写导致 same 恒为 1） */
                 int same = (strcmp(last_aor, b.aor) == 0 && strcmp(last_pub, b.public_contact) == 0);
                 if (!same || now_ms - last_log_ms > 30000) {
-                    /* ★ P1-28 FIX: strncpy 已移到 if 外（L1393-1396），这里只更新时间戳 */
+                    snprintf(last_aor, sizeof(last_aor), "%s", b.aor);
+                    snprintf(last_pub, sizeof(last_pub), "%s", b.public_contact);
                     last_log_ms = now_ms;
                     llog(LOG_DEBUG, "reg",
                          "NAT detected contact=%s → public_contact=%s src=%s via_recv=%s",

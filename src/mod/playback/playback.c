@@ -40,23 +40,24 @@ static app_rc_t app_playback_exec(app_ctx_t *c, const char *data, void *ud)
     if (data && data[0]) {
         char *dup = strdup(data);
         if (!dup) return APP_RC_FAILED;
-        char *tok = strtok(dup, "|");
+        char *saveptr = NULL;
+        char *tok = strtok_r(dup, "|", &saveptr);
         if (tok) {
             wav_path = tok;
-            tok = strtok(NULL, "|");
+            tok = strtok_r(NULL, "|", &saveptr);
             if (tok) {
                 /* side 参数：0=A, 1=B, both/-1=双腿 */
                 if (strcasecmp(tok, "both") == 0 || strcmp(tok, "-1") == 0)
                     side = PB_SIDE_BOTH;
                 else
                     side = atoi(tok);
-                tok = strtok(NULL, "|");
+                tok = strtok_r(NULL, "|", &saveptr);
                 if (tok) {
                     loop = atoi(tok);
                 }
             }
         }
-        if (wav_path) wav_path = strdup(wav_path); /* 独立拷贝（dup 会被 strtok 修改）*/
+        if (wav_path) wav_path = strdup(wav_path); /* 独立拷贝（dup 会被 strtok_r 修改）*/
         free(dup);
     }
 
@@ -144,30 +145,31 @@ static app_rc_t app_playback_chain_exec(app_ctx_t *c, const char *data, void *ud
     const char **list = (const char **)calloc(cap, sizeof(*list));
     if (!list) { free(dup); return APP_RC_FAILED; }
     int n = 0;
-    char *tok = strtok(dup, "|");
+    char *saveptr = NULL;
+    char *tok = strtok_r(dup, "|", &saveptr);
     while (tok) {
         while (*tok == ' ') tok++;
-        char *end = tok + strlen(tok) - 1;
-        while (end > tok && *end == ' ') *end = '\0';
+        size_t tlen = strlen(tok);
+        while (tlen > 0 && tok[tlen - 1] == ' ') tok[--tlen] = '\0';
         if (n + 1 >= cap) {
             cap *= 2;
-            list = (const char **)realloc(list, cap * sizeof(*list));
-            if (!list) break;
+            const char **nl = (const char **)realloc(list, (size_t)cap * sizeof(*list));
+            if (!nl) { free(list); free(dup); return APP_RC_FAILED; }
+            list = nl;
         }
         list[n++] = tok;
-        tok = strtok(NULL, "|");
+        tok = strtok_r(NULL, "|", &saveptr);
     }
-    free(dup);
 
-    if (n == 0) { free(list); return APP_RC_FAILED; }
+    if (n == 0) { free(list); free(dup); return APP_RC_FAILED; }
 
     pb_stop_if_playing(c->call_key);
 
-    /* P0：依次启动（注意 pb_start_chain 当前也是 P0 简化实现，
-     * 实际是并行播第一个文件，后续文件调用方自己决定）*/
+    /* P0：依次启动（dup 必须在 pb_start_chain 用完 list[] 后再释放，避免悬垂指针 UAF） */
     pb_ctx_t *pb = NULL;
     int rc = pb_start_chain(c->call_key, list, n, PB_SIDE_BOTH, &pb);
     free(list);
+    free(dup);
     if (rc != NSBC_OK) {
         llog(LOG_WARN, "pb", "app_playback_chain FAIL call=%p rc=%d", c->call_key, rc);
         return APP_RC_FAILED;

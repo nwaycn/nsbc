@@ -78,11 +78,8 @@ import BrandLogo from '@/components/BrandLogo.vue';
 const router = useRouter();
 const { login, state: auth } = useAuth();
 
-// 旧版：web/static/js/app-core.js:1117
-//   const loginForm = reactive({ username: 'admin', password: 'admin', captcha_code: '' });
-// 旧版密码框默认预填 'admin'，实测确认（登录页 input[autocomplete=current-password].value === 'admin'）。
-// 这里保持同口径，避免两版登录页初始状态不一致。
-const form = reactive({ username: 'admin', password: 'admin', captcha_code: '' });
+// 安全修复：禁止在生产登录表单预填默认密码
+const form = reactive({ username: '', password: '', captcha_code: '' });
 const captchaSvg = ref('');
 const captchaId = ref('');
 const loading = ref(false);

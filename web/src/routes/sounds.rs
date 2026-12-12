@@ -51,15 +51,39 @@ fn is_allowed_ext(name: &str) -> bool {
     ALLOWED_EXT.iter().any(|e| lower.ends_with(&format!(".{e}")))
 }
 
+fn is_valid_sound_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_valid_audio_magic(name: &str, bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".wav") {
+        bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+    } else if lower.ends_with(".mp3") {
+        bytes.starts_with(b"ID3")
+            || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    } else if lower.ends_with(".opus") {
+        bytes.starts_with(b"OggS")
+    } else if lower.ends_with(".gsm") {
+        // GSM 06.10 帧首高 4 位固定为 0xD (0xD0..=0xDF)
+        (bytes[0] & 0xF0) == 0xD0
+    } else {
+        false
+    }
+}
+
 fn safe_join(root: &Path, name: &str) -> Result<PathBuf, String> {
-    if name.is_empty() {
-        return Err("empty filename".into());
-    }
-    if name.contains('/') || name.contains('\\') {
-        return Err(format!("path separator in filename '{name}'"));
-    }
-    if name.contains("..") {
-        return Err(format!("'..' in filename '{name}'"));
+    if !is_valid_sound_name(name) {
+        return Err("invalid filename (allowed: A-Z a-z 0-9 . _ -)".into());
     }
     let candidate = root.join(name);
     let root_canon = root.canonicalize()
@@ -93,7 +117,7 @@ async fn list<C: CoreApi + Clone + Send + Sync + 'static>(
     let mut files: Vec<SoundFile> = Vec::new();
 
     if !root.exists() {
-        return Ok(Json(json!({ "files": [], "root": root.display().to_string() })));
+        return Ok(Json(json!({ "files": [], "root": "sounds" })));
     }
 
     let mut rd = std::fs::read_dir(root).map_err(|e| {
@@ -122,7 +146,7 @@ async fn list<C: CoreApi + Clone + Send + Sync + 'static>(
 
     Ok(Json(json!({
         "files": files,
-        "root": root.display().to_string(),
+        "root": "sounds",
         "allowed_ext": ALLOWED_EXT,
     })))
 }
@@ -152,7 +176,7 @@ fn unique_name_if_exists(root: &Path, name: &str) -> String {
         std::thread::yield_now();
     }
     // Ultimate fallback — append random counter
-    format!("{stem}_{}_{ext}", "ZZZZZZ")
+    format!("{stem}_ZZZZZZ.{ext}")
 }
 
 /// PUT /sounds/:name — upload (body = raw file bytes)
@@ -169,6 +193,11 @@ async fn upload<C: CoreApi + Clone + Send + Sync + 'static>(
 ) -> Result<impl IntoResponse, ApiError> {
     tracing::info!(name = %name, size = body.len(), "sounds/upload hit");
 
+    if !is_valid_sound_name(&name) {
+        return Err(ApiError::BadRequest(
+            "invalid filename (allowed: A-Z a-z 0-9 . _ -, max 128 chars)".into(),
+        ));
+    }
     if !is_allowed_ext(&name) {
         tracing::warn!(name = %name, "sounds/upload rejected: bad extension");
         return Err(ApiError::BadRequest(format!(
@@ -176,6 +205,12 @@ async fn upload<C: CoreApi + Clone + Send + Sync + 'static>(
             Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("?"),
             ALLOWED_EXT.join(", ")
         )));
+    }
+    if !is_valid_audio_magic(&name, &body) {
+        tracing::warn!(name = %name, "sounds/upload rejected: audio header magic mismatch");
+        return Err(ApiError::BadRequest(
+            "file content does not match declared audio format".into(),
+        ));
     }
     if body.len() > MAX_UPLOAD_BYTES {
         return Err(ApiError::BadRequest(format!(

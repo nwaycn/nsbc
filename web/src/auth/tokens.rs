@@ -10,8 +10,8 @@
 //! Only carries required session claims: sub (account name), role (0/1/2), iat/exp, jti, typ.
 //! Does NOT carry any sensitive information (tokens may appear in gateway logs, REQ-WEB-018).
 //!
-//! ★ P1-32: tenant_id 新增 — None 表示平台管理员（L0），可跨租户；
-//!   Some(id) 表示租户内账号（L1/L2），查询必须追加 tenant_id 过滤。
+//! ★ P1-32: tenant_id 新增 — None 表示平台管理员（L2），可跨租户；
+//!   Some(id) 表示租户内账号（L0/L1），查询必须追加 tenant_id 过滤。
 
 use std::time::Duration;
 
@@ -112,7 +112,7 @@ impl TokenSvc {
 
     /// Sign a pair of tokens; returns (access, refresh) each as (string, payload),
     /// caller is responsible for registering refresh jti into the server-side session table.
-    /// ★ P1-32: tenant_id 必须显式传入；L0 平台管理员传 None。
+    /// ★ P1-32: tenant_id 必须显式传入；L2 平台管理员传 None。
     pub fn issue_pair(
         &self,
         sub: &str,

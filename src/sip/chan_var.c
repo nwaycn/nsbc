@@ -149,7 +149,7 @@ int chan_var_set(chan_var_t *v, int leg, const char *key, const char *value)
     pthread_mutex_lock(&v->lock);
     /* 查已有 entry —— 直接覆写 val（同 arena 对象复用） */
     for (chan_var_entry_t *e = v->buckets[b]; e; e = e->next) {
-        if (memcmp(e->key, fkey, sizeof(e->key)) == 0) {
+        if (strcmp(e->key, fkey) == 0) {
             snprintf(e->val, sizeof(e->val), "%s", value);
             pthread_mutex_unlock(&v->lock);
             return NSBC_OK;
@@ -180,7 +180,7 @@ int chan_var_get(chan_var_t *v, int leg, const char *key,
     uint32_t b = cv_hash(fkey, strlen(fkey));
     pthread_mutex_lock(&v->lock);
     for (chan_var_entry_t *e = v->buckets[b]; e; e = e->next) {
-        if (memcmp(e->key, fkey, sizeof(e->key)) == 0) {
+        if (strcmp(e->key, fkey) == 0) {
             size_t n = strlen(e->val);
             if (n >= out_cap) n = out_cap - 1;
             memcpy(out, e->val, n);
@@ -206,7 +206,7 @@ int chan_var_unset(chan_var_t *v, int leg, const char *key)
     pthread_mutex_lock(&v->lock);
     chan_var_entry_t *prev = NULL;
     for (chan_var_entry_t *e = v->buckets[b]; e; prev = e, e = e->next) {
-        if (memcmp(e->key, fkey, sizeof(e->key)) == 0) {
+        if (strcmp(e->key, fkey) == 0) {
             if (prev) prev->next = e->next;
             else v->buckets[b] = e->next;
             v->count--;
