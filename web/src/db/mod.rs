@@ -20,8 +20,10 @@ use tracing::{info, warn};
 
 mod batch;
 mod billing_sec;
+pub(super) mod builder;
 mod cdr;
 mod dialect;
+mod ext;
 mod pbx_config;
 mod schema;
 mod sip_entities;
@@ -36,9 +38,19 @@ pub use billing_sec::{
     SecurityBlacklistUpdate, SecurityConfig, TrunkRateOverride, TrunkRateOverrideCreate,
 };
 #[allow(unused_imports)]
-pub use cdr::{query_cdrs, query_recordings, CdrQuery, CdrRow, RecordingQuery, RecordingRow};
+pub use cdr::{CdrQuery, CdrRow, RecordingQuery, RecordingRow};
+#[cfg(test)]
 #[allow(unused_imports)]
-pub use dialect::{fix_ph, ha1_of};
+pub use cdr::{query_cdrs, query_recordings};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use dialect::{fix_ph, validate_db_name};
+#[cfg(not(test))]
+use dialect::fix_ph;
+#[allow(unused_imports)]
+pub use dialect::ha1_of;
+#[allow(unused_imports)]
+pub use ext::{ExtKeyRow, WebhookRow};
 #[allow(unused_imports)]
 pub use pbx_config::{
     AiBackend, AiBackendCreate, AiBackendUpdate, DialplanRule, DialplanRuleCreate,
@@ -215,8 +227,47 @@ impl Db {
         }
     }
 
-    /// Get the underlying pool reference. Returns None when not configured.
-    pub fn pool(&self) -> Option<&Pool<Any>> { self.pool.as_ref().map(|a| a.as_ref()) }
+    /// 判断数据库连接池是否可用（供上层路由/中间件做 503 降级判断，避免暴露原始连接池）。
+    pub fn is_available(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// 供路由层做一行式 503 守卫：`st.db.require_available().ok_or(ApiError::DbUnavailable)?;`。
+    pub fn require_available(&self) -> Option<()> {
+        self.pool.as_ref().map(|_| ())
+    }
+
+    /// 获取底层连接池引用。非测试构建下仅限 `db` 模块内部使用，
+    /// 由编译器阻止路由/中间件直接执行原始 SQL。
+    #[cfg(not(test))]
+    fn pool(&self) -> Option<&Pool<Any>> {
+        self.pool.as_ref().map(|a| a.as_ref())
+    }
+
+    /// 获取底层连接池引用（测试环境开放供集成测试构造夹具）。
+    #[cfg(test)]
+    pub fn pool(&self) -> Option<&Pool<Any>> {
+        self.pool.as_ref().map(|a| a.as_ref())
+    }
+
+    /// 查询话单分页列表（收口入口，内部委派至 `cdr::query_cdrs`）。
+    pub async fn query_cdrs(&self, q: &CdrQuery) -> Result<(Vec<CdrRow>, i64), sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        cdr::query_cdrs(pool, q, self.backend()).await
+    }
+
+    /// 查询录音分页列表（收口入口，内部委派至 `cdr::query_recordings`）。
+    pub async fn query_recordings(
+        &self,
+        q: &RecordingQuery,
+    ) -> Result<(Vec<RecordingRow>, i64), sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        cdr::query_recordings(pool, q, self.backend()).await
+    }
 
     /// Backend type name: sqlite / postgres / mysql / none.
     pub fn backend(&self) -> &'static str {

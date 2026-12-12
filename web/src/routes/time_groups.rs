@@ -40,7 +40,7 @@ pub struct ListQuery {
 pub async fn list<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>, Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let enabled = match q.enabled.as_deref() { Some("true") => Some(true), Some("false") => Some(false), _ => None };
     let (items, total) = st.db
         .list_time_groups(enabled, q.keyword.as_deref(), q.limit.unwrap_or(50).clamp(1, 500), q.offset.unwrap_or(0).max(0))
@@ -51,7 +51,7 @@ pub async fn list<C: CoreApi + Clone + Send + Sync>(
 pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>, Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_time_group(id).await.map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("time group not found".into()))?;
     Ok(Json(row))
@@ -60,7 +60,7 @@ pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
 pub async fn create<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>, Json(body): Json<crate::db::TimeGroupCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.create_time_group(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref de) = e {
             let m = de.message().to_ascii_lowercase();
@@ -76,7 +76,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>, Path(id): Path<i64>,
     Json(body): Json<crate::db::TimeGroupUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.update_time_group(id, body).await.map_err(|e| match e {
         sqlx::Error::RowNotFound => ApiError::NotFound("time group not found".into()),
         other => ApiError::Db(other.to_string()),
@@ -88,7 +88,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync>(
 pub async fn delete_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>, Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     if !st.db.delete_time_group(id).await.map_err(|e| ApiError::Db(e.to_string()))? {
         return Err(ApiError::NotFound("time group not found".into()));
     }
@@ -99,7 +99,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync>(
 pub async fn reload<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_time_groups().await.map_err(|e| ApiError::Db(e.to_string()))?;
     tracing::info!(count = rows.len(), "time-groups.reload — UDS not wired");
     Ok(Json(json!({ "loaded": rows.len(), "uds_wired": false })))

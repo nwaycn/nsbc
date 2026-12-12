@@ -46,7 +46,7 @@ pub async fn list<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let (items, total) = st.db
         .list_gateways(q.keyword.as_deref(), q.limit.unwrap_or(50).clamp(1, 500), q.offset.unwrap_or(0).max(0))
         .await.map_err(|e| ApiError::Db(e.to_string()))?;
@@ -57,7 +57,7 @@ pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_gateway(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("gateway not found".into()))?;
@@ -68,7 +68,7 @@ pub async fn create<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<crate::db::GatewayCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.create_gateway(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref db_err) = e {
             let msg = db_err.message().to_ascii_lowercase();
@@ -91,7 +91,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<crate::db::GatewayUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.update_gateway(id, body).await.map_err(|e| match e {
         sqlx::Error::RowNotFound => ApiError::NotFound("gateway not found".into()),
         other => ApiError::Db(other.to_string()),
@@ -108,7 +108,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let deleted = st.db.delete_gateway(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     if !deleted {
@@ -124,7 +124,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
 pub async fn reload<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_gateways().await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     let json = serde_json::to_string(&rows).map_err(|e| ApiError::Db(e.to_string()))?;

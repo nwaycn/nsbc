@@ -349,6 +349,32 @@ pub(super) fn strip_returning(sql: &str) -> String {
     }
 }
 
+/// 校验自动建库时的数据库名：严格字符白名单（`[A-Za-z_][A-Za-z0-9_-]{0,63}`），
+/// 替代原先的黑名单去引号策略，防止 DSN 被篡改时向 `CREATE DATABASE` 注入任意 SQL。
+pub fn validate_db_name(name: &str) -> Result<&str, sqlx::Error> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(sqlx::Error::Configuration(
+            format!("invalid database name length: {name}").into(),
+        ));
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err(sqlx::Error::Configuration(
+            format!("invalid database name (must start with ASCII letter or '_'): {name}").into(),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(sqlx::Error::Configuration(
+            format!("invalid database name (only [A-Za-z0-9_-] allowed): {name}").into(),
+        ));
+    }
+    Ok(name)
+}
+
 /// Extract the database name from a DSN, replace it with the admin DB (postgres/mysql),
 /// connect and run CREATE DATABASE. Success returns Ok(()).
 ///   postgres://user:pass@host:5432/nsbcdb  → first connect to postgres → CREATE DATABASE nsbcdb
@@ -361,6 +387,9 @@ pub(super) async fn auto_create_database(dsn: &str, backend: &str) -> Result<(),
         .as_ref()
         .and_then(|d| d.path.strip_prefix('/').map(|s| s.to_string()))
         .ok_or_else(|| sqlx::Error::Configuration("cannot parse database name from DSN".into()))?;
+
+    // 在建立管理连接前先做白名单校验，拒绝任何非法字符
+    let safe_name = validate_db_name(&db_name)?;
 
     // Replace the path with the default admin DB, build a temporary connection
     let admin_default = match backend {
@@ -382,16 +411,13 @@ pub(super) async fn auto_create_database(dsn: &str, backend: &str) -> Result<(),
         }
     };
 
-    info!(backend = %backend, database = %db_name, "connecting admin database to create database");
+    info!(backend = %backend, database = %safe_name, "connecting admin database to create database");
     let admin_pool = Pool::<Any>::connect(&admin_dsn).await?;
-    // CREATE DATABASE cannot use prepared statements (most backends don't support it)
-    let escaped = db_name.replace('`', "").replace('"', "").replace('\'', "");
-    if escaped.is_empty() || escaped.len() > 64 {
-        return Err(sqlx::Error::Configuration(format!("invalid database name: {db_name}").into()));
-    }
+    // CREATE DATABASE cannot use prepared statements (most backends don't support it);
+    // safe_name 已通过 [A-Za-z_][A-Za-z0-9_-]{0,63} 白名单校验。
     let sql = match backend {
-        "postgres" => format!("CREATE DATABASE \"{escaped}\" WITH ENCODING 'UTF8'"),
-        "mysql"    => format!("CREATE DATABASE `{escaped}` DEFAULT CHARSET utf8mb4"),
+        "postgres" => format!("CREATE DATABASE \"{safe_name}\" WITH ENCODING 'UTF8'"),
+        "mysql"    => format!("CREATE DATABASE `{safe_name}` DEFAULT CHARSET utf8mb4"),
         _ => unreachable!(),
     };
     sqlx::query(&sql).execute(&admin_pool).await?;

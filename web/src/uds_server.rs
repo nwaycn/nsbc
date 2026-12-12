@@ -825,7 +825,7 @@ async fn dispatch_push<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
     let kind = root.get("kind").and_then(|x| x.as_str()).unwrap_or("");
     let body = root.get("payload").cloned().unwrap_or(serde_json::Value::Null);
 
-    if state.db.pool().is_none() {
+    if !state.db.is_available() {
         return Err("DB not configured".into());
     }
     tracing::debug!(kind, "UDS frame received, payload_len={}", payload.len());
@@ -903,7 +903,7 @@ async fn dispatch_cmd_req<C: crate::coreclient::CoreApi + Clone + Send + Sync + 
             if user.is_empty() {
                 return Ok(serde_json::json!({"ok": false, "reason": "bad_request"}).to_string());
             }
-            if state.db.pool().is_none() {
+            if !state.db.is_available() {
                 return Ok(serde_json::json!({"ok": false, "reason": "db_error"}).to_string());
             }
             let row = match state.db.get_extension_by_eaor(user, realm).await {
@@ -938,7 +938,7 @@ async fn dispatch_cmd_req<C: crate::coreclient::CoreApi + Clone + Send + Sync + 
          * 其他 7 张小表（gateways/trunks/dprules/profiles/queues/ivr_menus/
          * security_blacklist）加起来 < 100KB，UDS 单帧完全装得下。 */
         "cfg.pull_all" => {
-            if state.db.pool().is_none() {
+            if !state.db.is_available() {
                 return Ok(serde_json::json!({"ok": false, "reason": "db_not_ready"}).to_string());
             }
             // 大表 extensions 不分发（走独立 extensions.reload）

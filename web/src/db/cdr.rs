@@ -2,7 +2,7 @@
 
 use sqlx::{Any, Pool, Row};
 
-use super::dialect::fix_ph;
+use super::builder::{like_contains, Filters, SqlParam};
 
 /// CDR record (SELECT output structure).
 #[derive(Clone, Debug, sqlx::FromRow, serde::Serialize)]
@@ -65,7 +65,7 @@ impl CdrQuery {
     }
 }
 
-/// Execute CDR query (dynamic WHERE clause, parameterized to avoid injection).
+/// Execute CDR query（通过只收 `&'static str` 完整子句的 [`Filters`] 构造动态 WHERE，所见即所得且防注入）。
 pub async fn query_cdrs(
     pool: &Pool<Any>,
     q: &CdrQuery,
@@ -73,13 +73,7 @@ pub async fn query_cdrs(
 ) -> Result<(Vec<CdrRow>, i64), sqlx::Error> {
     let q = q.clone().normalized();
 
-    // Build WHERE clause dynamically with `?` placeholders; the final SQL is passed
-    // through fix_ph() below so PostgreSQL receives `$N` while MySQL/SQLite keep `?`.
-    // (sqlx::Any does NOT rewrite placeholders by itself.)
-    // Mixing '$N' and manually replaced LIMIT/OFFSET placeholders breaks Any's
-    // per-backend mapping — on SQLite this can silently drop the LIMIT clause.
-    let mut where_clauses: Vec<String> = Vec::new();
-    let mut binds: Vec<String> = Vec::new();
+    let mut filters = Filters::new();
 
     /* ★ P1-32: 租户过滤强制在最前面（L0=None 不过滤）；兼容 JSON 畸形行与数字/字符串类型 */
     if let Some(tid) = q.tenant_id {
@@ -90,146 +84,129 @@ pub async fn query_cdrs(
             "postgres" => "metadata LIKE '{%' AND (metadata::jsonb ->> 'tenant_id') = ?",
             _ => "json_valid(metadata) AND CAST(json_extract(metadata, '$.tenant_id') AS TEXT) = ?",
         };
-        where_clauses.push(predicate.to_string());
-        binds.push(tid.to_string());
+        filters.and(predicate, tid.to_string());
     }
 
     if let Some(c) = &q.caller {
-        where_clauses.push("caller LIKE ?".to_string());
-        binds.push(format!("%{}%", c));
+        filters.and("caller LIKE ? ESCAPE '!'", like_contains(c));
     }
     if let Some(c) = &q.callee {
-        where_clauses.push("callee LIKE ?".to_string());
-        binds.push(format!("%{}%", c));
+        filters.and("callee LIKE ? ESCAPE '!'", like_contains(c));
     }
     if let Some(cid) = &q.call_id {
-        where_clauses.push("call_id LIKE ?".to_string());
-        binds.push(format!("%{}%", cid));
+        filters.and("call_id LIKE ? ESCAPE '!'", like_contains(cid));
     }
     if let Some(f) = &q.from {
-        where_clauses.push("start_time >= ?".to_string());
-        binds.push(f.clone());
+        filters.and("start_time >= ?", f);
     }
     if let Some(t) = &q.to {
-        where_clauses.push("start_time <= ?".to_string());
-        binds.push(t.clone());
+        filters.and("start_time <= ?", t);
     }
     /* REQ-SEC-005: disposition filter — cause_text 列就是 "answered"/"failed"/"busy" */
     if let Some(d) = &q.disposition {
-        where_clauses.push("cause_text = ?".to_string());
-        binds.push(d.clone());
+        filters.and("cause_text = ?", d);
     }
     if let Some(want) = q.is_malicious {
-        let predicate = match backend {
-            "mysql" => {
-                "CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.is_malicious')) = 'INTEGER' \
-                 THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.is_malicious')) AS SIGNED) \
-                 ELSE 0 END"
-            }
+        match backend {
             "postgres" => {
-                if want == 1 {
+                let predicate = if want == 1 {
                     "COALESCE(metadata ~ '\"is_malicious\"[[:space:]]*:[[:space:]]*1([[:space:],}]|$)', FALSE)"
                 } else if want == 0 {
                     "NOT COALESCE(metadata ~ '\"is_malicious\"[[:space:]]*:[[:space:]]*1([[:space:],}]|$)', FALSE)"
                 } else {
                     "FALSE"
-                }
+                };
+                filters.raw(predicate);
+            }
+            "mysql" => {
+                filters.and(
+                    "CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.is_malicious')) = 'INTEGER' \
+                     THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.is_malicious')) AS SIGNED) \
+                     ELSE 0 END = ?",
+                    want,
+                );
             }
             _ => {
-                "CASE WHEN json_valid(metadata) THEN \
-                   CASE WHEN json_type(metadata, '$.is_malicious') = 'integer' \
-                     THEN CAST(json_extract(metadata, '$.is_malicious') AS INTEGER) \
-                     ELSE 0 END \
-                 ELSE 0 END"
+                filters.and(
+                    "CASE WHEN json_valid(metadata) THEN \
+                       CASE WHEN json_type(metadata, '$.is_malicious') = 'integer' \
+                         THEN CAST(json_extract(metadata, '$.is_malicious') AS INTEGER) \
+                         ELSE 0 END \
+                     ELSE 0 END = ?",
+                    want,
+                );
             }
-        };
-        if backend == "postgres" {
-            where_clauses.push(predicate.to_string());
-        } else {
-            where_clauses.push(format!("{predicate} = {}", want));
         }
     }
     if let Some(ip) = &q.from_ip {
-        let expression = match backend {
+        let predicate = match backend {
             "mysql" => {
-                "CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.from_ip')) = 'STRING' \
-                 THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.from_ip')) ELSE '' END"
+                "LOCATE(LOWER(?), LOWER(CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.from_ip')) = 'STRING' \
+                 THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.from_ip')) ELSE '' END)) > 0"
             }
             "postgres" => {
-                "COALESCE(substring(metadata from '\"from_ip\"[[:space:]]*:[[:space:]]*\"([^\"]*)\"'), '')"
+                "strpos(LOWER(COALESCE(substring(metadata from '\"from_ip\"[[:space:]]*:[[:space:]]*\"([^\"]*)\"'), '')), LOWER(?)) > 0"
             }
             _ => {
-                "CASE WHEN json_valid(metadata) THEN \
+                "instr(LOWER(CASE WHEN json_valid(metadata) THEN \
                    CASE WHEN json_type(metadata, '$.from_ip') = 'text' \
                      THEN json_extract(metadata, '$.from_ip') ELSE '' END \
-                 ELSE '' END"
+                 ELSE '' END), LOWER(?)) > 0"
             }
         };
-        let predicate = match backend {
-            "mysql" => format!("LOCATE(LOWER(?), LOWER({expression})) > 0"),
-            "postgres" => format!("strpos(LOWER({expression}), LOWER(?)) > 0"),
-            _ => format!("instr(LOWER({expression}), LOWER(?)) > 0"),
-        };
-        where_clauses.push(predicate);
-        binds.push(ip.clone());
+        filters.and(predicate, ip);
     }
 
-    // 数值过滤放在最后，绑定为 i64（String 绑定 INTEGER 列在 PostgreSQL 上直接 500）。
-    // 具体值在 count/rows 查询处按同一顺序绑定，这里只负责拼 WHERE。
-    if q.duration_min.is_some() {
-        where_clauses.push("duration_sec >= ?".to_string());
+    // 数值过滤：直接按 i64 绑定（String 绑定 INTEGER 列在 PostgreSQL 上会 500）
+    if let Some(min) = q.duration_min {
+        filters.and("duration_sec >= ?", min);
     }
-    if q.duration_max.is_some() {
-        where_clauses.push("duration_sec <= ?".to_string());
+    if let Some(max) = q.duration_max {
+        filters.and("duration_sec <= ?", max);
     }
 
-    let where_sql = if where_clauses.is_empty() {
-        String::new()
-    } else {
-        "WHERE ".to_string() + &where_clauses.join(" AND ")
+    // Count 与分页共享同一份 Filters，占位符与参数绑定 100% 同步
+    let count_sql = filters.render("SELECT COUNT(*) FROM cdr", "", backend);
+    let total: i64 = filters
+        .bind_query_scalar::<i64>(&count_sql, &[])
+        .fetch_one(pool)
+        .await?;
+
+    /* ---- 动态 ORDER BY（编译期 &'static str 白名单）---- */
+    let order_limit: &'static str = match (q.sort_by.as_deref(), q.sort_dir.as_deref()) {
+        (Some("duration" | "duration_sec"), Some("asc")) => {
+            "ORDER BY duration_sec ASC, start_time DESC LIMIT ? OFFSET ?"
+        }
+        (Some("duration" | "duration_sec"), _) => {
+            "ORDER BY duration_sec DESC, start_time DESC LIMIT ? OFFSET ?"
+        }
+        (Some("answer" | "answer_time"), Some("asc")) => {
+            "ORDER BY answer_time ASC, start_time DESC LIMIT ? OFFSET ?"
+        }
+        (Some("answer" | "answer_time"), _) => {
+            "ORDER BY answer_time DESC, start_time DESC LIMIT ? OFFSET ?"
+        }
+        (Some("caller"), Some("asc")) => "ORDER BY caller ASC, start_time DESC LIMIT ? OFFSET ?",
+        (Some("caller"), _) => "ORDER BY caller DESC, start_time DESC LIMIT ? OFFSET ?",
+        (Some("callee"), Some("asc")) => "ORDER BY callee ASC, start_time DESC LIMIT ? OFFSET ?",
+        (Some("callee"), _) => "ORDER BY callee DESC, start_time DESC LIMIT ? OFFSET ?",
+        (_, Some("asc")) => "ORDER BY start_time ASC LIMIT ? OFFSET ?",
+        _ => "ORDER BY start_time DESC LIMIT ? OFFSET ?",
     };
 
-    let binds_strs: Vec<&str> = binds.iter().map(|s| s.as_str()).collect();
-
-    // Count and pagination use the same backend-aware metadata predicates.
-    let count_sql = fix_ph(&format!("SELECT COUNT(*) FROM cdr {where_sql}"), backend);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
-    for b in &binds_strs { count_q = count_q.bind(b); }
-    if let Some(min) = q.duration_min { count_q = count_q.bind(min); }
-    if let Some(max) = q.duration_max { count_q = count_q.bind(max); }
-    let total: i64 = count_q.fetch_one(pool).await?;
-
-    /* ---- 动态 ORDER BY（sort_by + sort_dir）----
-     * 安全：白名单列名（只允许 start_time/duration_sec/answer_time/caller/callee），
-     * 直接拼进 SQL（不是用户输入 bind），所以必须硬编码白名单。 */
-    let sort_col = match q.sort_by.as_deref() {
-        Some("duration") | Some("duration_sec") => "duration_sec",
-        Some("answer") | Some("answer_time") => "answer_time",
-        Some("caller") => "caller",
-        Some("callee") => "callee",
-        _ => "start_time",  /* 默认 */
-    };
-    let sort_dir = match q.sort_dir.as_deref() {
-        Some("asc") => "ASC",
-        _ => "DESC",  /* 默认 */
-    };
-    let order_by = format!("ORDER BY {sort_col} {sort_dir}, start_time DESC");
-
-    let rows_sql = fix_ph(&format!(
+    let rows_sql = filters.render(
         "SELECT call_id, a_call_id, b_call_id, caller, callee, \
                 start_time, answer_time, end_time, duration_sec, billsec, \
                 cause_code, cause_text, leg_a_final, leg_b_final, metadata \
-         FROM cdr {where_sql} {order_by} LIMIT ? OFFSET ?"
-    ), backend);
-
-    let rows_raw: Vec<CdrRowRaw> = {
-        let mut rows_q = sqlx::query_as::<_, CdrRowRaw>(&rows_sql);
-        for b in &binds_strs { rows_q = rows_q.bind(b); }
-        if let Some(min) = q.duration_min { rows_q = rows_q.bind(min); }
-        if let Some(max) = q.duration_max { rows_q = rows_q.bind(max); }
-        rows_q = rows_q.bind(q.limit as i64).bind(q.offset as i64);
-        rows_q.fetch_all(pool).await?
-    };
+         FROM cdr",
+        order_limit,
+        backend,
+    );
+    let page_params = [SqlParam::I64(q.limit as i64), SqlParam::I64(q.offset as i64)];
+    let rows_raw: Vec<CdrRowRaw> = filters
+        .bind_query_as::<CdrRowRaw>(&rows_sql, &page_params)
+        .fetch_all(pool)
+        .await?;
 
     let rows: Vec<CdrRow> = rows_raw.into_iter()
         .map(|raw| {
@@ -345,81 +322,73 @@ pub async fn query_recordings(
     //   PG      metadata ->> 'rec_path'  (jsonb text operator)
     //   MySQL   JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.rec_path'))
     //   SQLite  json_extract(metadata, '$.rec_path')
-    let (rec_path_sql, has_rec_sql): (&str, &str) = match backend {
+    let (select_sql, has_rec_sql): (&'static str, &'static str) = match backend {
         "postgres" => (
-            "CASE WHEN metadata LIKE '{%' THEN (metadata::jsonb ->> 'rec_path') ELSE NULL END",
+            "SELECT call_id, caller, callee, start_time, end_time, duration_sec, \
+                    cause_code, cause_text, metadata, \
+                    CASE WHEN metadata LIKE '{%' THEN (metadata::jsonb ->> 'rec_path') ELSE NULL END AS rec_path \
+             FROM cdr",
             "metadata LIKE '{%' AND COALESCE(metadata::jsonb ->> 'rec_path', '') != ''",
         ),
         "mysql" => (
-            "JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.rec_path'))",
+            "SELECT call_id, caller, callee, start_time, end_time, duration_sec, \
+                    cause_code, cause_text, metadata, \
+                    JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.rec_path')) AS rec_path \
+             FROM cdr",
             "JSON_VALID(metadata) AND JSON_TYPE(JSON_EXTRACT(metadata, '$.rec_path')) = 'STRING' AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.rec_path')) != ''",
         ),
         _ => (
-            "json_extract(metadata, '$.rec_path')",
+            "SELECT call_id, caller, callee, start_time, end_time, duration_sec, \
+                    cause_code, cause_text, metadata, \
+                    json_extract(metadata, '$.rec_path') AS rec_path \
+             FROM cdr",
             "json_valid(metadata) AND COALESCE(json_extract(metadata, '$.rec_path'), '') != ''",
         ),
     };
 
-    // Dynamic WHERE clause (has_rec_sql is a fixed condition; caller/callee/from/to are optional conditions)
-    let mut where_clauses: Vec<String> = vec![has_rec_sql.to_string()];
-    let mut binds: Vec<String> = Vec::new();
-    let mut idx: u32 = 0;
-
-    let add = |cond: &str, val: String, where_clauses: &mut Vec<String>,
-                   binds: &mut Vec<String>, idx: &mut u32| {
-        *idx += 1;
-        where_clauses.push(format!("{cond} ${idx}"));
-        binds.push(val);
-    };
+    let mut filters = Filters::new();
+    filters.raw(has_rec_sql);
 
     /* ★ P1-32: 租户过滤（同 CDR，补齐 '=' 运算符及 PG jsonb/SQLite json_valid 防护） */
     if let Some(tid) = q.tenant_id {
         let predicate = match backend {
-            "mysql" => "JSON_VALID(metadata) AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.tenant_id')) =",
-            "postgres" => "metadata LIKE '{%' AND (metadata::jsonb ->> 'tenant_id') =",
-            _ => "json_valid(metadata) AND CAST(json_extract(metadata, '$.tenant_id') AS TEXT) =",
+            "mysql" => "JSON_VALID(metadata) AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.tenant_id')) = ?",
+            "postgres" => "metadata LIKE '{%' AND (metadata::jsonb ->> 'tenant_id') = ?",
+            _ => "json_valid(metadata) AND CAST(json_extract(metadata, '$.tenant_id') AS TEXT) = ?",
         };
-        add(predicate, tid.to_string(), &mut where_clauses, &mut binds, &mut idx);
+        filters.and(predicate, tid.to_string());
     }
 
     if let Some(c) = &q.caller {
-        add("caller LIKE", format!("%{c}%"), &mut where_clauses, &mut binds, &mut idx);
+        filters.and("caller LIKE ? ESCAPE '!'", like_contains(c));
     }
     if let Some(c) = &q.callee {
-        add("callee LIKE", format!("%{c}%"), &mut where_clauses, &mut binds, &mut idx);
+        filters.and("callee LIKE ? ESCAPE '!'", like_contains(c));
     }
     if let Some(f) = &q.from {
-        add("start_time >=", f.clone(), &mut where_clauses, &mut binds, &mut idx);
+        filters.and("start_time >= ?", f);
     }
     if let Some(t) = &q.to {
-        add("start_time <=", t.clone(), &mut where_clauses, &mut binds, &mut idx);
+        filters.and("start_time <= ?", t);
     }
 
-    let where_sql = format!("WHERE {}", where_clauses.join(" AND "));
-
-    // COUNT — reuse the same WHERE + binds (no extra placeholders)
-    let count_sql = fix_ph(&format!("SELECT COUNT(*) FROM cdr {where_sql}"), backend);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
-    for b in &binds { count_q = count_q.bind(b.as_str()); }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    // COUNT — 与 ROWS 共享同一 Filters
+    let count_sql = filters.render("SELECT COUNT(*) FROM cdr", "", backend);
+    let total: i64 = filters
+        .bind_query_scalar::<i64>(&count_sql, &[])
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
 
     // ROWS
-    let last_l = idx + 1;  // LIMIT
-    let last_o = idx + 2;  // OFFSET
-    let rows_sql = fix_ph(&format!(
-        "SELECT call_id, caller, callee, start_time, end_time, duration_sec, \
-                cause_code, cause_text, metadata, \
-                {rec_path_sql} AS rec_path \
-         FROM cdr {where_sql} \
-         ORDER BY start_time DESC \
-         LIMIT ${last_l} OFFSET ${last_o}"
-    ), backend);
-    let mut rows_q = sqlx::query::<sqlx::Any>(&rows_sql);
-    for b in &binds { rows_q = rows_q.bind(b.as_str()); }
-    rows_q = rows_q.bind(limit).bind(offset);
+    let rows_sql = filters.render(select_sql, "ORDER BY start_time DESC LIMIT ? OFFSET ?", backend);
+    let page_params = [SqlParam::I64(limit), SqlParam::I64(offset)];
 
     let mut out: Vec<RecordingRow> = Vec::new();
-    let mut rows = rows_q.fetch_all(pool).await?;
+    let mut rows = filters
+        .bind_query(&rows_sql, &page_params)
+        .fetch_all(pool)
+        .await?;
     for row in rows.drain(..) {
         let call_id: String           = row.try_get("call_id")?;
         let caller: String            = row.try_get::<Option<String>, _>("caller").ok().flatten().unwrap_or_default();

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::Identity;
-use crate::db::{self, CdrQuery};
+use crate::db::CdrQuery;
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, CoreApi};
 
@@ -74,8 +74,9 @@ async fn list_cdrs<C: CoreApi + Clone + 'static>(
     Extension(Identity(access)): Extension<Identity>,
     Query(p): Query<CdrQueryParams>,
 ) -> ApiResult<Json<Value>> {
-    let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
-    let backend = st.db.backend();
+    if !st.db.is_available() {
+        return Err(ApiError::DbUnavailable);
+    }
     let q = CdrQuery {
         caller: p.caller,
         callee: p.callee,
@@ -94,7 +95,9 @@ async fn list_cdrs<C: CoreApi + Clone + 'static>(
         /* ★ P1-32: tenant_id 进查询；None = 不追加过滤（L2 平台管理员跨租户）*/
         tenant_id: access.tenant_id,
     };
-    let (rows, total) = db::query_cdrs(pool, &q, backend)
+    let (rows, total) = st
+        .db
+        .query_cdrs(&q)
         .await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     Ok(Json(json!({

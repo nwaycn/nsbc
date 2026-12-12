@@ -108,7 +108,7 @@ async fn list_rates<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<RateListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let enabled = match q.enabled.as_deref() {
         Some("true")  => Some(true),
@@ -129,7 +129,7 @@ async fn get_rate<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_rate(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("rate not found".into()))?;
@@ -140,7 +140,7 @@ async fn create_rate<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<RateTableCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.create_rate(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref db_err) = e {
@@ -167,7 +167,7 @@ async fn update_rate<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<RateTableUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.update_rate(id, body).await.map_err(|e| {
         match e {
@@ -197,7 +197,7 @@ async fn delete_rate<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.get_rate(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
@@ -224,7 +224,7 @@ async fn delete_rate<C: CoreApi + Clone + Send + Sync + 'static>(
 async fn reload_rates<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_rates().await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     let json = serde_json::to_string(&rows).map_err(|e| ApiError::Db(e.to_string()))?;
@@ -281,7 +281,7 @@ async fn list_accounts<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<AccountListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let limit  = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
 
@@ -296,7 +296,7 @@ async fn get_account<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_account(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("account not found".into()))?;
@@ -308,7 +308,7 @@ async fn open_account<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<AccountCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     // account_key 会拼进 UDS 命令（"account.open <key> ..."）：严格校验字符集
     if body.account_key.is_empty()
@@ -359,7 +359,7 @@ async fn topup_account<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<TopupBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     // Look up account first (existence check + fetch key)
     let acct = st.db.get_account(id).await
@@ -401,7 +401,7 @@ async fn refund_account<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<RefundBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     // 退款金额必须正数且在合理上限内（防整数溢出）
     if body.delta_uc <= 0 || body.delta_uc > 1_000_000_000_000_000 {
@@ -452,7 +452,7 @@ async fn update_account<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<AccountCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.update_account(id, &body.description, body.credit_limit_uc).await
         .map_err(|e| ApiError::Db(e.to_string()))?
@@ -477,7 +477,7 @@ async fn close_account<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.get_account(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
@@ -561,7 +561,7 @@ async fn list_rate_plans<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<RatePlanListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let enabled = match q.enabled.as_deref() {
         Some("true")  => Some(true),
@@ -582,7 +582,7 @@ async fn get_rate_plan<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_rate_plan(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("rate plan not found".into()))?;
@@ -593,7 +593,7 @@ async fn create_rate_plan<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<RatePlanCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.create_rate_plan(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref db_err) = e {
@@ -614,7 +614,7 @@ async fn update_rate_plan<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<RatePlanUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.update_rate_plan(
         id,
@@ -643,7 +643,7 @@ async fn delete_rate_plan<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     // Pre-check: plan must not have entries
     let entry_count = st.db.count_rate_plan_entries_for_plan(id).await
@@ -666,7 +666,7 @@ async fn delete_rate_plan<C: CoreApi + Clone + Send + Sync + 'static>(
 async fn reload_rate_plans<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_rate_plans().await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     let json = serde_json::to_string(&rows).map_err(|e| ApiError::Db(e.to_string()))?;
@@ -692,7 +692,7 @@ async fn list_rate_plan_entries<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<RatePlanEntryListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let enabled = match q.enabled.as_deref() {
         Some("true")  => Some(true),
@@ -713,7 +713,7 @@ async fn get_rate_plan_entry<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_rate_plan_entry(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("rate plan entry not found".into()))?;
@@ -724,7 +724,7 @@ async fn create_rate_plan_entry<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<RatePlanEntryCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let row = st.db.create_rate_plan_entry(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref db_err) = e {
@@ -744,7 +744,7 @@ async fn delete_rate_plan_entry<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let deleted = st.db.delete_rate_plan_entry(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?;
@@ -760,7 +760,7 @@ async fn delete_rate_plan_entry<C: CoreApi + Clone + Send + Sync + 'static>(
 async fn reload_rate_plan_entries<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_rate_plan_entries().await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     let json = serde_json::to_string(&rows).map_err(|e| ApiError::Db(e.to_string()))?;
@@ -787,7 +787,7 @@ async fn list_transactions<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<TransactionListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
     let limit  = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);

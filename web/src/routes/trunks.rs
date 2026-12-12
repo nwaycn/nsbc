@@ -48,7 +48,7 @@ pub async fn list<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let enabled = match q.enabled.as_deref() {
         Some("true")  => Some(true),
         Some("false") => Some(false),
@@ -71,7 +71,7 @@ pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.get_trunk(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("trunk not found".into()))?;
@@ -82,7 +82,7 @@ pub async fn create<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<crate::db::TrunkCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.create_trunk(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref db_err) = e {
             let msg = db_err.message().to_ascii_lowercase();
@@ -105,7 +105,7 @@ pub async fn update<C: CoreApi + Clone + Send + Sync + 'static>(
     Path(id): Path<i64>,
     Json(body): Json<crate::db::TrunkUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let row = st.db.update_trunk(id, body).await.map_err(|e| match e {
         sqlx::Error::RowNotFound => ApiError::NotFound("trunk not found".into()),
         other => ApiError::Db(other.to_string()),
@@ -122,7 +122,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let deleted = st.db.delete_trunk(id).await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     if !deleted {
@@ -138,7 +138,7 @@ pub async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
 pub async fn reload<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
     let rows = st.db.list_enabled_trunks().await
         .map_err(|e| ApiError::Db(e.to_string()))?;
     let json = serde_json::to_string(&rows).map_err(|e| ApiError::Db(e.to_string()))?;

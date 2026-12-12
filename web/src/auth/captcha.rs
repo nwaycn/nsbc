@@ -75,6 +75,16 @@ impl CaptchaStore {
         }
     }
 
+    /// 仅测试用：注入一条已知答案的验证码，便于端到端测试完整走过登录验证码校验。
+    #[cfg(test)]
+    pub fn insert_for_test(&self, captcha_id: &str, captcha_code: &str) {
+        let mut map = self.lock();
+        map.insert(
+            captcha_id.to_string(),
+            (captcha_code.trim().to_ascii_uppercase(), Instant::now() + self.ttl),
+        );
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, (String, Instant)>> {
         self.inner.lock().expect("captcha store poisoned")
     }

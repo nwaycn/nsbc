@@ -126,7 +126,7 @@ async fn get_registrations<C: CoreApi + Clone + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Query(q): Query<RegQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    st.db.pool().ok_or_else(|| crate::error::ApiError::DbUnavailable)?;
+    st.db.require_available().ok_or_else(|| crate::error::ApiError::DbUnavailable)?;
 
     let limit  = q.limit.unwrap_or(200).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
