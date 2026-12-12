@@ -486,7 +486,7 @@ debug:
 	@echo "   clean: rm -rf build-debug"
 
 
-PREFIX ?= /usr/local
+PREFIX ?= /opt/nsbc
 DESTDIR ?=
 
 # WITH_WEB=1 (default)  → install 同时构建安装 nsbc-web (需要 Rust stable toolchain)
@@ -494,27 +494,21 @@ DESTDIR ?=
 WITH_WEB ?= 1
 
 # ============================================================
-# 统一构建体系入口（core / sidecar / webui 命名消歧，保留旧目标兼容）
-#   NSBC_SIDECAR_FEATURES ?= acme   # 内网精简构建传空：NSBC_SIDECAR_FEATURES=
-#   ARCH                  ?= amd64  # amd64 | arm64
-#   DISTRO                ?= debian12 # debian12 | el9（stage / pkg-tar 用）
+# 统一构建体系入口（core / sidecar / webui，统一标准版构建）
+#   ARCH       ?= amd64     # amd64 | arm64
+#   DISTRO     ?= debian12  # debian12 | el9（stage / pkg-tar 用）
+#   WITH_WEBUI ?= 1         # 0 可显式跳过前端构建
 # ============================================================
-NSBC_SIDECAR_FEATURES ?= acme
 WITH_WEBUI            ?= 1
 ARCH                  ?= amd64
-DISTRO                ?= debian12
+DISTRO                ?= el9
 DOCKER_TAG            ?= nsbc:local
 
 build-core: all
 
 build-sidecar:
-	@echo "=== [sidecar] cargo build --release (features: $(if $(NSBC_SIDECAR_FEATURES),$(NSBC_SIDECAR_FEATURES),minimal)) ==="
-	@cd web && \
-	  if [ -n "$(NSBC_SIDECAR_FEATURES)" ]; then \
-	    cargo build --release --locked --bin nsbc-web --features "$(NSBC_SIDECAR_FEATURES)"; \
-	  else \
-	    cargo build --release --locked --bin nsbc-web; \
-	  fi
+	@echo "=== [sidecar] cargo build --release --locked --bin nsbc-web --features acme ==="
+	@cd web && cargo build --release --locked --bin nsbc-web --features acme
 
 build-webui:
 	@bash scripts/build/build-webui.sh
@@ -549,27 +543,32 @@ web-clean:
 
 build-acme: all web-acme
 
+# install: 与运行期约定一致的同级布局（nsbcd 与 mod/ 同级，默认装入 /opt/nsbc）
+# 生产宿主机部署建议直接使用 `make pkg-deb` / `make pkg-rpm` / `make pkg-tar` + install.sh
 install: $(TARGET) $(CLI_TARGET)
-	install -d $(DESTDIR)$(PREFIX)/sbin $(DESTDIR)/etc/nsbc
-	install -m 0755 $(TARGET) $(DESTDIR)$(PREFIX)/sbin/nsbcd
-	install -m 0755 $(CLI_TARGET) $(DESTDIR)$(PREFIX)/sbin/nsbc_cli
-	install -m 0644 conf/nsbc.yaml $(DESTDIR)/etc/nsbc/nsbc.yaml
-ifeq ($(NSBC_WITH_DLOPEN),1)
-	install -d $(DESTDIR)$(PREFIX)/lib/nsbc
-	@if [ -d $(BUILD)/mod ]; then \
-	  for so in $(BUILD)/mod/*.so; do install -m 0644 $$so $(DESTDIR)$(PREFIX)/lib/nsbc/; done; \
+	install -d $(DESTDIR)$(PREFIX)/conf $(DESTDIR)$(PREFIX)/mod $(DESTDIR)$(PREFIX)/web
+	install -m 0755 $(TARGET) $(DESTDIR)$(PREFIX)/nsbcd
+	install -m 0755 $(CLI_TARGET) $(DESTDIR)$(PREFIX)/nsbc_cli
+	@if [ ! -f $(DESTDIR)$(PREFIX)/conf/nsbc.yaml ]; then \
+	  install -m 0644 conf/nsbc.yaml $(DESTDIR)$(PREFIX)/conf/nsbc.yaml; \
 	fi
-	install -d $(DESTDIR)$(PREFIX)/etc/nsbc/mod
-	@if [ -f $(BUILD)/mod/mod.load ]; then install -m 0644 $(BUILD)/mod/mod.load $(DESTDIR)$(PREFIX)/etc/nsbc/mod/mod.load; fi
+ifeq ($(NSBC_WITH_DLOPEN),1)
+	@if [ -d $(BUILD)/mod ]; then \
+	  for so in $(BUILD)/mod/*.so; do install -m 0644 $$so $(DESTDIR)$(PREFIX)/mod/; done; \
+	fi
+	@if [ -f $(BUILD)/mod/mod.load ]; then install -m 0644 $(BUILD)/mod/mod.load $(DESTDIR)$(PREFIX)/mod/mod.load; fi
 endif
 ifeq ($(WITH_WEB),1)
 	@echo ""
-	@echo "=== WITH_WEB=1 → build + install nsbc-web ==="
-	$(MAKE) -C web build
-	$(MAKE) -C web install PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)
-	@echo "✅ nsbc-web 已安装到 $(DESTDIR)$(PREFIX)/web/  (二进制 + static/)"
+	@echo "=== WITH_WEB=1 → build + install sidecar & webui ==="
+	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
+	$(MAKE) build-sidecar
+	install -m 0755 web/target/release/nsbc-web $(DESTDIR)$(PREFIX)/nsbc-web
+	rm -rf $(DESTDIR)$(PREFIX)/web/static
+	cp -a web/static $(DESTDIR)$(PREFIX)/web/static
+	@echo "✅ NSBC 已安装到 $(DESTDIR)$(PREFIX)/ (nsbcd + mod/ + nsbc-web + web/static/)"
 else
-	@echo "WITH_WEB=0 → 跳过 nsbc-web。如需安装: cd web && make install"
+	@echo "WITH_WEB=0 → 跳过 sidecar。如需安装边车: make build-sidecar"
 endif
 
 clean:
@@ -601,35 +600,35 @@ verify-packaging:
 # ============================================================
 # 全形态构建与打包（产物统一输出到 dist/，不污染源码根目录）
 #   make stage        DISTRO=debian12|el9 ARCH=amd64|arm64
-#   make pkg-deb      ARCH=amd64|arm64    NSBC_SIDECAR_FEATURES=acme|""
-#   make pkg-rpm      ARCH=amd64|arm64    NSBC_SIDECAR_FEATURES=acme|""
+#   make pkg-deb      ARCH=amd64|arm64
+#   make pkg-rpm      ARCH=amd64|arm64
 #   make pkg-tar      DISTRO=debian12|el9 ARCH=amd64|arm64
 #   make pkg-docker   DOCKER_TAG=nsbc:local
 #   make pkg-docker-hostfw DOCKER_TAG=nsbc:hostfw
 #   make checksums
 # ============================================================
 stage:
-	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
 	  bash scripts/build/stage.sh --distro "$(DISTRO)" --arch "$(ARCH)"
 
 pkg-deb:
-	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
 	  bash scripts/build/pkg-deb.sh --arch "$(ARCH)"
 
 pkg-rpm:
-	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
 	  bash scripts/build/pkg-rpm.sh --arch "$(ARCH)"
 
 pkg-tar:
-	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
 	  bash scripts/build/pkg-tar.sh --distro "$(DISTRO)" --arch "$(ARCH)"
 
 pkg-docker:
-	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
 	  bash scripts/build/pkg-docker.sh --target runtime --tag "$(DOCKER_TAG)"
 
 pkg-docker-hostfw:
-	@NSBC_SIDECAR_FEATURES="$(NSBC_SIDECAR_FEATURES)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
+	@NSBC_WITH_CURL="$(NSBC_WITH_CURL)" \
 	  bash scripts/build/pkg-docker.sh --target runtime-hostfw --tag "$(DOCKER_TAG)"
 
 checksums:

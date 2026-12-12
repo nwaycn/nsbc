@@ -35,18 +35,9 @@
 | **Docker / OCI 镜像** | 开发、评估、容器化生产（支持 `runtime` 与 `runtime-hostfw`） | `make pkg-docker` / `make pkg-docker-hostfw` | `nsbc:local` / `ghcr.io/<org>/nsbc:<ver>` | `nsbc` (uid 1000) |
 | **Debian `.deb`** | Debian 12+ / Ubuntu 22.04+ 生产宿主机 | `make pkg-deb ARCH=amd64\|arm64` | `dist/nsbc_<ver>-1_<arch>.deb` | `nsbc`（系统账号） |
 | **RPM `.rpm`** | Rocky / AlmaLinux / RHEL 9 / openEuler | `make pkg-rpm ARCH=amd64\|arm64` | `dist/nsbc-<ver>-1.<rpm_arch>.rpm` | `nsbc`（系统账号） |
-| **通用离线 Tarball** | 任意 Linux / 内网断网机房 / 快速灰度 | `make pkg-tar DISTRO=debian12\|el9 ARCH=amd64\|arm64` | `dist/nsbc-<ver>-linux-<distro>-<arch>.tar.gz` | `nsbc`（系统账号） |
+| **通用离线 Tarball** | 任意现代 Linux（glibc ≥ 2.34：Debian 12 / Ubuntu 22.04+ / Rocky 9 / openEuler） | `make pkg-tar ARCH=amd64\|arm64` | `dist/nsbc-<ver>-linux-<arch>.tar.gz` | `nsbc`（系统账号） |
 
-### 统一特性开关
-
-所有打包形态默认统一开启 `NSBC_SIDECAR_FEATURES=acme`（支持公网 ACME 自动证书）。如需打纯内网精简包：
-
-```bash
-make pkg-deb NSBC_SIDECAR_FEATURES=
-make pkg-rpm NSBC_SIDECAR_FEATURES=
-make pkg-tar NSBC_SIDECAR_FEATURES=
-make pkg-docker NSBC_SIDECAR_FEATURES= DOCKER_TAG=nsbc:minimal
-```
+所有交付形态统一为标准版本（边车默认内置 ACME 自动证书能力；是否启用由运行期 `nsbc.yaml` 中的 `web.tls.public` 控制，内网场景零开销）。国内本地构建默认启用镜像加速（阿里云 Rocky 9/EPEL + `rsproxy.cn` + `npmmirror`），海外 CI 可传 `CN_MIRROR=0` 走官方源。
 
 ---
 
@@ -129,13 +120,16 @@ make pkg-deb                     # dist/nsbc_<ver>-1_amd64.deb
 make pkg-deb ARCH=arm64          # dist/nsbc_<ver>-1_arm64.deb
 make pkg-rpm                     # dist/nsbc-<ver>-1.x86_64.rpm（EL9 原生 glibc 2.34）
 make pkg-rpm ARCH=arm64          # dist/nsbc-<ver>-1.aarch64.rpm
-make pkg-tar                     # dist/nsbc-<ver>-linux-debian12-amd64.tar.gz
-make pkg-tar DISTRO=el9          # dist/nsbc-<ver>-linux-el9-amd64.tar.gz
+make pkg-tar                     # dist/nsbc-<ver>-linux-amd64.tar.gz（通用 Linux，EL9 glibc 2.34 基线）
+make pkg-tar ARCH=arm64          # dist/nsbc-<ver>-linux-arm64.tar.gz
 make pkg-docker                  # nsbc:local (runtime)
 make pkg-docker-hostfw DOCKER_TAG=nsbc:hostfw
 make checksums                   # 生成 dist/SHA256SUMS
 
-# 4. 升级版本号并触发自动发版（GitHub Actions）
+# 4. CI / 日构建 / 正式发版（GitHub Actions）
+#   - ci.yml      : 每次 PR / push main 自动跑门禁（core+ASan / sidecar / webui / docker-smoke）
+#   - nightly.yml : 每日 UTC 18:00 自动发布滚动日构建（Prerelease tag: daily + GHCR :daily / :daily-YYYYMMDD）
+#   - release.yml : 推送 v*.*.* Tag 自动发布正式 Release（6 个包 + SHA256SUMS + GHCR :ver / :latest）
 ./scripts/release/bump-version.sh 1.1.0
 git commit -am "chore(release): bump version to 1.1.0"
 git tag v1.1.0 && git push origin main v1.1.0
@@ -153,9 +147,9 @@ sudo apt install ./dist/nsbc_1.0.0-1_amd64.deb
 sudo dnf install -y epel-release
 sudo dnf install ./dist/nsbc-1.0.0-1.x86_64.rpm
 
-# 通用离线 Tarball（升级自动保留现有 /opt/nsbc/conf/nsbc.yaml）
-tar -xzf nsbc-1.0.0-linux-debian12-amd64.tar.gz
-cd nsbc-1.0.0-linux-debian12-amd64
+# 通用 Linux 离线 Tarball（升级自动保留现有 /opt/nsbc/conf/nsbc.yaml）
+tar -xzf nsbc-1.0.0-linux-amd64.tar.gz
+cd nsbc-1.0.0-linux-amd64
 sudo ./install.sh
 
 # 查看服务

@@ -5,18 +5,18 @@
 # 供 pkg-tar.sh / pkg-rpm.sh 复用，避免重复编译。
 #
 # 用法：
-#   ./scripts/build/stage.sh                                  # debian12 + amd64 + acme
+#   ./scripts/build/stage.sh                                  # debian12 + amd64
 #   ./scripts/build/stage.sh --distro el9 --arch amd64        # EL9 (glibc 2.34)
 #   ./scripts/build/stage.sh --distro debian12 --arch arm64
-#   ./scripts/build/stage.sh --features ""                    # 纯内网精简版（无 acme）
+#   CN_MIRROR=0 ./scripts/build/stage.sh --distro el9         # 海外 CI 关闭国内镜像
 # ============================================================
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DISTRO="debian12"
 ARCH="amd64"
-FEATURES="${NSBC_SIDECAR_FEATURES-acme}"
 WITH_CURL="${NSBC_WITH_CURL:-0}"
+CN_MIRROR="${CN_MIRROR:-1}"
 REBUILD_BUILDER=0
 RUST_IMAGE="${RUST_IMAGE:-rust:bookworm}"
 
@@ -24,7 +24,6 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --distro)          DISTRO="$2"; shift 2 ;;
         --arch)            ARCH="$2"; shift 2 ;;
-        --features)        FEATURES="$2"; shift 2 ;;
         --with-curl)       WITH_CURL="1"; shift ;;
         --rebuild-builder) REBUILD_BUILDER=1; shift ;;
         -h|--help)
@@ -60,8 +59,8 @@ GIT_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 STAGE_DIR="$ROOT/build/stage/${DISTRO}-${ARCH}"
 
 if [ "$REBUILD_BUILDER" -eq 1 ] || ! docker image inspect "$BUILDER_IMG" >/dev/null 2>&1; then
-    echo "==> building builder image: $BUILDER_IMG (linux/$ARCH)"
-    BUILD_ARGS=()
+    echo "==> building builder image: $BUILDER_IMG (linux/$ARCH, CN_MIRROR=$CN_MIRROR)"
+    BUILD_ARGS=(--build-arg "CN_MIRROR=$CN_MIRROR")
     if [ "$DISTRO" = "debian12" ]; then
         BUILD_ARGS+=(--build-arg "RUST_IMAGE=$RUST_IMAGE")
     fi
@@ -76,7 +75,17 @@ fi
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 
-echo "==> staging nsbc $VERSION ($DISTRO/$ARCH, features=${FEATURES:-minimal}) -> $STAGE_DIR"
+echo "==> staging nsbc $VERSION ($DISTRO/$ARCH, CN_MIRROR=$CN_MIRROR) -> $STAGE_DIR"
+
+DOCKER_MIRROR_ENV=()
+if [ "$CN_MIRROR" = "1" ]; then
+    DOCKER_MIRROR_ENV+=(
+        -e "CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse"
+        -e "CARGO_SOURCE_CRATES_IO_REPLACE_WITH=rsproxy-sparse"
+        -e "CARGO_REGISTRIES_RSPROXY_SPARSE_INDEX=sparse+https://rsproxy.cn/index/"
+        -e "npm_config_registry=https://registry.npmmirror.com"
+    )
+fi
 
 docker run --rm \
     --platform "linux/$ARCH" \
@@ -85,7 +94,7 @@ docker run --rm \
     -v "nsbc-cache-cargo:/usr/local/cargo/registry" \
     -v "nsbc-cache-cargo-git:/usr/local/cargo/git" \
     -v "nsbc-cache-pnpm:/cache/pnpm-store" \
-    -e "NSBC_SIDECAR_FEATURES=$FEATURES" \
+    "${DOCKER_MIRROR_ENV[@]}" \
     -e "NSBC_WITH_CURL=$WITH_CURL" \
     -e "NSBC_VERSION=$VERSION" \
     -e "NSBC_GIT_SHA=$GIT_SHA" \
@@ -104,6 +113,12 @@ docker run --rm \
             --exclude=./db \
             --exclude=./logs \
             --exclude=./tls \
+            --exclude=./nsbcd \
+            --exclude=./nsbc_cli \
+            --exclude=./nsbc-web \
+            --exclude=./config.mk \
+            --exclude=./mod \
+            --exclude=./static \
             --exclude=./web/target \
             --exclude=./web/ui2/node_modules \
             --exclude=./web/static/ui2 \
@@ -116,18 +131,27 @@ docker run --rm \
 
         cd /work/src
 
+        if [ "${NSBC_WITH_CURL:-0}" = "1" ]; then
+            if [ "${NSBC_DISTRO}" = "el9" ]; then
+                dnf -y install libcurl-devel
+            else
+                apt-get update && apt-get install -y --no-install-recommends libcurl4-openssl-dev
+            fi
+        fi
+
         echo "--- [1/3] building core (C) ---"
         bash configure --prefix=/usr
-        make -j"$(nproc)" NSBC_WITH_CURL="${NSBC_WITH_CURL}"
+        if [ "${NSBC_DISTRO}" = "el9" ]; then
+            # EL9 的 libedit 缺少 rl_replace_line，使用原生 readline-devel（nsbc_cli.c 已内置支持）
+            make -j"$(nproc)" NSBC_WITH_CURL="${NSBC_WITH_CURL}" CLI_LDLIBS="-lpthread -lreadline"
+        else
+            make -j"$(nproc)" NSBC_WITH_CURL="${NSBC_WITH_CURL}"
+        fi
 
-        echo "--- [2/3] building sidecar (Rust, features=${NSBC_SIDECAR_FEATURES:-minimal}) ---"
+        echo "--- [2/3] building sidecar (Rust, standard build with acme) ---"
         (
             cd web
-            if [ -n "${NSBC_SIDECAR_FEATURES}" ]; then
-                cargo build --release --locked --bin nsbc-web --features "${NSBC_SIDECAR_FEATURES}"
-            else
-                cargo build --release --locked --bin nsbc-web
-            fi
+            cargo build --release --locked --bin nsbc-web --features acme
         )
 
         echo "--- [3/3] building webui (Vue3 + Vite) ---"
@@ -152,7 +176,6 @@ docker run --rm \
         install -m 0755 packaging/common/scripts/patch_config.py /stage/share/patch_config.py
         install -m 0755 packaging/common/scripts/geoip-update.sh /stage/share/geoip-update.sh
 
-        # 生成构建清单 manifest.json（含产物校验与元信息）
         python3 - <<PY
 import hashlib, json, os, datetime
 
@@ -177,7 +200,6 @@ manifest = {
     "git_sha": os.environ["NSBC_GIT_SHA"],
     "distro": os.environ["NSBC_DISTRO"],
     "arch": os.environ["NSBC_ARCH"],
-    "sidecar_features": os.environ["NSBC_SIDECAR_FEATURES"],
     "with_curl": os.environ["NSBC_WITH_CURL"] == "1",
     "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "sha256": {k: files[k] for k in sorted(files)},

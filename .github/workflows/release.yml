@@ -5,11 +5,6 @@ on:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
-    inputs:
-      sidecar_features:
-        description: 'Sidecar Cargo features (acme or empty for minimal)'
-        required: false
-        default: 'acme'
 
 permissions:
   contents: write
@@ -17,7 +12,7 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  NSBC_SIDECAR_FEATURES: ${{ inputs.sidecar_features || 'acme' }}
+  CN_MIRROR: "0"
 
 jobs:
   prepare:
@@ -46,8 +41,8 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "image_name=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
-  pkg-debian:
-    name: Deb & Debian12 Tarball (${{ matrix.arch }})
+  pkg-deb:
+    name: Debian .deb (${{ matrix.arch }})
     needs: prepare
     runs-on: ubuntu-24.04
     strategy:
@@ -59,18 +54,14 @@ jobs:
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: Build .deb
-        run: ./scripts/build/pkg-deb.sh --arch "${{ matrix.arch }}" --features "${NSBC_SIDECAR_FEATURES}"
-      - name: Build Debian 12 offline tarball
-        run: ./scripts/build/pkg-tar.sh --distro debian12 --arch "${{ matrix.arch }}" --features "${NSBC_SIDECAR_FEATURES}"
+        run: ./scripts/build/pkg-deb.sh --arch "${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-debian-${{ matrix.arch }}
-          path: |
-            dist/*.deb
-            dist/*.tar.gz
+          name: dist-deb-${{ matrix.arch }}
+          path: dist/*.deb
 
-  pkg-el9:
-    name: RPM & EL9 Tarball (${{ matrix.arch }})
+  pkg-linux:
+    name: RPM & Generic Linux Tarball (${{ matrix.arch }})
     needs: prepare
     runs-on: ubuntu-24.04
     strategy:
@@ -81,15 +72,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - name: Stage EL9 binaries once
-        run: ./scripts/build/stage.sh --distro el9 --arch "${{ matrix.arch }}" --features "${NSBC_SIDECAR_FEATURES}"
+      - name: Stage EL9 (glibc 2.34) binaries once
+        run: ./scripts/build/stage.sh --distro el9 --arch "${{ matrix.arch }}"
       - name: Build .rpm (reuse stage)
-        run: ./scripts/build/pkg-rpm.sh --arch "${{ matrix.arch }}" --skip-stage --features "${NSBC_SIDECAR_FEATURES}"
-      - name: Build EL9 offline tarball (reuse stage)
-        run: ./scripts/build/pkg-tar.sh --distro el9 --arch "${{ matrix.arch }}" --skip-stage --features "${NSBC_SIDECAR_FEATURES}"
+        run: ./scripts/build/pkg-rpm.sh --arch "${{ matrix.arch }}" --skip-stage
+      - name: Build generic Linux offline tarball (reuse stage)
+        run: ./scripts/build/pkg-tar.sh --distro el9 --arch "${{ matrix.arch }}" --skip-stage
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-el9-${{ matrix.arch }}
+          name: dist-linux-${{ matrix.arch }}
           path: |
             dist/*.rpm
             dist/*.tar.gz
@@ -121,7 +112,6 @@ jobs:
           build-args: |
             NSBC_VERSION=${{ needs.prepare.outputs.version }}
             NSBC_GIT_SHA=${{ github.sha }}
-            NSBC_SIDECAR_FEATURES=${{ env.NSBC_SIDECAR_FEATURES }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Build & push host-fw runtime (amd64 + arm64)
@@ -138,12 +128,11 @@ jobs:
           build-args: |
             NSBC_VERSION=${{ needs.prepare.outputs.version }}
             NSBC_GIT_SHA=${{ github.sha }}
-            NSBC_SIDECAR_FEATURES=${{ env.NSBC_SIDECAR_FEATURES }}
           cache-from: type=gha
 
   publish-release:
     name: Create GitHub Release & SHA256SUMS
-    needs: [prepare, pkg-debian, pkg-el9, docker-publish]
+    needs: [prepare, pkg-deb, pkg-linux, docker-publish]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     steps:
@@ -158,6 +147,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          make_latest: true
           files: |
             dist/*.deb
             dist/*.rpm

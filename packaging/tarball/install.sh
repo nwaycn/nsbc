@@ -87,8 +87,8 @@ if command -v ldd >/dev/null 2>&1; then
     if [ -n "$missing_libs" ]; then
         echo "ERROR: 宿主机缺少以下运行时共享库，无法启动 NSBC：" >&2
         echo "$missing_libs" >&2
-        echo "  Debian/Ubuntu: sudo apt install -y libssl3 libsrtp2-1 libpcre2-8-0 libedit2 libatomic1" >&2
-        echo "  Rocky/RHEL 9 : sudo dnf install -y epel-release && sudo dnf install -y openssl-libs libsrtp pcre2 libedit libatomic" >&2
+        echo "  Debian/Ubuntu: sudo apt install -y libssl3 libsrtp2-1 libpcre2-8-0 libreadline8 libatomic1" >&2
+        echo "  Rocky/RHEL 9 : sudo dnf install -y epel-release && sudo dnf install -y openssl-libs libsrtp pcre2 readline libatomic" >&2
         exit 1
     fi
 fi

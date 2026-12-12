@@ -3,7 +3,7 @@
 # NSBC 一体化生产镜像：core (nsbcd) + sidecar (nsbc-web) + webui (Vue3)
 # 三个编译阶段完全并行，互不污染层缓存：
 #   1) core-builder     -> nsbcd, nsbc_cli, mod/*.so
-#   2) sidecar-builder  -> nsbc-web（默认启用 --features acme）
+#   2) sidecar-builder  -> nsbc-web（统一标准版，内含 acme 支持）
 #   3) webui-builder    -> web/static/ui2
 #   4) runtime          -> 默认运行镜像（非 root nsbc，CAP_NET_BIND_SERVICE）
 #   5) runtime-hostfw   -> 生产宿主机网络镜像（含 nftables + CAP_NET_ADMIN）
@@ -11,7 +11,6 @@
 # 构建示例（仓库根目录执行）：
 #   docker build -f packaging/docker/Dockerfile -t nsbc:local .
 #   docker build -f packaging/docker/Dockerfile --target runtime-hostfw -t nsbc:hostfw .
-#   docker build -f packaging/docker/Dockerfile --build-arg NSBC_SIDECAR_FEATURES="" -t nsbc:minimal .
 # ============================================================
 
 ARG RUST_IMAGE=rust:bookworm
@@ -22,7 +21,6 @@ ARG DEBIAN_IMAGE=debian:bookworm-slim
 FROM ${DEBIAN_IMAGE} AS core-builder
 
 ARG NSBC_WITH_CURL=0
-ARG SOURCE_DATE_EPOCH=0
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -47,9 +45,6 @@ RUN bash configure && make -j"$(nproc)" NSBC_WITH_CURL="${NSBC_WITH_CURL}"
 # ---------- Stage 2 (并行): 编译 Rust 边车 (sidecar) ----------
 FROM ${RUST_IMAGE} AS sidecar-builder
 
-# 默认开启 acme（公网自动证书）；内网精简镜像可传 --build-arg NSBC_SIDECAR_FEATURES=""
-ARG NSBC_SIDECAR_FEATURES=acme
-
 ENV DEBIAN_FRONTEND=noninteractive
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -63,22 +58,14 @@ COPY web/Cargo.toml web/Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     mkdir -p src && printf 'fn main() {}\n' > src/main.rs \
-    && if [ -n "$NSBC_SIDECAR_FEATURES" ]; then \
-         cargo build --release --locked --bin nsbc-web --features "$NSBC_SIDECAR_FEATURES"; \
-       else \
-         cargo build --release --locked --bin nsbc-web; \
-       fi \
+    && cargo build --release --locked --bin nsbc-web --features acme \
     && rm -rf src
 
 COPY web/src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     touch src/main.rs \
-    && if [ -n "$NSBC_SIDECAR_FEATURES" ]; then \
-         cargo build --release --locked --bin nsbc-web --features "$NSBC_SIDECAR_FEATURES"; \
-       else \
-         cargo build --release --locked --bin nsbc-web; \
-       fi
+    && cargo build --release --locked --bin nsbc-web --features acme
 
 # ---------- Stage 3 (并行): 编译 Vue3 网页管理界面 (webui) ----------
 FROM ${NODE_IMAGE} AS webui-builder
@@ -105,6 +92,7 @@ FROM ${DEBIAN_IMAGE} AS runtime
 
 ARG NSBC_VERSION=1.0.0
 ARG NSBC_GIT_SHA=unknown
+ARG NSBC_WITH_CURL=0
 
 LABEL org.opencontainers.image.title="NSBC" \
       org.opencontainers.image.description="NSBC unified SIP/Media SBC (core + sidecar + webui)" \
@@ -118,7 +106,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         libssl3 libsrtp2-1 libpcre2-8-0 libedit2 libatomic1 ca-certificates \
-        libcap2-bin
+        libcap2-bin \
+    && if [ "$NSBC_WITH_CURL" = "1" ]; then \
+         apt-get install -y --no-install-recommends libcurl4; \
+       fi
 
 # 布局与 conf/nsbc.yaml 的相对路径约定一致
 WORKDIR /opt/nsbc

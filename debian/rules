@@ -10,8 +10,6 @@
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
-# 统一特性开关：默认开启 acme；内网精简包可显式传 NSBC_SIDECAR_FEATURES=
-NSBC_SIDECAR_FEATURES ?= acme
 NSBC_WITH_CURL ?= 0
 
 # 可复现构建：dpkg-buildpackage 会按 changelog 时间导出 SOURCE_DATE_EPOCH；
@@ -36,13 +34,8 @@ override_dh_auto_configure:
 override_dh_auto_build:
 	# 1) core (C 核心)
 	$(MAKE) -j"$(nproc)" NSBC_WITH_CURL="$(NSBC_WITH_CURL)"
-	# 2) sidecar (Rust 边车)：直接用 cargo 以免污染源码树
-	cd web && \
-	    if [ -n "$(NSBC_SIDECAR_FEATURES)" ]; then \
-	        cargo build --release --locked --bin nsbc-web --features "$(NSBC_SIDECAR_FEATURES)"; \
-	    else \
-	        cargo build --release --locked --bin nsbc-web; \
-	    fi
+	# 2) sidecar (Rust 边车)：标准版统一编入 acme（运行期由 nsbc.yaml 控制是否启用）
+	cd web && cargo build --release --locked --bin nsbc-web --features acme
 	# 3) webui (Vue3 前端)：产物落在 web/static/ui2
 	cd web/ui2 && export CI=true && \
 	    if [ -n "$${PNPM_STORE_DIR:-}" ]; then pnpm config set store-dir "$$PNPM_STORE_DIR"; fi && \

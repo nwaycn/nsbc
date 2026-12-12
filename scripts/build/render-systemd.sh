@@ -79,14 +79,15 @@ case "$MODE" in
             exit 2
         }
         mkdir -p "$OUT_DIR"
-        render_one "$LAYOUT" "$TPL_DIR/nsbcd.service.in"    "$OUT_DIR/nsbcd.service"
-        render_one "$LAYOUT" "$TPL_DIR/nsbc-web.service.in" "$OUT_DIR/nsbc-web.service"
+        render_one "$LAYOUT" "$TPL_DIR/nsbcd.service.in"             "$OUT_DIR/nsbcd.service"
+        render_one "$LAYOUT" "$TPL_DIR/nsbc-web.service.in"          "$OUT_DIR/nsbc-web.service"
+        render_one "$LAYOUT" "$TPL_DIR/nsbc-geoip-update.service.in" "$OUT_DIR/nsbc-geoip-update.service"
         ;;
     sync-debian)
         render_one fhs "$TPL_DIR/nsbcd.service.in"    "$ROOT/debian/nsbc.nsbcd.service"
         render_one fhs "$TPL_DIR/nsbc-web.service.in" "$ROOT/debian/nsbc.nsbc-web.service"
-        cp -f "$TPL_DIR/nsbc-tmpfiles.conf" "$ROOT/debian/nsbc.tmpfile"
-        echo "synced debian/nsbc.{nsbcd,nsbc-web}.service and debian/nsbc.tmpfile"
+        cp -f "$TPL_DIR/nsbc-tmpfiles.conf" "$ROOT/debian/nsbc.tmpfiles"
+        echo "synced debian/nsbc.{nsbcd,nsbc-web}.service and debian/nsbc.tmpfiles"
         ;;
     check)
         tmp="$(mktemp -d)"
@@ -102,8 +103,8 @@ case "$MODE" in
             echo "ERROR: debian/nsbc.nsbc-web.service 与模板漂移，请运行 scripts/build/render-systemd.sh --sync-debian" >&2
             fail=1
         fi
-        if ! diff -u "$TPL_DIR/nsbc-tmpfiles.conf" "$ROOT/debian/nsbc.tmpfile"; then
-            echo "ERROR: debian/nsbc.tmpfile 与 packaging/common/systemd/nsbc-tmpfiles.conf 漂移" >&2
+        if ! diff -u "$TPL_DIR/nsbc-tmpfiles.conf" "$ROOT/debian/nsbc.tmpfiles"; then
+            echo "ERROR: debian/nsbc.tmpfiles 与 packaging/common/systemd/nsbc-tmpfiles.conf 漂移" >&2
             fail=1
         fi
         [ "$fail" -eq 0 ] || exit 1

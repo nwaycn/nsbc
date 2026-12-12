@@ -25,7 +25,7 @@ depends:
   - openssl-libs
   - libsrtp
   - pcre2
-  - libedit
+  - readline
   - libatomic
   - shadow-utils
 

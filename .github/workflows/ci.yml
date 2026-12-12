@@ -60,12 +60,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: web -> target
-      - name: Check default (acme) feature
+      - name: Check sidecar build
         working-directory: web
         run: cargo check --release --locked --bin nsbc-web --features acme
-      - name: Check minimal (no acme) feature
-        working-directory: web
-        run: cargo check --release --locked --bin nsbc-web
 
   webui:
     name: WebUI (Vue3) Build

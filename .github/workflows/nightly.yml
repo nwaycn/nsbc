@@ -1,0 +1,174 @@
+name: Daily Build
+
+on:
+  # 每天 UTC 18:00（北京时间次日 02:00）自动从 main 发布日构建
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: daily-build
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  CN_MIRROR: "0"
+
+jobs:
+  prepare:
+    name: Prepare Daily Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      date_tag: ${{ steps.meta.outputs.date_tag }}
+      date_human: ${{ steps.meta.outputs.date_human }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      image_name: ${{ steps.meta.outputs.image_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify packaging consistency
+        run: |
+          ./scripts/release/bump-version.sh --check
+          ./scripts/build/render-systemd.sh --check
+      - name: Resolve daily metadata
+        id: meta
+        run: |
+          BASE_VER="$(tr -d ' \t\r\n' < VERSION)"
+          DATE_TAG="$(date -u +%Y%m%d)"
+          DATE_HUMAN="$(date -u +%Y-%m-%d)"
+          SHORT_SHA="${GITHUB_SHA::8}"
+          echo "version=${BASE_VER}-daily.${DATE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "date_tag=${DATE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "date_human=${DATE_HUMAN}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_name=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+  pkg-deb:
+    name: Daily .deb (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build .deb
+        run: ./scripts/build/pkg-deb.sh --arch "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily-deb-${{ matrix.arch }}
+          path: dist/*.deb
+
+  pkg-linux:
+    name: Daily RPM & Linux Tarball (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Stage EL9 (glibc 2.34) binaries once
+        run: ./scripts/build/stage.sh --distro el9 --arch "${{ matrix.arch }}"
+      - name: Build .rpm (reuse stage)
+        run: ./scripts/build/pkg-rpm.sh --arch "${{ matrix.arch }}" --skip-stage
+      - name: Build generic Linux offline tarball (reuse stage)
+        run: ./scripts/build/pkg-tar.sh --distro el9 --arch "${{ matrix.arch }}" --skip-stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily-linux-${{ matrix.arch }}
+          path: |
+            dist/*.rpm
+            dist/*.tar.gz
+
+  docker-publish:
+    name: Publish Daily Multi-Arch OCI Images (GHCR)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build & push daily standard runtime (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ needs.prepare.outputs.image_name }}:daily
+            ${{ env.REGISTRY }}/${{ needs.prepare.outputs.image_name }}:daily-${{ needs.prepare.outputs.date_tag }}
+          build-args: |
+            NSBC_VERSION=${{ needs.prepare.outputs.version }}
+            NSBC_GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build & push daily host-fw runtime (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          target: runtime-hostfw
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ needs.prepare.outputs.image_name }}:daily-hostfw
+            ${{ env.REGISTRY }}/${{ needs.prepare.outputs.image_name }}:daily-${{ needs.prepare.outputs.date_tag }}-hostfw
+          build-args: |
+            NSBC_VERSION=${{ needs.prepare.outputs.version }}
+            NSBC_GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+
+  publish-daily:
+    name: Update Rolling Daily Prerelease
+    needs: [prepare, pkg-deb, pkg-linux, docker-publish]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: ./scripts/release/checksums.sh dist
+      - name: Move rolling daily tag to current main HEAD
+        run: |
+          git tag -f daily "${GITHUB_SHA}"
+          git push -f origin refs/tags/daily
+      - name: Publish rolling Daily Prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: daily
+          name: "Daily Build (${{ needs.prepare.outputs.date_human }} / ${{ needs.prepare.outputs.short_sha }})"
+          prerelease: true
+          make_latest: false
+          body: |
+            自动日构建（基于 `main` 提交 `${{ github.sha }}`，构建日期 `${{ needs.prepare.outputs.date_human }}` UTC）。
+
+            ### 容器镜像（GHCR，amd64 + arm64）
+            - 标准版：`ghcr.io/${{ needs.prepare.outputs.image_name }}:daily`（固定日期标签 `:daily-${{ needs.prepare.outputs.date_tag }}`）
+            - 宿主机防火墙版：`ghcr.io/${{ needs.prepare.outputs.image_name }}:daily-hostfw`
+
+            > 正式版本请下载 `v*.*.*` Release。
+          files: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+            dist/SHA256SUMS

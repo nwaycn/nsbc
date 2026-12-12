@@ -3,9 +3,8 @@
 # NSBC Debian 包构建（隔离容器 + 统一 builder 底座 + 持久化缓存卷）
 #
 # 用法：
-#   ./scripts/build/pkg-deb.sh                       # amd64，默认启用 acme
+#   ./scripts/build/pkg-deb.sh                       # amd64
 #   ./scripts/build/pkg-deb.sh --arch arm64          # arm64
-#   ./scripts/build/pkg-deb.sh --features ""         # 纯内网精简包（无 acme）
 #   ./scripts/build/pkg-deb.sh --no-docker           # Debian 宿主机原生构建
 #   ./scripts/build/pkg-deb.sh --rebuild-builder     # 强制重建 builder 镜像
 #
@@ -19,8 +18,8 @@ OUT_DIR="$ROOT/dist"
 ARCH="amd64"
 USE_DOCKER=1
 REBUILD_BUILDER=0
-FEATURES="${NSBC_SIDECAR_FEATURES-acme}"
 WITH_CURL="${NSBC_WITH_CURL:-0}"
+CN_MIRROR="${CN_MIRROR:-1}"
 RUST_IMAGE="${RUST_IMAGE:-rust:bookworm}"
 
 # 兼容位置参数：./scripts/build/pkg-deb.sh amd64|arm64|--no-docker
@@ -28,12 +27,11 @@ while [ $# -gt 0 ]; do
     case "$1" in
         amd64|arm64)        ARCH="$1"; shift ;;
         --arch)             ARCH="$2"; shift 2 ;;
-        --features)         FEATURES="$2"; shift 2 ;;
         --with-curl)        WITH_CURL="1"; shift ;;
         --no-docker)        USE_DOCKER=0; shift ;;
         --rebuild-builder)  REBUILD_BUILDER=1; shift ;;
         -h|--help)
-            sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -56,9 +54,8 @@ fi
 mkdir -p "$OUT_DIR"
 
 if [ "$USE_DOCKER" -eq 0 ]; then
-    echo "==> building nsbc .deb natively (version=$VERSION, features=${FEATURES:-minimal})"
-    NSBC_SIDECAR_FEATURES="$FEATURES" NSBC_WITH_CURL="$WITH_CURL" \
-        dpkg-buildpackage -b -us -uc --no-sign
+    echo "==> building nsbc .deb natively (version=$VERSION)"
+    NSBC_WITH_CURL="$WITH_CURL" dpkg-buildpackage -b -us -uc --no-sign
     cp -f "$ROOT"/../nsbc_*"$VERSION"*_"$ARCH".deb "$OUT_DIR/" 2>/dev/null || true
     cp -f "$ROOT"/../nsbc_*"$VERSION"*.changes "$OUT_DIR/" 2>/dev/null || true
     cp -f "$ROOT"/../nsbc_*"$VERSION"*.buildinfo "$OUT_DIR/" 2>/dev/null || true
@@ -70,16 +67,27 @@ command -v docker >/dev/null || { echo "docker not found" >&2; exit 1; }
 
 BUILDER_IMG="nsbc-builder-deb:${ARCH}"
 if [ "$REBUILD_BUILDER" -eq 1 ] || ! docker image inspect "$BUILDER_IMG" >/dev/null 2>&1; then
-    echo "==> building Debian builder image: $BUILDER_IMG (linux/$ARCH)"
+    echo "==> building Debian builder image: $BUILDER_IMG (linux/$ARCH, CN_MIRROR=$CN_MIRROR)"
     docker build \
         --platform "linux/$ARCH" \
         --build-arg "RUST_IMAGE=$RUST_IMAGE" \
+        --build-arg "CN_MIRROR=$CN_MIRROR" \
         -f "$ROOT/packaging/docker/builder-deb.Dockerfile" \
         -t "$BUILDER_IMG" \
         "$ROOT/packaging/docker"
 fi
 
-echo "==> building nsbc $VERSION .deb inside isolated container ($ARCH, features=${FEATURES:-minimal})"
+echo "==> building nsbc $VERSION .deb inside isolated container ($ARCH)"
+
+DOCKER_MIRROR_ENV=()
+if [ "$CN_MIRROR" = "1" ]; then
+    DOCKER_MIRROR_ENV+=(
+        -e "CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse"
+        -e "CARGO_SOURCE_CRATES_IO_REPLACE_WITH=rsproxy-sparse"
+        -e "CARGO_REGISTRIES_RSPROXY_SPARSE_INDEX=sparse+https://rsproxy.cn/index/"
+        -e "npm_config_registry=https://registry.npmmirror.com"
+    )
+fi
 
 docker run --rm \
     --platform "linux/$ARCH" \
@@ -88,7 +96,7 @@ docker run --rm \
     -v "nsbc-cache-cargo:/usr/local/cargo/registry" \
     -v "nsbc-cache-cargo-git:/usr/local/cargo/git" \
     -v "nsbc-cache-pnpm:/cache/pnpm-store" \
-    -e "NSBC_SIDECAR_FEATURES=$FEATURES" \
+    "${DOCKER_MIRROR_ENV[@]}" \
     -e "NSBC_WITH_CURL=$WITH_CURL" \
     "$BUILDER_IMG" \
     bash -ceu '
@@ -104,6 +112,12 @@ docker run --rm \
             --exclude=./db \
             --exclude=./logs \
             --exclude=./tls \
+            --exclude=./nsbcd \
+            --exclude=./nsbc_cli \
+            --exclude=./nsbc-web \
+            --exclude=./config.mk \
+            --exclude=./mod \
+            --exclude=./static \
             --exclude=./web/target \
             --exclude=./web/ui2/node_modules \
             --exclude=./web/static/ui2 \

@@ -6,7 +6,6 @@
 #   ./scripts/build/pkg-rpm.sh                       # x86_64 (amd64)
 #   ./scripts/build/pkg-rpm.sh --arch arm64          # aarch64 (arm64)
 #   ./scripts/build/pkg-rpm.sh --skip-stage          # 复用已有 build/stage/el9-<arch>
-#   ./scripts/build/pkg-rpm.sh --features ""         # 纯内网精简包（无 acme）
 #
 # 产物：dist/nsbc-<version>-1.<rpm_arch>.rpm
 # ============================================================
@@ -15,7 +14,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT_DIR="$ROOT/dist"
 ARCH="amd64"
-FEATURES="${NSBC_SIDECAR_FEATURES-acme}"
 WITH_CURL="${NSBC_WITH_CURL:-0}"
 SKIP_STAGE=0
 REBUILD_BUILDER=0
@@ -24,12 +22,11 @@ while [ $# -gt 0 ]; do
     case "$1" in
         amd64|arm64)       ARCH="$1"; shift ;;
         --arch)            ARCH="$2"; shift 2 ;;
-        --features)        FEATURES="$2"; shift 2 ;;
         --with-curl)       WITH_CURL="1"; shift ;;
         --skip-stage)      SKIP_STAGE=1; shift ;;
         --rebuild-builder) REBUILD_BUILDER=1; shift ;;
         -h|--help)
-            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -47,7 +44,7 @@ RENDER_DIR="$ROOT/build/pkg-rpm/el9-${ARCH}"
 BUILDER_IMG="nsbc-builder-rpm:${ARCH}"
 
 if [ "$SKIP_STAGE" -eq 0 ] || [ ! -d "$STAGE_DIR/bin" ]; then
-    STAGE_ARGS=(--distro el9 --arch "$ARCH" --features "$FEATURES")
+    STAGE_ARGS=(--distro el9 --arch "$ARCH")
     [ "$WITH_CURL" = "1" ] && STAGE_ARGS+=(--with-curl)
     [ "$REBUILD_BUILDER" -eq 1 ] && STAGE_ARGS+=(--rebuild-builder)
     "$ROOT/scripts/build/stage.sh" "${STAGE_ARGS[@]}"

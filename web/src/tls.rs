@@ -1,9 +1,9 @@
 //! TLS certificate management: self-signed / ACME + hot-swap + background auto-renew.
 //!
 //! Three certificate sources (mutually exclusive, priority order):
-//!   1. **Public ACME**   — tls.public=true + acme feature enabled → certon TLS-ALPN-01
-//!                         certon manages ServerConfig itself (dynamic ResolvesServerCert)
-//!                         background pem_bridge syncs PEM to disk → kill nsbcd SIGHUP
+//!   1. **Public ACME**   — tls.public=true + acme feature enabled → rustls-acme TLS-ALPN-01
+//!                         rustls-acme manages ServerConfig resolver (ResolvesServerCertAcme)
+//!                         event-driven PEM sync writes cert.pem + key.pem → kill nsbcd SIGHUP
 //!   2. **Explicit PEM**  — both cert_path + key_path files exist → use directly (no renew)
 //!   3. **LAN self-signed** — auto_generate=true → rcgen generates + hourly background
 //!                         expiry check and auto-renew
@@ -387,8 +387,10 @@ fn read_cert_meta(cert_path: &Path) -> Result<Option<f64>, String> {
 ///   - ServerConfig built-in ResolvesServerCert, each TLS handshake auto-fetches latest
 ///     from cache
 ///
-/// nsbcd bridge: start a background task polling certon's FileStorage directory for cert
-/// files (PEM format). On change → copy to ../tls/cert.pem + key.pem → kill nsbcd SIGHUP
+/// Public ACME (TLS-ALPN-01 via rustls-acme + ring):
+/// - 复用现有 ring + rustls 0.23 + rcgen 0.13，不引入 aws-lc-sys / CMake
+/// - 后台驱动 AcmeState 事件循环，签发/续期成功后立即把组合 PEM 拆成 cert.pem + key.pem
+///   落盘并向 nsbcd 发 SIGHUP 热重载（无需 60s 文件轮询）
 #[cfg(feature = "acme")]
 async fn init_public_acme(
     tls: &TlsSection,
@@ -404,149 +406,198 @@ async fn init_public_acme(
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("create acme cache dir {}: {e}", cache_dir.display()))?;
 
+    let is_prod = !tls.acme_staging;
+    let directory_url = if is_prod {
+        rustls_acme::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY
+    } else {
+        rustls_acme::acme::LETS_ENCRYPT_STAGING_DIRECTORY
+    };
+
     tracing::info!(
         domain = %tls.domain,
         staging = tls.acme_staging,
         email = %tls.acme_email,
         cache = %cache_dir.display(),
-        "🚀 launching certon TLS-ALPN-01 (public ACME)"
+        "🚀 launching rustls-acme TLS-ALPN-01 (ring backend)"
     );
-
-    // === certon CertManager configuration (certon 0.3 real API) ===
-    use certon::{
-        CertManager, AcmeIssuer, AcmeIssuerBuilder, FileStorage,
-        LETS_ENCRYPT_PRODUCTION, LETS_ENCRYPT_STAGING,
-    };
-    use std::sync::Arc;
-
-    // 1) FileStorage (certon account + cert persistence, avoids re-requesting on every restart)
-    let storage: Arc<dyn certon::Storage> = Arc::new(FileStorage::new(cache_dir.clone()));
-
-    // 2) AcmeIssuer (Let's Encrypt)
-    let issuer_builder: AcmeIssuerBuilder = AcmeIssuer::builder();
-    let issuer_builder = issuer_builder.storage(storage.clone());
-
-    let issuer_builder = if tls.acme_staging {
+    if !is_prod {
         tracing::warn!("⚠️  Using Let's Encrypt staging CA (for testing; turn off acme_staging in production)");
-        issuer_builder.test_ca(LETS_ENCRYPT_STAGING).ca(String::new())
+    }
+
+    use rustls_acme::caches::DirCache;
+    use rustls_acme::{AcmeConfig, CertCache, EventOk};
+    use tokio_stream::StreamExt;
+
+    let domains = vec![tls.domain.clone()];
+    let mut cfg = AcmeConfig::new(domains.clone())
+        .cache(DirCache::new(cache_dir.clone()))
+        .directory_lets_encrypt(is_prod);
+
+    if !tls.acme_email.is_empty() {
+        let contact = if tls.acme_email.starts_with("mailto:") {
+            tls.acme_email.clone()
+        } else {
+            format!("mailto:{}", tls.acme_email)
+        };
+        cfg = cfg.contact([contact]);
+    }
+
+    let mut state = cfg.state();
+    // 同一份 ServerConfig 同时支持普通 HTTPS (http/1.1) 与 Let's Encrypt TLS-ALPN-01 挑战握手
+    let mut rustls_config = Arc::unwrap_or_clone(state.default_rustls_config());
+    rustls_config.alpn_protocols = vec![
+        b"http/1.1".to_vec(),
+        rustls_acme::acme::ACME_TLS_ALPN_NAME.to_vec(),
+    ];
+
+    let sync_paths = if !tls.cert_path.as_os_str().is_empty() && !tls.key_path.as_os_str().is_empty() {
+        Some((
+            resolve_cert_path(&tls.cert_path),
+            resolve_cert_path(&tls.key_path),
+        ))
     } else {
-        issuer_builder.ca(LETS_ENCRYPT_PRODUCTION)
+        None
     };
+    let sync_cache = DirCache::new(cache_dir);
+    let dir_url_owned = directory_url.to_string();
 
-    let issuer_builder = if !tls.acme_email.is_empty() {
-        issuer_builder.email(tls.acme_email.clone()).agreed(true)
-    } else {
-        issuer_builder
-    };
-
-    let issuer: Arc<dyn certon::CertIssuer> = Arc::new(
-        issuer_builder
-            .disable_http_challenge(true)       // Only TLS-ALPN-01 (no port 80 needed)
-            .disable_tlsalpn_challenge(false)
-            .build()
-    );
-
-    // 3) CertManager (certon 0.3 API: issuers take Vec, storage set separately)
-    let manager = CertManager::builder()
-        .storage(storage)
-        .issuers(vec![issuer])
-        .interactive(false)
-        .build();   // ← build() -> CertManager, does not return Result (API change)
-
-    tracing::info!(
-        domain = %tls.domain,
-        staging = tls.acme_staging,
-        "⏳ certon requesting certificate (TLS-ALPN-01) — may take 5-15s"
-    );
-
-    // 4) manage the domain — request (or load from storage) cert + add to in-memory cache
-    manager
-        .manage(&[tls.domain.clone()])
-        .await
-        .map_err(|e| format!(
-            "certon cert request failed — please confirm {domain}'s DNS A record + \
-             port 8443 is reachable externally, or turn on acme_staging=true first to test. \
-             error: {e}",
-            domain = tls.domain
-        ))?;
-
-    // 5) Build ServerConfig with dynamic resolver (CertResolver takes from manager.cache)
-    use certon::handshake::CertResolver;
-    let resolver = CertResolver::new(manager.cache.clone());
-    let rustls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(resolver));
-
-    tracing::info!(
-        domain = %tls.domain,
-        "✅ certon ACME cert ready (TLS-ALPN-01) — ServerConfig dynamic resolver working"
-    );
-
-    // === PEM bridge to nsbcd ===
-    // certon stores certs under its FileStorage directory, typically as
-    // <domain>/cert.pem + key.pem. We poll that directory; when cert bytes change
-    // we overwrite our cert_path + kill nsbcd
-    let cert_path = tls.cert_path.clone();
-    let key_path  = tls.key_path.clone();
-    let domain = tls.domain.clone();
-    let pem_bridge_task = tokio::spawn(async move {
-        // Wait for the first certon manage to complete — cert should be in FileStorage by now
-        // Sleep 30s for the cert request to finish (first Let's Encrypt request takes ~5-15s)
-        tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
-
-        let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(60));
-        let mut last_cert_hash: u64 = 0;
-        let mut last_key_hash: u64 = 0;
-
-        loop {
-            ticker.tick().await;
-
-            // certon FileStorage default layout: <cache_dir>/<domain>/cert.pem + key.pem
-            let domain_dir = cache_dir.join(&domain);
-            let cert_src = domain_dir.join("cert.pem");
-            let key_src  = domain_dir.join("key.pem");
-
-            // If certon stores DER instead of PEM we'd need der→pem conversion here,
-            // but certon should default to PEM (ACME standard format)
-            let (cert_bytes, key_bytes) = match (std::fs::read(&cert_src), std::fs::read(&key_src)) {
-                (Ok(c), Ok(k)) => (c, k),
-                _ => continue,  // Cert not stored yet or wrong path
-            };
-
-            let new_cert_hash = fnv1a(&cert_bytes);
-            let new_key_hash  = fnv1a(&key_bytes);
-
-            if new_cert_hash != last_cert_hash || new_key_hash != last_key_hash {
-                tracing::info!(
-                    domain = %domain,
-                    "🔄 certon detected cert change — syncing to ../tls/ + notifying nsbcd"
-                );
-
-                // Sync to ../tls/cert.pem + key.pem (shared by nsbcd SIP TLS and WebRTC WSS)
-                if let Some(dir) = cert_path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
+    // 后台持续驱动 ACME 状态机：加载缓存、首次签发、提前 1/3 有效期自动续期
+    tokio::spawn(async move {
+        let mut last_hash: u64 = 0;
+        while let Some(ev) = state.next().await {
+            match ev {
+                Ok(ok) => {
+                    tracing::info!(event = ?ok, "rustls-acme event");
+                    // 缓存加载或新证书落盘后，立即原子同步到 cert.pem + key.pem 并 SIGHUP nsbcd
+                    if matches!(ok, EventOk::DeployedCachedCert | EventOk::CertCacheStore) {
+                        let Some((ref cert_path, ref key_path)) = sync_paths else {
+                            continue;
+                        };
+                        match sync_cache.load_cert(&domains, &dir_url_owned).await {
+                            Ok(Some(combined_pem)) => {
+                                let h = fnv1a(&combined_pem);
+                                if h != last_hash {
+                                    if let Some((key_pem, cert_pem)) = split_combined_pem(&combined_pem) {
+                                        // 重启时若磁盘已有完全相同的证书与私钥，跳过重复写盘与 SIGHUP
+                                        let same_on_disk = std::fs::read_to_string(cert_path).ok().as_deref() == Some(cert_pem.as_str())
+                                            && std::fs::read_to_string(key_path).ok().as_deref() == Some(key_pem.as_str());
+                                        if same_on_disk {
+                                            last_hash = h;
+                                            tracing::debug!("synced ACME PEM already up to date on disk");
+                                            continue;
+                                        }
+                                        // 原子写盘：私钥临时文件创建即 0600，杜绝权限窗口与并发半写读
+                                        let w_cert = write_file_atomic(cert_path, cert_pem.as_bytes(), 0o644);
+                                        let w_key  = write_file_atomic(key_path, key_pem.as_bytes(), 0o600);
+                                        match (w_cert, w_key) {
+                                            (Ok(()), Ok(())) => {
+                                                last_hash = h;
+                                                tracing::info!(
+                                                    cert = %cert_path.display(),
+                                                    key = %key_path.display(),
+                                                    "🔄 synced ACME PEM atomically — notifying nsbcd"
+                                                );
+                                                notify_nsbcd_reload();
+                                            }
+                                            (c, k) => {
+                                                tracing::warn!(cert_res = ?c, key_res = ?k, "failed to write synced ACME PEM");
+                                            }
+                                        }
+                                    } else {
+                                        tracing::warn!("rustls-acme cached PEM missing PRIVATE KEY or CERTIFICATE block");
+                                    }
+                                }
+                            }
+                            Ok(None) => tracing::debug!("rustls-acme cache empty during sync"),
+                            Err(e) => tracing::warn!(error = %e, "rustls-acme load_cert failed"),
+                        }
+                    }
                 }
-                let _ = std::fs::write(&cert_path, &cert_bytes);
-                let _ = std::fs::write(&key_path, &key_bytes);
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+                Err(err) => {
+                    tracing::error!(error = %err, "rustls-acme error (will retry automatically)");
                 }
-
-                last_cert_hash = new_cert_hash;
-                last_key_hash  = new_key_hash;
-
-                notify_nsbcd_reload();
             }
         }
     });
 
-    // keep task alive
-    let _ = pem_bridge_task;
-
     Ok(TlsSource::Public { rustls_config: Arc::new(rustls_config) })
+}
+
+/// 原子写文件（同目录 .tmp 创建时直接设置 mode，写完 rename 替换，避免半写读与权限窗口）
+#[cfg(feature = "acme")]
+fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("nsbc"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(mode))?;
+    }
+    std::fs::rename(&tmp_path, path)
+}
+
+/// 将 rustls-acme 缓存中的组合 PEM（私钥块 + 完整证书链块）拆成独立的 key.pem 与 cert.pem
+#[cfg(feature = "acme")]
+fn split_combined_pem(combined: &[u8]) -> Option<(String, String)> {
+    let text = std::str::from_utf8(combined).ok()?;
+    let mut key_blocks = String::new();
+    let mut cert_blocks = String::new();
+    let mut current = String::new();
+    let mut kind: Option<&str> = None;
+
+    for line in text.lines() {
+        if line.starts_with("-----BEGIN ") {
+            current.clear();
+            current.push_str(line);
+            current.push('\n');
+            if line.contains("PRIVATE KEY") {
+                kind = Some("key");
+            } else if line.contains("CERTIFICATE") {
+                kind = Some("cert");
+            } else {
+                kind = None;
+            }
+        } else if let Some(k) = kind {
+            current.push_str(line);
+            current.push('\n');
+            if line.starts_with("-----END ") {
+                match k {
+                    "key" => key_blocks.push_str(&current),
+                    "cert" => cert_blocks.push_str(&current),
+                    _ => {}
+                }
+                current.clear();
+                kind = None;
+            }
+        }
+    }
+
+    if key_blocks.is_empty() || cert_blocks.is_empty() {
+        None
+    } else {
+        Some((key_blocks, cert_blocks))
+    }
 }
 
 #[allow(dead_code)]

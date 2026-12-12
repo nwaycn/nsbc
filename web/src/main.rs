@@ -430,7 +430,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     #[cfg(feature = "acme")]
                     tls::TlsSource::Public { .. } => {
-                        tracing::info!("TLS ready ✅ (cert mode = public ACME via certmagic TLS-ALPN-01)");
+                        tracing::info!("TLS ready ✅ (cert mode = public ACME via rustls-acme TLS-ALPN-01)");
                     }
                     tls::TlsSource::PlainHttp => unreachable!(),
                 }
@@ -699,7 +699,7 @@ async fn serve_app(
         #[cfg(feature = "acme")]
         Some(tls::TlsSource::Public { rustls_config }) => {
             tracing::info!(
-                "nsbc-web listening on https://{}/api/v1 (certon TLS-ALPN-01 — dynamic ResolvesServerCert)",
+                "nsbc-web listening on https://{}/api/v1 (rustls-acme TLS-ALPN-01 — dynamic ResolvesServerCert)",
                 bind
             );
             // TlsAcceptor::from already wraps Arc internally; clone is O(1)
@@ -757,6 +757,14 @@ async fn handle_tls_stream(
             return;
         }
     };
+
+    // RFC 8737: TLS-ALPN-01 挑战握手完成后必须立即关闭连接，绝不交给 HTTP 路由
+    #[cfg(feature = "acme")]
+    if tls_stream.get_ref().1.alpn_protocol() == Some(rustls_acme::acme::ACME_TLS_ALPN_NAME) {
+        tracing::debug!(%peer, "completed TLS-ALPN-01 challenge handshake");
+        return;
+    }
+
     let io = hyper_util::rt::TokioIo::new(tls_stream);
 
     // ─── REQ-EXT-API-004: 在 TLS 分支也注入 peer ConnectInfo ───
