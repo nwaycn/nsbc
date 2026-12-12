@@ -53,7 +53,7 @@
 | `web/src/db/mod.rs` | ~1,264 行（已拆出 dialect/batch/schema/cdr/sip_entities/pbx_config/billing_sec 7 模块，附 `db_split_tests.rs` 11 项 SQLite 单测） | 后续按需进一步按单实体拆 `repo/<domain>.rs` |
 | `src/media/bridge/media_bridge.c` | ~5,462 行（已完成 Phase 1：剥离 `bridge_sdp.c` / `bridge_diag.c`，热路径零侵入，附 `t_media_bridge_split.c` 单测） | Phase 2 可按需拆分 `bridge_{xcode_neg,video_rec,hooks}.c` |
 | `web/src/coreclient/mod.rs` | ~358 行（已拆出 types/parser/real/tests 4 模块，附 `coreclient_split_tests.rs` 单测） | 后续恢复 `tests.rs` 历史 `MockCore` 编译并完善单向依赖 |
-| `src/mod/security/security.c` | ~3,100 行 | `sec_{rules,fail2ban,geoip,yaml_persist,oam}.c` |
+| `src/mod/security/security.c` | ~1,124 行（已拆出 `sec_{internal.h,yaml.c,fail2ban.c,oam.c}` 4 模块，附 `t_security_split.c` 单测） | 后续按需进一步拆分 GeoIP 加载或 CIDR 快索引 |
 | `src/core/signaling.c` | ~2,850 行 | 拆分 `sig_route_resolve.c`、`sig_ws_bridge.c` |
 | `src/oam/call_commands.c` | ~2,450 行 | 按业务域下沉至各模块自注册 |
 | `web/ui2/src/pages/{Webrtc,SecurityCenter,DialplanRules}.vue` | 981 / 910 / 868 行 | 抽出 `useWebrtcPhone.js`、`RuleTable.vue` 及子 Tab 组件 |

@@ -468,6 +468,9 @@ $(BUILD)/tests/unit/t_b2b_split: src/sip/b2b_internal.h
 $(BUILD)/src/media/bridge/media_bridge.o: src/media/bridge/bridge_internal.h
 $(BUILD)/src/media/bridge/bridge_%.o: src/media/bridge/bridge_internal.h
 $(BUILD)/tests/unit/t_media_bridge_split: src/media/bridge/bridge_internal.h
+$(BUILD)/src/mod/security/security.o: src/mod/security/sec_internal.h
+$(BUILD)/src/mod/security/sec_%.o: src/mod/security/sec_internal.h
+$(BUILD)/tests/unit/t_security_split: src/mod/security/sec_internal.h
 
 $(BUILD)/tests/unit/%: tests/unit/%.c $(OBJS) $(HDRS)
 	@mkdir -p $(dir $@)
