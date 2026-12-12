@@ -50,9 +50,9 @@ SIP方法实现完整性审计.md
 # scripts/ 是本地约定的已跟踪运维脚本目录（docker.sh 等），不忽略
 __pycache__/
 
-# 运行时产物（nsbc-web 边车自动生成）
-db/
-acme-cache/
+# 运行时产物（nsbc-web 边车自动生成，限定仓库根路径避免误伤 web/src/db/ 源码）
+/db/
+/acme-cache/
 
 # Website docs & drafts
 /website/SKILL.md

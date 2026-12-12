@@ -50,7 +50,7 @@
 | 文件 | 当前规模 | 建议拆分边界 |
 | :--- | :---: | :--- |
 | `src/sip/b2bua.c` | ~9,576 行（已完成 Phase 1：`b2b_{hooks,ha,diag,xfer,originate,ctrl}.c` 6 块，附 `t_b2b_split.c` 单测） | Phase 2 可继续按需拆分 `b2b_{cdr,uac,uas,msg}.c` |
-| `web/src/db/mod.rs` | ~10,400 行 | `pool.rs`、`dialect.rs`、`batch.rs`、`migrations/`、`repo/<domain>.rs` |
+| `web/src/db/mod.rs` | ~1,264 行（已拆出 dialect/batch/schema/cdr/sip_entities/pbx_config/billing_sec 7 模块，附 `db_split_tests.rs` 11 项 SQLite 单测） | 后续按需进一步按单实体拆 `repo/<domain>.rs` |
 | `src/media/bridge/media_bridge.c` | ~9,000 行 | `bridge_{relay_io,sdp_webrtc,xcode_neg,video_rec,hooks}.c` |
 | `web/src/coreclient.rs` | ~3,130 行 | `transport.rs`、`types.rs`、`parser/`、`mock.rs` |
 | `src/mod/security/security.c` | ~3,100 行 | `sec_{rules,fail2ban,geoip,yaml_persist,oam}.c` |
@@ -59,7 +59,7 @@
 | `web/ui2/src/pages/{Webrtc,SecurityCenter,DialplanRules}.vue` | 981 / 910 / 868 行 | 抽出 `useWebrtcPhone.js`、`RuleTable.vue` 及子 Tab 组件 |
 
 ### DEBT-ARCH-02：Rust 控制面并发、数据库与依赖债
-- 修复 `web/src/db/mod.rs` 与 `ext_admin.rs` 中 11 处非事务 `LAST_INSERT_ID()` 跨连接池竞态、`create_sip_profile` 在 PostgreSQL 失败及 `account_topup` 非事务更新。
+- 修复 `web/src/db/` 与 `ext_admin.rs` 中其余非事务 `LAST_INSERT_ID()` 跨连接池竞态、`create_sip_profile` 在 PostgreSQL 失败及多处字符串绑定整数列的 PG 类型不兼容（`account_topup` 事务化与 `update_extension` 漏列已在本分支修复）。
 - 将 Argon2id 哈希/校验、同步 `std::fs`、`Command::new("nft")` 移出 Tokio worker 线程（改用 `spawn_blocking` / `tokio::fs` / `tokio::process`）。
 - 消除 `RateLimiter::check` 与 `CaptchaStore` 锁内全表 O(N) `retain` 扫描。
 - 清理已废弃的 `AccountStore` 启动死代码、`sync.rs` 不可达的 5 级重试分支、14 处重复 `TraceLayer`；替换已停止维护的 `serde_yaml` 并移除未使用的 `rust-embed`。
