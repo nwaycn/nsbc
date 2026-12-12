@@ -11,9 +11,10 @@ RUN_DIR=/var/run/nsbc
 # 容器以普通账号 nsbc 运行（见 Dockerfile 的 USER nsbc）。
 # 数据/运行目录在镜像构建期已由 root 建好并 chown 给 nsbc，这里做兜底。
 for d in "$RUN_DIR" "$ROOT/logs" "$ROOT/db" "$ROOT/tls" "$ROOT/data/snapshots" \
-         /var/lib/nsbc/recordings; do
+         "$ROOT/acme-cache" /var/lib/nsbc/recordings; do
     [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || true
 done
+chmod 0750 "$RUN_DIR" 2>/dev/null || true
 
 CORE_PID=""
 WEB_PID=""

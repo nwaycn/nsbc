@@ -158,16 +158,21 @@ render_config() {
             --ip "$IP" \
             --web-bind "0.0.0.0:443" \
             --db-dsn "sqlite://$PREFIX/db/web.db" \
-            --recording-dir "$STATE_DIR/recordings"
+            --recording-dir "$STATE_DIR/recordings" \
+            --set "web.tls.acme_cache_dir=$STATE_DIR/acme-cache"
     else
-        # 无 python3 时的纯 sed 兜底（先校验 IP 仅含安全字符，防 sed 分隔符注入）
+        # 无 python3 时的纯 sed 兜底（先校验 IP 与目录仅含安全字符，防 sed 分隔符注入）
         case "$IP" in
             ''|*[!0-9a-fA-F.:_-]*) echo "invalid --ip: $IP" >&2; exit 2 ;;
+        esac
+        case "$STATE_DIR" in
+            ''|*[!0-9a-zA-Z./_-]*) echo "invalid STATE_DIR: $STATE_DIR" >&2; exit 2 ;;
         esac
         cp -f "$SRC/conf/nsbc.yaml" "$dst"
         sed -i "s|^\([[:space:]]*san:[[:space:]]*\)\"[^\"]*\"|\1\"$IP\"|" "$dst"
         sed -i "s|^\([[:space:]]*jwt_secret:[[:space:]]*\)\"[^\"]*\"|\1\"\"|" "$dst"
         sed -i "s|^\([[:space:]]*force_register_ok:[[:space:]]*\)[0-9]*|\10|" "$dst"
+        sed -i "s|^\([[:space:]]*acme_cache_dir:[[:space:]]*\)\"[^\"]*\"|\1\"$STATE_DIR/acme-cache\"|" "$dst"
     fi
     chown root:nsbc "$dst"
     chmod 0640 "$dst"
