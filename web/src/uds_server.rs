@@ -152,6 +152,14 @@ pub fn start<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'static>(
 
     let push_sock = tokio::net::UnixDatagram::bind(&push_path)?;
     let cmd_sock  = tokio::net::UnixDatagram::bind(&cmd_path)?;
+    // 安全加固：收紧两条 UDS 通道权限为 0600，防止本机其他用户窃取全量配置或伪造计费结算
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&push_path, &cmd_path] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
     tracing::info!(
         push = %push_path.display(),
         cmd  = %cmd_path.display(),

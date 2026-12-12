@@ -63,11 +63,56 @@ pub async fn get_one<C: CoreApi + Clone + Send + Sync>(
     Ok(Json(row))
 }
 
+/// 校验 AI 后端外部 HTTP(S) URL，阻断明显非 HTTP scheme 与云元数据地址（防 SSRF）。
+fn validate_ai_url(field: &str, url: &str) -> Result<(), ApiError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| ApiError::BadRequest(format!("{field} must start with http:// or https://")))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else if hostport.matches(':').count() == 1 {
+        hostport.split(':').next().unwrap_or("")
+    } else {
+        hostport
+    }
+    .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(ApiError::BadRequest(format!("{field} missing host")));
+    }
+    // 阻断云元数据服务域名与链路本地/CGNAT 元数据 IP
+    if host == "metadata.google.internal"
+        || host == "metadata.goog"
+        || host == "169.254.169.254"
+        || host == "100.100.100.200"
+        || host == "fd00:ec2::254"
+    {
+        return Err(ApiError::BadRequest(format!("{field} targets forbidden metadata address")));
+    }
+    if let Ok(std::net::IpAddr::V4(v4)) = host.parse::<std::net::IpAddr>() {
+        let o = v4.octets();
+        if (o[0] == 169 && o[1] == 254) || (o[0] == 100 && (o[1] & 0xc0) == 64) {
+            return Err(ApiError::BadRequest(format!("{field} targets forbidden link-local/metadata range")));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create<C: CoreApi + Clone + Send + Sync>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<AiBackendCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
     st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    validate_ai_url("nsb_web_url", &body.nsb_web_url)?;
+    if let Some(ref ep) = body.llm_endpoint {
+        validate_ai_url("llm_endpoint", ep)?;
+    }
 
     // 唯一性校验：name 不能重复
     if st.db.get_ai_backend_by_name(&body.name).await
@@ -99,6 +144,12 @@ pub async fn update<C: CoreApi + Clone + Send + Sync>(
     Json(body): Json<AiBackendUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
     st.db.pool().ok_or(ApiError::DbUnavailable)?;
+    if let Some(ref u) = body.nsb_web_url {
+        validate_ai_url("nsb_web_url", u)?;
+    }
+    if let Some(ref ep) = body.llm_endpoint {
+        validate_ai_url("llm_endpoint", ep)?;
+    }
 
     // 存在性校验
     let _ = st.db.get_ai_backend(id).await

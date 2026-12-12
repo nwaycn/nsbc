@@ -5065,11 +5065,12 @@ sqlx::query(acct_ddl).execute(pool).await?;
         .bind("admin")
         .execute(pool)
         .await?;
+        // 安全修复：禁止把明文 Admin API Key 写入持久化日志（避免日志外泄导致全站接管）
+        let prefix: String = raw_key.chars().take(16).collect();
         tracing::warn!(
-            "🔑 REQ-EXT-API-001: first-time ext_api_keys table created. Seed admin key: \
-             {}  (STORE THIS NOW — shown ONLY ONCE, DB stores hash, not raw). \
-             Rotate via nsbc-web API Key management page after first login.",
-            raw_key,
+            key_prefix = %prefix,
+            "REQ-EXT-API-001: first-time ext_api_keys table initialized (raw key redacted from logs; \
+             create or rotate API keys via Web Console -> External API -> API Keys)"
         );
     }
 
@@ -6919,7 +6920,7 @@ pub struct AiBackendCreate {
     pub nsb_web_token: Option<String>,
     #[serde(default = "default_https")]
     pub transport: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub insecure: bool,
 
     #[serde(default = "default_mock")]

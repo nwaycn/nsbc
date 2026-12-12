@@ -295,7 +295,24 @@ async fn refresh_token<C: CoreApi + Clone + 'static>(
             ))
         }
     };
-    let (access, refresh) = st.auth.tokens.issue_pair(&entry.sub, entry.role, now);
+    // 安全修复：refresh 续期时重新查 DB，阻止已禁用/已删除账号续期，并同步最新角色（降级立即生效）
+    let active_role = match st.db.get_web_user(&entry.sub).await {
+        Ok(Some(u)) if u.enabled == 1 => {
+            match crate::auth::Role::parse(&u.role) {
+                Some(r) => r.as_u8(),
+                None => return Err(ApiError::TokenInvalid),
+            }
+        }
+        Ok(_) => {
+            tracing::warn!(user = %entry.sub, "refresh denied: account disabled or removed");
+            return Err(ApiError::TokenInvalid);
+        }
+        Err(e) => {
+            tracing::error!(user = %entry.sub, error = %e, "refresh user lookup failed");
+            return Err(ApiError::DbUnavailable);
+        }
+    };
+    let (access, refresh) = st.auth.tokens.issue_pair(&entry.sub, active_role, now);
     if !st.auth.sessions.register_refresh(
         &refresh.1.jti,
         refresh.1.sub.clone(),
@@ -464,6 +481,18 @@ async fn step_up<C: CoreApi + Clone + 'static>(
         return Err(ApiError::BadRequest("password required".into()));
     }
 
+    let now = now_secs();
+    if st.auth.guard.lock.is_locked(&access.sub, now) {
+        tracing::warn!(user = %access.sub, "step-up blocked: account locked");
+        st.auth.audit.record(
+            "step_up_locked",
+            Some(&access.sub),
+            &peer,
+            json!({}),
+        );
+        return Err(ApiError::AccountLocked);
+    }
+
     // Fetch user from DB (same authoritative source as login path)
     let u = match st.db.get_web_user(&access.sub).await {
         Ok(Some(user)) => user,
@@ -496,6 +525,7 @@ async fn step_up<C: CoreApi + Clone + 'static>(
         .verify_password(req.password.as_bytes(), &parsed)
         .is_err()
     {
+        let _ = st.auth.guard.lock.record_fail(&access.sub, now);
         st.auth.audit.record(
             "step_up_failed",
             Some(&access.sub),
@@ -504,10 +534,10 @@ async fn step_up<C: CoreApi + Clone + 'static>(
         );
         return Err(ApiError::BadCredentials);
     }
+    st.auth.guard.lock.clear(&access.sub);
 
     // Role is extracted from the existing access token claims (already validated by rbac),
     // re-issue as StepUp kind with 60s ttl.
-    let now = now_secs();
     let (tok, claims) = st.auth.tokens.issue_step_up(&access.sub, access.role, now);
     st.auth.audit.record(
         "step_up_issued",

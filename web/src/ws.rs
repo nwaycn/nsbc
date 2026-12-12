@@ -146,11 +146,14 @@ pub fn router<C: CoreApi + Clone + 'static>(st: Arc<AppState<C>>) -> Router {
         .with_state(st)
 }
 
-#[derive(Debug, Deserialize)]
-struct WsQuery { token: String }
+#[derive(Debug, Deserialize, Default)]
+struct WsQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
 
 // =========================================================================
-// GET /ws/ai-media/:call_id?token=<ext_key>
+// GET /ws/ai-media/:call_id  （优先使用 Authorization: Bearer <ext_key>，兼容 ?token=）
 // =========================================================================
 
 async fn ws_ai_media<C>(
@@ -161,9 +164,18 @@ async fn ws_ai_media<C>(
 ) -> Result<Response, ApiError>
 where C: CoreApi + Clone + 'static
 {
-    // 1. Admin scope 鉴权：复用 ext_key middleware 逻辑
+    // 1. Admin scope 鉴权：优先读 Authorization: Bearer 头，避免密钥落入访问日志；兼容 query token
+    let raw_token = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .ok_or(ApiError::Unauthenticated)?;
     let db = st.db.pool().ok_or(ApiError::ServiceUnavailable("API key store".into()))?;
-    let key_hash = hash_key(&q.token);
+    let key_hash = hash_key(raw_token);
     let row: Option<(String, String)> = sqlx::query_as(&crate::db::fix_ph(
         "SELECT label, scope FROM ext_api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1",
         st.db.backend(),

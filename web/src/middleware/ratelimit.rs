@@ -64,7 +64,10 @@ pub async fn enforce<C: CoreApi + Clone + 'static>(
         .get::<axum::extract::MatchedPath>()
         .map(|m| m.as_str().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
-    let path = raw_path.trim_start_matches("/api/v1").to_string();
+    let path = raw_path
+        .strip_prefix("/api/v1")
+        .unwrap_or(raw_path.as_str())
+        .to_string();
     let bucket = Bucket::for_path(&path);
     let now = now_secs();
     if let Err(retry_after) = st.auth.guard.rate.check(bucket, &peer.ip, now) {

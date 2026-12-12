@@ -228,11 +228,15 @@ fn ext_router<C: CoreApi + Clone + 'static>(st: Arc<AppState<C>>) -> Router {
 /// independent from Web UI JWT — uses API Key auth, lets call-centers / CRMs / AI Agents
 /// control + monitor + receive events with zero client deployment.
 fn app_router<C: CoreApi + Clone + 'static>(state: Arc<AppState<C>>) -> Router {
+    let ws_router = ws::router::<C>(state.clone())
+        .layer(axmw::from_fn_with_state(state.clone(), crate::middleware::ratelimit::enforce::<C>));
+    let rec_router = routes::recordings::protected_file_router(state.clone())
+        .layer(axmw::from_fn_with_state(state.clone(), crate::middleware::ratelimit::enforce::<C>));
     let app = Router::new()
         .nest("/api/v1", api_router(state.clone()))
         .nest("/ext/v1", ext_router(state.clone()))
-        .nest("/ws", ws::router::<C>(state.clone()))  // REQ-AI-WS-001: /ws/ai-media/:call_id — 内部自验 token
-        .merge(routes::recordings::protected_file_router(state.clone()))  // ← /recordings/*（JWT 鉴权）
+        .nest("/ws", ws_router)  // REQ-AI-WS-001: /ws/ai-media/:call_id — 内部自验 token + 限流
+        .merge(rec_router)       // ← /recordings/*（JWT 鉴权 + 限流）
         .route("/health", axum::routing::get(routes::system::health))
         // 正常模式下显式告知前端“已配置完成”，用于初始化向导重启后的自动刷新判断
         .route("/setup/status", axum::routing::get(setup_not_required))
@@ -283,7 +287,11 @@ pub(crate) fn harden(app: Router) -> Router {
     ))
     .layer(SetResponseHeaderLayer::if_not_present(
         HeaderName::from_static("permissions-policy"),
-        HeaderValue::from_static("camera=(self), microphone=(self), geolocation=(self)"),
+        HeaderValue::from_static("camera=(self), microphone=(self), geolocation=()"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        HeaderName::from_static("strict-transport-security"),
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
     ))
 }
 

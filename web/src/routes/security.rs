@@ -72,11 +72,16 @@ where
 
 // ====================== Dynamic bans ======================
 
-/// IP substring character whitelist: alphanumeric, '.', ':' (subset of IPv4/IPv6 literals).
+/// IP 查询片段白名单：仅允许十六进制数字、'.'、':'（供列表模糊筛选）。
 fn is_safe_ip_fragment(s: &str) -> bool {
     s.len() <= 45
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b':')
+            .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b':')
+}
+
+/// 严格单 IP 校验（用于 ban/unban 与 nftables 增删，防止非法字符进入防火墙命令）。
+fn is_valid_ip_literal(s: &str) -> bool {
+    s.trim().parse::<std::net::IpAddr>().is_ok()
 }
 
 #[derive(Deserialize, Default)]
@@ -112,7 +117,7 @@ async fn manual_ban<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<BanIpBody>,
 ) -> ApiResult<axum::Json<Value>> {
-    if !is_safe_ip_fragment(&body.ip) || body.ip.is_empty() {
+    if !is_valid_ip_literal(&body.ip) {
         return Err(ApiError::BadRequest("invalid ip".into()));
     }
     let duration_s = body.duration_s.unwrap_or(0); // 0 → core 用自己的 ban_duration_s 配置
@@ -144,7 +149,7 @@ async fn unban<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Path(ip): Path<String>,
 ) -> ApiResult<axum::Json<Value>> {
-    if !is_safe_ip_fragment(&ip) || ip.is_empty() {
+    if !is_valid_ip_literal(&ip) {
         return Err(ApiError::BadRequest("invalid ip".into()));
     }
     st.core.security_ban_unban(&ip).await?;
@@ -502,7 +507,14 @@ async fn fw_list<C: CoreApi + Clone>(
 ) -> ApiResult<axum::Json<Value>> {
     let ips = tokio::task::spawn_blocking(fw::list_ips)
         .await
-        .map_err(|e| ApiError::ServiceUnavailable(e.to_string()))?.map_err(|e| ApiError::ServiceUnavailable(e.to_string()))?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "fw_list join error");
+            ApiError::ServiceUnavailable("firewall operation failed".into())
+        })?
+        .map_err(|e| {
+            tracing::warn!(error = %e, "fw_list nft error");
+            ApiError::ServiceUnavailable("firewall operation failed".into())
+        })?;
     Ok(axum::Json(json!({
         "table": fw::NFT_TABLE,
         "set_v4": fw::NFT_SET_V4,
@@ -529,7 +541,14 @@ async fn fw_sync<C: CoreApi + Clone + Send + Sync + 'static>(
     let active2 = active.clone();
     let (v4, v6) = tokio::task::spawn_blocking(move || fw::sync_all(&active2))
         .await
-        .map_err(|e| ApiError::ServiceUnavailable(e.to_string()))?.map_err(|e| ApiError::ServiceUnavailable(e.to_string()))?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "fw_sync join error");
+            ApiError::ServiceUnavailable("firewall sync failed".into())
+        })?
+        .map_err(|e| {
+            tracing::warn!(error = %e, "fw_sync nft error");
+            ApiError::ServiceUnavailable("firewall sync failed".into())
+        })?;
 
     Ok(axum::Json(json!({
         "total_banned": active.len(),
@@ -548,18 +567,25 @@ async fn fw_add<C: CoreApi + Clone + Send + Sync + 'static>(
     State(_st): State<Arc<AppState<C>>>,
     Json(body): Json<FwIpBody>,
 ) -> ApiResult<axum::Json<Value>> {
-    if !is_safe_ip_fragment(&body.ip) || body.ip.is_empty() {
+    if !is_valid_ip_literal(&body.ip) {
         return Err(ApiError::BadRequest("invalid ip".into()));
     }
-    let ip = body.ip.clone();
+    let ip = body.ip.trim().to_string();
     tokio::task::spawn_blocking(move || -> Result<(), fw::FwError> {
         fw::ensure_table()?;
         fw::add_ip(&ip)?;
         Ok(())
     })
     .await
-    .map_err(|e| ApiError::ServiceUnavailable(e.to_string()))?.map_err(|e| ApiError::ServiceUnavailable(e.to_string()))?;
-    Ok(axum::Json(json!({ "ok": true, "ip": body.ip })))
+    .map_err(|e| {
+        tracing::warn!(error = %e, "fw_add join error");
+        ApiError::ServiceUnavailable("firewall add failed".into())
+    })?
+    .map_err(|e| {
+        tracing::warn!(error = %e, "fw_add nft error");
+        ApiError::ServiceUnavailable("firewall add failed".into())
+    })?;
+    Ok(axum::Json(json!({ "ok": true, "ip": body.ip.trim() })))
 }
 
 /// POST /security/firewall/del — remove ONE IP from nftables.
@@ -567,16 +593,23 @@ async fn fw_del<C: CoreApi + Clone + Send + Sync + 'static>(
     State(_st): State<Arc<AppState<C>>>,
     Json(body): Json<FwIpBody>,
 ) -> ApiResult<axum::Json<Value>> {
-    if !is_safe_ip_fragment(&body.ip) || body.ip.is_empty() {
+    if !is_valid_ip_literal(&body.ip) {
         return Err(ApiError::BadRequest("invalid ip".into()));
     }
-    let ip = body.ip.clone();
+    let ip = body.ip.trim().to_string();
     tokio::task::spawn_blocking(move || -> Result<(), fw::FwError> {
         fw::ensure_table()?;
         fw::remove_ip(&ip)?;
         Ok(())
     })
     .await
-    .map_err(|e| ApiError::ServiceUnavailable(e.to_string()))?.map_err(|e| ApiError::ServiceUnavailable(e.to_string()))?;
-    Ok(axum::Json(json!({ "ok": true, "ip": body.ip })))
+    .map_err(|e| {
+        tracing::warn!(error = %e, "fw_del join error");
+        ApiError::ServiceUnavailable("firewall delete failed".into())
+    })?
+    .map_err(|e| {
+        tracing::warn!(error = %e, "fw_del nft error");
+        ApiError::ServiceUnavailable("firewall delete failed".into())
+    })?;
+    Ok(axum::Json(json!({ "ok": true, "ip": body.ip.trim() })))
 }
