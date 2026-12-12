@@ -809,8 +809,20 @@ int topo_egress_strip_raw(const char *in, size_t in_len,
             if (rc == NSBC_OK) {
                 size_t crlf_len_via = (eol < in_len)
                     ? (total_line_len - line_content_len) : 0;
-                if (w + hdr_part_len + 1 + tmp_val_len + crlf_len_via + 1 > out_cap)
-                    return NSBC_NOMEM;
+                if (w + hdr_part_len + 1 + tmp_val_len + crlf_len_via + 1 > out_cap) {
+                    /* ★ P1-10 FIX: 单行 rewrite 后 cap 不够 → 原样拷贝该行（跳过改写），
+                     * 继续其他 Via strip。绝不整体 return NOMEM 导致 t_send 降级透传。 */
+                    static _Thread_local int p10_via = 0;
+                    if ((p10_via++) % 100 == 0)
+                        llog(LOG_WARN, "topo",
+                             "P1-10: Via rewrite out_cap=%zu too small — fallback raw line (w=%zu)",
+                             out_cap, w);
+                    if (w + total_line_len + 1 > out_cap) return NSBC_NOMEM;
+                    memcpy(out + w, in + i, total_line_len);
+                    w += total_line_len;
+                    did_via_nat = 1;  /* 标记已处理（虽未改写） */
+                    goto next_line;
+                }
                 memcpy(out + w, in + i, hdr_part_len); w += hdr_part_len;
                 out[w++] = ' ';
                 memcpy(out + w, tmp_val, tmp_val_len); w += tmp_val_len;
@@ -840,8 +852,18 @@ int topo_egress_strip_raw(const char *in, size_t in_len,
                 tmp_val, sizeof(tmp_val), &tmp_val_len);
             if (rc == NSBC_OK) {
                 size_t crlf_len = (eol < in_len) ? (total_line_len - line_content_len) : 0;
-                if (w + hdr_part_len + 1 + tmp_val_len + crlf_len + 1 > out_cap)
-                    return NSBC_NOMEM;
+                if (w + hdr_part_len + 1 + tmp_val_len + crlf_len + 1 > out_cap) {
+                    /* ★ P1-10 FIX: Contact rewrite cap 不够 → 原样拷贝该行，继续 Via strip */
+                    static _Thread_local int p10_rw = 0;
+                    if ((p10_rw++) % 100 == 0)
+                        llog(LOG_WARN, "topo",
+                             "P1-10: Contact rewrite out_cap too small — fallback raw line");
+                    if (w + total_line_len + 1 > out_cap) return NSBC_NOMEM;
+                    memcpy(out + w, in + i, total_line_len);
+                    w += total_line_len;
+                    did_rewrite = 1;
+                    goto next_line;
+                }
                 memcpy(out + w, in + i, hdr_part_len); w += hdr_part_len;
                 out[w++] = ' ';
                 memcpy(out + w, tmp_val, tmp_val_len); w += tmp_val_len;
@@ -879,6 +901,7 @@ int topo_egress_strip_raw(const char *in, size_t in_len,
 
         i += total_line_len;
         line_idx++;
+        next_line:;  /* ★ P1-10 FIX: 单行 rewrite 失败 fallback 跳到这里继续下一行 */
     }
 
     /* 尾部清理：只作用于 header 区（body 尚未写入） */

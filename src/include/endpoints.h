@@ -53,6 +53,15 @@ typedef struct ep_ext {
  * NULL = 不存在。 */
 const ep_ext_t *ep_lookup(const char *user, const char *realm);
 
+/* ★ REG-FIX: 认证后端（Web DB / UDS）故障标志。
+ * 返回 1 = 最近一次 ha1 查询因后端不可用/响应解析失败而失败（临时故障）；
+ * 返回 0 = 后端健康（包括明确回答 not_found/disabled 的情况）。
+ *
+ * registrar 在 ha1_cb 返回 NULL 时读它来区分：
+ *   down → 503 Service Unavailable + Retry-After（RFC 3261 §21.5.4）
+ *   正常 → silent drop（保持防用户枚举语义） */
+int ep_auth_backend_down(void);
+
 /* 从配置字符串预加载分机 HA1 凭证。
  * 格式："user=ha1hex,user=ha1hex,..."；ha1hex 为 32 字符 MD5(user:realm:password)
  * 每条成功加一条；空串或 NULL 不做任何事。 */

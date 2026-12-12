@@ -313,11 +313,15 @@ static int cmd_uuid_hold(cmd_ctx_t *c, int argc, char **argv, void *ud)
          * cause 不适用；dir 沿用 calls 表已有值（空串保护生效）。*/
         {
             char sess[384];
+            char efrom[256], eruri[256];
+            /* leg[0].from 是完整 From 头值（含显示名引号），必须转义后再入 JSON */
+            b2b_json_sip_field(call->leg[0].from, efrom, sizeof(efrom));
+            b2b_json_sip_field(call->leg[0].ruri, eruri, sizeof(eruri));
             snprintf(sess, sizeof(sess),
                      "{\"event\":\"%s\",\"call_id\":\"%s\",\"state\":\"%s\","
                      "\"from\":\"%s\",\"to\":\"%s\"}",
                      hold ? "hold" : "unhold", callid, hold ? "held" : "active",
-                     call->leg[0].from, call->leg[0].ruri);
+                     efrom, eruri);
             uds_send_session(sess);
         }
     } else if (rc == NSBC_NOTSUP) {

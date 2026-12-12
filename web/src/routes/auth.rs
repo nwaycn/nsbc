@@ -162,7 +162,7 @@ async fn login<C: CoreApi + Clone + 'static>(
             return Err(ApiError::DbUnavailable);
         }
     };
-    let verified_role: Option<crate::auth::Role> = {
+    let verified_role: Option<(crate::auth::Role, Option<i64>)> = {
         if let Some(u) = db_user {
             if u.enabled != 1 {
                 tracing::warn!(user = %req.username,
@@ -180,7 +180,22 @@ async fn login<C: CoreApi + Clone + 'static>(
                             .verify_password(req.password.as_bytes(), &parsed)
                             .is_ok()
                         {
-                            crate::auth::Role::parse(&u.role)
+                            let role = match crate::auth::Role::parse(&u.role) {
+                                Some(r) => r,
+                                None => {
+                                    tracing::warn!(user = %req.username,
+                                        role = %u.role, "login blocked: invalid role in DB");
+                                    return Err(ApiError::ServiceUnavailable(
+                                        "account role misconfiguration".into(),
+                                    ));
+                                }
+                            };
+                            /* ★ P1-32: tenant_id 与 role 一起确定，避免 L0 账号带 tenant 越权。 */
+                            let tenant_id = match role {
+                                crate::auth::Role::L0 => None, // L0 强制跨租户
+                                _ => u.tenant_id,               // L1/L2 取用户声明值
+                            };
+                            Some((role, tenant_id))
                         } else {
                             None
                         }
@@ -197,7 +212,8 @@ async fn login<C: CoreApi + Clone + 'static>(
         }
     };
 
-    let Some(role) = verified_role else {
+    /* ★ P1-32: 解构 (role, tenant_id) tuple */
+    let Some((role, tenant_id)) = verified_role else {
         let outcome = st.auth.guard.lock.record_fail(&req.username, now);
         let remaining = match outcome {
             FailOutcome::Remaining(n) => Some(n),
@@ -234,7 +250,10 @@ async fn login<C: CoreApi + Clone + 'static>(
         return Err(ApiError::BadCredentials);
     };
     st.auth.guard.lock.clear(&req.username);
-    let (access, refresh) = st.auth.tokens.issue_pair(&req.username, role.as_u8(), now);
+    /* ★ P1-32: tenant_id 进 JWT */
+    let (access, refresh) = st.auth.tokens.issue_pair(
+        &req.username, role.as_u8(), tenant_id, now,
+    );
     if !st.auth.sessions.register_refresh(
         &refresh.1.jti,
         refresh.1.sub.clone(),
@@ -295,7 +314,11 @@ async fn refresh_token<C: CoreApi + Clone + 'static>(
             ))
         }
     };
-    let (access, refresh) = st.auth.tokens.issue_pair(&entry.sub, entry.role, now);
+    /* ★ P1-32: refresh 继承 refresh token 里的 tenant_id；
+     * 不重新查 DB — refresh payload 里的 tenant_id 已经是登录时确认过的。 */
+    let (access, refresh) = st.auth.tokens.issue_pair(
+        &entry.sub, entry.role, claims.tenant_id, now,
+    );
     if !st.auth.sessions.register_refresh(
         &refresh.1.jti,
         refresh.1.sub.clone(),
@@ -507,8 +530,11 @@ async fn step_up<C: CoreApi + Clone + 'static>(
 
     // Role is extracted from the existing access token claims (already validated by rbac),
     // re-issue as StepUp kind with 60s ttl.
+    // ★ P1-32: step-up 继承 access token 的 tenant_id（不重新查 DB）。
     let now = now_secs();
-    let (tok, claims) = st.auth.tokens.issue_step_up(&access.sub, access.role, now);
+    let (tok, claims) = st.auth.tokens.issue_step_up(
+        &access.sub, access.role, access.tenant_id, now,
+    );
     st.auth.audit.record(
         "step_up_issued",
         Some(&access.sub),

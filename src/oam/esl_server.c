@@ -41,6 +41,9 @@ typedef struct esl_conn {
     int  buf_len;
     char out[ESL_BUF_MAX * 2]; /* 发送缓冲（可能多条事件） */
     int  out_len;
+    pthread_mutex_t out_mtx;   /* ★ P0-7 FIX: per-conn 发送锁 —— drain 线程持 g_conn_lock → out_mtx，
+                                 * reactor 回调路径 conn_io_cb/handle_line 只持 out_mtx，
+                                 * 避免 out[]/out_len 的 memcpy/memmove 并发撕裂 */
     struct esl_conn *next;
 } esl_conn_t;
 
@@ -72,21 +75,29 @@ static uint64_t g_events_fired = 0;
 static void conn_send(esl_conn_t *c, const char *data, int len)
 {
     if (!c || !data || len <= 0) return;
+    pthread_mutex_lock(&c->out_mtx);
     if (c->out_len + len > (int)sizeof(c->out)) {
+        pthread_mutex_unlock(&c->out_mtx);
         return; /* 缓冲满，丢弃这次 push，下次再推 */
     }
     memcpy(c->out + c->out_len, data, len);
     c->out_len += len;
+    pthread_mutex_unlock(&c->out_mtx);
 }
 
 static int conn_flush(esl_conn_t *c)
 {
     ssize_t n;
-    if (!c || c->out_len <= 0) return 0;
+    if (!c) return 0;
+    pthread_mutex_lock(&c->out_mtx);
+    if (c->out_len <= 0) { pthread_mutex_unlock(&c->out_mtx); return 0; }
     n = write(c->fd, c->out, c->out_len);
     if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            pthread_mutex_unlock(&c->out_mtx);
             return 0;
+        }
+        pthread_mutex_unlock(&c->out_mtx);
         return -1;
     }
     if (n < c->out_len) {
@@ -95,6 +106,7 @@ static int conn_flush(esl_conn_t *c)
     } else {
         c->out_len = 0;
     }
+    pthread_mutex_unlock(&c->out_mtx);
     return 0;
 }
 
@@ -113,6 +125,7 @@ static void conn_close(esl_conn_t *c)
     if (*pp) {
         *pp = c->next;
         close(c->fd);
+        pthread_mutex_destroy(&c->out_mtx);  /* ★ P0-7 FIX: free 前销毁锁资源 */
         g_client_count--;
         free(c);
     }
@@ -242,6 +255,13 @@ static int exec_api(esl_conn_t *c, const char *line)
 
 static int parse_event_cmd(esl_conn_t *c, const char *line)
 {
+    /* ★ P1-25 FIX: event/noevents 命令必须 auth 之后才能执行。
+     * 原实现任何人连上 ESL 都能 subscribe 事件 —— 不需要密码就能拿到
+     * 通话建立/挂断/录音等实时事件流，等价于未鉴权的监控接口。 */
+    if (!c->authed) {
+        conn_send(c, "-ERR auth required\n", 20);
+        return 0;
+    }
     if (strncmp(line, "event plain", 11) == 0) {
         uint32_t bits = 0;
         const char *p = line + 11;
@@ -303,7 +323,9 @@ void esl_event_fire(const char *name, const char *json_body, size_t json_len)
     esl_conn_t *c = g_conn_head;
     while (c) {
         esl_conn_t *next = c->next;
-        if (c->subscribed & bit) {
+        /* ★ P1-25 FIX: 未认证连接即便残留 subscribed bit 也不推事件
+         * （parse_event_cmd 已强制 auth 才能 subscribe，但 esl_event_fire 再加一层兜底） */
+        if (c->subscribed & bit && c->authed) {
             char hdr[256];
             int hl = snprintf(hdr, sizeof(hdr),
                 "Event-Name: %s\n"
@@ -464,7 +486,9 @@ static void on_accept_event(int fd, uint32_t ev, void *arg)
         esl_conn_t *c = (esl_conn_t *)calloc(1, sizeof(*c));
         if (!c) { close(cfd); return; }
         c->fd = cfd;
+        pthread_mutex_init(&c->out_mtx, NULL);  /* ★ P0-7 FIX */
         if (reactor_add(g_reactor, cfd, EPOLLIN, on_conn_event, c) != 0) {
+            pthread_mutex_destroy(&c->out_mtx);  /* reactor_add 失败也要清理锁资源 */
             close(cfd); free(c); return;
         }
         c->next = g_conn_head;

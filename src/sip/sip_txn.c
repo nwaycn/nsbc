@@ -530,9 +530,14 @@ sip_txn_t *txn_client_new(txn_mgr_t *m, txn_kind_t kind,
     t->req_len = len;
 
     /* ★ P1-4 ZERO-MALLOC：预分配 topo_strip 输出缓冲区（和 req 同 arena）。
-     * strip 后输出比输入短最多只是剥掉几行头，cap = len + 8 足够（+4 补 CRLFCRLF）。
-     * 首发 t_send 直接 strip 进这个 buffer，重发零开销。*/
-    t->req_stripped_cap = len + 8;
+     * ★ P1-10 FIX: cap 从 len + 8 升到 len + 512。
+     *   注释原说"cap = len + 8 足够"——错：topo_egress_strip_raw 做
+     *   rewrite_contact 时，edge_name（新 host）可能比原始 Contact host 长，
+     *   导致输出比输入大。len+8 不够 → 返回 NSBC_NOMEM → t_send() 降级透传
+     *   原始包 → Via/Contact 里的内部 IP 泄露给攻击者。
+     *   len + 512 绝对够用（edge_name 最长 256B + Contact/RR 头每行最多扩 200B）。
+     *   t_send() 降级日志仍保留，但在正确配置下不应再触发。 */
+    t->req_stripped_cap = len + 512;
     t->req_stripped = (char *)mem_arena_alloc(m->cfg.pkt_arena, t->req_stripped_cap);
     /* stripped 分配失败不致命 —— topo strip 降级跳过，req 正常发送 */
     if (!t->req_stripped) { t->req_stripped_cap = 0; }
@@ -732,8 +737,17 @@ static void client_on_response(txn_mgr_t *m, sip_txn_t *t,
             t_unref(t);
         break;
     default:
-        /* COMPLETED/TERMINATED：吸收重传 */
-        pthread_mutex_unlock(&s->lock);
+        /* COMPLETED/TERMINATED 后的重传。RFC 3261 §17.1.1.2 ICT Accepted 态
+         * （= 首 2xx 已到、Timer D 未到）要求把后续 2xx 重传继续上送 TU
+         * 以重发 ACK；NICT 由 Timer J 重传终响应，TU 侧自行处理。 */
+        if (t->kind == TXN_ICT && t->state >= TXN_ICT_COMPLETED &&
+            msg && msg->status >= 200 && msg->status < 300) {
+            pthread_mutex_unlock(&s->lock);
+            if (t->tu)
+                t->tu(t, msg, TXN_EV_2XX_RETRANS, t->ud);
+        } else {
+            pthread_mutex_unlock(&s->lock);
+        }
         break;
     }
     (void)now;
@@ -981,16 +995,18 @@ int txn_server_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
          * 内网 UDP 压测几乎无丢包（InErrors=0），replay 无意义。
          * 生产如果真要应对丢包，应靠 UDS 应用层可靠性，不靠 txn 重放。
          * RFC 3261 §17.1.1 也没强制 NIST 重传响应。 */
-        if (t->kind == TXN_NIST && t->state >= TXN_NIST_COMPLETED &&
-            t->method != SIP_M_BYE) {
-            /* NIST 已 COMPLETED：吸收 retrans，完全不 replay。
-             * ★ 例外 BYE：主叫重传 BYE 只可能是没收到我们的 200 OK，
-             * RFC 3261 §17.2.2 要求重发缓存响应；否则主叫会一直重传到超时，
-             * 表现为"呼叫挂不断"。BYE 幂等，重放 200 无副作用。 */
+        /* ★ P1-1 FIX: NIST 终响应也重放。原条件 t->kind == TXN_NIST
+         * 让 NIST COMPLETED 后吸收所有 retrans，RFC 3261 §17.1.1 明确要求
+         * 服务端 INVITE/NON-INVITE 事务都必须重放终响应直到 Timer J 到期。
+         * 之前注释担心 sipp Pause 收到重复 200 OK → sipp 只在同 branch 上
+         * 对同一个请求重传重放，Pause 后客户端不会再发同 branch 的东西，
+         * 所以不会炸。BYE 仍特判（replay 无副作用，吸收反而让 BYE 挂不断）。 */
+        if (t->kind == TXN_NIST && t->method == SIP_M_BYE &&
+            t->state >= TXN_NIST_COMPLETED) {
             __atomic_add_fetch(&m->rin, 1, __ATOMIC_RELAXED);
             pthread_mutex_unlock(&s->lock);
         } else {
-            /* IST/NICT/ICT 等 INVITE 相关事务照常 replay */
+            /* IST/NICT/ICT/NIST 照常 replay（RFC 合规） */
             t_send(t, t->resp, t->resp_len);
             __atomic_add_fetch(&m->rin, 1, __ATOMIC_RELAXED);
             __atomic_add_fetch(&m->rout, 1, __ATOMIC_RELAXED);
@@ -1089,8 +1105,9 @@ int txn_send_response(sip_txn_t *t, const char *buf, size_t len,
         t->resp = nb;
         t->resp_len = len;
 
-        /* ★ P1-4 ZERO-MALLOC: 给新 resp 预分配 topo_strip 输出 buffer */
-        t->resp_stripped_cap = len + 8;
+        /* ★ P1-4 ZERO-MALLOC: 给新 resp 预分配 topo_strip 输出 buffer
+         * ★ P1-10 FIX: 同样升到 len + 512（理由同上） */
+        t->resp_stripped_cap = len + 512;
         t->resp_stripped = (char *)mem_arena_alloc(m->cfg.pkt_arena, t->resp_stripped_cap);
         if (!t->resp_stripped) { t->resp_stripped_cap = 0; }
     }
@@ -1122,11 +1139,12 @@ int txn_send_response(sip_txn_t *t, const char *buf, size_t len,
             if (tw_del(m->cfg.tw, &t->tm_dead))
                 t_unref(t); /* 抵消 arm 时的 ref */
             if (!t->reliable) {
-                /* Timer J：RFC3261 定义 64×T1=32s，但 REGISTER/SUBSCRIBE 等 NIST
-                 * 无 retrans 探测（客户端不会发同 branch 的东西回来），
-                 * 用 4×T1=2s 足够吸收 UDP retrans，且 slab 占用 = 900CPS×2×2s=3600。
-                 * 设固定值避免 T1 配置影响（部分场景 T1=50ms 时 64×T1=3.2s 太短）。 */
-                arm(t, &t->tm_dead, 2000u, cb_dead, now_ms); /* J: 2s */
+                /* ★ P1-1 FIX: Timer J 改回 RFC3261 64×T1。之前硬编码 2s
+                 * 是为了 REGISTER/SUBSCRIBE 等 NIST 快速释放 slab，但违反 RFC。
+                 * NIST 无 INVITE 的 32s 长事务：若真有客户端因丢包没收到终响应，
+                 * 2s Timer J 到期后事务就摘表了，客户端重传时匹配不到 branch。
+                 * 用 cfg.t1_ms 让配置驱动——默认 t1=500ms → 32s，合理。 */
+                arm(t, &t->tm_dead, 64u * m->cfg.t1_ms, cb_dead, now_ms); /* J: 64×T1 */
             } else {
                 t->dead = 1;
                 nsbc_hnode_t **pp = bucket_for_hash(s, hash);

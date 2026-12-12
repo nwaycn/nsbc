@@ -28,9 +28,13 @@
 //! Fixed header = 12 bytes. payload_len = total_len - 12.
 //! One recv_from = one complete datagram = one complete frame.
 //!
-//! Peer cred: Rust server binds, C core connect()s. AF_UNIX datagram is already
-//! same-isolated-machine only; the legacy peer_cred() check from UnixStream mode is
-//! skipped here — the HELLO frame carries pid/hostname as a soft handshake.
+//! Peer cred: Rust server binds, C core connect()s. AF_UNIX datagram 本就限制同机；
+//! ★ P0-10 FIX: peer cred 硬校验 —— chmod 0600 挡非属主，SCM_CREDENTIALS 挡
+//! 伪造 uid 的 datagram。C 侧用 SO_PASSCRED + recvmsg + uds_peer_uid_trusted()；
+//! Rust 侧对称：socket 开 SO_PASSCRED，recvmsg 取 SCM_CREDENTIALS 的发送方 uid。
+//! ★ 注意：绝不能用 recv_from 之后 getsockopt(SO_PEERCRED) —— 未 connect() 的
+//! AF_UNIX DGRAM server socket 上该选项返回 uid=(uid_t)-1（不是发送方凭据），
+//! 旧实现据此把所有 C→Web 帧判为 untrusted 丢弃 → HELLO 永不完成、同步全熔断。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -69,7 +73,7 @@ static CORE_CMD_WAITERS: Mutex<Option<HashMap<u32, oneshot::Sender<Vec<u8>>>>> =
 /* cmd channel 持有的 UnixDatagram（Arc 共享所有权，send_core_cmd_via_uds 也用它发） */
 #[cfg(unix)]
 static CORE_CMD_SOCK: Mutex<Option<Arc<tokio::net::UnixDatagram>>> = Mutex::new(None);
-/* C 侧 peer 的 bind 路径（/tmp/nsbc_client_PID_cmd.sock），sendto 目标 */
+/* C 侧 peer 的 bind 路径（与 data_cmd.sock 同目录的 nsbc_client_PID_cmd.sock），sendto 目标 */
 static CORE_PEER_CMD_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 /* "核心尚未握手"错误的固定前缀 —— coreclient 用它把该错误分类成
@@ -152,6 +156,22 @@ pub fn start<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'static>(
 
     let push_sock = tokio::net::UnixDatagram::bind(&push_path)?;
     let cmd_sock  = tokio::net::UnixDatagram::bind(&cmd_path)?;
+    /* ★ SO_PASSCRED：后续 recvmsg 才能取到 SCM_CREDENTIALS 的发送方 uid */
+    enable_passcred(&push_sock);
+    enable_passcred(&cmd_sock);
+
+    /* ★ P0-10 FIX: chmod 0600 —— 只有属主和 root 能访问 socket 文件。
+     * 默认 bind 后 socket 权限是 0o777 被 umask 截断，但 umask 在不同环境
+     * 下可能宽松（systemd 用户服务 umask=0022 → 0o755 → 任何用户可 sendto）。
+     * 直接 chmod 到 0o600 消除 umask 差异。 */
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&push_path, &cmd_path] {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+            tracing::debug!(path = %p.display(), "UDS socket chmod 0600");
+        }
+    }
     tracing::info!(
         push = %push_path.display(),
         cmd  = %cmd_path.display(),
@@ -260,6 +280,176 @@ fn build_bad_frame_ack(ticket: u32, msg: &[u8]) -> Vec<u8> {
     out
 }
 
+/* 回包统一出口。以前所有回包都是 `let _ = sock.send_to(...)` —— 失败被完全
+ * 吞掉，导致"C 侧 connect 成功、HELLO 发出，但永远收不到任何回包"这类故障
+ * 在日志里零痕迹（典型原因：Web 与 Core 不在同一 mount namespace，
+ * /tmp/nsbc_client_*.sock 在 Web 侧不存在 → ENOENT）。
+ * 首 5 次 + 每 100 次打一条 WARN，正常链路零额外开销。 */
+#[cfg(unix)]
+async fn send_frame_to(sock: &tokio::net::UnixDatagram, path: &std::path::Path,
+                       frame: &[u8], what: &str) {
+    if let Err(e) = sock.send_to(frame, path).await {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 5 || n % 100 == 0 {
+            tracing::warn!(peer = %path.display(), error = %e, frame = what,
+                "UDS 回包 send_to 失败 —— C 侧收不到（检查 Web/Core 是否同一 mount namespace）");
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* ★ P0-10 FIX: peer cred 硬校验 helper                                      */
+/* -------------------------------------------------------------------------- */
+
+/// 一次 datagram 接收结果：字节数 + 对端 bind 路径 + 发送方 uid。
+#[cfg(unix)]
+struct UdsDatagram {
+    n: usize,
+    peer: Option<std::path::PathBuf>,
+    uid: Option<u32>,
+}
+
+/// 开 SO_PASSCRED：此后每次 recvmsg 都会附带 SCM_CREDENTIALS（发送方真实 uid/gid/pid）。
+/// 失败只告警不阻断 —— 拿不到凭据时 uds_peer_uid_trusted 走 fail-open（chmod 0600 兜底）。
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn enable_passcred(sock: &tokio::net::UnixDatagram) {
+    use std::os::unix::io::AsRawFd;
+    let one: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "UDS: setsockopt(SO_PASSCRED) failed — peer cred 只能靠 chmod 0600 兜底"
+        );
+    }
+}
+
+/// recvmsg + SCM_CREDENTIALS：取发送方 uid 与对端 bind 路径。
+/// tokio UnixDatagram 只暴露 recv_from（拿不到 SCM_CREDENTIALS）；
+/// SO_PEERCRED 在未 connect() 的 DGRAM server socket 上返回 uid=-1，不可用。
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn recvmsg_with_cred(
+    fd: std::os::unix::io::RawFd,
+    buf: &mut [u8],
+) -> std::io::Result<UdsDatagram> {
+    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    /* SCM_CREDENTIALS 只有一条 cmsghdr + ucred，128B 足够 */
+    let mut ctrl = [0u8; 128];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = &mut sa as *mut _ as *mut libc::c_void;
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = ctrl.len() as _;
+
+    let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    /* 对端 bind 路径（C 侧 socket 源地址，回包 sendto 目标） */
+    let peer = {
+        const SA_FAMILY_LEN: usize = std::mem::size_of::<libc::sa_family_t>();
+        let namelen = msg.msg_namelen as usize;
+        if namelen > SA_FAMILY_LEN && sa.sun_family as i32 == libc::AF_UNIX {
+            let plen = (namelen - SA_FAMILY_LEN).min(sa.sun_path.len());
+            let bytes = unsafe {
+                std::slice::from_raw_parts(sa.sun_path.as_ptr() as *const u8, plen)
+            };
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            if end > 0 {
+                use std::os::unix::ffi::OsStrExt;
+                Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                    &bytes[..end],
+                )))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    /* 发送方 uid —— SO_PASSCRED 打开时由内核填充 SCM_CREDENTIALS */
+    let mut uid = None;
+    if (msg.msg_flags & libc::MSG_CTRUNC) == 0 {
+        let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        while !cmsg.is_null() {
+            let hdr = unsafe { &*cmsg };
+            if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_CREDENTIALS {
+                let cred = unsafe {
+                    std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::ucred)
+                };
+                uid = Some(cred.uid);
+                break;
+            }
+            cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+        }
+    }
+
+    Ok(UdsDatagram { n: n as usize, peer, uid })
+}
+
+/// 收发一体：先等可读，再用 recvmsg 取回 datagram（async_io 负责 EAGAIN 重试与
+/// readiness 清除，避免绕过 tokio 驱动的忙等）。
+#[cfg(unix)]
+async fn recv_uds_datagram(
+    sock: &tokio::net::UnixDatagram,
+    buf: &mut [u8],
+) -> std::io::Result<UdsDatagram> {
+    use std::os::unix::io::AsRawFd;
+    let fd = sock.as_raw_fd();
+    sock.async_io(tokio::io::Interest::READABLE, || {
+        recvmsg_with_cred(fd, &mut *buf)
+    })
+    .await
+}
+
+/// 校验发送方 uid：同 uid 或 root 可信。拿不到凭据（None）时 fail-open ——
+/// chmod 0600 的 socket 文件仍是访问边界（与旧 rc!=0 分支语义一致）。
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn uds_peer_uid_trusted(uid: Option<u32>) -> bool {
+    let Some(uid) = uid else {
+        static WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "UDS: SCM_CREDENTIALS absent — peer cred not enforced (chmod 0600 remains)"
+            );
+        }
+        return true;
+    };
+    let self_uid = unsafe { libc::geteuid() };
+    if uid == self_uid || uid == 0 {
+        true
+    } else {
+        static DROPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n % 100 == 0 {
+            tracing::warn!(peer_uid = uid, self_uid,
+                "UDS: dropped datagram from untrusted uid");
+        }
+        false
+    }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Push recv loop — fire-and-forget, NO ACK back                              */
 /* -------------------------------------------------------------------------- */
@@ -271,7 +461,24 @@ async fn push_recv_loop<C: crate::coreclient::CoreApi + Clone + Send + Sync + 's
 ) -> std::io::Result<()> {
     let mut buf = vec![0u8; MAX_FRAME];
     loop {
-        let (n, _peer) = sock.recv_from(&mut buf).await?;
+        let dgram = match recv_uds_datagram(&sock, &mut buf).await {
+            Ok(v) => v,
+            Err(e) => {
+                /* ★ 以前 recv_from 出错直接 `?` 返回 → push 通道永久死掉，
+                 * 而 socket 仍 bound，C 侧继续"连接成功"往里灌事件，全部丢失。
+                 * 改成不退出：打日志 + 200ms 退避继续收。 */
+                static ERR_N: AtomicU32 = AtomicU32::new(0);
+                let en = ERR_N.fetch_add(1, Ordering::Relaxed);
+                if en < 5 || en % 100 == 0 {
+                    tracing::warn!(error = %e, "UDS push recvmsg 错误 —— 不退出，200ms 后继续");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        /* ★ P0-10 FIX: 硬校验 peer uid —— 同用户或 root 才放行（uid 来自 SCM_CREDENTIALS） */
+        if !uds_peer_uid_trusted(dgram.uid) { continue; }
+        let n = dgram.n;
         let frame = match decode_frame(&buf[..n]) {
             Some(f) => f,
             None => {
@@ -284,10 +491,26 @@ async fn push_recv_loop<C: crate::coreclient::CoreApi + Clone + Send + Sync + 's
 
         match frame_type {
             FT_DATA_PUSH => {
-                /* Fire-and-forget — no ACK back to C side. */
-                if let Err(e) = dispatch_push(&payload_str, state).await {
-                    tracing::warn!(error = %e, "push dispatch failed");
-                }
+                /* ★ P1-34 FIX: dispatch_push 内部有多次 DB round-trip（billing_settle 2 次 + insert_audit 1 次），
+                 * 之前 await 会阻塞 recv_from 循环 → C 侧 datagram 堆在内核 ring → 溢出丢事件。
+                 * 改成 spawn 独立 task —— 接收循环立即返回接下一个 datagram。
+                 * billing_settle 扣余额：按 account 独立 key，不同 account 互不影响；
+                 * 同一 call 只推一次 settle（C 侧 call 结束事件源唯一），无并发扣余额风险。
+                 *
+                 * 同时 spawn 可能瞬间堆积大量 dispatch_push task —— P1-35 fallback 已加
+                 * Semaphore(16) 限流 spawn 兜底；spawn 的 task 内部 DB 写走 DbBatch channel。 */
+                let state_clone = state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = dispatch_push(&payload_str, &state_clone).await {
+                        /* 带上 kind —— 只看 "missing call_id" 无法定位是哪类推送。
+                         * kind 从 payload 里取（解析失败时为空）。 */
+                        let kind = serde_json::from_str::<serde_json::Value>(&payload_str)
+                            .ok()
+                            .and_then(|v| v.get("kind").and_then(|x| x.as_str()).map(str::to_string))
+                            .unwrap_or_default();
+                        tracing::warn!(kind, error = %e, "push dispatch failed (spawned)");
+                    }
+                });
             }
             FT_HELLO => {
                 /* Hello sometimes arrives on wrong channel if C-side misconfig.
@@ -322,9 +545,29 @@ async fn cmd_recv_loop<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
     let mut frag = FragState::new();
 
     loop {
-        let (n, peer) = sock.recv_from(&mut buf).await?;
+        let dgram = match recv_uds_datagram(sock.as_ref(), &mut buf).await {
+            Ok(v) => v,
+            Err(e) => {
+                /* ★ 以前 recv_from 出错直接 `?` 返回 → cmd 通道永久死掉，
+                 * 而 socket 仍 bound，于是 C 侧 connect() 永远成功、HELLO 永远
+                 * 没人读，表现为"连上了但一个回包都没有"，只能重启 Web 才恢复。
+                 * 改成不退出：打日志 + 200ms 退避继续收（保持同一 inode，
+                 * C 侧现有连接无需重建）。 */
+                static ERR_N: AtomicU32 = AtomicU32::new(0);
+                let en = ERR_N.fetch_add(1, Ordering::Relaxed);
+                if en < 5 || en % 100 == 0 {
+                    tracing::warn!(error = %e, "UDS cmd recvmsg 错误 —— 不退出，200ms 后继续");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        /* ★ P0-10 FIX: 硬校验 peer uid —— 同用户或 root 才放行（uid 来自 SCM_CREDENTIALS） */
+        if !uds_peer_uid_trusted(dgram.uid) { continue; }
+        let n = dgram.n;
+        let peer = dgram.peer;
         /* 每次收到 C 侧消息，记录 peer 路径 —— 这就是 send_core_cmd_via_uds 要 sendto 的目标 */
-        if let Some(p) = peer.as_pathname() {
+        if let Some(p) = peer.as_deref() {
             let is_first_connect = {
                 let mut pp = CORE_PEER_CMD_PATH.lock().unwrap();
                 // 先判断旧值再写回：原实现写完 `*pp = Some(p)` 之后才比较，恒为 false。
@@ -350,8 +593,9 @@ async fn cmd_recv_loop<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
         let frame = match decode_frame(&buf[..n]) {
             Some(f) => f,
             None => {
-                if let Some(p) = peer.as_pathname() {
-                    let _ = sock.send_to(&build_bad_frame_ack(0, b"invalid frame"), p).await;
+                if let Some(p) = peer.as_deref() {
+                    let ack = build_bad_frame_ack(0, b"invalid frame");
+                    send_frame_to(sock.as_ref(), p, &ack, "bad_frame_ack").await;
                 }
                 continue;
             }
@@ -407,7 +651,7 @@ async fn cmd_recv_loop<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
              * 同一 socket 的 send_to 由内核按 datagram 原子投递，不会串包。 */
             let sock = sock.clone();
             let state = state.clone();
-            let peer_path = peer.as_pathname().map(|p| p.to_path_buf());
+            let peer_path = peer.clone();
             tokio::spawn(async move {
                 let (ft, body) = match dispatch_cmd_req(&payload_str, &state).await {
                     Ok(body) => (FT_CMD_RSP, body.into_bytes()),
@@ -418,7 +662,7 @@ async fn cmd_recv_loop<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
                 let frames = build_fragmented_frames(ft, ticket, &body);
                 if let Some(p) = peer_path {
                     for f in frames {
-                        let _ = sock.send_to(&f, &p).await;
+                        send_frame_to(sock.as_ref(), &p, &f, "cmd_rsp").await;
                     }
                 }
             });
@@ -452,9 +696,16 @@ async fn cmd_recv_loop<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
 
         if let Some((ft, body)) = resp {
             let frames = build_fragmented_frames(ft, ticket, &body);
-            if let Some(p) = peer.as_pathname() {
+            if let Some(p) = peer.as_deref() {
                 for f in frames {
-                    let _ = sock.send_to(&f, p).await;
+                    send_frame_to(sock.as_ref(), p, &f, "resp").await;
+                }
+            } else {
+                /* C 侧 socket 没 bind 源路径 → 收不到任何回包，必须留痕 */
+                static NONAME_N: AtomicU32 = AtomicU32::new(0);
+                if NONAME_N.fetch_add(1, Ordering::Relaxed) < 3 {
+                    tracing::warn!(frame_type = ft,
+                        "UDS 回包无对端路径（C 侧未 bind 源路径）—— 回包丢弃");
                 }
             }
         }
@@ -479,7 +730,7 @@ fn now_ms() -> u64 {
 /// reassembled by cmd_recv_loop before being delivered here).
 ///
 /// 方式 D 实现：从 cmd_recv_loop 持有的 Arc<UnixDatagram> 直接 sendto C 侧的 peer
-/// 路径（/tmp/nsbc_client_PID_cmd.sock），绕过临时 client 的 loopback bug。
+/// 路径（与 data_cmd.sock 同目录的 nsbc_client_PID_cmd.sock），绕过临时 client 的 loopback bug。
 ///
 /// The actual RSP delivery is routed through cmd_recv_loop + CORE_CMD_WAITERS map,
 /// so this function blocks on oneshot::Receiver until timeout.

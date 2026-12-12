@@ -37,6 +37,7 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <arpa/inet.h>
+#include <openssl/hmac.h>   /* ★ P0-8 FIX: HMAC-SHA256 心跳鉴权 */
 
 typedef struct {
     nsbc_ctx_t *ctx;
@@ -668,19 +669,28 @@ static void sample_local_health(ha_t *h)
     ha_hc_sample_local(h->hc, &s);
 }
 
-/* 心跳认证：keyed FNV-1a（无需引入加密库；ha.peer_secret 为空时保持旧行为） */
-static uint64_t hb_mac(const char *body, const char *secret)
+/* ★ P0-8 FIX: 心跳/发现鉴权从 keyed FNV-1a（非加密 MAC）升级到 HMAC-SHA256。
+ * 旧实现易被构造伪造心跳 → 投毒 peer 优先级/节点名 → 仲裁结果被劫持。
+ * 输出 hex 字符串（64 chars + \0），HMAC-SHA256 32 bytes → 64 hex。
+ * secret 为空时 out_hex 清零（保持旧"无鉴权"行为）。 */
+static void hb_mac_hex(const char *body, const char *secret, char out_hex[65])
 {
-    uint64_t h = 1469598103934665603ULL;
-    for (const char *p = body; p && *p; p++) {
-        h ^= (unsigned char)*p;
-        h *= 1099511628211ULL;
+    out_hex[0] = '\0';
+    if (!secret || !secret[0]) return;
+    unsigned char mac[32];
+    unsigned int mac_len = 0;
+    if (!HMAC(EVP_sha256(), secret, (int)strlen(secret),
+              (const unsigned char *)body, strlen(body),
+              mac, &mac_len) || mac_len != 32) {
+        /* HMAC 失败（OpenSSL 未初始化？）——清零返回，调用方校验不过会丢包 */
+        return;
     }
-    for (const char *p = secret; p && *p; p++) {
-        h ^= (unsigned char)*p;
-        h *= 1099511628211ULL;
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2]     = hex[(mac[i] >> 4) & 0xf];
+        out_hex[i * 2 + 1] = hex[mac[i] & 0xf];
     }
-    return h;
+    out_hex[64] = '\0';
 }
 
 static void *ha_main(void *arg)
@@ -706,17 +716,19 @@ static void *ha_main(void *arg)
 
         if (now - last_send >= h->hb_ms) {
             char body[160];
-            char pkt[192];
+            char pkt[256];    /* ★ P0-8: 扩大 —— HMAC-SHA256 hex 64 chars + "mac=" 前缀 */
             int n;
             snprintf(body, sizeof(body), "NSBC-HB/1 %llu %d %d %s",
                      (unsigned long long)++seq,
                      (int)__atomic_load_n(&h->role, __ATOMIC_RELAXED),
                      h->my_prio, h->node_id);
-            if (h->secret[0])
-                n = snprintf(pkt, sizeof(pkt), "%s mac=%016llx\n", body,
-                             (unsigned long long)hb_mac(body, h->secret));
-            else
+            if (h->secret[0]) {
+                char mac_hex[65];
+                hb_mac_hex(body, h->secret, mac_hex);
+                n = snprintf(pkt, sizeof(pkt), "%s mac=%s\n", body, mac_hex);
+            } else {
                 n = snprintf(pkt, sizeof(pkt), "%s\n", body);
+            }
             if (h->have_peer) {
                 ssize_t sent = sendto(h->fd, pkt, (size_t)n, MSG_NOSIGNAL,
                                       (struct sockaddr *)&h->peer.ss, h->peer.len);
@@ -749,16 +761,21 @@ static void *ha_main(void *arg)
             if (h->secret[0]) {
                 char *mp = strstr(in, " mac=");
                 if (mp) {
-                    unsigned long long pmac = strtoull(mp + 5, NULL, 16);
-                    *mp = '\0';
-                    if (hb_mac(in, h->secret) != pmac) {
-                        llog(LOG_WARN, "ha",
-                             "drop heartbeat with bad MAC (suspicious source)");
+                    *mp = '\0';   /* 截断 body，便于校验（与发送端一致） */
+                    char mac_hex[65];
+                    hb_mac_hex(in, h->secret, mac_hex);
+                    if (strncmp(mp + 5, mac_hex, 64) != 0) {
+                        static int hb_bad = 0;
+                        if (hb_bad++ % 100 == 0)
+                            llog(LOG_WARN, "ha",
+                                 "drop heartbeat with bad MAC (suspicious source)");
                         continue;
                     }
                 } else {
-                    llog(LOG_WARN, "ha",
-                         "drop heartbeat without MAC (ha.peer_secret set)");
+                    static int hb_nomac = 0;
+                    if (hb_nomac++ % 100 == 0)
+                        llog(LOG_WARN, "ha",
+                             "drop heartbeat without MAC (ha.peer_secret set)");
                     continue;
                 }
             }
@@ -785,12 +802,31 @@ static void *ha_main(void *arg)
 
         /* === P2-9 被动 DISCOVER 处理 ===
          * 没配 peer 的节点在心跳线程里收到 DISCOVER 包 → 存 peer + 回 ACK。
-         * 这样 discover 窗口没赶上的节点（比如一端 discover timeout 后另
-         * 一端才启动）也能发现对方。只接受 DISCOVER 包 — 普通心跳包在没配
-         * peer 时继续走上面的 `!h->have_peer` 宽松分支（got_hb=1）。 */
+         * ★ P0-8 FIX: 必须校验 DISCOVER MAC + 回 DISCOVER-ACK 带 MAC —— 否则
+         * 任意主机可发 DISCOVER 投毒 peer 地址/优先级，仲裁被劫持。 */
         if (!h->have_peer && r > 0 &&
             strncmp(in, "NSBC-DISCOVER/1", 16) == 0) {
             in[r] = '\0';
+            /* ★ P0-8 FIX: DISCOVER MAC 校验（secret 非空时强制） */
+            if (h->secret[0]) {
+                char *mp = strstr(in, " mac=");
+                if (!mp) {
+                    static int dis_nomac = 0;
+                    if (dis_nomac++ % 100 == 0)
+                        llog(LOG_WARN, "ha", "P0-8 passive discover: no MAC — drop");
+                    continue;
+                }
+                *mp = '\0';
+                char mac_hex[65];
+                hb_mac_hex(in, h->secret, mac_hex);
+                if (strncmp(mp + 5, mac_hex, 64) != 0) {
+                    static int dis_bad = 0;
+                    if (dis_bad++ % 100 == 0)
+                        llog(LOG_WARN, "ha", "P0-8 passive discover: bad MAC — drop");
+                    continue;
+                }
+            }
+
             char ack[24], pnode[64];
             int pprio = 0, pport = 0;
             if (sscanf(in, "%23s %63s %d %d", ack, pnode, &pprio, &pport) >= 3) {
@@ -798,11 +834,23 @@ static void *ha_main(void *arg)
                 h->peer_prio = pprio;
                 snprintf(h->peer_node, sizeof(h->peer_node), "%s", pnode);
                 h->have_peer = 1;
-                /* 回 DISCOVER-ACK — 对方 discover 窗口正在等这个 */
-                char apkt[256];
-                int an = snprintf(apkt, sizeof(apkt),
+                /* 回 DISCOVER-ACK — 对方 discover 窗口正在等这个
+                 * ★ P0-8 FIX: 回包也必须带 MAC（secret 非空时） */
+                char apkt[320];
+                int an;
+                if (h->secret[0]) {
+                    char a_body[160];
+                    snprintf(a_body, sizeof(a_body),
+                             "NSBC-DISCOVER-ACK/1 %s %d %d",
+                             h->node_id, h->my_prio, 5070);
+                    char mac_hex[65];
+                    hb_mac_hex(a_body, h->secret, mac_hex);
+                    an = snprintf(apkt, sizeof(apkt), "%s mac=%s\n", a_body, mac_hex);
+                } else {
+                    an = snprintf(apkt, sizeof(apkt),
                                   "NSBC-DISCOVER-ACK/1 %s %d %d\n",
                                   h->node_id, h->my_prio, 5070);
+                }
                 sendto(h->fd, apkt, an, MSG_NOSIGNAL,
                        (struct sockaddr *)&src.ss, src.len);
                 llog(LOG_NOTICE, "ha",
@@ -997,11 +1045,22 @@ static void ha_broadcast_discover(ha_t *h)
         return;
     }
 
-    /* 发 DISCOVER 广播包 */
-    char pkt[256];
-    int n = snprintf(pkt, sizeof(pkt),
+    /* ★ P0-8 FIX: 主动 DISCOVER 广播带 MAC —— 否则任意主机可发 DISCOVER 包投毒
+     * peer 地址/优先级，仲裁被劫持。secret 为空时保持旧格式（兼容无密钥部署） */
+    char pkt[320];
+    int n;
+    if (h->secret[0]) {
+        char body[160];
+        snprintf(body, sizeof(body), "NSBC-DISCOVER/1 %s %d %d",
+                 h->node_id, h->my_prio, 5070);
+        char mac_hex[65];
+        hb_mac_hex(body, h->secret, mac_hex);
+        n = snprintf(pkt, sizeof(pkt), "%s mac=%s\n", body, mac_hex);
+    } else {
+        n = snprintf(pkt, sizeof(pkt),
                      "NSBC-DISCOVER/1 %s %d %d\n",
                      h->node_id, h->my_prio, 5070);
+    }
     ssize_t sent = sendto(h->fd, pkt, (size_t)n, MSG_NOSIGNAL,
                           (struct sockaddr *)&ba, sizeof(ba));
     if (sent < 0) {
@@ -1040,6 +1099,26 @@ static void ha_broadcast_discover(ha_t *h)
         src.len = sl;
         if (r <= 0) continue;
         in[r] = '\0';
+
+        /* ★ P0-8 FIX: DISCOVER-ACK 必须带 MAC（secret 非空时），否则丢弃 ——
+         * 攻击者可发 DISCOVER-ACK 投毒 peer 地址/优先级劫持仲裁 */
+        if (h->secret[0]) {
+            char *mp = strstr(in, " mac=");
+            if (mp) {
+                *mp = '\0';
+                char mac_hex[65];
+                hb_mac_hex(in, h->secret, mac_hex);
+                if (strncmp(mp + 5, mac_hex, 64) != 0) {
+                    llog(LOG_WARN, "ha", "P0-8 discover: DISCOVER-ACK bad MAC — drop");
+                    continue;
+                }
+            } else {
+                /* 旧版本 nsbcd 发的无 MAC DISCOVER-ACK —— secret 已配时拒绝，
+                 * 避免混合部署时被旧对端投毒（应同时升级两端） */
+                llog(LOG_WARN, "ha", "P0-8 discover: DISCOVER-ACK without MAC (secret set) — drop");
+                continue;
+            }
+        }
 
         /* 解析 DISCOVER-ACK — 对端在它的 discover 窗口收到 DISCOVER 后回的 */
         char ack[24], pnode[64];
@@ -1087,11 +1166,22 @@ static void ha_broadcast_discover(ha_t *h)
         h->have_peer = 1;
 
         /* 也回一个 ACK — 对方那边可能也在 discover 窗口等我的回复
-         * （避免对方 discover 超时） */
-        char ack_pkt[256];
-        int an = snprintf(ack_pkt, sizeof(ack_pkt),
+         * ★ P0-8 FIX: DISCOVER-ACK 必须带 MAC（secret 非空时） */
+        char ack_pkt[320];
+        int an;
+        if (h->secret[0]) {
+            char ack_body[160];
+            snprintf(ack_body, sizeof(ack_body),
+                     "NSBC-DISCOVER-ACK/1 %s %d %d",
+                     h->node_id, h->my_prio, 5070);
+            char mac_hex[65];
+            hb_mac_hex(ack_body, h->secret, mac_hex);
+            an = snprintf(ack_pkt, sizeof(ack_pkt), "%s mac=%s\n", ack_body, mac_hex);
+        } else {
+            an = snprintf(ack_pkt, sizeof(ack_pkt),
                           "NSBC-DISCOVER-ACK/1 %s %d %d\n",
                           h->node_id, h->my_prio, 5070);
+        }
         sendto(h->fd, ack_pkt, an, MSG_NOSIGNAL,
                (struct sockaddr *)&src.ss, src.len);
 

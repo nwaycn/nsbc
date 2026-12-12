@@ -1384,11 +1384,28 @@ int uds_client_init(const char *sock_path)
     uds_derive_paths(p, g.path_push, sizeof(g.path_push),
                          g.path_cmd,  sizeof(g.path_cmd));
 
-    /* 派生自身 bind 路径（客户端源路径） */
-    snprintf(g.path_bind_push, sizeof(g.path_bind_push),
-             "/tmp/nsbc_client_%d_push.sock", (int)getpid());
-    snprintf(g.path_bind_cmd, sizeof(g.path_bind_cmd),
-             "/tmp/nsbc_client_%d_cmd.sock", (int)getpid());
+    /* 派生自身 bind 路径（客户端源路径）。
+     * ★ 放在服务端 socket 同一目录，而不是 /tmp：
+     *   systemd PrivateTmp=yes 时 Web 与 Core 的 /tmp 不是同一个 mount
+     *   namespace，Rust 侧 send_to("/tmp/nsbc_client_*.sock") 会 ENOENT，
+     *   表现为"C 侧 connect 成功、HELLO 已发出，但永远收不到任何回包"。
+     *   与 data_cmd.sock 同目录 → 两侧必然共享同一路径命名空间。 */
+    {
+        const char *slash = strrchr(p, '/');
+        if (slash && (size_t)(slash - p) < sizeof(g.path_bind_push) - 48) {
+            int dlen = (int)(slash - p);
+            if (dlen == 0) dlen = 1;   /* p="/xx" → 目录是 "/" */
+            snprintf(g.path_bind_push, sizeof(g.path_bind_push),
+                     "%.*s/nsbc_client_%d_push.sock", dlen, p, (int)getpid());
+            snprintf(g.path_bind_cmd, sizeof(g.path_bind_cmd),
+                     "%.*s/nsbc_client_%d_cmd.sock", dlen, p, (int)getpid());
+        } else {
+            snprintf(g.path_bind_push, sizeof(g.path_bind_push),
+                     "/tmp/nsbc_client_%d_push.sock", (int)getpid());
+            snprintf(g.path_bind_cmd, sizeof(g.path_bind_cmd),
+                     "/tmp/nsbc_client_%d_cmd.sock", (int)getpid());
+        }
+    }
 
     /* 探测核数 + 初始化 shards */
     g.n_shards = detect_ncpu();

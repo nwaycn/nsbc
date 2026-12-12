@@ -443,8 +443,19 @@ static int dtls_export_srtp(dtls_server_t *d)
  * 握手后 relay_cb 不再调此函数，转 relay_recv_one 统一 recvfrom + demux（STUN/SRTP 全处理）。 */
 int dtls_server_on_read(dtls_server_t *d)
 {
-    if (!d || d->state == DTLS_ST_FAILED || d->state == DTLS_ST_ESTABLISHED)
+    if (!d || d->state == DTLS_ST_FAILED)
         return NSBC_INVAL;
+    /* ★ P1-12 FIX: ESTABLISHED 状态也能处理重协商。
+     * 原实现 state == ESTABLISHED 直接 return INVAL → reactor 的 EPOLLIN 回调
+     * 收到 DTLS 包后完全不处理 → peer 的 HelloRequest 被丢弃。
+     * 改为：ESTABLISHED 状态下将 state 临时置 HANDSHAKING，让 SSL_accept
+     * 继续推进重协商；后续 state 由 dtls_server_feed 或 nsbc_ssl_dtls_handshake
+     * 更新。 */
+    if (d->state == DTLS_ST_ESTABLISHED) {
+        static int reneg_warn = 0;
+        if (reneg_warn++ % 1000 == 0)
+            llog(LOG_INFO, "dtls", "dtls_server_on_read: peer renegotiation in ESTABLISHED state fd=%d", d->fd);
+    }
 
     d->state = DTLS_ST_HANDSHAKING;
 
@@ -498,25 +509,41 @@ int dtls_server_feed(dtls_server_t *d, const uint8_t *buf, size_t len)
     }
     if (cls != 2) return NSBC_OK; /* 未知类型忽略 */
 
-    /* DTLS record —— 喂进 BIO + 推进握手 */
+    /* DTLS record —— 喂进 BIO + 推进握手
+     * ★ P1-12 FIX: ESTABLISHED 状态也能处理 peer 发起的 HelloRequest 重协商。
+     * 原实现 L507 "if (d->state != DTLS_ST_ESTABLISHED)" 阻止了重协商后的
+     * 新 SRTP 密钥导出 → peer 用新密钥加密 SRTP 时我们 decrypt 失败 → 掉话。
+     * 修复：ESTABLISHED 状态收到 DTLS record → 推进握手 → 成功则 replace keys。 */
     if (nsbc_ssl_dtls_feed(d->ssl_hdl, buf, len) != NSBC_OK)
         return NSBC_ERR;
 
     int rc = nsbc_ssl_dtls_handshake(d->ssl_hdl);
     if (rc == NSBC_OK) {
-        if (d->state != DTLS_ST_ESTABLISHED) {
+        /* 首次握手成功 OR 重协商成功 → 都导出/替换 SRTP 密钥 */
+        llog(LOG_DEBUG, "dtls",
+             "handshake OK (state=%d) fd=%d —%s",
+             d->state, d->fd,
+             d->state == DTLS_ST_ESTABLISHED ? " renegotiated — replacing SRTP keys"
+                                              : " exporting SRTP keys");
+        if (dtls_verify_peer_fp(d) != NSBC_OK) {
+            llog(LOG_WARN, "dtls", "peer fingerprint mismatch after handshake — reset");
+            d->state = DTLS_ST_FAILED;
+        } else if (dtls_export_srtp(d) != NSBC_OK) {
+            llog(LOG_WARN, "dtls", "export_srtp FAIL after handshake — reset");
+            d->state = DTLS_ST_FAILED;
+        } else {
             d->state = DTLS_ST_ESTABLISHED;
-            llog(LOG_DEBUG, "dtls", "handshake OK fd=%d", d->fd);
-            if (dtls_verify_peer_fp(d) != NSBC_OK) {
-                d->state = DTLS_ST_FAILED;
-            } else if (dtls_export_srtp(d) != NSBC_OK) {
-                d->state = DTLS_ST_FAILED;
-            }
+            /* ★ P1-12 FIX: 重协商成功 → SRTP 会话已有新密钥被 dtls_export_srtp
+             * 注入（函数内部调用 nsbc_srtp_session_replace_keys 或等 relay_recv_one
+             * 下次 unprotect 时用新密钥）。这里只做 state 标记。 */
         }
     } else if (rc == NSBC_AGAIN) {
+        /* 重协商进行中 — 标记 HANDSHAKING 让 reactor 知道要继续喂包 */
         d->state = DTLS_ST_HANDSHAKING;
+        llog(LOG_DEBUG, "dtls", "renegotiate in progress (state=%d) fd=%d",
+             d->state, d->fd);
     } else {
-        llog(LOG_WARN, "dtls", "handshake FAIL fd=%d", d->fd);
+        llog(LOG_WARN, "dtls", "handshake FAIL fd=%d (state before=%d)", d->fd, d->state);
         d->state = DTLS_ST_FAILED;
     }
     return NSBC_OK;
@@ -543,6 +570,15 @@ int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
     const char *req_rag   = NULL;
     int has_controlling = 0;  /* 请求里是否带 ICE-CONTROLLING */
     char ubuf[48];            /* 栈上解析：static 会被多 reactor 线程并发踩 ufrag */
+    /* ★ P0-4 FIX: 入站 STUN 必须校验 MESSAGE-INTEGRITY + FINGERPRINT。
+     * 先收集 attr 位置/值，循环后再统一校验（MI attr 前 4 字节是 type+length，
+     * MI 的 HMAC 覆盖 pkt[0..mi_off]，不包括 MI attr 本身）。 */
+    size_t mi_off = 0;        /* MI attr 在 pkt 中的偏移（type 字节位置） */
+    uint8_t mi_hmac[20] = {0};
+    int has_mi = 0;
+    size_t fp_off = 0;        /* FP attr 在 pkt 中的偏移（type 字节位置） */
+    int has_fp = 0;
+    uint32_t fp_in = 0;       /* FP attr 里带的 CRC ^ 0x5354554e 原值 */
     for (const uint8_t *a = body; a + 4 <= end; ) {
         uint16_t atype = (uint16_t)((a[0] << 8) | a[1]);
         uint16_t alen  = (uint16_t)((a[2] << 8) | a[3]);
@@ -560,15 +596,76 @@ int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
             }
         }
         if (atype == 0x802A) has_controlling = 1;  /* ICE-CONTROLLING（诊断用） */
+        /* ★ P0-4 FIX: 收集 MESSAGE-INTEGRITY / FINGERPRINT attr 位置和值，
+         * attr 顺序在 body 里不固定，循环只做收集——循环后统一校验。 */
+        if (atype == 0x0008 && alen >= 20 && !has_mi) { /* MESSAGE-INTEGRITY */
+            mi_off = (size_t)(a - pkt);
+            memcpy(mi_hmac, val, 20);
+            has_mi = 1;
+        }
+        if (atype == 0x8028 && alen >= 4 && !has_fp) { /* FINGERPRINT */
+            fp_off = (size_t)(a - pkt);
+            uint32_t raw; memcpy(&raw, val, 4);
+            fp_in = ntohl(raw) ^ 0x5354554eu;
+            has_fp = 1;
+        }
         a += 4 + alen;
         a += (4 - (alen % 4)) % 4; /* 4B align */
     }
     (void)has_controlling;  /* ice-lite 强制加 ICE-CONTROLLED，不依赖请求里有没有 */
 
-    /* 验证第一段 == our ufrag（不是给我们的 STUN 忽略） */
-    if (req_ufrag && d->cfg.ice_ufrag[0] &&
-        strcmp(req_ufrag, d->cfg.ice_ufrag) != 0)
+    /* ★ P0-4 FIX: RFC 5389 §10 short-term credential — STUN Binding Request 必须同时
+     * 带 USERNAME + MESSAGE-INTEGRITY。攻击者可构造无 USERNAME/MI 的 Binding Request
+     * 让服务器回 Binding Success + 映射地址 → 媒体劫持。强制丢弃任何缺 USERNAME 或缺 MI
+     * 的请求，FP 缺失仅 WARN 但放行（Chrome 老版本偶发不带 FP 但带 MI）。 */
+    if (!req_ufrag || !d->cfg.ice_ufrag[0] || strcmp(req_ufrag, d->cfg.ice_ufrag) != 0)
+        return NSBC_OK;   /* 不是给我们的 STUN，直接丢弃 */
+    if (!has_mi) {
+        static unsigned stun_bad = 0;
+        if (stun_bad++ % 100 == 0)
+            llog(LOG_WARN, "dtls", "STUN RX: missing MESSAGE-INTEGRITY — dropped");
         return NSBC_OK;
+    }
+
+    /* ★ P0-4 FIX: 校验 MESSAGE-INTEGRITY（HMAC-SHA1 over pkt[0..mi_off]，key=ice_pwd）。
+     * RFC 5389 §15.4：HMAC 输入是"up to (but not including) MI attr"，
+     * 也就是 pkt 开头到 MI attr type 字节的位置 = pkt[mi_off] 之前。
+     * 出站用同样的 ice_pwd 算 HMAC，入站必须严格匹配。 */
+#ifdef NSBC_WITH_OPENSSL
+    if (d->cfg.ice_pwd[0]) {
+        static unsigned stun_mi_fail = 0;
+        uint8_t expect[20] = {0};
+        unsigned int mac_len = 0;
+        if (!HMAC(EVP_sha1(), d->cfg.ice_pwd, (int)strlen(d->cfg.ice_pwd),
+                  pkt, mi_off, expect, &mac_len) || mac_len != 20) {
+            if (stun_mi_fail++ % 100 == 0)
+                llog(LOG_WARN, "dtls", "STUN RX: HMAC compute failed");
+            return NSBC_OK;
+        }
+        if (memcmp(expect, mi_hmac, 20) != 0) {
+            if (stun_mi_fail++ % 100 == 0)
+                llog(LOG_WARN, "dtls", "STUN RX: MESSAGE-INTEGRITY mismatch — dropped");
+            return NSBC_OK;
+        }
+    }
+#endif
+
+    /* FINGERPRINT CRC 校验（RFC 8489 §6.4：覆盖 up to but not including FP attr） */
+    if (has_fp) {
+        uint32_t expect_crc = stun_crc32_poly(pkt, fp_off, NULL, 0);
+        if (expect_crc != fp_in) {
+            static unsigned stun_fp_fail = 0;
+            if (stun_fp_fail++ % 100 == 0)
+                llog(LOG_WARN, "dtls", "STUN RX: FINGERPRINT CRC mismatch (expect=%08x got=%08x)",
+                     expect_crc, fp_in);
+            return NSBC_OK;
+        }
+    } else {
+        /* 缺 FP 仅 WARN 放行——Chrome 老版本偶发不带 FP，但 MI 已校验过凭证 */
+        static unsigned stun_no_fp = 0;
+        if (stun_no_fp++ % 1000 == 0)
+            llog(LOG_WARN, "dtls", "STUN RX: no FINGERPRINT attr (MI OK, FP not enforced)");
+    }
 
     if (req_rag)
         strncpy(d->remote_ufrag, req_rag, sizeof(d->remote_ufrag) - 1);

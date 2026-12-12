@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -41,11 +43,41 @@ pub struct SetupCtx {
 /// 单飞：避免并发请求重复建库/重复写文件。
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+/// ★ P0-9 FIX: 强制 /setup 仅接受 loopback 请求（127.0.0.1 / ::1）。
+/// /setup 是"数据库未配置时的一次性初始化端点"——远程攻击者可以在网络可达
+/// 时 POST /setup 让 nsbc-web **把自己的数据库指到攻击者 PostgreSQL**，
+/// 然后 nsbc-web 重启后正常业务逻辑就跑在攻击者控制的库上。
+/// main.rs serve_app 已用 into_make_service_with_connect_info::<SocketAddr>()，
+/// ConnectInfo 会自动注入每个 Request 的 extensions；反向代理场景下代理必须
+/// 先拒绝 setup，否则代理会把自身的 loopback addr 透传过来（此处不再额外检查
+/// X-Forwarded-For，因为反代部署本来就不该暴露 /setup 到公网）。
+async fn require_loopback(req: Request, next: Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .copied();
+    let allowed = match peer {
+        Some(addr) => addr.ip().is_loopback(),
+        // ConnectInfo 缺失（oneshot 测试 / 非 TCP 接入）一律拒绝——setup 是管理面
+        None => false,
+    };
+    if !allowed {
+        tracing::warn!(?peer, "setup: blocked non-loopback access attempt");
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "setup wizard is only accessible from localhost (127.0.0.1 / ::1)",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 pub fn router(ctx: Arc<SetupCtx>) -> Router {
     let app = Router::new()
         .route("/setup/status", get(status))
         .route("/setup", post(create))
         .layer(RequestBodyLimitLayer::new(64 * 1024))
+        .layer(axum::middleware::from_fn(require_loopback))
         .with_state(ctx)
         .merge(crate::static_files::router());
     crate::harden(app)

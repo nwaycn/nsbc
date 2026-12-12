@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "sip_dialog.h"
+#include "log.h"
 #include "nsbc_hash.h"
 #include "nsbc_id.h"
 #include "nsbc_list.h"
@@ -27,6 +28,11 @@ struct dlg_mgr {
 typedef struct dlg_obj {
     nsbc_hnode_t link;
     sip_dialog_t d;
+    /* ★ P1-36 FIX: 原子引用计数。dlg_find 在锁内 +1，调用方用完 dlg_unref；
+     * dlg_close 只摘链置 CLOSED，不立即 obj_destroy——等归零。
+     * 防止 call_destroy 调 dlg_close → obj_destroy → 中间 dlg_find 调用方
+     * 继续用裸指针写 remote_tag/target → UAF。 */
+    uint32_t refcnt;
 } dlg_obj_t;
 
 static void tok_copy(char *dst, size_t cap, sip_tok_t t)
@@ -101,6 +107,15 @@ void dlg_mgr_destroy(dlg_mgr_t *m)
         while (h) {
             dlg_obj_t *o = NSBC_CONTAINER_OF(h, dlg_obj_t, link);
             h = h->next;
+            /* ★ P1-36: 销毁前做 refcnt 归零断言。
+             * 进程退出时所有 dlg_close 应该已经走完 —— 如果还有 refcnt>1
+             * 说明某处 dlg_close 漏调或 find_obj 的 ref 没释放。不阻断销毁，
+             * 但在日志里留下警告便于线上排查。 */
+            uint32_t rc = __atomic_load_n(&o->refcnt, __ATOMIC_ACQUIRE);
+            if (rc != 1) {
+                llog(LOG_WARN, "dlg",
+                    "dlg_mgr_destroy: dlg_obj refcnt=%u (expect 1, leak)", rc);
+            }
             mem_obj_release(o);
         }
         pthread_mutex_destroy(&m->sh[i].lock);
@@ -117,14 +132,28 @@ static dlg_obj_t *obj_new(dlg_mgr_t *m)
         return NULL;
     memset(o, 0, sizeof(*o));
     nsbc_hnode_init(&o->link);
+    /* ★ P1-36: 创建者持有初始 ref（=1），dlg_close 时先摘链再 unref 归零 */
+    o->refcnt = 1;
     __atomic_add_fetch(&m->active, 1, __ATOMIC_RELAXED);
     return o;
 }
 
-static void obj_destroy(dlg_mgr_t *m, dlg_obj_t *o)
+/* ★ P1-36: unref —— 归零才真正归还 slab。dlg_find 取 ref、dlg_close 放 ref。 */
+static void obj_unref(dlg_mgr_t *m, dlg_obj_t *o)
 {
-    __atomic_sub_fetch(&m->active, 1, __ATOMIC_RELAXED);
-    mem_obj_release(o);
+    if (!o) return;
+    uint32_t prev = __atomic_sub_fetch(&o->refcnt, 1, __ATOMIC_ACQ_REL);
+    if (prev == 0) {
+        __atomic_sub_fetch(&m->active, 1, __ATOMIC_RELAXED);
+        mem_obj_release(o);
+    }
+}
+
+/* ★ P1-36: ref —— dlg_find 在锁内给调用方增加引用 */
+static void obj_ref(dlg_obj_t *o)
+{
+    if (!o) return;
+    __atomic_add_fetch(&o->refcnt, 1, __ATOMIC_RELAXED);
 }
 
 sip_dialog_t *dlg_uas_new(dlg_mgr_t *m, const sip_msg_t *req)
@@ -248,6 +277,10 @@ static dlg_obj_t *find_obj(dlg_mgr_t *m, const char *cid, size_t clen,
         if (!memcmp(d->callid, cid, clen) && d->callid[clen] == '\0' &&
             !memcmp(d->local_tag, lt, ltlen) && d->local_tag[ltlen] == '\0' &&
             (rtlen == 0 || (!memcmp(d->remote_tag, rt, rtlen) && d->remote_tag[rtlen] == '\0'))) {
+            /* ★ P1-36 FIX: 锁内 obj_ref，解锁后调用方安全持有。
+             * dlg_uac_on_response 锁外写 remote_tag/target/routes，
+             * 之前 find_obj 已经 unlock → UAF 窗口。refcnt 保证对象存活。 */
+            obj_ref(o);
             pthread_mutex_unlock(&s->lock);
             return o;
         }
@@ -270,6 +303,8 @@ static dlg_obj_t *find_uac_early(dlg_mgr_t *m, const char *cid, size_t clen,
             !memcmp(d->callid, cid, clen) && d->callid[clen] == '\0' &&
             !memcmp(d->local_tag, lt, ltlen) && d->local_tag[ltlen] == '\0' &&
             d->remote_tag[0] == '\0') {
+            /* ★ P1-36: 锁内 obj_ref（同 find_obj 修复） */
+            obj_ref(o);
             pthread_mutex_unlock(&s->lock);
             return o;
         }
@@ -282,9 +317,22 @@ sip_dialog_t *dlg_find(dlg_mgr_t *m, const char *callid, size_t clen,
                        const char *local_tag, size_t ltlen,
                        const char *remote_tag, size_t rtlen)
 {
+    /* ★ P1-36 FIX: find_obj 锁内已 obj_ref，调用方直接拿到安全引用。
+     * 之前 find_obj unlock 后 dlg_find 再裸返回 → 调用方写 remote_tag/target 时
+     * dlg_close 可能已 obj_destroy → UAF。refcnt 保证调用方持有期间对象存活。 */
     dlg_obj_t *o = find_obj(m, callid, clen, local_tag, ltlen, remote_tag,
                             rtlen);
+    /* ★ 注意：find_obj 已 obj_ref —— 这里不再重复 ref（之前改多了一次） */
     return o ? &o->d : NULL;
+}
+
+/* ★ P1-36: 调用方用完 dlg_find/dlg_from_msg/dlg_uac_on_response 返回的
+ * sip_dialog_t* 后必须调此函数释放引用；dlg_close 内部也会 unref 一次。 */
+void dlg_unref(dlg_mgr_t *m, sip_dialog_t *dp)
+{
+    if (!dp || !m) return;
+    dlg_obj_t *o = NSBC_CONTAINER_OF(dp, dlg_obj_t, d);
+    obj_unref(m, o);
 }
 
 int dlg_uac_on_response(dlg_mgr_t *m, const sip_msg_t *resp)
@@ -337,7 +385,9 @@ int dlg_uac_on_response(dlg_mgr_t *m, const sip_msg_t *resp)
     if (resp->status >= 200 && resp->status < 300)
         d->state = DLG_CONFIRMED;
     /* find_obj/find_uac_early 已释放分片锁（各自 unlock）；状态写入与
-     * worker 哈希路由一致（同 Call-ID 同 worker），无并发写者。 */
+     * worker 哈希路由一致（同 Call-ID 同 worker），无并发写者。
+     * ★ P1-36 FIX: find_obj/find_uac_early 已 obj_ref，用完必须 obj_unref。 */
+    obj_unref(m, o);
     return NSBC_OK;
 }
 
@@ -388,10 +438,16 @@ void dlg_close(dlg_mgr_t *m, sip_dialog_t *dp)
     pthread_mutex_lock(&s->lock);
     for (nsbc_hnode_t **pp = &s->head; *pp; pp = &(*pp)->next) {
         if (*pp == &o->link) {
+            /* ★ P1-36 FIX: 只摘链置 CLOSED，不立即 obj_destroy。
+             * 之前 obj_destroy 立即归还 slab → 新呼叫可能复用槽位 →
+             * 中间 dlg_find 调用方继续写 → UAF / 跨呼叫串写。
+             * 摘链后 refcnt 归零才 obj_destroy（dlg_unref 或 dlg_close 自己）。 */
             *pp = o->link.next;
             d->state = DLG_CLOSED;
             pthread_mutex_unlock(&s->lock);
-            obj_destroy(m, o);
+            /* 放掉 close 自身持有的 ref（= obj_new 的初始 ref）；
+             * dlg_find 拿的 ref 由调用方 dlg_unref 释放，归零才真正归还。 */
+            obj_unref(m, o);
             return;
         }
     }

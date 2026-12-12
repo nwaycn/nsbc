@@ -176,6 +176,25 @@ static int g_ep_neg_ttl_ms     = EP_DEF_NEG_TTL_MS;
 static int g_ep_neg_ttl_err_ms = EP_DEF_NEG_TTL_ERR_MS;
 static int g_ep_ha1_pos_ttl_ms = EP_DEF_HA1_POS_TTL_MS;
 
+/* ★ REG-FIX: 认证后端（Web DB / UDS）健康标志。
+ *
+ * 之前 L2 UDS 失败与"用户确实不存在"都只返回 NULL，registrar 无法区分两者，
+ * 统一走 silent drop（防用户枚举）——后端故障时所有合法用户都静默注册失败，
+ * 客户端只能超时，运维也看不出是后端问题。
+ *
+ * 置 1：UDS 未连接/超时、响应解析失败、DB 报错；
+ * 置 0：拿到有效 ha1，或后端明确回 not_found/disabled（后端是健康的）。
+ *
+ * registrar 在 ha1_cb 返回 NULL 时读这个标志：
+ *   down → 503 Service Unavailable + Retry-After（RFC 3261 §21.5.4 临时故障）
+ *   正常 → silent drop（保持防枚举语义） */
+static nsbc_atomic_t g_ep_backend_down = 0;
+
+int ep_auth_backend_down(void)
+{
+    return __atomic_load_n(&g_ep_backend_down, __ATOMIC_ACQUIRE);
+}
+
 static int64_t ep_now_ms(void)
 {
     struct timespec ts;
@@ -276,8 +295,11 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
     if (rc != NSBC_OK) {
         /* 未连接/超时/槽满：短负缓存，避免注册风暴打穿 UDS */
         llog(LOG_WARN, "ep",
-             "ha1 lookup L2 UDS FAILED user=%s realm=%s rc=%d (not connected?)",
+             "ha1 lookup L2 UDS FAILED user=%s realm=%s rc=%d "
+             "(timeout或未连接，见 web 侧 UDS cmd 通道)",
              u, rlm, rc);
+        /* ★ REG-FIX: 后端不可用 —— 让 registrar 回 503 而不是误判用户不存在 */
+        __atomic_store_n(&g_ep_backend_down, 1, __ATOMIC_RELEASE);
         ep_neg_cache_put(e, u, rlm, g_ep_neg_ttl_err_ms);
         return NULL;
     }
@@ -286,6 +308,8 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
     cJSON *r = cJSON_Parse(rsp);
     if (!r) {
         llog(LOG_WARN, "ep", "ha1 lookup L2 parse failed user=%s realm=%s", u, rlm);
+        /* ★ REG-FIX: 响应不可解析也是后端故障，不是用户不存在 */
+        __atomic_store_n(&g_ep_backend_down, 1, __ATOMIC_RELEASE);
         ep_neg_cache_put(e, u, rlm, g_ep_neg_ttl_err_ms);
         return NULL;
     }
@@ -313,6 +337,8 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
         cJSON_Delete(r);
         ep_ext_insert(e, &ne);
         memcpy(tls_ha1, ne.ha1, EP_HA1_LEN + 1);
+        /* ★ REG-FIX: 后端健康（拿到有效 ha1）→ 清故障标志 */
+        __atomic_store_n(&g_ep_backend_down, 0, __ATOMIC_RELEASE);
         return tls_ha1;
     }
     /* 负结果：not_found/disabled 长负缓存；其余（db_error 等）短负缓存 */
@@ -321,6 +347,12 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
                    (strcmp(rsn->valuestring, "not_found") == 0 ||
                     strcmp(rsn->valuestring, "disabled") == 0);
     cJSON_Delete(r);
+    /* ★ REG-FIX: 后端能正常回答（not_found/disabled 是业务结论）→ 清故障标志。
+     * 只有 db_error 这类才是后端故障，保持 down 让 registrar 回 503。 */
+    if (long_neg)
+        __atomic_store_n(&g_ep_backend_down, 0, __ATOMIC_RELEASE);
+    else
+        __atomic_store_n(&g_ep_backend_down, 1, __ATOMIC_RELEASE);
     ep_neg_cache_put(e, u, rlm, long_neg ? g_ep_neg_ttl_ms : g_ep_neg_ttl_err_ms);
     return NULL;
 }
