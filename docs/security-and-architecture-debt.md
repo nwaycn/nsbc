@@ -52,7 +52,7 @@
 | `src/sip/b2bua.c` | ~9,576 行（已完成 Phase 1：`b2b_{hooks,ha,diag,xfer,originate,ctrl}.c` 6 块，附 `t_b2b_split.c` 单测） | Phase 2 可继续按需拆分 `b2b_{cdr,uac,uas,msg}.c` |
 | `web/src/db/mod.rs` | ~1,264 行（已拆出 dialect/batch/schema/cdr/sip_entities/pbx_config/billing_sec 7 模块，附 `db_split_tests.rs` 11 项 SQLite 单测） | 后续按需进一步按单实体拆 `repo/<domain>.rs` |
 | `src/media/bridge/media_bridge.c` | ~5,462 行（已完成 Phase 1：剥离 `bridge_sdp.c` / `bridge_diag.c`，热路径零侵入，附 `t_media_bridge_split.c` 单测） | Phase 2 可按需拆分 `bridge_{xcode_neg,video_rec,hooks}.c` |
-| `web/src/coreclient.rs` | ~3,130 行 | `transport.rs`、`types.rs`、`parser/`、`mock.rs` |
+| `web/src/coreclient/mod.rs` | ~358 行（已拆出 types/parser/real/tests 4 模块，附 `coreclient_split_tests.rs` 单测） | 后续恢复 `tests.rs` 历史 `MockCore` 编译并完善单向依赖 |
 | `src/mod/security/security.c` | ~3,100 行 | `sec_{rules,fail2ban,geoip,yaml_persist,oam}.c` |
 | `src/core/signaling.c` | ~2,850 行 | 拆分 `sig_route_resolve.c`、`sig_ws_bridge.c` |
 | `src/oam/call_commands.c` | ~2,450 行 | 按业务域下沉至各模块自注册 |
