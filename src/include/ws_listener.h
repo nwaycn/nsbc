@@ -52,6 +52,11 @@ int  ws_conn_send(void *conn, const char *buf, size_t len);
  * 指针永远可安全解引用，本函数判断的是"可否继续用它发送"。 */
 int  ws_conn_alive(void *conn);
 
+/* 取 conn 的真实对端地址（accept 时保存）。
+ * WS 桥在 b2b 层用 AF_UNSPEC + hidden conn* 当 src，安全围栏/封禁需要
+ * 从这里还原客户端 IP。成功返回 1（out 为 AF_INET/AF_INET6），否则 0。 */
+int  ws_conn_peer_sa(void *conn, struct sockaddr_storage *out, socklen_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

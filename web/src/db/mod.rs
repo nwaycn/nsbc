@@ -240,8 +240,9 @@ impl Db {
             return Ok(None);
         };
         // W-05 修复：MySQL 下 $1 不是合法占位符，必须 fix_ph 转成 ?
+        // ★ P1-32: 加 tenant_id 列
         let sql = fix_ph(
-            "SELECT id, username, role, password_phc, enabled FROM web_users WHERE username = $1 LIMIT 1",
+            "SELECT id, username, role, password_phc, enabled, tenant_id FROM web_users WHERE username = $1 LIMIT 1",
             self.backend(),
         );
         sqlx::query_as::<_, WebUser>(&sql)
@@ -863,8 +864,18 @@ impl Db {
         let b_peer_ip_fb = b_peer_ip.clone();
         let pool_clone = self.pool.clone();
         let backend_owned = self.backend().to_string();
-        let fallback = move || {
+        /* ★ P1-35 FIX: fallback 从 FnOnce() 改成 FnOnce(Arc<Semaphore>) -> bool
+         * 非阻塞 try_acquire_owned — OwnedSemaphorePermit 持有 Arc，不借用 sem 生命周期，
+         * 可以安全 move 进 tokio::spawn（spawn 需要 'static）。
+         * 拿不到 permit 直接 return false（真正丢弃这条 fallback）。
+         * permit 被 spawn 的 task 持有，task 结束 drop 时归还 semaphore。 */
+        let fallback = move |sem: Arc<tokio::sync::Semaphore>| {
+            let Ok(permit) = sem.try_acquire_owned() else {
+                warn!("batch channel full + fallback semaphore full — dropping session fallback");
+                return false;
+            };
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Some(pool) = pool_clone.as_ref() {
                     // 队满兜底 = 单行版 flush_sessions：写 calls 表（不存在 sessions 表），
                     // 13 列含 last_seen，空值保护 UPSERT，语义必须与批量路径完全一致。
@@ -925,6 +936,7 @@ impl Db {
                     }
                 }
             });
+            true  /* ★ P1-35: fallback spawn 成功拿到 sem */
         };
         let item = DbBatchItem::Session {
             call_id, from_num, to_num, dir, state, event, cause,
@@ -958,8 +970,14 @@ impl Db {
         let transport_fb = transport.clone();
         let pool_clone = self.pool.clone();
         let backend_clone = self.backend.clone();
-        let fallback = move || {
+        /* ★ P1-35 FIX: submit_register 第一个 fallback（DELETE expires=0 分支）*/
+        let fallback = move |sem: Arc<tokio::sync::Semaphore>| {
+            let Ok(permit) = sem.try_acquire_owned() else {
+                warn!("batch channel full + fallback semaphore full — dropping register-delete fallback");
+                return false;
+            };
             tokio::spawn(async move {
+                let _permit = permit;
                 let Some(pool) = pool_clone.as_ref() else { return; };
                 if expires_sec == 0 {
                     let r = sqlx::query(&fix_ph(
@@ -1025,6 +1043,7 @@ impl Db {
                           "registration upsert fallback write FAILED (batch channel full)");
                 }
             });
+            true  /* ★ P1-35 */
         };
         let item = DbBatchItem::Register {
             user_name, contact, instance_id, agent, expires_sec,
@@ -1080,8 +1099,18 @@ impl Db {
         let threat_reason_fb = threat_reason.clone();
         let pool_clone = self.pool.clone();
         let backend_owned = self.backend().to_string();
-        let fallback = move || {
+        /* ★ P1-35 FIX: fallback 从 FnOnce() 改成 FnOnce(Arc<Semaphore>) -> bool
+         * 非阻塞 try_acquire_owned — OwnedSemaphorePermit 持有 Arc，不借用 sem 生命周期，
+         * 可以安全 move 进 tokio::spawn（spawn 需要 'static）。
+         * 拿不到 permit 直接 return false（真正丢弃这条 fallback）。
+         * permit 被 spawn 的 task 持有，task 结束 drop 时归还 semaphore。 */
+        let fallback = move |sem: Arc<tokio::sync::Semaphore>| {
+            let Ok(permit) = sem.try_acquire_owned() else {
+                warn!("batch channel full + fallback semaphore full — dropping session fallback");
+                return false;
+            };
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Some(pool) = pool_clone.as_ref() {
                     // 队满兜底 = 单行版 flush_cdrs：写 cdr 表（11 列），
                     // tenant/trunk/dir/phase 等无独立列，统一塞进 metadata JSON。
@@ -1159,6 +1188,7 @@ impl Db {
                     }
                 }
             });
+            true  /* ★ P1-35 */
         };
         let item = DbBatchItem::Cdr {
             call_id, tenant, from_num, to_num, trunk, rec_path,
@@ -1182,8 +1212,18 @@ impl Db {
         let detail_fb = detail.clone();
         let pool_clone = self.pool.clone();
         let backend_owned = self.backend().to_string();
-        let fallback = move || {
+        /* ★ P1-35 FIX: fallback 从 FnOnce() 改成 FnOnce(Arc<Semaphore>) -> bool
+         * 非阻塞 try_acquire_owned — OwnedSemaphorePermit 持有 Arc，不借用 sem 生命周期，
+         * 可以安全 move 进 tokio::spawn（spawn 需要 'static）。
+         * 拿不到 permit 直接 return false（真正丢弃这条 fallback）。
+         * permit 被 spawn 的 task 持有，task 结束 drop 时归还 semaphore。 */
+        let fallback = move |sem: Arc<tokio::sync::Semaphore>| {
+            let Ok(permit) = sem.try_acquire_owned() else {
+                warn!("batch channel full + fallback semaphore full — dropping session fallback");
+                return false;
+            };
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Some(pool) = pool_clone.as_ref() {
                     // 队满兜底 = 单行版 flush_runtimes：runtime_state 3 列纯 INSERT，
                     // 没有 phase_time 列，也没有 (call_id, state) 唯一约束，故不带冲突子句。
@@ -1201,6 +1241,7 @@ impl Db {
                     }
                 }
             });
+            true  /* ★ P1-35 */
         };
         let item = DbBatchItem::Runtime {
             call_id: call_id.clone(), state: state.clone(), detail: detail.clone(),
@@ -1217,6 +1258,9 @@ pub struct WebUser {
     pub role: String,
     pub password_phc: String,
     pub enabled: i64,
+    /// ★ P1-32: None=平台管理员（L0），Some(id)=租户内账号。
+    /// 向后兼容：老用户 migration 前默认 None，需要显式 ALTER 补值。
+    pub tenant_id: Option<i64>,
 }
 
 async fn connect_and_migrate(dsn: &str) -> Result<Pool<Any>, sqlx::Error> {
@@ -1229,7 +1273,12 @@ async fn connect_and_migrate(dsn: &str) -> Result<Pool<Any>, sqlx::Error> {
 
     if backend == "sqlite" {
         let max_conns = if dsn.contains(":memory:") { 1 } else { 4 };
-        builder = builder.max_connections(max_conns).after_connect(|conn, _meta| {
+        builder = builder
+            .max_connections(max_conns)
+            .acquire_timeout(Duration::from_secs(5))
+            .idle_timeout(Duration::from_secs(300))
+            .max_lifetime(Duration::from_secs(3600))
+            .after_connect(|conn, _meta| {
             Box::pin(async move {
                 let c = &mut *conn;
                 let _ = sqlx::query("PRAGMA busy_timeout=5000").execute(&mut *c).await;

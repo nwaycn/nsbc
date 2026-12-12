@@ -82,6 +82,9 @@ void cq_destroy(cc_mgr_t *m);
 int  cq_add(cc_mgr_t *m, const cq_queue_t *q);
 int  cq_remove(cc_mgr_t *m, const char *tenant, const char *name);
 const cq_queue_t *cq_get(cc_mgr_t *m, const char *tenant, const char *name);
+/* ★ P1-23 FIX: 锁内值拷贝版本，避免返回内部指针被 reload swap-remove 悬垂。
+ * 调用方在栈上持有副本，锁外安全读取；返回 0=找到并拷贝，-ENOENT=不存在。 */
+int  cq_get_copy(cc_mgr_t *m, const char *tenant, const char *name, cq_queue_t *out);
 
 /* 入队/放弃/溢出：waiter 由调用方填 call_key/cli/priority/enqueue_ms */
 int  cq_enqueue(cc_mgr_t *m, const char *tenant, const char *name,

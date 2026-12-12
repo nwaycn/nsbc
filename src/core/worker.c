@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -614,6 +615,7 @@ int wpool_submit(worker_pool_t *p, uint64_t hash_key, worker_job_t *job)
      * + atomic_store(slot_ready=0, RELEASE)，然后才 destroy q。
      * 这里用 ACQUIRE 读 slot_ready → 若 slot 已死，重新读取 n_active。 */
     unsigned n_active, idx;
+    int p26_spins = 0;
     for (;;) {
         n_active = __atomic_load_n(&p->n_active, __ATOMIC_ACQUIRE);
         if (n_active == 0) {
@@ -621,8 +623,14 @@ int wpool_submit(worker_pool_t *p, uint64_t hash_key, worker_job_t *job)
             return NSBC_INVAL;
         }
         idx = (unsigned)(hash_key % (uint64_t)n_active);
-        if (!__atomic_load_n(&p->w[idx].slot_ready, __ATOMIC_ACQUIRE))
-            continue;  /* slot 已死（concurrent scale-down/up）— 重试 */
+        if (!__atomic_load_n(&p->w[idx].slot_ready, __ATOMIC_ACQUIRE)) {
+            /* ★ P1-26 FIX: 死槽重试必须退避。原实现纯 100% CPU 自旋 —
+             * 缩容/初始化失败时命中死槽把整核烧满，与历史 retry storm 易混淆。 */
+            if (++p26_spins < 100) continue;
+            p26_spins = 0;
+            sched_yield();
+            continue;
+        }
         /* ★ P0-2 RACE-FIX: 先自增 q_refcnt，再复查 slot_ready。
          * check→refcnt 之间 resize 可能已 join 完、看到 refcnt==0 并 destroy q；
          * 自增后复查能发现 slot 已死，回退计数重试，绝不向已释放队列 push。 */

@@ -189,6 +189,8 @@ typedef struct cnode {
      *   dir[X]=RECVONLY(4)/INACTIVE(5) → X 不能发/hold → 丢包
      * legacy hold (c=0.0.0.0) 在 bridge_confirm 里强制 INACTIVE */
     sdp_dir_t dir[2];
+    /* ★ P1-14 RCU: 媒体线程无锁读取 cnode 数组字段时的 seqlock 版本号 */
+    uint64_t version;
 } cnode_t;
 
 typedef struct {

@@ -51,6 +51,8 @@ pub struct CdrQuery {
     /// 排序：默认 start_time DESC；可选 ("duration"|"answer_time") ("asc"|"desc")
     pub sort_by: Option<String>,
     pub sort_dir: Option<String>,
+    /* ★ P1-32: None=不过滤（L0 平台管理员跨租户）；Some(id)=租户内账号必须匹配 */
+    pub tenant_id: Option<i64>,
 }
 
 impl CdrQuery {
@@ -78,6 +80,19 @@ pub async fn query_cdrs(
     // per-backend mapping — on SQLite this can silently drop the LIMIT clause.
     let mut where_clauses: Vec<String> = Vec::new();
     let mut binds: Vec<String> = Vec::new();
+
+    /* ★ P1-32: 租户过滤强制在最前面（L0=None 不过滤）；兼容 JSON 畸形行与数字/字符串类型 */
+    if let Some(tid) = q.tenant_id {
+        let predicate = match backend {
+            "mysql" => {
+                "JSON_VALID(metadata) AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.tenant_id')) = ?"
+            }
+            "postgres" => "metadata LIKE '{%' AND (metadata::jsonb ->> 'tenant_id') = ?",
+            _ => "json_valid(metadata) AND CAST(json_extract(metadata, '$.tenant_id') AS TEXT) = ?",
+        };
+        where_clauses.push(predicate.to_string());
+        binds.push(tid.to_string());
+    }
 
     if let Some(c) = &q.caller {
         where_clauses.push("caller LIKE ?".to_string());
@@ -307,12 +322,14 @@ pub struct RecordingQuery {
     pub to:     Option<String>,
     pub limit:  Option<u32>,
     pub offset: Option<u32>,
+    /* ★ P1-32: 同 CdrQuery，None=不过滤（L0），Some(id)=租户匹配 */
+    pub tenant_id: Option<i64>,
 }
 
 impl Default for RecordingQuery {
     fn default() -> Self {
         Self { caller: None, callee: None, from: None, to: None,
-               limit: Some(50), offset: Some(0) }
+               limit: Some(50), offset: Some(0), tenant_id: None }
     }
 }
 
@@ -354,6 +371,16 @@ pub async fn query_recordings(
         where_clauses.push(format!("{cond} ${idx}"));
         binds.push(val);
     };
+
+    /* ★ P1-32: 租户过滤（同 CDR，补齐 '=' 运算符及 PG jsonb/SQLite json_valid 防护） */
+    if let Some(tid) = q.tenant_id {
+        let predicate = match backend {
+            "mysql" => "JSON_VALID(metadata) AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.tenant_id')) =",
+            "postgres" => "metadata LIKE '{%' AND (metadata::jsonb ->> 'tenant_id') =",
+            _ => "json_valid(metadata) AND CAST(json_extract(metadata, '$.tenant_id') AS TEXT) =",
+        };
+        add(predicate, tid.to_string(), &mut where_clauses, &mut binds, &mut idx);
+    }
 
     if let Some(c) = &q.caller {
         add("caller LIKE", format!("%{c}%"), &mut where_clauses, &mut binds, &mut idx);

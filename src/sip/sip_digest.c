@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 /* nonce 明文结构：<expiry_ms-hex16>.<rand16hex>
  * 签名：md5(expiry "." rand "." secret) 取前 16 hex
@@ -31,9 +33,9 @@ int digest_init(digest_cfg_t *d, const char *realm, const char *secret,
         d->server_secret = (const char *)strdup(secret);
         if (!d->server_secret) goto nomem_secret;
     } else {
-        /* 安全修复：禁止回退硬编码弱密钥 "nsbc"，自动生成进程级 32 hex 随机密钥 */
-        char rand_sec[33];
-        if (nsbc_rand_token(rand_sec, sizeof(rand_sec), 32) != NSBC_OK)
+        /* 安全修复（P1-4）：禁止回退硬编码弱密钥 "nsbc"，自动生成进程级 64 hex 随机密钥 */
+        char rand_sec[65];
+        if (nsbc_rand_token(rand_sec, sizeof(rand_sec), 64) != NSBC_OK)
             goto nomem_secret;
         d->server_secret = (const char *)strdup(rand_sec);
         if (!d->server_secret) goto nomem_secret;
@@ -89,6 +91,7 @@ int digest_make_nonce(const digest_cfg_t *d, uint64_t now_ms, char *out,
                           DIGEST_NONCE_EXP_HEX, (unsigned long long)exp, randhex);
         if (nb < 0 || (size_t)nb >= sizeof(base)) return NSBC_NOSPC;
     }
+    /* digest_init 保证 server_secret 非空，不再存在硬编码 "nsbc" 回退 */
     nsbc_md5_hex_n(sig33, 3, base, ".", d->server_secret);
     int n = snprintf(out, outsz, "%s.%.*s", base, DIGEST_NONCE_SIG_HEX, sig33);
     return (n > 0 && (size_t)n < outsz) ? NSBC_OK : NSBC_NOSPC;
@@ -108,6 +111,7 @@ int digest_check_nonce(const digest_cfg_t *d, const char *nonce, size_t nlen,
     memcpy(base, nonce, DIGEST_NONCE_EXP_HEX + 1 + DIGEST_NONCE_RAND_HEX);
     base[DIGEST_NONCE_EXP_HEX + 1 + DIGEST_NONCE_RAND_HEX] = '\0';
     char expect33[SIP_RESP_LEN];
+    /* digest_init 保证 server_secret 非空，且使用常量时间比较防时序侧信道 */
     nsbc_md5_hex_n(expect33, 3, base, ".", d->server_secret);
     if (!ct_memeq(expect33,
                   nonce + DIGEST_NONCE_EXP_HEX + 1 + DIGEST_NONCE_RAND_HEX + 1,

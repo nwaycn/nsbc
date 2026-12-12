@@ -534,11 +534,13 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
             return NSBC_ERR;
         }
         {
-            char sess[512];
+            char sess[512], j_from[192], j_to[192];
+            b2b_json_sip_field(b->from, j_from, sizeof(j_from));
+            b2b_json_sip_field(b->to[0] ? b->to : b->ruri, j_to, sizeof(j_to));
             snprintf(sess, sizeof(sess),
                      "{\"event\":\"create\",\"call_id\":\"%s\",\"from\":\"%s\",\"to\":\"%s\","
                      "\"dir\":\"outbound\",\"state\":\"calling\"}",
-                     b->callid, b->from, b->to[0] ? b->to : b->ruri);
+                     b->callid, j_from, j_to);
             uds_send_session(sess);
         }
 
@@ -788,7 +790,7 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
             memcpy(a->offer, a->answer, a->answer_len);
             a->offer_len = a->answer_len;
         }
-        llog(LOG_INFO, "b2b", "bridge SDP wired: B-offer len=%zu, A-offer len=%zu",
+        llog(LOG_DEBUG, "b2b", "bridge SDP wired: B-offer len=%zu, A-offer len=%zu",
              b->offer_len, a->offer_len);
     } else {
         llog(LOG_WARN, "b2b", "bridge A leg has no SDP answer — B leg INVITE will lack offer");

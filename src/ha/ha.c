@@ -37,6 +37,8 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <arpa/inet.h>
+#include <openssl/crypto.h> /* CRYPTO_memcmp 常量时间 MAC 比较 */
+#include <openssl/hmac.h>   /* ★ P0-8 FIX: HMAC-SHA256 心跳鉴权 */
 
 typedef struct {
     nsbc_ctx_t *ctx;
@@ -668,51 +670,74 @@ static void sample_local_health(ha_t *h)
     ha_hc_sample_local(h->hc, &s);
 }
 
-/* 心跳认证：keyed FNV-1a（无需引入加密库；ha.peer_secret 为空时保持旧行为） */
-static uint64_t hb_mac(const char *body, const char *secret)
+/* ★ P0-8 FIX: 心跳/发现鉴权从 keyed FNV-1a（非加密 MAC）升级到 HMAC-SHA256。
+ * 旧实现易被构造伪造心跳 → 投毒 peer 优先级/节点名 → 仲裁结果被劫持。
+ * 输出 hex 字符串（64 chars + \0），HMAC-SHA256 32 bytes → 64 hex。
+ * secret 为空时 out_hex 清零（保持旧"无鉴权"行为）。 */
+static void hb_mac_hex(const char *body, const char *secret, char out_hex[65])
 {
-    uint64_t h = 1469598103934665603ULL;
-    for (const char *p = body; p && *p; p++) {
-        h ^= (unsigned char)*p;
-        h *= 1099511628211ULL;
+    out_hex[0] = '\0';
+    if (!secret || !secret[0]) return;
+    unsigned char mac[32];
+    unsigned int mac_len = 0;
+    if (!HMAC(EVP_sha256(), secret, (int)strlen(secret),
+              (const unsigned char *)body, strlen(body),
+              mac, &mac_len) || mac_len != 32) {
+        /* HMAC 失败（OpenSSL 未初始化？）——清零返回，调用方校验不过会丢包 */
+        return;
     }
-    for (const char *p = secret; p && *p; p++) {
-        h ^= (unsigned char)*p;
-        h *= 1099511628211ULL;
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2]     = hex[(mac[i] >> 4) & 0xf];
+        out_hex[i * 2 + 1] = hex[mac[i] & 0xf];
     }
-    return h;
+    out_hex[64] = '\0';
 }
 
-/* 统一校验 HA 报文 MAC（配置 ha.peer_secret 时必须携带且校验通过，成功后就地截断 " mac="） */
+/* 统一校验 HA 报文 HMAC-SHA256（配置 ha.peer_secret 时必须携带且校验通过，成功后就地截断 " mac="） */
 static int ha_verify_mac(const ha_t *h, char *in, const char *tag)
 {
     if (!h->secret[0])
         return 1;
     char *mp = strstr(in, " mac=");
     if (!mp) {
-        llog(LOG_WARN, "ha", "drop %s without MAC (ha.peer_secret set)", tag);
+        static unsigned int nomac_cnt = 0;
+        if (nomac_cnt++ % 100 == 0)
+            llog(LOG_WARN, "ha", "drop %s without MAC (ha.peer_secret set)", tag);
         return 0;
     }
-    unsigned long long pmac = strtoull(mp + 5, NULL, 16);
+    const char *got = mp + 5;
+    size_t got_len = strcspn(got, "\r\n \t");
     *mp = '\0';
-    if (hb_mac(in, h->secret) != pmac) {
-        llog(LOG_WARN, "ha", "drop %s with bad MAC", tag);
+    char expect[65];
+    hb_mac_hex(in, h->secret, expect);
+    if (!expect[0] || got_len != 64 || CRYPTO_memcmp(got, expect, 64) != 0) {
+        static unsigned int bad_cnt = 0;
+        if (bad_cnt++ % 100 == 0)
+            llog(LOG_WARN, "ha", "drop %s with bad MAC", tag);
         return 0;
     }
     return 1;
 }
 
-/* 统一发送 HA 文本报文（配置 ha.peer_secret 时自动附加 MAC，并校验缓冲边界） */
+/* 统一发送 HA 文本报文（配置 ha.peer_secret 时自动附加 HMAC-SHA256，并校验缓冲边界） */
 static ssize_t ha_send_signed(const ha_t *h, const char *body,
                               const struct sockaddr *dst, socklen_t dlen)
 {
-    char pkt[256];
+    char pkt[320];
     int n;
-    if (h->secret[0])
-        n = snprintf(pkt, sizeof(pkt), "%s mac=%016llx\n", body,
-                     (unsigned long long)hb_mac(body, h->secret));
-    else
+    if (h->secret[0]) {
+        char mac_hex[65];
+        hb_mac_hex(body, h->secret, mac_hex);
+        if (!mac_hex[0]) {
+            llog(LOG_WARN, "ha", "HMAC-SHA256 compute failed, drop send");
+            errno = EIO;
+            return -1;
+        }
+        n = snprintf(pkt, sizeof(pkt), "%s mac=%s\n", body, mac_hex);
+    } else {
         n = snprintf(pkt, sizeof(pkt), "%s\n", body);
+    }
     if (n <= 0 || (size_t)n >= sizeof(pkt)) {
         llog(LOG_WARN, "ha", "ha packet too long (%d bytes), drop send", n);
         errno = EMSGSIZE;
@@ -729,7 +754,7 @@ static void *ha_main(void *arg)
     uint64_t last_recv = 0; /* 0=从未收到 */
     h->start_ms = mono_ms();
     h->role = HA_ROLE_STANDBY;
-    char in[256];
+    char in[320];
 
     while (!__atomic_load_n(&h->stop, __ATOMIC_ACQUIRE)) {
         uint64_t now = mono_ms();
@@ -776,7 +801,7 @@ static void *ha_main(void *arg)
         if (r > 0) {
             in[r] = '\0';
             /* === P2-9 被动 DISCOVER 与心跳互斥分流 ===
-             * 先按报文前缀分流、再执行单次 MAC 校验，避免同一缓冲区被二次截断，
+             * 先按报文前缀分流、再执行单次 HMAC-SHA256 校验，避免同一缓冲区被二次截断，
              * 同时防止 DISCOVER 包误置 got_hb=1。 */
             if (!h->have_peer && strncmp(in, "NSBC-DISCOVER/1", 15) == 0) {
                 if (!ha_verify_mac(h, in, "DISCOVER"))
@@ -1011,7 +1036,7 @@ static void ha_broadcast_discover(ha_t *h)
         return;
     }
 
-    /* 发 DISCOVER 广播包（配置 ha.peer_secret 时附带 MAC，与接收端校验对称） */
+    /* 发 DISCOVER 广播包（配置 ha.peer_secret 时附带 HMAC-SHA256，与接收端校验对称） */
     char body[192];
     snprintf(body, sizeof(body), "NSBC-DISCOVER/1 %s %d %d",
              h->node_id, h->my_prio, 5070);
@@ -1052,7 +1077,7 @@ static void ha_broadcast_discover(ha_t *h)
         }
 
         /* recvfrom — 可能是对端 DISCOVER-ACK / DISCOVER / HB，也可能是自身广播回声 */
-        char in[256];
+        char in[320];
         nsbc_sa_t src;
         socklen_t sl = sizeof(src.ss);
         ssize_t r = recvfrom(h->fd, in, sizeof(in) - 1, 0,
@@ -1061,7 +1086,7 @@ static void ha_broadcast_discover(ha_t *h)
         if (r <= 0) continue;
         in[r] = '\0';
 
-        /* 安全修复：配置 ha.peer_secret 时，对端回复同样必须通过 MAC 校验 */
+        /* 安全修复（P0-8）：配置 ha.peer_secret 时，对端回复必须通过 HMAC-SHA256 校验 */
         if (!ha_verify_mac(h, in, "discover reply"))
             continue;
 
@@ -1111,7 +1136,7 @@ static void ha_broadcast_discover(ha_t *h)
         snprintf(h->peer_node, sizeof(h->peer_node), "%s", pnode);
         h->have_peer = 1;
 
-        /* 也回一个 ACK — 对方那边可能也在 discover 窗口等我的回复 */
+        /* 也回一个 ACK — 对方那边可能也在 discover 窗口等我的回复（附带 HMAC-SHA256） */
         char abody[192];
         snprintf(abody, sizeof(abody), "NSBC-DISCOVER-ACK/1 %s %d %d",
                  h->node_id, h->my_prio, 5070);

@@ -18,6 +18,7 @@
 #include "module.h"
 #include "nsbc_atomic.h"
 #include "nsbcd_signal.h"
+#include "worker.h"      /* ★ P1-24: wpool_submit_any for async SIGHUP reload */
 #include "playback_engine.h"
 #include "reactor.h"
 #include "reactor_manager.h"
@@ -209,6 +210,34 @@ static const char *g_cfgpath;
 /* 前向声明：signaling.c — SIGHUP reload 证书续期时调用 */
 int sig_reload_tls_certs(struct nsbc_ctx *ctx);
 
+/* ★ P1-24 FIX: SIGHUP reload worker — reactor 线程不内联阻塞。
+ * 原 on_signal 在 reactor 线程内联执行 cfg_reload_file + TLS 重载 +
+ * cfg_sync_after_reload（UDS 最长 2s）→ epoll 停转 → UDP 队列溢出。
+ * 改后：reactor 只投递，worker 线程做完整 reload。 */
+static void reload_worker_job(void *arg)
+{
+    (void)arg;
+    /* 配合 logrotate：nsbcd_signal_init 接管了 SIGHUP，这里显式重开日志文件 */
+    log_reopen();
+    const char *bad = NULL;
+    int rc = cfg_reload_file(g_ctx->cfg, g_cfgpath, &bad);
+    if (rc == NSBC_OK) {
+        log_audit("system", "config-reload", "SIGHUP reload success");
+        llog(LOG_NOTICE, "core", "config reloaded: %s (async, reactor unblocked)", g_cfgpath);
+        sig_reload_tls_certs(g_ctx);
+        int sync_rc = cfg_sync_after_reload();
+        if (sync_rc != NSBC_OK) {
+            llog(LOG_WARN, "core", "reload: DB sync failed (web not ready?)");
+        } else {
+            llog(LOG_INFO, "core", "reload: DB config synced from web");
+        }
+    } else {
+        llog(LOG_WARN, "core", "reload rejected rc=%d bad=%s", rc, bad ? bad : "-");
+    }
+}
+/* 静态 job — 零 malloc，reactor 线程可安全持有到 worker 取走 */
+static worker_job_t g_reload_job = { reload_worker_job, NULL };
+
 /* reload/UDS 线程取全局上下文（app_ctx.h 声明）。
  * main 栈变量，进程生命周期内有效；启动前/退出后为 NULL。 */
 nsbc_ctx_t *nsbc_get_ctx(void)
@@ -264,31 +293,15 @@ static void on_signal(int fd, uint32_t ev, void *arg)
     (void)n;
     if (nsbcd_signal_reload_pending()) {
         nsbcd_signal_reload_clear();
-        /* 配合 logrotate：nsbcd_signal_init 接管了 SIGHUP，这里显式重开日志文件 */
-        log_reopen();
-        const char *bad = NULL;
-        int rc = cfg_reload_file(g_ctx->cfg, g_cfgpath, &bad);
-        if (rc == NSBC_OK) {
-            /* log.level 重应用已在 on_cfg_event 收口（与 control 同源） */
-            log_audit("system", "config-reload", "SIGHUP reload success");
-            llog(LOG_NOTICE, "core", "config reloaded: %s", g_cfgpath);
-            /* TLS 证书热重载：nsbc-web 每小时更新 cert.pem 后 kill SIGHUP，
-             * 这里检测到 reload 后同步刷新 SIP TLS + WebRTC WSS 的 ctx */
-            sig_reload_tls_certs(g_ctx);
-            /* P0: 与 control.sock reload 统一入口对齐——YAML reload 成功后
-             * 同步 DB trunks/dialplan_rules/sip_profiles。SIGHUP 是运维常用
-             * reload 方式，之前只 reload YAML 不拉 DB，导致两套 reload 通道
-             * 行为不一致。 */
-            int sync_rc = cfg_sync_after_reload();
-            if (sync_rc != NSBC_OK) {
-                llog(LOG_WARN, "core",
-                     "SIGHUP YAML reloaded but DB sync failed (web not ready?)");
-            } else {
-                llog(LOG_INFO, "core", "SIGHUP DB config synced from web");
-            }
+        /* ★ P1-24 FIX: reload 投递到 wpool worker，reactor 线程不阻塞 ~2s。
+         * 静态 job（零 malloc），reactor 持有的只是指针；reload_worker_job
+         * 内部做 log_reopen + YAML parse + TLS 重载 + UDS 同步。wpool 未就绪时 fallback 内联。 */
+        if (g_ctx && g_ctx->wpool && wpool_size(g_ctx->wpool) > 0 &&
+            wpool_submit_any(g_ctx->wpool, &g_reload_job) == NSBC_OK) {
+            log_audit("system", "config-reload", "SIGHUP scheduled on wpool");
         } else {
-            llog(LOG_WARN, "core", "reload rejected rc=%d bad=%s", rc,
-                 bad ? bad : "-");
+            /* wpool 不可用（启动早期 / 已 shutdown）→ 同步执行 */
+            reload_worker_job(NULL);
         }
     }
     if (nsbcd_signal_stop_pending() && !ctx_stopping(g_ctx)) {

@@ -14,7 +14,11 @@
 #include "cfg.h"
 #include "obs.h"
 #include "log.h"
-#include "sip_msg.h"
+#include "sip_msg.h"        /* sip_hdr_get / SIP_H_USER_AGENT（REGISTER 入口取 UA） */
+
+/* signaling.c：WS 桥的 AF_UNSPEC src（hidden ws_conn*）→ 真实对端 sockaddr。
+ * WS/WSS 入向围栏必须用真实客户端 IP，否则 allow CIDR 维度恒 miss → 静默丢弃。 */
+extern int sig_ws_src_real_sa(const nsbc_sa_t *src, nsbc_sa_t *out);
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -781,7 +785,13 @@ static int sec_reg_cb(sip_tr_proto_t proto, const nsbc_sa_t *src,
     if (!cfg) return NSBC_OK;
 
     char ip[INET6_ADDRSTRLEN] = {0};
-    sa_to_ip_str(src, ip, sizeof(ip));
+    /* ★ WS/WSS 入向的 src 是 AF_UNSPEC + hidden ws_conn* —— 还原真实客户端 IP，
+     * 否则 allow CIDR 维度恒 miss，配了白名单的部署会把 WebRTC 注册全部静默丢弃。 */
+    nsbc_sa_t real_src;
+    const nsbc_sa_t *fsrc = src;
+    if (sig_ws_src_real_sa(src, &real_src))
+        fsrc = &real_src;
+    sa_to_ip_str(fsrc, ip, sizeof(ip));
 
     /* ★ 私网 IP 快速放行 —— RFC 1918 / loopback / link-local / IPv6 内网
      * 都是内部设备（分机/网关/自连通/WebRTC 桥），不可能是外部扫描者。
@@ -808,7 +818,7 @@ static int sec_reg_cb(sip_tr_proto_t proto, const nsbc_sa_t *src,
             }
         }
         security_fence_ctx_t fctx = {0};
-        fctx.src = (const struct sockaddr *)src;
+        fctx.src = (const struct sockaddr *)fsrc;
         fctx.method = SIP_M_REGISTER;
         fctx.ua = ua;
         security_check_fence(&fctx);

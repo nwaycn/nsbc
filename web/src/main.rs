@@ -1094,7 +1094,7 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
 
         // Expired access → 401 TOKEN_EXPIRED
         let now = crate::auth::tokens::now_secs();
-        let ((old_access, _), _) = st.auth.tokens.issue_pair("u1", 1, now - 10_000);
+        let ((old_access, _), _) = st.auth.tokens.issue_pair("u1", 1, None, now - 10_000);
         let (s, b) =
             call(&app, Method::GET, "/api/v1/calls", Some(&old_access), None, true).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);

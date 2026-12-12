@@ -14,6 +14,7 @@
  */
 #include "queue.h"
 #include "log.h"
+#include <errno.h>
 #include <pthread.h>
 #include <cjson/cJSON.h>   /* cJSON_Parse + cJSON_GetObjectItem + cJSON_ArrayForEach */
 
@@ -239,6 +240,26 @@ const cq_queue_t *cq_get(cc_mgr_t *m, const char *tenant, const char *name)
     }
     pthread_mutex_unlock(&m->cq_lock);
     return q;
+}
+
+/* ★ P1-23 FIX: 锁内值拷贝版本。signaling.c 曾把 cq_get 返回的内部指针
+ * 持有 ~58 行（中间夹 cq_pick_member + call->操作 + nsbc_now_ms），
+ * reload 线程完全可能在此时 swap-remove 槽 → 悬垂指针。
+ * 此函数在锁内 memcpy 整个 cq_queue_t（约 3.5KB），调用方栈上副本
+ * 锁外安全读取；成员指针（ext[] 等）是 reload 时静态分配并驻留，
+ * 在呼叫生命周期内不会 free，无需额外 refcount。 */
+int cq_get_copy(cc_mgr_t *m, const char *tenant, const char *name, cq_queue_t *out)
+{
+    if (m == NULL || name == NULL || out == NULL) return -EINVAL;
+    pthread_mutex_lock(&m->cq_lock);
+    cq_slot_t *s = slot_find(m, tenant, name);
+    if (s) {
+        *out = s->q;
+        pthread_mutex_unlock(&m->cq_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&m->cq_lock);
+    return -ENOENT;
 }
 
 /* 取最高优先级、尚未派发的 waiter（dispatch_ms==0）。

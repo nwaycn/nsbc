@@ -363,7 +363,7 @@ async fn batch_consumer_drains_and_exits_and_registers_dedup_null_safe() {
             public_contact: None,
             transport: None,
         },
-        || {},
+        |_sem| true,
     );
     batch.try_send(
         db::DbBatchItem::Register {
@@ -378,7 +378,7 @@ async fn batch_consumer_drains_and_exits_and_registers_dedup_null_safe() {
             public_contact: None,
             transport: None,
         },
-        || {},
+        |_sem| true,
     );
 
     // 释放发送端，consumer 必须在短时间内 drain 完并退出
@@ -418,16 +418,54 @@ async fn recordings_query_tolerates_malformed_json_and_null_caller() {
     sqlx::query("INSERT INTO cdr (call_id, caller, callee, start_time, metadata) VALUES (?, NULL, NULL, ?, ?)")
         .bind("rec-null-caller")
         .bind("2026-01-01T00:00:02Z")
-        .bind(r#"{"rec_path":"/tmp/rec-null-caller.wav"}"#)
+        .bind(r#"{"rec_path":"/tmp/rec-null-caller.wav","tenant_id":42}"#)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO cdr (call_id, caller, callee, start_time, metadata) VALUES (?, ?, ?, ?, ?)")
+        .bind("rec-other-tenant")
+        .bind("1009")
+        .bind("2009")
+        .bind("2026-01-01T00:00:03Z")
+        .bind(r#"{"rec_path":"/tmp/rec-other.wav","tenant_id":99}"#)
         .execute(pool)
         .await
         .unwrap();
 
+    // 按租户 42 过滤 CDR 与录音（同时验证 SQL 语法与畸形 JSON 容错）
+    let (cdrs_42, cdrs_42_total) = db::query_cdrs(
+        pool,
+        &db::CdrQuery {
+            tenant_id: Some(42),
+            limit: 10,
+            ..Default::default()
+        },
+        "sqlite",
+    )
+    .await
+    .unwrap();
+    assert_eq!(cdrs_42_total, 1);
+    assert_eq!(cdrs_42[0].call_id, "rec-null-caller");
+
+    let (recs_42, recs_42_total) = db::query_recordings(
+        pool,
+        &db::RecordingQuery {
+            tenant_id: Some(42),
+            ..Default::default()
+        },
+        "sqlite",
+    )
+    .await
+    .unwrap();
+    assert_eq!(recs_42_total, 1);
+    assert_eq!(recs_42[0].call_id, "rec-null-caller");
+    assert_eq!(recs_42[0].caller, "");
+
     let (recs, total) = db::query_recordings(pool, &db::RecordingQuery::default(), "sqlite")
         .await
         .expect("query_recordings should ignore malformed json and handle NULL caller");
-    assert_eq!(total, 1);
-    assert_eq!(recs[0].call_id, "rec-null-caller");
-    assert_eq!(recs[0].caller, "");
-    assert_eq!(recs[0].rec_path, "/tmp/rec-null-caller.wav");
+    assert_eq!(total, 2);
+    let r_null = recs.iter().find(|r| r.call_id == "rec-null-caller").unwrap();
+    assert_eq!(r_null.caller, "");
+    assert_eq!(r_null.rec_path, "/tmp/rec-null-caller.wav");
 }

@@ -49,13 +49,17 @@ pub enum DbBatchItem {
 ///   - 分桶：sessions / registers / cdrs / runtimes 各自独立 Vec
 ///   - 双触发：MAX_BATCH 满立即 flush 该桶；FLUSH_INTERVAL 到时 flush 全部非空桶
 ///   - pool=None 时 DbBatch 不 spawn，Db submit_* 直接 return（见 Db::from_dsn）
-///   - 队满：submit 侧 try_send → 同步 fallback 单条写（保证不丢）
+///   - 队满：submit 侧 try_send → spawn fallback task（P1-35 Semaphore 限流）
 pub struct DbBatch {
     tx: mpsc::Sender<DbBatchItem>,
     #[allow(dead_code)]
     pool: Arc<Pool<Any>>,
     #[allow(dead_code)]
     backend: &'static str,
+    /* ★ P1-35: fallback spawn 限流 */
+    fallback_sem: Arc<tokio::sync::Semaphore>,
+    /* ★ P1-35: channel_full 累计计数（metrics 用） */
+    pub channel_full_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DbBatch {
@@ -65,6 +69,8 @@ impl DbBatch {
     pub const MAX_BATCH: usize = 100;
     /// 时间窗口 flush 间隔（毫秒）
     pub const FLUSH_INTERVAL_MS: u64 = 100;
+    /* ★ P1-35: fallback spawn 并发上限 */
+    pub const FALLBACK_MAX_CONCURRENT: usize = 16;
 
     /// 创建 DbBatch + 返回 rx 给调用方 spawn consumer。
     /// 这样 DbBatch 本身不持有 rx（避免 `&self` 限制），consumer 在 from_dsn 里直接 spawn。
@@ -76,23 +82,35 @@ impl DbBatch {
             _ => "none",
         };
         let (tx, rx) = mpsc::channel::<DbBatchItem>(Self::CHANNEL_CAP);
-        (Self { tx, pool, backend }, rx)
+        (
+            Self {
+                tx,
+                pool,
+                backend,
+                fallback_sem: Arc::new(tokio::sync::Semaphore::new(Self::FALLBACK_MAX_CONCURRENT)),
+                channel_full_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            },
+            rx,
+        )
     }
 
-    /// try_send — 队满时调用 fallback closure（同步单条写，保证不丢）。
-    /// item 在 Ok 时被 channel 接收，Full 时被 drop（不调用 fallback），
-    /// 但 Db::submit_* 里 closure 已捕获了局部 String 值（move 语义），
-    /// Full 路径下 item 被 drop 不影响 — 因为 closure 里已经有自己的 owned copy。
+    /// try_send — 队满时调用 fallback closure（通过 Semaphore 限流，防止 DB 抖动正反馈雪崩）。
     #[inline]
-    pub fn try_send<F: FnOnce()>(&self, item: DbBatchItem, fallback: F) {
+    pub fn try_send<F: FnOnce(Arc<tokio::sync::Semaphore>) -> bool>(
+        &self,
+        item: DbBatchItem,
+        fallback: F,
+    ) -> bool {
         match self.tx.try_send(item) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_item)) => {
-                warn!("db batch channel full (cap={}) — synchronous fallback write", Self::CHANNEL_CAP);
-                fallback();
+                self.channel_full_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                fallback(self.fallback_sem.clone())
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 error!("db batch channel closed — consumer task terminated? item dropped");
+                false
             }
         }
     }

@@ -1,9 +1,13 @@
 //! Local accounts (REQ-WEB-008: local accounts with argon2id).
 //!
 //! Account source (choose one, loaded once at startup, fail-closed):
-//!   - `NSBC_AUTH_FILE`: one account per line `ROLE:username:PHC`
+//!   - `NSBC_AUTH_FILE`: one account per line `ROLE:username:PHC[:tenant_id]`
 //!   - `NSBC_AUTH_ACCOUNTS`: same format, accounts separated by `;`
 //!     (PHC parameter segments contain commas, so comma separation must NOT be used)
+//!
+//! ★ P1-32: tenant_id 可选第 4 段。
+//!   L0（平台管理员）→ tenant_id 强制 None（跨租户可见）；
+//!   L1/L2（租户内账号）→ 省略时默认 Some(1)，显式写数字则取该值。
 //! PHC must be `$argon2id$...`: explicitly reject hashes from other algorithms (including argon2i/d).
 //! No account source = empty table = all logins fail (no fallback to dev tokens).
 
@@ -16,6 +20,8 @@ use super::Role;
 
 pub struct Account {
     pub role: Role,
+    /// ★ P1-32: None=平台管理员（L0），Some(id)=租户内账号（L1/L2）。
+    pub tenant_id: Option<i64>,
     phc: String,
 }
 
@@ -33,11 +39,12 @@ impl AccountStore {
             if rec.is_empty() {
                 continue;
             }
-            // splitn(3): PHC does not contain ':' (PHC separators are '$' and ',').
-            let mut it = rec.splitn(3, ':');
+            // ★ P1-32: 最多 4 段 — role:username:phc[:tenant_id]
+            let mut it = rec.splitn(4, ':');
             let role_s = it.next().unwrap_or("").trim();
             let name = it.next().unwrap_or("").trim();
             let phc = it.next().unwrap_or("").trim();
+            let tenant_s = it.next().unwrap_or("").trim();
             let role = Role::parse(role_s)
                 .ok_or_else(|| format!("account #{idx}: bad role {role_s:?}"))?;
             if !valid_username(name) {
@@ -49,9 +56,26 @@ impl AccountStore {
             }
             // Parse PHC with argon2 ahead of time so invalid hashes surface at startup instead of causing 500s at login.
             PasswordHash::new(phc).map_err(|e| format!("account #{idx}: bad PHC: {e}"))?;
+            /* ★ P1-32: tenant_id 解析
+             *   - L0 → 强制 None（跨租户平台管理员）
+             *   - 没写 → L1/L2 默认 Some(1)
+             *   - 写了数字 → 取该值；非数字报错 */
+            let tenant_id = match role {
+                Role::L0 => None,
+                Role::L1 | Role::L2 => {
+                    if tenant_s.is_empty() {
+                        Some(1)
+                    } else {
+                        let tid = tenant_s.parse::<i64>()
+                            .map_err(|_| format!("account #{idx}: tenant_id must be integer"))?;
+                        Some(tid)
+                    }
+                }
+            };
             if by_name
                 .insert(name.to_string(), Account {
                     role,
+                    tenant_id,
                     phc: phc.to_string(),
                 })
                 .is_some()
@@ -73,6 +97,7 @@ impl AccountStore {
     ///   - dev    (L1 ops): default `Admin123`, env `NSBC_DEFAULT_DEV_PW`
     ///
     /// argon2id hashes are regenerated each startup (random salt), avoiding hardcoded leaks.
+    /// ★ P1-32: 默认账号 tenant_id = Some(1)（默认租户）。
     pub fn with_defaults() -> Result<AccountStore, String> {
         // Default passwords: env override > random (NOT hardcoded — security: avoid default backdoor)
         let admin_pw = match std::env::var("NSBC_DEFAULT_ADMIN_PW") {
@@ -90,10 +115,12 @@ impl AccountStore {
         let mut by_name = HashMap::new();
         by_name.insert("admin".to_string(), Account {
             role: Role::L2,
+            tenant_id: Some(1), // ★ P1-32: 默认租户
             phc: admin_phc,
         });
         by_name.insert("dev".to_string(), Account {
             role: Role::L1,
+            tenant_id: Some(1), // ★ P1-32
             phc: dev_phc,
         });
 
@@ -114,14 +141,17 @@ impl AccountStore {
 
     /// Verify password; any failure (user not found / wrong password / hash anomaly) returns None uniformly,
     /// caller sends the same 401 to client (do not distinguish "user not found", REQ-WEB-018).
-    pub fn verify(&self, username: &str, password: &str) -> Option<Role> {
+    /// ★ P1-32: 返回 (role, tenant_id) tuple，tenant_id 随登录进入 JWT。
+    pub fn verify(&self, username: &str, password: &str) -> Option<(Role, Option<i64>)> {
         let acct = self.by_name.get(username)?;
         let parsed = PasswordHash::new(&acct.phc).ok()?;
         if Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .is_ok()
         {
-            Some(acct.role)
+            /* ★ P1-32: 登录成功返回 (role, tenant_id)；
+             * 调用方用 tenant_id 签发 JWT，确保 token 声明与账号租户绑定。 */
+            Some((acct.role, acct.tenant_id))
         } else {
             None
         }

@@ -592,7 +592,6 @@ static const char *const g_nip_default_ua_deny[] = {
     "gulp",               /* Gulp SIP DoS */
     "sivus",              /* SIVuS scanner */
     "nxnxbxa",            /* known scanner */
-    "mic",                /* generic scan */
     "tmd",                /* generic scan */
     "badua",              /* generic bad UA */
 

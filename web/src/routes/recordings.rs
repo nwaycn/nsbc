@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -30,6 +30,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::auth::Identity;
 use crate::db::{self, RecordingQuery};
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, CoreApi};
@@ -64,9 +65,13 @@ pub struct RecordingQueryParams {
 ///   `limit`              — 1-500, default 50
 ///   `offset`             — default 0
 ///
+/// ★ P1-32: 租户过滤强制生效（同 CDR）。
+///
 /// Response: `{ items: RecordingRow[], total: N }`; DB not configured → 503.
 async fn list_recordings<C: CoreApi + Clone + 'static>(
     State(st): State<Arc<AppState<C>>>,
+    /* ★ P1-32: 从 Identity 取 tenant_id */
+    Extension(Identity(access)): Extension<Identity>,
     Query(p): Query<RecordingQueryParams>,
 ) -> ApiResult<Json<Value>> {
     let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
@@ -79,6 +84,8 @@ async fn list_recordings<C: CoreApi + Clone + 'static>(
         to:     p.to,
         limit:  p.limit,
         offset: p.offset,
+        /* ★ P1-32: JWT 的 tenant_id 必须匹配 */
+        tenant_id: access.tenant_id,
     };
 
     let (rows, total) = db::query_recordings(pool, &q, backend)

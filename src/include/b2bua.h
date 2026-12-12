@@ -753,6 +753,12 @@ int b2b_resolve_dst(b2b_core_t *c, const char *ruri, size_t ruri_len,
 /* 主动挂断（REQ-OAM 呼叫控制） */
 int b2b_terminate(b2b_call_t *call, int cause_code);
 
+/* SIP From/To 头值 → 可安全嵌入 JSON 的字符串（提取 user part + JSON 转义）。
+ * leg[].from 是完整 From 头值（含 "显示名" 引号），直接 snprintf 进 UDS/ESL
+ * JSON 会产生非法 JSON；b2bua.c 的 session/event 推送及 call_commands.c
+ * 的 OAM 推送统一走本函数。out 始终 NUL 结尾。 */
+void b2b_json_sip_field(const char *raw, char *out, size_t outsz);
+
 /* 按 Call-ID 强制挂断（REQ-OAM-004，匹配任一 Leg）：
  * 找不到/已结束返回 NSBC_NOENT；参数非法 NSBC_INVAL。
  * 供 obs_control `hangup <call-id>` 等控制面调用，全程审计在调用方。 */

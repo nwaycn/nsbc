@@ -1022,11 +1022,19 @@ packet_ready:
              r->node->rec_xcode[side] != NULL ||
              r->node->tap_xcode[side] != NULL)) {
             uint8_t vpt = (uint8_t)(buf[1] & 0x7F);
+            /* ★ P1-14 RCU FIX: double-check —— bridge_confirm 是 reactor 线程
+             * 写 vid_feed_pt[] + vid_feed_pt_n[]，本函数 media 线程无锁读。
+             * 先 load version（acquire fence），读完数组后再 load 一次。
+             * 如果两次 version 不同 → bridge_confirm 在中间改过字段 → 放弃本包
+             * 视频录制（转发路径安全，数组 race 只影响录制 hook）。 */
+            uint64_t rc_v1 = __atomic_load_n(&r->node->version, __ATOMIC_ACQUIRE);
             /*  用完整视频 PT 集合（vid_feed_pt）而非转发面收窄后的白名单：
              *  浏览器/第三方终端常按自己的 PT 发视频，收窄白名单会把该腿视频
              *  全部挡在抓图/录制之外，表现为“只有单边图”。 */
             if (pt_in_list(vpt, r->node->vid_feed_pt[side],
                            r->node->vid_feed_pt_n[side])) {
+                uint64_t rc_v2 = __atomic_load_n(&r->node->version, __ATOMIC_ACQUIRE);
+                if (rc_v1 != rc_v2) goto p14_video_restart;  /* 中间态，放弃录制 */
                 rtp_pkt_t pkt;
                 if (rtp_parse(buf, (size_t)n, &pkt) == NSBC_OK &&
                     pkt.version == 2) {
@@ -1106,6 +1114,10 @@ packet_ready:
                 }
             }
         }
+        /* ★ P1-14 RCU FIX: version mismatch → bridge_confirm 在录制 hook 中间态
+         * 改写了 vid_feed_pt[]/vid_feed_pt_n[]。保守：跳过本包视频录制路径，
+         * 转发路径（下一段 srtp drop → latch → precond → dir → send）继续正常走。 */
+    p14_video_restart:
         /*  REQ-MEDIA-SEC-005b：srtp_lane 但 srtp 会话还没建立 → 直接 drop。
          * 之前注释说"握手未完的早到媒体当明文处理"——但浏览器发的是加密 SRTP，
          * 不是明文 RTP！RTP/SRTP 头部结构相同（12B + PT/SSRC），rtp_parse() 会恰好
@@ -1798,6 +1810,11 @@ packet_ready:
                     rc = NSBC_AGAIN;
                 }
                 if (rc == NSBC_OK) {
+                    /* ★ P1-21 FIX: 转码成功后必须清理 RTP header P(bit5) 位。
+                     * 原包可能带 padding（如 opus DTX 末尾 0xff 填充），
+                     * 转码后载荷长度变了，保留 P=1 会让接收端按原 pad_len
+                     * 在已缩短的包上再截断 → 持续丢 4B + 相位错位。 */
+                    buf[0] &= ~0x20;
                     /* 转码成功 — 更新 payload_len + 总包长 n */
                     pkt.payload_len = new_out_len;
                     n = (ssize_t)((pkt.payload - buf) + new_out_len);
@@ -1975,8 +1992,40 @@ packet_ready:
                 }
             }
         } else {
-            /* RTCP：旁路只读聚合 VQ，不改变转发/丢弃决策
-             * （SSRC 校验丢弃/出向重写属 REQ-MEDIA-SEC-003 转发面，P1 补） */
+            /* ★ P1-17 FIX: RTCP 入向加来源校验 + BYE 丢弃。
+             * 原实现完全旁路——明文腿攻击者可注入 BYE 让对端结束 SSRC，
+             * 或注入 PSFB 强制发 IDR 打高码率。
+             * 修复：sender SSRC 过 ssrc_policy，BYE 直接丢。 */
+            if (n < 8) {
+                ++r->drops;
+                continue;
+            }
+            uint8_t rtcp_pt = buf[1];
+            uint32_t rtcp_ssrc = 0;
+            memcpy(&rtcp_ssrc, buf + 4, 4);
+            rtcp_ssrc = ntohl(rtcp_ssrc);
+            /* BYE (PT=203)：拆除由信令层负责，媒体面直接丢弃 */
+            if (rtcp_pt == 203) {
+                static __thread int p17_bye = 0;
+                if (p17_bye++ % 100 == 0)
+                    llog(LOG_WARN, "relay",
+                         "★RTCP_BYE_DROP side=%d ssrc=0x%08x (media-side BYE)",
+                         side, rtcp_ssrc);
+                ++r->drops;
+                continue;
+            }
+            /* SSRC 白名单：过 ssrc_policy（与 RTP 一致） */
+            src_decision_t rdc = ssrc_policy_on_rtp(
+                &r->pol[side], rtcp_ssrc, rtcp_pt, nsbc_now_ms());
+            if (rdc == SRC_DEC_DROP) {
+                static __thread int p17_drp = 0;
+                if (p17_drp++ % 1000 == 0)
+                    llog(LOG_WARN, "relay",
+                         "★RTCP_SSRC_DROP side=%d pt=%u ssrc=0x%08x",
+                         side, rtcp_pt, rtcp_ssrc);
+                ++r->drops;
+                continue;
+            }
             relay_rtcp_observe(r, side, buf, (size_t)n);
             /* REQ-MEDIA-BUG-001：BUG_RTCP_MIRROR 投递（与 RTP 分支共用 src/dst） */
             if (r->node && r->node->call) {
@@ -2057,16 +2106,32 @@ packet_ready:
                 dst = &rtcp_dst_fix;
             }
         }
-        /*  REQ-MEDIA-SSRC-004：mixed-mode 下把转发的 RTCP 发送方 SSRC 改成
-         *  与 RTP 一致的出向 SSRC。位置必须在 SRTCP 加密之前（认证标签覆盖
-         *  整包），且在 rtcp_vid_dst 判定之后（那里要用原始 sender SSRC
-         *  比对视频源）。 */
-        if (is_rtcp && !r->echo_mode && r->node &&
-            r->node->dtls[other] && !r->node->dtls[side] &&
-            r->plan_out_ssrc[side])
-            relay_rtcp_rewrite_ssrc(buf, (size_t)n, r->plan_out_ssrc[side],
-                __atomic_load_n(&r->d_in_ssrc[side], __ATOMIC_RELAXED),
-                __atomic_load_n(&r->vid_ssrc[side], __ATOMIC_RELAXED));
+        /* ★ P1-16 FIX: RTCP SSRC 改写条件从 mixed-mode 放宽到
+         * "任何方向做过 SSRC 改写"。原条件要求 dtls[other] &&
+         * !dtls[side] && plan_out_ssrc — 只 mixed-mode 调。但 RTP
+         * 路径 L2336-2339 在双明文场景下走 smap_lookup 也会改
+         * SSRC，RTCP 却因 dtls 条件不满足而原样转发 → SR/SDES
+         * 的 sender SSRC 与 RTP 头不一致，Chrome inbound-rtp=0，
+         * 接收端 VQ 统计错乱。修复：plan_out_ssrc 非空 OR smap
+         * 有映射都改。 */
+        if (is_rtcp && !r->echo_mode && n >= 8) {
+            uint32_t rtcp_from = 0;
+            memcpy(&rtcp_from, buf + 4, 4);
+            rtcp_from = ntohl(rtcp_from);
+            uint32_t rtcp_to = 0;
+            if (r->plan_out_ssrc[side]) {
+                rtcp_to = r->plan_out_ssrc[side];
+            } else {
+                /* 双明文：smap_lookup 命中/创建映射（RTP 已经改了
+                 * SSRC，RTCP 必须同步；RTCP 先来也没关系，smap
+                 * 创建的新映射 RTP 后续也会复用） */
+                rtcp_to = smap_lookup(&r->map[side], rtcp_from);
+                if (rtcp_to == rtcp_from) rtcp_to = 0; /* 表满：无法改写 */
+            }
+            uint32_t rtcp_vid = __atomic_load_n(&r->vid_ssrc[side], __ATOMIC_RELAXED);
+            if (rtcp_to && rtcp_to != rtcp_from)
+                relay_rtcp_rewrite_ssrc(buf, (size_t)n, rtcp_to, rtcp_from, rtcp_vid);
+        }
         /* REQ-DTLS-001：明文 RTP → WebRTC 侧（对侧有 dtls 终结器）前加密。
          * RTP/RTCP 按 PT 字节判（与入向对称，rtcp-mux 兼容）。
          * RELAY_BUF=2048 对 1500B 以太网包 + AEAD tag(~30B) 余量充足。 */
@@ -2317,6 +2382,11 @@ int rtp_relay_start(bridge_mgr_t *m, rtp_relay_t **out,
         r->fd_vrtp[i] = r->fd_vrtcp[i] = -1;
         ssrc_policy_cfg_t pc = {0};
         ssrc_policy_init(&r->pol[i], &pc);
+        /* ★ P1-20 FIX: relay 启动时把 plan_out_ssrc[] 注册为 local_ssrc，
+         * 让 ssrc_policy 的 SSRC 冲突检测（ssrc == local_ssrc → DROP）生效。
+         * 之前 ssrc_policy_set_local() 全项目无调用点，冲突检测是死代码。 */
+        if (r->plan_out_ssrc[i])
+            ssrc_policy_set_local(&r->pol[i], r->plan_out_ssrc[i]);
     }
     uint16_t r0 = 0, c0 = 0, r1 = 0, c1 = 0;
     uint16_t v0 = 0, vc0 = 0, v1 = 0, vc1 = 0;
@@ -4324,7 +4394,25 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
     frame[10] = (ssrc >> 8) & 0xFF;   frame[11] = ssrc & 0xFF;
     memcpy(frame + 12, payload, len);
 
-    ssize_t ret = sendto(r->fd_rtp[dst_side], frame, 12 + len, MSG_NOSIGNAL,
+    /* ★ P1-22 FIX: bridge_send_raw 必须经过 SRTP protect 再发。
+     * 原实现直接 sendto 明文 RTP —— AI 音频注入在 mixed-mode
+     * （明文腿 → WebRTC 腿）下会被 WebRTC 客户端丢弃（解不开 SRTP）。 */
+    size_t frame_len = 12 + len;
+    if (r->srtp[dst_side]) {
+        size_t protect_cap = sizeof(frame);
+        int prc = nsbc_srtp_protect_rtp(r->srtp[dst_side], frame,
+                                         &frame_len, protect_cap);
+        if (prc != NSBC_OK) {
+            static __thread int p22_seen = 0;
+            if (p22_seen++ % 100 == 0)
+                llog(LOG_WARN, "media",
+                     "★BRIDGE_RAW_SRTP_PROTECT_FAIL leg=%d dst_side=%d rc=%d",
+                     leg, dst_side, prc);
+            return -EIO;
+        }
+    }
+
+    ssize_t ret = sendto(r->fd_rtp[dst_side], frame, frame_len, MSG_NOSIGNAL,
                          (const struct sockaddr *)&dst->ss, dst->len);
     if (ret > 0) {
         /* 成功才推进计数器（让调用方知道下次用什么值） */
@@ -5207,20 +5295,35 @@ video_plan_done: ;
             if (e->neg_a_te) e->dtmf_pt[0] = e->neg_a_te;
             if (e->neg_b_te) e->dtmf_pt[1] = e->neg_b_te;
         }
-        if (e->dtmf_pt[0] || e->dtmf_pt[1]) {
-            llog(LOG_INFO, "media",
-                 "DTMF call=%p dtmf_pt[0]=%u dtmf_pt[1]=%u",
-                 call, (unsigned)e->dtmf_pt[0], (unsigned)e->dtmf_pt[1]);
-            /* 创建每侧 DTMF 去重器（只创建有 PT 的侧，PT 缺省 0 跳过） */
-            if (e->dtmf_pt[0]) {
-                dtmf_rx_t *rx = NULL;
-                if (dtmf_rx_create((int)e->dtmf_pt[0], &rx) == NSBC_OK)
-                    e->dtmf_rx[0] = rx;
-            }
-            if (e->dtmf_pt[1]) {
-                dtmf_rx_t *rx = NULL;
-                if (dtmf_rx_create((int)e->dtmf_pt[1], &rx) == NSBC_OK)
-                    e->dtmf_rx[1] = rx;
+        /* ★ P1-15 FIX: re-INVITE/refresh 重建 dtmf_rx 前先 destroy 旧实例。
+         * 原实现直接 e->dtmf_rx[side] = rx 覆盖 → 旧 dtmf_rx 对象泄漏。
+         * 900s session timer refresh 每通小时级泄漏 8 个对象 →
+         * dtmf_rx_create 最终失败 → DTMF 静默失效。
+         * 修复：两方向统一 destroy + create（PT 变 0 时只 destroy）。 */
+        {
+            int p15_any = 0;
+            for (int si = 0; si < 2; ++si) if (e->dtmf_pt[si]) p15_any = 1;
+            if (p15_any)
+                llog(LOG_INFO, "media",
+                     "DTMF call=%p dtmf_pt[0]=%u dtmf_pt[1]=%u",
+                     call, (unsigned)e->dtmf_pt[0], (unsigned)e->dtmf_pt[1]);
+            for (int si = 0; si < 2; ++si) {
+                if (!e->dtmf_pt[si]) {
+                    /* PT 变 0 → destroy 旧实例（如果有） */
+                    if (e->dtmf_rx[si]) {
+                        dtmf_rx_destroy((dtmf_rx_t *)e->dtmf_rx[si]);
+                        e->dtmf_rx[si] = NULL;
+                    }
+                } else {
+                    /* PT 非 0 → destroy 旧 + create 新 */
+                    if (e->dtmf_rx[si]) {
+                        dtmf_rx_destroy((dtmf_rx_t *)e->dtmf_rx[si]);
+                        e->dtmf_rx[si] = NULL;
+                    }
+                    dtmf_rx_t *rx = NULL;
+                    if (dtmf_rx_create((int)e->dtmf_pt[si], &rx) == NSBC_OK)
+                        e->dtmf_rx[si] = rx;
+                }
             }
         }
 
@@ -5456,6 +5559,9 @@ video_plan_done: ;
                      "  video_pt_allowed[1][%d]=%u", i, e->video_pt_allowed[1][i]);
         }
     }
+    /* ★ P1-14 RCU FIX: writer release fence —— 所有字段写入完毕后最后 store。
+     * relay_recv_one 的 acquire load 在 release 之后，保证看到所有数组字段。 */
+    __atomic_store_n(&e->version, e->version + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s->lock);
     return NSBC_OK;
 }

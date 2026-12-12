@@ -1389,6 +1389,14 @@ int sip_tr_send(sip_transport_t *t, sip_tr_proto_t proto,
     if (proto == SIP_TR_UDP) {
         int udp = -1;
         uint16_t use_port = g_rx_local_port;
+        /* ★ P1-30 FIX: g_rx_local_port 为 0（未显式设置，如 registrar/options/UDS 外发
+         * 路径）时，用 transport 自身主 fd 绑定的端口作兜底。之前残留上一通电话
+         * 的端口 → Via/Contact 宣告与真实 src port 不一致 → 对端/NAT 丢包。 */
+        if (use_port == 0 && t->udp_fd_count > 0) {
+            struct sockaddr_in sin; socklen_t sl = sizeof(sin);
+            if (getsockname(t->udp_fds[0], (struct sockaddr *)&sin, &sl) == 0)
+                use_port = ntohs(sin.sin_port);
+        }
         /* 诊断：仅在 DEBUG 级别下采集 fd 端口列表（避免热路径 getsockname/strncat 开销） */
         if (log_get_level() >= LOG_DEBUG) {
             char fdlist[256] = {0};

@@ -44,6 +44,8 @@
 #include "ws_listener.h"   /* ws_conn_alive — WS conn dead 检查（pong miss 防 UAF） */
 /* 从 AF_UNSPEC nsbc_sa_t padding 提取 ws_conn* — signaling.c 定义 */
 void *sig_ws_bridge_conn_from_sa(const nsbc_sa_t *sa);
+/* WS 桥 src → 真实对端 sockaddr（安全围栏按 IP 判定用）— signaling.c 定义 */
+int sig_ws_src_real_sa(const nsbc_sa_t *src, nsbc_sa_t *out);
 #include <unistd.h>        /* usleep — _GNU_SOURCE 已在上部定义，此处显式 include 声明 */
 
 /* ---------- rt 访问 helper ----------
@@ -1007,13 +1009,18 @@ static void call_destroy(b2b_call_t *c)
             snprintf(end_json, sizeof(end_json), "%s", c->cdr_json);
         } else {
             /* P0 降级：CDR END 链路异常（c->cdr_json 没填上）——
-             * 最简 snprintf 保底，UDS/Rust 侧空串保护兜底 */
+             * 最简 snprintf 保底，UDS/Rust 侧空串保护兜底。
+             * ★ from/to 必须走 b2b_json_sip_field：leg[0].from 是完整 From
+             * 头值（含 "显示名" 引号），裸 %s 会产出非法 JSON。 */
+            char efrom[256], eruri[256];
+            b2b_json_sip_field(c->leg[0].from, efrom, sizeof(efrom));
+            b2b_json_sip_field(c->leg[0].ruri, eruri, sizeof(eruri));
             snprintf(end_json, sizeof(end_json),
                 "{\"event\":\"end\",\"call_id\":\"%s\",\"from\":\"%s\",\"to\":\"%s\","
                 "\"state\":\"terminated\",\"dir\":\"%s\",\"cause\":%d,"
                 "\"duration\":%d,\"billsec\":0,\"disposition\":%d}",
                 c->leg[0].callid,
-                c->leg[0].from, c->leg[0].ruri,
+                efrom, eruri,
                 dir_out ? "outbound" : "inbound",
                 c->a_final,
                 (int)(c->leg[1].state - c->leg[0].state),
@@ -1093,8 +1100,19 @@ static int respond_txn(b2b_core_t *co, sip_txn_t *t, int status,
     int n = sip_build_response(out, sizeof(out), &req, status, NULL, tag,
                                contact, extra, body, bodylen);
     if (n < 0) {
-        rc = NSBC_NOSPC;
-        goto out;
+        /* ★ P1-7 FIX: 响应构造失败（body 太大、extra 太长导致 SIP_MAX_MSG 溢出）
+         * → 发最小化 500 Server Internal Error（不带 body/extra/contact，
+         * 头 < 300 字节，绝不会溢出）。否则"静默不发任何响应"让对端无限等 ACK/响应。 */
+        llog(LOG_WARN, "b2b",
+             "respond_txn: sip_build_response(status=%d) failed — sending fallback 500",
+             status);
+        n = sip_build_response(out, sizeof(out), &req, 500, NULL, tag, NULL, NULL, NULL, 0);
+        if (n < 0) {
+            /* 理论上不可能：500 空响应头 < 300 字节，SIP_MAX_MSG 肯定够。
+             * 极端情况（sip_parse 残留问题）—— 彻底放弃 */
+            rc = NSBC_NOSPC;
+            goto out;
+        }
     }
     /* NAT: RFC 3261 §18.2.2 — Via 响应补 received=src_ip;rport=src_port
      * 让 NAT conntrack 更新，保证响应能回到正确的内网地址
@@ -1248,13 +1266,32 @@ static void tok_from_user(const sip_msg_t *m, char *dst, size_t cap)
 static int find_leg_by_dialog(const b2b_call_t *c, const sip_msg_t *m)
 {
     char ttag[DLG_TAG_MAX];
+    char ftag[DLG_TAG_MAX];
     tok_to_tag(m, ttag, sizeof(ttag));
+    tok_from_tag(m, ftag, sizeof(ftag));
     if (!ttag[0])
         return -1;  /* 无 To tag（CANCEL 等）— 交给调用方特殊处理 */
     for (int i = 0; i < 2; i++) {
         if (!c->leg[i].loc_tag[0]) continue;
-        if (!strcmp(ttag, c->leg[i].loc_tag))
+        if (!strcmp(ttag, c->leg[i].loc_tag)) {
+            /* ★ P1-6 FIX: 匹配成功后校验 From tag == leg[i].rem_tag。
+             * 之前注释说 rem_tag 不可靠（WebRTC SIP.js 可能丢 From tag），
+             * 但严格拒绝会破坏正常流量——改为 WARN + 放行，
+             * 同时 ftag 为空时跳过（legacy UA）。
+             * 攻击者知道 Call-ID + To tag 就可以伪造对话内请求，
+             * 但 From tag 是从 INVITE From 头来的、客户端唯一生成的，
+             * 不知道这个值的攻击者没法伪造。 */
+            if (ftag[0] && c->leg[i].rem_tag[0] &&
+                strcmp(ftag, c->leg[i].rem_tag) != 0) {
+                static __thread int p16_seen = 0;
+                if (p16_seen++ % 100 == 0)
+                    llog(LOG_WARN, "b2b",
+                         "★DIALOG_FTAG_MISMATCH leg=%d ftag=[%s] rem_tag=[%s] — "
+                         "call=%p (仍放行，legacy UA 可能丢 From tag)",
+                         i, ftag, c->leg[i].rem_tag, (void *)c);
+            }
             return i;
+        }
     }
     return -1;
 }
@@ -2346,8 +2383,14 @@ static void respond_a(b2b_call_t *c, int status, const char *body,
     int n = sip_build_response(out, sizeof(out), &req, status, NULL,
                                tag, contact, extra[0] ? extra : NULL,
                                body, bodylen);
-    if (n < 0)
-        goto out;
+    if (n < 0) {
+        /* ★ P1-7 FIX: respond_a 同样处理 —— 构造失败 → 发 fallback 500 */
+        llog(LOG_WARN, "b2b",
+             "respond_a: sip_build_response(status=%d) failed — sending fallback 500",
+             status);
+        n = sip_build_response(out, sizeof(out), &req, 500, NULL, tag, NULL, NULL, NULL, 0);
+        if (n < 0) goto out;
+    }
     /* NAT: RFC 3261 §18.2.2 — Via 响应补 received=src_ip;rport=src_port
      * ★ respond_a 之前完全漏了这个！导致 180 Ringing / 200 OK(INVITE)
      *   的 Via 是空 ";rport"，MicroSIP 等 UA 不认 NAT 地址 → 媒体不通 →
@@ -2676,8 +2719,11 @@ static void maybe_restart_media(b2b_call_t *c,
 /* B 2xx 后向 B 逐跳发 ACK（含 2xx 重传吸收） */
 /* 2xx 终响应 ACK：用新 Via branch（RFC3261 §17.1.1——INVITE 的 2xx ACK 必须
  * 新 branch，同事务的非 2xx ACK 用 send_ack_non2xx 同 branch）。
- * leg=0 或 1：B-腿初始/hold re-INVITE、A-腿 hold re-INVITE 都用。 */
-static void send_ack_leg(b2b_call_t *c, int leg)
+ * leg=0 或 1：B-腿初始/hold re-INVITE、A-腿 hold re-INVITE 都用。
+ * prefer_txn：显式指定从哪个事务取 CSeq（re-INVITE 时 inv_txn 是最初 INVITE、
+ * out_txn 是当前 re-INVITE，需要显式传 out_txn）；NULL 则自动：优先 inv_txn，
+ * 都无则用 l->cseq 兜底。 */
+static void send_ack_leg(b2b_call_t *c, int leg, const sip_txn_t *prefer_txn)
 {
     b2b_core_t *co = c->core;
     b2b_leg_t *l = &c->leg[leg];
@@ -2693,10 +2739,28 @@ static void send_ack_leg(b2b_call_t *c, int leg)
     new_branch(branch, sizeof(branch));
     /* ★ P1 RFC 3261 §13.2.2.4：2xx ACK 的 CSeq 必须等于 INVITE 的 CSeq。
      * PRACK/UPDATE 会递增 l->cseq，直接用它会让对端视为无效 ACK 并重传 200。
-     * 优先从 INVITE 客户端事务快照取，事务已清槽时才回退 l->cseq。 */
-    long ack_cseq = l->cseq;
-    if (l->inv_txn)
-        (void)txn_branch_cseq(l->inv_txn, NULL, 0, &ack_cseq);
+     * 优先级：prefer_txn（显式指定，re-INVITE 场景必需） > inv_txn（最初 INVITE） > l->cseq 兜底。 */
+    long ack_cseq = 0;
+    const sip_txn_t *cseq_src = prefer_txn ? prefer_txn : l->inv_txn;
+    if (cseq_src) {
+        if (txn_branch_cseq(cseq_src, NULL, 0, &ack_cseq) != NSBC_OK) {
+            ack_cseq = 0; /* 取 CSeq 失败 → 归零触发下面的 return */
+        }
+    }
+    /* ★ P1-8 FIX: 两个 CSeq 源都不可用时 return，不用 l->cseq 兜底。
+     * l->cseq 可能被 PRACK/INFO 递增过，用它发 ACK 会让对端视为无效 CSeq
+     * 忽略 → Timer H 继续重传 → 反而比不发 ACK 更糟（无意义重传循环）。
+     * 正确行为：放弃本次 ACK，让对端 Timer H 自然超时后 32s 内发 BYE 清理。
+     * 注释历史：旧版注释写"prefer_txn>inv_txn>l->cseq 兜底"——l->cseq 已被
+     * 证实不安全（b2bua.c:10562 注释同问题）。 */
+    if (ack_cseq == 0) {
+        static int ack_nocseq = 0;
+        if (ack_nocseq++ % 100 == 0)
+            llog(LOG_WARN, "b2b",
+                 "send_ack_leg: no valid txn for CSeq (leg=%d prefer_txn=%p inv_txn=%p) — skip ACK",
+                 leg, (void *)prefer_txn, (void *)l->inv_txn);
+        return;
+    }
     char out[SIP_MAX_MSG];
     int n = build_dlg_req(co, l, SIP_M_ACK, ack_cseq,
                           l->target[0] ? l->target : l->ruri, to, branch,
@@ -3529,6 +3593,22 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         return;
     }
 
+    /* P0-3 FIX: TXN_EV_2XX_RETRANS —— 事务已 COMPLETED 但仍在 Timer D 存活期，
+     * 收到同 branch 的 2xx 重传。RFC 3261 §17.1.1.2 Accepted 态要求继续上送 TU
+     * 以重发 ACK。这里只补 ACK，不重跑整个 FINAL 处理链（answer 已存、
+     * respond_txn 已发、srv_txn 可能已清）。 */
+    if (ev == TXN_EV_2XX_RETRANS && m && m->status >= 200 && m->status < 300) {
+        int leg = -1;
+        if (t == c->leg[0].out_txn || t == c->leg[0].inv_txn) leg = 0;
+        else if (t == c->leg[1].out_txn || t == c->leg[1].inv_txn) leg = 1;
+        if (leg >= 0) {
+            uac_set_remote_tag(m, &c->leg[leg]);
+            send_ack_leg(c, leg, t);
+        }
+        call_unlock(c);
+        return;
+    }
+
     /* CANCEL 已发出但仍待终响应的旧 INVITE 客户端事务（无应答超时 /
      * 队列重排后槽位已让出）：486/487 仍必须回 ACK（RFC 3261 §17.1.1.3）。 */
     if (t == c->cancel_wait_inv) {
@@ -3689,7 +3769,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
 
             if (status >= 200 && status < 300) {
                 uint64_t nm = now_ms();
-                send_ack_leg(c, li);   /* re-INVITE 2xx 必须 ACK */
+                send_ack_leg(c, li, NULL);   /* re-INVITE 2xx 必须 ACK */
                 sess_timer_refresh_acked(&lg->st, nm);
                 if (lg->st.active && co->cfg.tw) {
                     tw_del(co->cfg.tw, &lg->refresh_node);
@@ -3748,7 +3828,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             if (st >= 200 && st < 300) {
                 if (m->body.len && m->body.len > B2B_SDP_MAX) {
                     /* 2xx 的 ACK 是新事务（新 branch），不是同事务 ACK */
-                    send_ack_leg(c, 0);
+                    send_ack_leg(c, 0, NULL);
                     a->state = LEG_TERMINATED;
                     call_unlock(c);
                     return;
@@ -3762,7 +3842,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 /* ★ ringback：originate A 腿接通 → 只停 stop_on_answer=1 的
                  * (ringback)，playback/endless_playback 继续 */
                 pb_stop_by_flag(c, 1);
-                send_ack_leg(c, 0);
+                send_ack_leg(c, 0, NULL);
                 call_unlock(c);
                 return;
             }
@@ -4110,7 +4190,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     /* ★ P1 RFC 3261 §13.2.2.4 / §15：B 已回 200 OK，必须先 ACK，
                      * 再发 BYE 收尾。原实现直接 destroy → B 按 Timer H 重传 200
                      * 约 32s，形成僵尸对话（WebRTC 大 SDP 即可触发）。 */
-                    send_ack_leg(c, 1);
+                    send_ack_leg(c, 1, NULL);
                     c->leg[1].state = LEG_CONFIRMED;
                     send_bye_leg(c, 1);
                     finish_with_a_response(c, 488, NULL, 0);
@@ -4425,7 +4505,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                         }
                     }
                 }
-                send_ack_leg(c, 1);
+                send_ack_leg(c, 1, NULL);
 
                 /* ★ originate 单腿模式：bridge_confirm（maybe_start_media）
                  * 在 bridge 模式里是 A 腿 ACK 后调（L4400），originate 没有
@@ -4441,11 +4521,14 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     c->a_final = st;
                     {
                         char sess[384];
+                        char efrom[256], eruri[256];
+                        b2b_json_sip_field(c->leg[0].from, efrom, sizeof(efrom));
+                        b2b_json_sip_field(c->leg[0].ruri, eruri, sizeof(eruri));
                         snprintf(sess, sizeof(sess),
                                  "{\"event\":\"answer\",\"call_id\":\"%s\",\"state\":\"confirmed\","
                                  "\"from\":\"%s\",\"to\":\"%s\",\"dir\":\"inbound\",\"cause\":0}",
                                  c->leg[0].callid,
-                                 c->leg[0].from, c->leg[0].ruri);
+                                 efrom, eruri);
                         uds_send_session(sess);
                     }
                 } else {
@@ -4782,11 +4865,14 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 c->leg[1].state = LEG_TERMINATED;
                 {
                     char sess[384];
+                    char efrom[256], eruri[256];
+                    b2b_json_sip_field(c->leg[0].from, efrom, sizeof(efrom));
+                    b2b_json_sip_field(c->leg[0].ruri, eruri, sizeof(eruri));
                     snprintf(sess, sizeof(sess),
                              "{\"event\":\"hangup\",\"call_id\":\"%s\",\"state\":\"terminated\","
                              "\"from\":\"%s\",\"to\":\"%s\",\"dir\":\"inbound\",\"cause\":%d}",
                              c->leg[0].callid,
-                             c->leg[0].from, c->leg[0].ruri, st);
+                             efrom, eruri, st);
                     uds_send_session(sess);
                 }
                 finish_with_a_response(c, st, NULL, 0);
@@ -4960,6 +5046,14 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                                     ctbuf[0] ? ctbuf : NULL,
                                     rsp_sdp, rsp_len);
                     }
+
+                    /* ★ P0-2 FIX: B 发起 re-INVITE → A 回 200 OK → 必须 ACK A。
+                     * RFC 3261 §13.2.2.4 要求 UAC 对每个 2xx 回 ACK。
+                     * 这里的 CSeq 必须来自当前 re-INVITE 事务 t（= leg[0].out_txn），
+                     * 而 send_ack_leg 默认的 inv_txn 槽里存的是最初始 INVITE，
+                     * 会把 re-INVITE 的 CSeq 搞错导致 ACK 被 A 腿忽略 →
+                     * A 侧 Timer H 重传 200 OK 至 32s 后判会话失效发 BYE。 */
+                    send_ack_leg(c, 0, t);
 
                     /* ★ re-INVITE 200 OK: 存 answer 到 leg[0]（A 腿=应答腿）
                      * 初始 INVITE 时 answer 也存 leg[1].answer，bridge_confirm
@@ -5723,6 +5817,27 @@ static void sip_uri_extract_user(char *out, size_t cap, const char *uri)
     out[n] = '\0';
 }
 
+/* ★ UDS/ESL JSON 安全字段：SIP From/To 头值 → 可嵌入 JSON 的字符串。
+ * leg[].from 存的是**完整 From 头值**（如 `"李浩"<sip:1012@nsbc.local>;tag=...`，
+ * 见 copy_tok(a->from, from->value)），直接 snprintf 进 json 会产出非法 JSON
+ * （显示名里的双引号未转义）→ C 侧 shard_flush_batch 的 cJSON_Parse 失败后把
+ * payload 降级成字符串 → Web dispatch_push 解析不到 call_id，报
+ * "push dispatch failed: missing call_id"，calls 表永远不更新。
+ * 这里先提取 user part（1007 / "李浩"<sip:1012@h> → 1012），再做 JSON 转义。 */
+void b2b_json_sip_field(const char *raw, char *out, size_t outsz)
+{
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    if (!raw || !raw[0]) return;
+    const char *uri = raw;
+    const char *lt = strchr(raw, '<');
+    if (lt) uri = lt;                    /* 跳过 "显示名" 部分，只留 <sip:user@host> */
+    char user[128];
+    user[0] = '\0';
+    sip_uri_extract_user(user, sizeof(user), uri);
+    b2b_json_esc(user[0] ? user : uri, out, outsz);
+}
+
 /* ------------------------------------------------------------------ */
 /* REQ-PBX-CDR-001：话单事件 emit 辅助                                 */
 /* ------------------------------------------------------------------ */
@@ -6477,12 +6592,15 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
         call_destroy(c);
     } else {
         char sess[512];
+        char efrom[256], eto[256];
+        b2b_json_sip_field(c->leg[0].from, efrom, sizeof(efrom));
+        b2b_json_sip_field(c->dst_number[0] ? c->dst_number : c->leg[0].to,
+                           eto, sizeof(eto));
         snprintf(sess, sizeof(sess),
                  "{\"event\":\"create\",\"call_id\":\"%s\",\"from\":\"%s\",\"to\":\"%s\","
                  "\"dir\":\"inbound\",\"state\":\"calling\"}",
                  c->leg[0].callid,
-                 c->leg[0].from,
-                 c->dst_number[0] ? c->dst_number : c->leg[0].to);
+                 efrom, eto);
         uds_send_session(sess);
 
         /* REQ-DP-APP-001：app_chain 登记的 early media（ringback/playback）
@@ -6521,8 +6639,11 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
      * 静态黑名单（IP CIDR / UA，security 模块）次之。优先级：
      * 动态 auto-ban > 静态黑名单 > HA 门控 > 拨号规则。 */
     {
+        /* ★ WS 桥 src 是 AF_UNSPEC + hidden ws_conn* —— 封禁/围栏需要真实对端 IP */
+        nsbc_sa_t real_src;
+        const nsbc_sa_t *fsrc = sig_ws_src_real_sa(src, &real_src) ? &real_src : src;
         char gip[INET6_ADDRSTRLEN] = {0};
-        sa_ip_copy(src, gip, sizeof(gip));
+        sa_ip_copy(fsrc, gip, sizeof(gip));
         if (gip[0] && b2b_guard_check(gip, B2B_GUARD_INVITE) == NSBC_PERM_DENIED)
             return;
 
@@ -6549,7 +6670,7 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
             msg_caller_copy(m, f_caller, sizeof(f_caller));
             msg_callee_copy(m, f_callee, sizeof(f_callee));
             security_fence_ctx_t fctx = {0};
-            fctx.src = (const struct sockaddr *)src;
+            fctx.src = (const struct sockaddr *)fsrc;
             fctx.method = SIP_M_INVITE;
             fctx.ua = f_ua;
             fctx.caller = f_caller;
@@ -7012,11 +7133,15 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
      * security 的 SESSION_CREATE handler 可以在这里做 IP 信誉检查。*/
     {
         char create_json[512];
+        char efrom[256], eruri[256], earuri[256];
+        b2b_json_sip_field(c->leg[0].from, efrom, sizeof(efrom));
+        b2b_json_sip_field(c->leg[0].ruri, eruri, sizeof(eruri));
+        b2b_json_sip_field(a->ruri, earuri, sizeof(earuri));
         snprintf(create_json, sizeof(create_json),
             "{\"call_id\":\"%s\",\"from\":\"%s\",\"to\":\"%s\","
             "\"ruri\":\"%s\",\"profile\":\"%s\",\"proto\":\"%d\"}",
-            c->leg[0].callid, c->leg[0].from, c->leg[0].ruri,
-            a->ruri, c->prof ? c->prof->name : "unknown", (int)SIP_TR_UDP);
+            c->leg[0].callid, efrom, eruri,
+            earuri, c->prof ? c->prof->name : "unknown", (int)SIP_TR_UDP);
         uint64_t seq = 0;
         event_handler_trigger("SESSION_CREATE", create_json, &c->leg[0].callid, &seq);
         /* Phase 2：SESSION_CREATE 只走同步 event_handler_trigger，
@@ -7490,6 +7615,10 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
          * NIP 完整围栏：method 禁用优先（全位图 O(1)）→ deny → allowlist */
         {
             const nsbc_sa_t *osrc = txn_peer(t);
+            /* ★ WS 桥 src 是 AF_UNSPEC + hidden ws_conn* —— 围栏需要真实对端 IP */
+            nsbc_sa_t real_osrc;
+            if (sig_ws_src_real_sa(osrc, &real_osrc))
+                osrc = &real_osrc;
             char oip[INET6_ADDRSTRLEN] = {0};
             sa_ip_copy(osrc, oip, sizeof(oip));
             char f_ua[256] = {0}, f_caller[128] = {0}, f_callee[128] = {0};
@@ -7591,39 +7720,111 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
 
     if (m->method == SIP_M_CANCEL) {
         sip_hdr_t *cid = sip_hdr_get(m, SIP_H_CALL_ID);
-        int leg = -1, tbl_leg = -1;
+        sip_hdr_t *via = sip_hdr_get(m, SIP_H_VIA);
+        sip_hdr_t *cseq_h = sip_hdr_get(m, SIP_H_CSEQ);
+        int tbl_leg = -1;
         /* P0-1：查找即取引用；leg 匹配移到 call_lock 之内 */
         b2b_call_t *c = cid ? tbl_find_ref(co, cid->value.p,
                                            cid->value.len, &tbl_leg) : NULL;
-        /* 200 给 CANCEL 本身（呼叫已不存在也回 200，防对端重传） */
-        respond_txn(co, t, 200, NULL, NULL, NULL, 0);
-        if (!c)
+
+        /* ★ P1-2 FIX 锚点 1: 找不到 call — RFC 3261 §9.2 回 481，不是 200 */
+        if (!c) {
+            respond_txn(co, t, 481, NULL, NULL, NULL, 0);
             return;
+        }
+
+        /* ★ P1-2 FIX 锚点 2: branch + CSeq 精确匹配 —— call_lock 之前就做。
+         * 匹配只是读 inv_txn/srv_txn 指针和它们的 branch+CSeq（字符串比较），
+         * 不改状态；call 已被 tbl_find_ref 取了引用，不会被 free。
+         * 这样 respond_txn(200) 可以保持在锁外发（原代码位置），避免自锁。 */
+        char cancel_branch[40] = {0};
+        long cancel_cseq = 0;
+        int p12_have_branch = 0, p12_have_cseq = 0;
+
+        if (via && via->value.p && via->value.len) {
+            const char *p = via->value.p;
+            const char *end = p + via->value.len;
+            for (const char *q = p; q + 7 <= end; ++q) {
+                if (!strncasecmp(q, "branch=", 7)) {
+                    size_t blen = 0;
+                    while (q + 7 + blen < end &&
+                           q[7 + blen] != ';' && q[7 + blen] != ' ' &&
+                           q[7 + blen] != '\r' && q[7 + blen] != '\n' &&
+                           blen + 1 < sizeof(cancel_branch)) {
+                        cancel_branch[blen] = q[7 + blen];
+                        blen++;
+                    }
+                    cancel_branch[blen] = '\0';
+                    p12_have_branch = (blen > 0);
+                    break;
+                }
+            }
+        }
+        if (cseq_h && cseq_h->value.p && cseq_h->value.len > 0) {
+            cancel_cseq = strtol(cseq_h->value.p, NULL, 10);
+            p12_have_cseq = (cancel_cseq > 0);
+        }
+
+        int matched_leg = -1;
+        if (p12_have_branch && p12_have_cseq) {
+            for (int li = 0; li < 2 && matched_leg < 0; li++) {
+                b2b_leg_t *lg = &c->leg[li];
+                sip_txn_t *check_txn[2] = { lg->inv_txn, lg->srv_txn };
+                for (int ti = 0; ti < 2; ti++) {
+                    if (!check_txn[ti]) continue;
+                    char t_branch[40] = {0};
+                    long t_cseq = 0;
+                    if (txn_branch_cseq(check_txn[ti], t_branch, sizeof(t_branch), &t_cseq) == NSBC_OK) {
+                        if (strncmp(cancel_branch, t_branch, sizeof(cancel_branch)) == 0 &&
+                            cancel_cseq == t_cseq) {
+                            matched_leg = li;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         call_lock(c);
         if (c->dead) {
             call_unlock(c);
             call_put(c);
+            respond_txn(co, t, 200, NULL, NULL, NULL, 0);  /* 锁外不变 */
             return;
         }
-        /* CANCEL 无 To tag — 按哪条腿在 CALLING/EARLY 精确匹配 */
-        leg = find_leg_for_cancel(c, tbl_leg);
-        b2b_leg_t *target = &c->leg[leg >= 0 ? leg : (tbl_leg >= 0 ? tbl_leg : 0)];
-        /* 存储 CANCEL 入站 NIST → call_destroy 时 detach_txn(cancel_txn) 清理，
-         * 避免 Timer J (32s) 自然超时堆积。用 cancel_txn 字段，不占 srv_txn
-         * （srv_txn 是 re-INVITE/MESSAGE/INFO 用的）。
-         * 用 leg_txn_replace 原子覆盖：旧值 detach 与新值安装不可被并发
-         * 清槽打断，避免对已释放的旧事务解引用。 */
+
+        if (matched_leg < 0) {
+            /* 精确匹配失败 — fallback 到 find_leg_for_cancel（原启发式）
+             * 给无 branch 的 legacy client 留兼容通道；两条都失败才 481 */
+            int fallback_leg = find_leg_for_cancel(c, tbl_leg);
+            if (fallback_leg < 0 && tbl_leg < 0) {
+                call_unlock(c);
+                call_put(c);
+                static int p12_481 = 0;
+                if (p12_481++ % 100 == 0)
+                    llog(LOG_WARN, "b2b",
+                         "P1-2: CANCEL branch/CSeq not match (cancel_branch=%s cancel_cseq=%ld) → 481",
+                         cancel_branch, cancel_cseq);
+                respond_txn(co, t, 481, NULL, NULL, NULL, 0);
+                return;
+            }
+            matched_leg = (fallback_leg >= 0 ? fallback_leg : tbl_leg);
+            llog(LOG_NOTICE, "b2b",
+                 "P1-2: CANCEL branch/CSeq not available — fallback Call-ID+state (leg=%d)",
+                 matched_leg);
+        }
+
+        /* 200 给 CANCEL 本身 —— 锁外发（原代码位置，避免自锁） */
+        respond_txn(co, t, 200, NULL, NULL, NULL, 0);
+        b2b_leg_t *target = &c->leg[matched_leg];
         leg_txn_replace(&target->cancel_txn, t);
-        /* P1-2：绑定 ud/tu，Timer J 终结时 b2b_server_tu 才能回调
-         * b2b_forget_txn 清槽并释放该引用（否则要等 call_destroy）。 */
         txn_set_ud(t, c);
         txn_set_tu(t, b2b_server_tu);
         if (target->srv_txn) {
-            /* re-INVITE 取消：487 该 re-INVITE，呼叫保留 */
             respond_txn(co, target->srv_txn, 487, NULL, NULL, NULL, 0);
             leg_txn_store(&target->srv_txn, NULL);
             sip_upd_end(&target->guard);
-            int other = (leg >= 0 ? leg : 0) ^ 1;
+            int other = matched_leg ^ 1;
             if (c->leg[other].reinv) {
                 send_cancel_req(c, other);
                 c->leg[other].reinv = 0;
@@ -7636,7 +7837,6 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         if (!c->a_final) {
             respond_a(c, 487, NULL, 0);
             c->a_final = 487;
-            /* B 腿 EARLY/CALLING：发 CANCEL */
             if (c->leg[1].state == LEG_CALLING ||
                 c->leg[1].state == LEG_EARLY)
                 send_cancel_req(c, 1);
@@ -8233,8 +8433,15 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         txn_set_ud(t, c);
         txn_set_tu(t, b2b_server_tu);
 
-        /* 解析 RAck: "<rseq> <cseq> INVITE" */
+        /* ★ P1-5 FIX: RAck RFC 3262 格式 = "<RSeq> <CSeq> <Method>"。
+         * 原实现 sscanf 只取 %u → RSeq，完全没校验 CSeq 和 Method。
+         * 攻击者可以伪造任意 RSeq 的 PRACK 让 NSBC disarm 不该 disarm 的 Timer L。
+         * 现在完整校验：RSeq 匹配 local_rseq/last_pracked_rseq +
+         * RAck 里的 CSeq 必须等于本腿 inv_txn/srv_txn 的 CSeq +
+         * Method 必须是 INVITE（provisional 只能来自 INVITE 家族请求）。 */
         unsigned acked_rseq = 0;
+        long   rack_cseq = -1;
+        char   rack_method[32] = {0};
         {
             const char *rack_val = NULL;
             size_t rack_len = 0;
@@ -8248,28 +8455,65 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 }
             }
             if (rack_val && rack_len) {
-                char rbuf[64];
+                char rbuf[128];   /* 足够 "<32bit rseq> <cseq> INVITE" = 约 40B */
                 size_t rlen = rack_len < sizeof(rbuf) - 1 ? rack_len : sizeof(rbuf) - 1;
                 memcpy(rbuf, rack_val, rlen);
                 rbuf[rlen] = '\0';
-                if (sscanf(rbuf, "%u", &acked_rseq) != 1)
-                    acked_rseq = 0;
+                int parsed = sscanf(rbuf, "%u %ld %31s",
+                                    &acked_rseq, &rack_cseq, rack_method);
+                if (parsed < 1) acked_rseq = 0;
+                if (parsed < 2) rack_cseq = -1;
+                if (parsed < 3) rack_method[0] = '\0';
             }
         }
 
-        /* A 的 PRACK 只在本腿收口：NSBC 已在收到 B 的可靠 1xx 时自行向 B
-         * 发过 PRACK，绝不能把 A 的 RAck（= NSBC 自己的 RSeq）转发给 B
-         * —— B 没有该 RSeq 的事务，只会回 481，且转发事务的终响应无处收口。 */
-        if (acked_rseq != 0 && acked_rseq == l->local_rseq) {
+        /* ★ P1-5 FIX 附加：校验 RAck 里的 CSeq 必须匹配本腿 INVITE/re-INVITE 的 CSeq。
+         * 先从当前 inv_txn/srv_txn 取"我们发过 provisional 的那个事务的 CSeq"。
+         * re-INVITE 的 provisional → srv_txn；初始 INVITE → inv_txn。
+         * 如果两个都取不到（事务已释放），rack_cseq >= 0 也拒绝（保守）。 */
+        int p15_cseq_ok = 1;   /* 默认 OK（rack_cseq 没解析出来时放行，兼容旧客户端） */
+        if (rack_cseq >= 0) {
+            long expected_cseq = -1;
+            sip_txn_t *check_txn = l->srv_txn ? l->srv_txn : l->inv_txn;
+            if (check_txn) {
+                long tc = 0;
+                if (txn_branch_cseq(check_txn, NULL, 0, &tc) == NSBC_OK)
+                    expected_cseq = tc;
+            }
+            p15_cseq_ok = (expected_cseq >= 0 && rack_cseq == expected_cseq);
+            if (!p15_cseq_ok) {
+                static int p15_cseq = 0;
+                if (p15_cseq++ % 100 == 0)
+                    llog(LOG_WARN, "b2b",
+                         "P1-5: PRACK RAck CSeq mismatch (rack=%ld expected=%ld) → 481",
+                         rack_cseq, expected_cseq);
+            }
+        }
+        /* ★ P1-5 FIX 附加：Method 必须是 INVITE家族（INVITE/UPDATE/re-INVITE）。
+         * RAck Method 表示被 PRACK 确认的那个 provisional 是哪个请求产生的。 */
+        int p15_method_ok = 1;
+        if (rack_method[0]) {
+            p15_method_ok = (strncmp(rack_method, "INVITE", 6) == 0);
+            if (!p15_method_ok) {
+                static int p15_meth = 0;
+                if (p15_meth++ % 100 == 0)
+                    llog(LOG_WARN, "b2b",
+                         "P1-5: PRACK RAck method=%s (expected INVITE) → 481",
+                         rack_method);
+            }
+        }
+
+        /* ★ P1-5 FIX 最终判断：RSeq + CSeq + Method 三合一校验 */
+        int rack_ok = p15_cseq_ok && p15_method_ok;
+
+        if (acked_rseq != 0 && rack_ok && acked_rseq == l->local_rseq) {
             l->last_pracked_rseq = acked_rseq;
-            l->local_rseq = 0;      /* 保留 peer_rseq：B 的重传仍要吸收 */
+            l->local_rseq = 0;
             disarm_rel1xx_timer(c);
             respond_txn(co, t, 200, NULL, NULL, NULL, 0);
-        } else if (acked_rseq != 0 && acked_rseq == l->last_pracked_rseq) {
-            /* PRACK 重传（UDP 重复 / 我们 200 丢失）：幂等回 200 */
+        } else if (acked_rseq != 0 && rack_ok && acked_rseq == l->last_pracked_rseq) {
             respond_txn(co, t, 200, NULL, NULL, NULL, 0);
         } else {
-            /* 从未发送过该 RSeq（或已过期）：RFC 3262 §4 → 481，不转发 */
             respond_txn(co, t, 481, NULL, NULL, NULL, 0);
         }
         call_unlock(c);
@@ -9137,6 +9381,9 @@ void b2b_on_rx(void *ud, sip_tr_proto_t proto, const nsbc_sa_t *src,
                                  * Rust 侧空串保护，但正确补齐是规范。*/
                                 {
                                     char ans_json[768];
+                                    char efrom[256], eruri[256];
+                                    b2b_json_sip_field(c->leg[0].from, efrom, sizeof(efrom));
+                                    b2b_json_sip_field(c->leg[0].ruri, eruri, sizeof(eruri));
                                     snprintf(ans_json, sizeof(ans_json),
                                         "{\"event\":\"answer\",\"call_id\":\"%s\","
                                         "\"from\":\"%s\",\"to\":\"%s\","
@@ -9145,8 +9392,8 @@ void b2b_on_rx(void *ud, sip_tr_proto_t proto, const nsbc_sa_t *src,
                                         "\"codec_a\":\"%s\",\"codec_b\":\"%s\","
                                         "\"active\":%d}",
                                         c->leg[0].callid,
-                                        c->leg[0].from,
-                                        c->leg[0].ruri,
+                                        efrom,
+                                        eruri,
                                         (unsigned long long)c->answer_ms,
                                         c->codec_a[0] ? c->codec_a : "-",
                                         c->codec_b[0] ? c->codec_b : "-",
@@ -9224,7 +9471,7 @@ void b2b_on_rx(void *ud, sip_tr_proto_t proto, const nsbc_sa_t *src,
                     matched_invite_2xx = 1;
                     call_lock(c);
                     if (!c->dead)
-                        send_ack_leg(c, 1);
+                        send_ack_leg(c, 1, NULL);
                     call_unlock(c);
                 }
                 call_put(c);

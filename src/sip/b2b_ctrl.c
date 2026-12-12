@@ -429,7 +429,7 @@ int b2b_pre_answer_call(b2b_call_t *call, int with_sdp)
          * 强行锚定成 relay。 */
         int rc0 = b2b_respond_leg(c, 0, 183, NULL, NULL, 0);
         if (rc0 == NSBC_OK)
-            llog(LOG_INFO, "b2b", "pre_answer(implicit): 183(no SDP) callid=%s",
+            llog(LOG_DEBUG, "b2b", "pre_answer(implicit): 183(no SDP) callid=%s",
                  c->leg[0].callid);
         return rc0;
     }

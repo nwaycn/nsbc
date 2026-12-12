@@ -65,6 +65,12 @@ typedef enum {
     TXN_EV_FINAL,             /* 客户端：2xx~699 */
     TXN_EV_TIMEOUT,           /* B/F/H 超时 */
     TXN_EV_TRANSPORT_ERR,
+    /* P0-3：事务已进入 COMPLETED/TERMINATED（ICT/NICT 终态）但仍在 Timer D/I/J
+     * 存活期内，收到了同 branch 的重传响应。RFC 3261 §17.1.1.2 Accepted 态
+     * 要求继续上送 TU 以重发 ACK。只对 2xx 终响应触发；非 2xx 终响应由
+     * Timer J/K 重传机制处理。m 为触发重传的原始响应，tu 应只做 ACK 重发
+     * 不重跑整个终响应处理链。 */
+    TXN_EV_2XX_RETRANS,
     /* P1-13：事务在 Timer D/I/J/K（已完成/已确认后的静默回收）到点、
      * 即将从哈希表移除并可能释放时通知 TU。B2BUA 借此清空 leg 中
      * 仍指向本事务的裸指针，避免 detach_txn 命中已复用的事务对象。

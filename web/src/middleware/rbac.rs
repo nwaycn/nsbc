@@ -121,9 +121,16 @@ fn required_level(method: &Method, path: &str) -> Role {
            | "send-dtmf" | "send-msg" | "originate"
            // 资金类：POST /balances/:id/{topup,refund}
            | "topup" | "refund") => Role::L2,
-        // Operational L1; write operations not explicitly annotated default to L1
-        // (do NOT default to L0)
-        _ => Role::L1,
+        // ★ P1-31 FIX: 写操作兜底从 L1 升到 L2（fail-closed）。
+        // 原实现 `_ => Role::L1` 让任何未显式列举的写操作（新 endpoint、
+        // 漏项、core 命令被转发到 web 但 web 侧没匹配到）自动对 L1 开放 ——
+        // 操作员可执行未预料的危险操作。改为：GET/HEAD/OPTIONS 兜底 L0，
+        // 写方法（POST/PUT/PATCH/DELETE）兜底 L2 —— 必须显式降级才能让 L1 操作。
+        _ => if matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS) {
+            Role::L0
+        } else {
+            Role::L2
+        },
     }
 }
 

@@ -55,6 +55,11 @@ getrandom = { version = "0.2" }
 base64 = "0.22"
 # SIP Digest HA1 computation (used for the default extensions seed) — zero dependencies, pure Rust
 md-5 = "0.10"
+# ★ P0-10 FIX: libc crate — Rust 侧 UDS SO_PEERCRED 拿对端 uid 做鉴权
+# C 侧 uds_client.c 已用 SO_PASSCRED + recvmsg + uds_peer_uid_trusted()，
+# Rust 侧对称地在 UnixDatagram recv_from 之后用 getsockopt(SO_PEERCRED)
+# 校验发送方 uid（同一用户或 root 才放行）。
+libc = "0.2"
 # TLS self-signed certificate generation (used for Web-side auto-generate P0)
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 # PEM file parsing (rustls needs Vec<CertificateDer> + PrivateKeyDer to build ServerConfig)

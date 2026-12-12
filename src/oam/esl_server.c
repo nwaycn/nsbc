@@ -257,11 +257,12 @@ static int exec_api(esl_conn_t *c, const char *line)
 
 static int parse_event_cmd(esl_conn_t *c, const char *line)
 {
+    /* ★ P1-25 FIX: event/noevents 命令必须 auth 之后才能执行 */
+    if (!c->authed) {
+        conn_send(c, "-ERR authentication required\n\n", 30);
+        return 0;
+    }
     if (strncmp(line, "event plain", 11) == 0) {
-        if (!c->authed) {
-            conn_send(c, "-ERR authentication required\n\n", 30);
-            return 0;
-        }
         uint32_t bits = 0;
         const char *p = line + 11;
         while (*p) {
@@ -331,7 +332,9 @@ void esl_event_fire(const char *name, const char *json_body, size_t json_len)
     esl_conn_t *c = g_conn_head;
     while (c) {
         esl_conn_t *next = c->next;
-        if (c->subscribed & bit) {
+        /* ★ P1-25 FIX: 未认证连接即便残留 subscribed bit 也不推事件
+         * （parse_event_cmd 已强制 auth 才能 subscribe，但 esl_event_fire 再加一层兜底） */
+        if (c->subscribed & bit && c->authed) {
             char hdr[256];
             int hl = snprintf(hdr, sizeof(hdr),
                 "Event-Name: %s\n"
@@ -650,6 +653,7 @@ void esl_stop(void)
         if (g_reactor)
             reactor_del((reactor_t *)g_reactor, c->fd);
         close(c->fd);
+        pthread_mutex_destroy(&c->out_lock);
         free(c);
         c = next;
     }
