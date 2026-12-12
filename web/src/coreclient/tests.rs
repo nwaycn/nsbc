@@ -356,11 +356,23 @@ pub(crate) struct MockCore {
 }
 
 impl MockCore {
+    fn canned_get(&self, key: &str) -> Option<Result<String, CoreError>> {
+        self.canned.lock().unwrap().get(key).cloned()
+    }
+
+    fn canned_get_any(&self, keys: &[&str]) -> Option<Result<String, CoreError>> {
+        let map = self.canned.lock().unwrap();
+        for k in keys {
+            if let Some(v) = map.get(*k) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
     fn record(&self, cmd: &str) -> Result<String, CoreError> {
         self.calls.lock().unwrap().push(cmd.to_string());
-        self.canned
-            .get(cmd)
-            .cloned()
+        self.canned_get(cmd)
             .unwrap_or_else(|| Err(CoreError::Protocol("uncanned command".into())))
     }
 }
@@ -392,9 +404,7 @@ impl CoreApi for MockCore {
         // Canned key "uuid_dump:<id>"; missing -> Protocol (tests must explicitly can).
         let key = format!("uuid_dump:{call_id}");
         let canned = self
-            .canned
-            .get(&key)
-            .cloned()
+            .canned_get(&key)
             .unwrap_or_else(|| Err(CoreError::Protocol("uncanned uuid_dump".into())));
         parse_call_detail(&canned?)
     }
@@ -405,9 +415,7 @@ impl CoreApi for MockCore {
             .push(format!("config.get {key}"));
         let ckey = format!("config.get:{key}");
         let canned = self
-            .canned
-            .get(&ckey)
-            .cloned()
+            .canned_get(&ckey)
             .unwrap_or_else(|| Err(CoreError::Protocol("uncanned config.get".into())));
         parse_config_value(&canned?)
     }
@@ -422,10 +430,7 @@ impl CoreApi for MockCore {
         // Canned keys: prefer "hangup:<id>" (distinguishes success/404), fallback to generic "hangup".
         let key = format!("hangup:{call_id}");
         let canned = self
-            .canned
-            .get(&key)
-            .or_else(|| self.canned.lock().unwrap().get("hangup"))
-            .cloned()
+            .canned_get_any(&[&key, "hangup"])
             .unwrap_or_else(|| {
                 Err(CoreError::Protocol("uncanned hangup".into()))
             });
@@ -447,13 +452,9 @@ impl CoreApi for MockCore {
         self.calls.lock().unwrap().push(cmd);
         let key = format!("snapshot:{call_id}");
         // Canned keys: prefer "snapshot:<id>", fallback to generic "snapshot".
-        let canned = {
-            let map = self.canned.lock().unwrap();
-            map.get(&key)
-                .or_else(|| map.get("snapshot"))
-                .cloned()
-        }
-        .unwrap_or_else(|| Err(CoreError::Protocol("uncanned snapshot".into())));
+        let canned = self
+            .canned_get_any(&[&key, "snapshot"])
+            .unwrap_or_else(|| Err(CoreError::Protocol("uncanned snapshot".into())));
         parse_snapshot(&canned?)
     }
     async fn dialplan_apps(&self) -> Result<Vec<AppInfo>, CoreError> {
@@ -474,10 +475,7 @@ impl CoreApi for MockCore {
         self.calls.lock().unwrap().push(format!("config.set {key} {value}"));
         let ckey = format!("config.set:{key}");
         let canned = self
-            .canned
-            .get(&ckey)
-            .or_else(|| self.canned.lock().unwrap().get("config.set"))
-            .cloned()
+            .canned_get_any(&[&ckey, "config.set"])
             .unwrap_or_else(|| Err(CoreError::Protocol("uncanned config.set".into())));
         parse_config_set(&canned?, key)
     }
@@ -485,19 +483,14 @@ impl CoreApi for MockCore {
         self.calls.lock().unwrap().push(format!("config.validate {key} {value}"));
         let ckey = format!("config.validate:{key}");
         let canned = self
-            .canned
-            .get(&ckey)
-            .or_else(|| self.canned.lock().unwrap().get("config.validate"))
-            .cloned()
+            .canned_get_any(&[&ckey, "config.validate"])
             .unwrap_or_else(|| Err(CoreError::Protocol("uncanned config.validate".into())));
         parse_config_validate(&canned?)
     }
     async fn cdr_recent(&self, limit: u32) -> Result<Vec<CdrEvent>, CoreError> {
         self.calls.lock().unwrap().push(format!("cdr.recent {limit}"));
         let canned = self
-            .canned
-            .get("cdr.recent")
-            .cloned()
+            .canned_get("cdr.recent")
             .unwrap_or_else(|| Err(CoreError::Protocol("uncanned cdr.recent".into())));
         parse_cdr_recent(&canned?)
     }
@@ -506,18 +499,14 @@ impl CoreApi for MockCore {
         // F-10 修复：unwrap_or_else 闭包必须返回 Result<String, CoreError>，
         // 不能直接返回 String——self.canned 是 BTreeMap<String, Result<String, CoreError>>
         let canned = self
-            .canned
-            .get("security.ban.list")
-            .cloned()
+            .canned_get("security.ban.list")
             .unwrap_or_else(|| Ok("bans=0 shown=0 total=0\n".to_string()));
         parse_ban_list(&canned?)
     }
     async fn security_ban_add(&self, ip: &str, duration_s: u64) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("security.ban.add {ip} {duration_s}"));
         let canned = self
-            .canned
-            .get("security.ban.add")
-            .cloned()
+            .canned_get("security.ban.add")
             .unwrap_or_else(|| Ok(format!("OK security.ban.add ip={ip} duration_s={duration_s}\n")));
         let canned = canned?;
         if canned.trim_start().starts_with("OK") { Ok(()) }
@@ -530,9 +519,7 @@ impl CoreApi for MockCore {
         self.calls.lock().unwrap().push(format!("security.ban.unban {ip}"));
         // F-10 修复：同 security_ban_list——闭包返回 Result，后续用 ? 提取
         let canned = self
-            .canned
-            .get("security.ban.unban")
-            .cloned()
+            .canned_get("security.ban.unban")
             .unwrap_or_else(|| Ok(format!("OK security.ban.unban ip={ip} removed=1\n")));
         let canned = canned?;
         if canned.trim_start().starts_with("OK") {
@@ -545,82 +532,62 @@ impl CoreApi for MockCore {
 
     async fn reload_extensions(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("extensions.reload {json}"));
-        self.canned
-            .get("extensions.reload")
-            .cloned()
+        self.canned_get("extensions.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_gateways(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("gateways.reload {json}"));
-        self.canned
-            .get("gateways.reload")
-            .cloned()
+        self.canned_get("gateways.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_trunks(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("trunks.reload {json}"));
-        self.canned
-            .get("trunks.reload")
-            .cloned()
+        self.canned_get("trunks.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_dialplan_rules(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("dialplan-rules.reload {json}"));
-        self.canned
-            .get("dialplan-rules.reload")
-            .cloned()
+        self.canned_get("dialplan-rules.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_queues(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("queues.reload {json}"));
-        self.canned
-            .get("queues.reload")
-            .cloned()
+        self.canned_get("queues.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_sip_profiles(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("profiles.reload {json}"));
-        self.canned
-            .get("profiles.reload")
-            .cloned()
+        self.canned_get("profiles.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_security_blacklist(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("security.blacklist.reload {json}"));
-        self.canned
-            .get("security.blacklist.reload")
-            .cloned()
+        self.canned_get("security.blacklist.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
 
     async fn reload_ha_groups(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("ha.reload {json}"));
-        self.canned
-            .get("ha.reload")
-            .cloned()
+        self.canned_get("ha.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_ivr_menus(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("ivr.reload {json}"));
-        self.canned
-            .get("ivr.reload")
-            .cloned()
+        self.canned_get("ivr.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_route_groups(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("route_groups.reload {json}"));
-        self.canned
-            .get("route_groups.reload")
-            .cloned()
+        self.canned_get("route_groups.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
@@ -640,11 +607,9 @@ impl CoreApi for MockCore {
         self.calls.lock().unwrap().push(cmd.clone());
         // Canned key prefers "uuid_<action>:<id>" -> fallback to "uuid_<action>"
         let key_specific = format!("uuid_{action}:{call_id}");
+        let key_generic = format!("uuid_{action}");
         let canned = self
-            .canned
-            .get(&key_specific)
-            .or_else(|| self.canned.lock().unwrap().get(&format!("uuid_{action}")))
-            .cloned()
+            .canned_get_any(&[&key_specific, &key_generic])
             .unwrap_or_else(|| Err(CoreError::Protocol(format!("uncanned {cmd}"))));
         parse_call_action_ok_err(&canned?, call_id)
     }
@@ -654,10 +619,7 @@ impl CoreApi for MockCore {
         self.calls.lock().unwrap().push(cmd.clone());
         let key = format!("send_msg:{call_id}");
         let canned = self
-            .canned
-            .get(&key)
-            .or_else(|| self.canned.lock().unwrap().get("send_msg"))
-            .cloned()
+            .canned_get_any(&[&key, "send_msg"])
             .unwrap_or_else(|| Err(CoreError::Protocol(format!("uncanned send_msg {call_id}"))));
         parse_call_action_ok_err(&canned?, call_id)
     }
@@ -666,9 +628,7 @@ impl CoreApi for MockCore {
         let cmd = format!("originate {}", sanitize_arg(call_url));
         self.calls.lock().unwrap().push(cmd.clone());
         let canned = self
-            .canned
-            .get("originate")
-            .cloned()
+            .canned_get("originate")
             .unwrap_or_else(|| Err(CoreError::Protocol("uncanned originate".into())));
         parse_call_action_ok_err(&canned?, call_url)
     }
@@ -695,71 +655,52 @@ impl CoreApi for MockCore {
 
     async fn reload_rates(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("rate.reload {json}"));
-        self.canned
-            .get("rate.reload")
-            .cloned()
+        self.canned_get("rate.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_accounts(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("accounts.reload {json}"));
-        self.canned
-            .get("accounts.reload")
-            .cloned()
+        self.canned_get("accounts.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_rate_plans(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("rate_plans.reload {json}"));
-        self.canned
-            .get("rate_plans.reload")
-            .cloned()
+        self.canned_get("rate_plans.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn reload_rate_plan_entries(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("rate_plan_entries.reload {json}"));
-        self.canned
-            .get("rate_plan_entries.reload")
-            .cloned()
+        self.canned_get("rate_plan_entries.reload")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn rate_upsert_json(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("rate.upsert {json}"));
-        self.canned
-            .get("rate.upsert")
-            .cloned()
+        self.canned_get("rate.upsert")
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn rate_delete(&self, prefix: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("rate.delete {prefix}"));
         let key = format!("rate.delete:{prefix}");
-        self.canned
-            .get(&key)
-            .or_else(|| self.canned.lock().unwrap().get("rate.delete"))
-            .cloned()
+        self.canned_get_any(&[&key, "rate.delete"])
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn account_open(&self, key: &str, balance_uc: i64, credit_limit_uc: i64) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("account.open {key} {balance_uc} {credit_limit_uc}"));
         let ckey = format!("account.open:{key}");
-        self.canned
-            .get(&ckey)
-            .or_else(|| self.canned.lock().unwrap().get("account.open"))
-            .cloned()
+        self.canned_get_any(&[&ckey, "account.open"])
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
     async fn account_topup(&self, key: &str, delta_uc: i64) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("account.topup {key} {delta_uc}"));
         let ckey = format!("account.topup:{key}");
-        self.canned
-            .get(&ckey)
-            .or_else(|| self.canned.lock().unwrap().get("account.topup"))
-            .cloned()
+        self.canned_get_any(&[&ckey, "account.topup"])
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
@@ -770,11 +711,7 @@ impl CoreApi for MockCore {
         // canned[cmd] 兜底（很多测试已经 can 了完整命令 key）
         self.calls.lock().unwrap().push(format!("(exec_cmd) {cmd}"));
         let specific = format!("exec_cmd:{cmd}");
-        self.canned
-            .get(&specific)
-            .or_else(|| self.canned.lock().unwrap().get("exec_cmd"))
-            .or_else(|| self.canned.lock().unwrap().get(cmd))
-            .cloned()
+        self.canned_get_any(&[&specific, "exec_cmd", cmd])
             .unwrap_or_else(|| Ok(format!("(mock exec_cmd: no can for \"{cmd}\")\n")))
     }
 }
