@@ -38,7 +38,7 @@ compose() { docker compose -f "$COMPOSE" -f "$COMPOSE_DEV" "$@"; }
 case "$ACTION" in
   up)
     ensure_secret
-    echo "==> 构建镜像 nsbc:local（core / sidecar / console 三阶段并行编译）"
+    echo "==> 构建镜像 nsbc:local（core / sidecar / webui 三阶段并行编译）"
     compose build
     echo "==> 启动"
     compose up -d

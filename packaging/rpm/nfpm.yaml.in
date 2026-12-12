@@ -13,7 +13,7 @@ maintainer: "Li Hao <1354608370@qq.com>"
 description: |
   NSBC — unified SIP stack / media switch / call control daemon.
   Contains C core (nsbcd / nsbc_cli), Rust management sidecar (nsbc-web),
-  and Vue3 management console. Runs under unprivileged system account "nsbc".
+  and Vue3 WebUI. Runs under unprivileged system account "nsbc".
 homepage: "https://github.com/nwaycn/nsbc"
 license: "Apache-2.0"
 
@@ -46,7 +46,7 @@ contents:
     dst: /usr/lib/nsbc/mod
     type: tree
 
-  # ---- sidecar (Rust) + console (Vue3) ----
+  # ---- sidecar (Rust) + webui (Vue3) ----
   - src: "@STAGE_DIR@/bin/nsbc-web"
     dst: /usr/lib/nsbc/nsbc-web
     file_info:

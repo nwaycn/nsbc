@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # ============================================================
 # NSBC RPM (Rocky Linux 9 / EL9) 统一构建底座镜像
-# 在原生 EL9 (glibc 2.34) 环境下编译 core / sidecar / console，
+# 在原生 EL9 (glibc 2.34) 环境下编译 core / sidecar / webui，
 # 并内置 nfpm 直接产出 .rpm，避免跨发行版 glibc 版本不兼容问题。
 # ============================================================
 

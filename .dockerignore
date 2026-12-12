@@ -1,4 +1,4 @@
-# Docker 构建上下文裁剪（只放编译 core / sidecar / console 必需的文件）
+# Docker 构建上下文裁剪（只放编译 core / sidecar / webui 必需的文件）
 
 # 版本控制与本地工作文件
 .git

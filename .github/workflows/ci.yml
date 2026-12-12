@@ -67,8 +67,8 @@ jobs:
         working-directory: web
         run: cargo check --release --locked --bin nsbc-web
 
-  console:
-    name: Console (Vue3) Build
+  webui:
+    name: WebUI (Vue3) Build
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -77,7 +77,7 @@ jobs:
           node-version: 20
       - name: Enable corepack & pnpm
         run: corepack enable
-      - name: Install & Build console
+      - name: Install & Build webui
         working-directory: web/ui2
         run: |
           pnpm install --frozen-lockfile
@@ -86,7 +86,7 @@ jobs:
 
   docker-smoke:
     name: Docker Build & Smoke
-    needs: [verify-packaging, core, sidecar, console]
+    needs: [verify-packaging, core, sidecar, webui]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

@@ -276,9 +276,13 @@ rm Cargo.lock # 按自己的依赖版本管理
 make vendor
 
 make build-acme
-# 会自动把 static/ 和 target/release/nsbc-web 复制到上级目录
+# 会自动把 static/（含 UI2）和 target/release/nsbc-web 复制到上级目录
 cd ..
 ```
+
+> **新版 WebUI（UI2）说明**：UI2 源码在 `web/ui2/`，属于构建式前端（编译产物 `web/static/ui2/` 不入库）。
+> - 使用 `make dev-docker`、`.deb`、`.rpm` 或离线 Tarball 时 **UI2 会自动构建打包，无需手动处理**；
+> - 裸机源码编译时，`make web` / `make build-acme` 会自动顺带构建 UI2；也可以单独执行 `make build-webui`（**没装 Node.js 也没关系，有 Docker 会自动用容器编好**）。更多说明见 [web/ui2/README.md](web/ui2/README.md)。
 
 ### 4. 获取数字 TLS 证书（可选但推荐）
 

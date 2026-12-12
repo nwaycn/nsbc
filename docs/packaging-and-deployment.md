@@ -6,13 +6,13 @@
 
 ## 1. 构建层三组件与目录分工
 
-为避免 `web` 的语义歧义，构建体系统一使用 **`core` / `sidecar` / `console`** 命名（不改变既有源码目录 `src/`、`web/`、`web/ui2/`）：
+为避免 `web` 的语义歧义，构建体系统一使用 **`core` / `sidecar` / `webui`** 命名（不改变既有源码目录 `src/`、`web/`、`web/ui2/`）：
 
 | 构建逻辑名 | 源码路径 | 产物 | Make 目标 |
 |---|---|---|---|
 | **`core`** | `src/` + `3rd/` | `nsbcd`、`nsbc_cli`、`mod/*.so` | `make build-core` |
 | **`sidecar`** | `web/` (Rust) | `nsbc-web` | `make build-sidecar` |
-| **`console`** | `web/ui2/` (Vue3 + Vite) | `web/static/ui2/` | `make build-console` |
+| **`webui`** | `web/ui2/` (Vue3 + Vite) | `web/static/ui2/` | `make build-webui` |
 
 构建与运维目录按生命周期正交切分：
 
@@ -162,3 +162,13 @@ sudo ./install.sh
 systemctl status nsbc-web nsbcd
 journalctl -u nsbc-web -u nsbcd -f
 ```
+
+---
+
+## 7. 常见问题（裸机开发 & UI2 构建式前端）
+
+- **裸机源码编译启动后，访问 `/ui2/` 提示「UI2 尚未构建」？**
+  新版 WebUI `web/ui2/` 是构建式前端，编译产物 `web/static/ui2/` 不入库。只需在仓库根目录执行 `make build-webui`（本机没装 Node 也会自动调用 Docker 容器完成编译，无需手动安装 Node/pnpm）。详见 [web/ui2/README.md](../web/ui2/README.md)。
+- **我只改 C / Rust 代码，不想被前端环境卡住？**
+  `make web` / `make build-acme` 默认以 `--optional` 模式联动编译 UI2——机器既没 Node 也没 Docker 时仅打印提示并继续完成后端编译；也可显式传 `WITH_WEBUI=0` 跳过。
+

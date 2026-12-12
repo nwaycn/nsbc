@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# NSBC 统一编译阶段：在对应发行版原生容器内一次性编译 core + sidecar + console，
+# NSBC 统一编译阶段：在对应发行版原生容器内一次性编译 core + sidecar + webui，
 # 产出标准化中间树 build/stage/<distro>-<arch>/ + manifest.json，
 # 供 pkg-tar.sh / pkg-rpm.sh 复用，避免重复编译。
 #
@@ -130,7 +130,7 @@ docker run --rm \
             fi
         )
 
-        echo "--- [3/3] building console (Vue3 + Vite) ---"
+        echo "--- [3/3] building webui (Vue3 + Vite) ---"
         (
             cd web/ui2
             if [ -n "${PNPM_STORE_DIR:-}" ]; then

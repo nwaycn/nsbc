@@ -4,7 +4,7 @@
 # 构建分三段（与 packaging/docker/Dockerfile 的三阶段并行构建同构）：
 #   1) core (C 核心)        —— configure + make，产出 nsbcd / nsbc_cli / mod/*.so
 #   2) sidecar (Rust 边车)  —— cargo build --release，产出 nsbc-web（默认启用 acme）
-#   3) console (Vue3 前端)  —— pnpm run build，产出 web/static/ui2
+#   3) webui (Vue3 前端)    —— pnpm run build，产出 web/static/ui2
 #
 # 前端产物不入库（web/static/ui2 在 .gitignore 中），必须在打包期生成。
 
@@ -43,7 +43,7 @@ override_dh_auto_build:
 	    else \
 	        cargo build --release --locked --bin nsbc-web; \
 	    fi
-	# 3) console (Vue3 前端)：产物落在 web/static/ui2
+	# 3) webui (Vue3 前端)：产物落在 web/static/ui2
 	cd web/ui2 && export CI=true && \
 	    if [ -n "$${PNPM_STORE_DIR:-}" ]; then pnpm config set store-dir "$$PNPM_STORE_DIR"; fi && \
 	    { if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi; } && \
@@ -61,7 +61,7 @@ override_dh_auto_install:
 	install -m 0755 nsbc_cli           debian/tmp/usr/lib/nsbc/nsbc_cli
 	install -m 0644 build/mod/mod.load debian/tmp/usr/lib/nsbc/mod/mod.load
 	install -m 0644 build/mod/*.so     debian/tmp/usr/lib/nsbc/mod/
-	# ---- sidecar + console ----
+	# ---- sidecar + webui ----
 	install -d debian/tmp/usr/lib/nsbc/web
 	install -m 0755 web/target/release/nsbc-web debian/tmp/usr/lib/nsbc/nsbc-web
 	cp -a web/static debian/tmp/usr/lib/nsbc/web/static

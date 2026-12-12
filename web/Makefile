@@ -30,6 +30,8 @@ BINARY      := $(RELEASE_DIR)/nsbc-web
 # 默认启用 acme 特性（公网 ACME）；如只需内网精简构建：
 #   make build FEATURES=
 FEATURES    ?= acme
+# WITH_WEBUI=1 时顺带构建新版前端 UI2（没装 Node/Docker 只警告不阻断 Rust 编译）
+WITH_WEBUI ?= 1
 OFFLINE     := --offline --locked
 # 仅有 FEATURES 非空时追加 --features，FEATURES= 可显式关闭
 ACME_FLAG   := $(if $(FEATURES),--features $(FEATURES))
@@ -105,6 +107,9 @@ all: build
 # build: 编译 + 便捷 cp 到项目根（开发模式快速 ./nsbc-web 直接跑）
 # 注意: 正式部署请用 `make install` （由根 Makefile 调 web install）
 build:
+	@if [ "$(WITH_WEBUI)" = "1" ] && [ -x ../scripts/build/build-webui.sh ]; then \
+		bash ../scripts/build/build-webui.sh --optional; \
+	fi
 	@echo "=== cargo build --release (features: $(if $(FEATURES),$(FEATURES),none)) ==="
 	$(CARGO) build --release $(OFFLINE) $(ACME_FLAG)
 	@echo "✅ build done → $(BINARY)"
@@ -114,6 +119,9 @@ build:
 	@echo "✅ local copy done (nsbc-web + static → project root)"
 
 build-acme:
+	@if [ "$(WITH_WEBUI)" = "1" ] && [ -x ../scripts/build/build-webui.sh ]; then \
+		bash ../scripts/build/build-webui.sh --optional; \
+	fi
 	@echo "=== cargo build --release --features acme (public ACME) ==="
 	$(CARGO) build --release $(OFFLINE) --features acme
 	@echo "=== cp to parent directory (dev convenience) ==="

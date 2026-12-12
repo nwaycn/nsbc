@@ -269,9 +269,13 @@ rm Cargo.lock # let each toolchain pick its own dependency versions
 make vendor
 
 make build-acme
-# This copies static/ and target/release/nsbc-web to the parent directory automatically
+# This copies static/ (including UI2) and target/release/nsbc-web to the parent directory automatically
 cd ..
 ```
+
+> **Modern WebUI (UI2) note**: UI2 sources live in `web/ui2/` and compile to `web/static/ui2/` (gitignored).
+> - Docker (`make dev-docker`), `.deb`, `.rpm`, and offline tarballs build UI2 automatically — nothing extra required.
+> - For bare-metal source builds, `make web` / `make build-acme` builds UI2 automatically when Node or Docker is available, or run `make build-webui` directly (works even without Node installed if Docker is available). See [web/ui2/README.md](web/ui2/README.md) for a 1-minute guide.
 
 ### 4. Obtain a Digital TLS Certificate (Optional but Recommended)
 

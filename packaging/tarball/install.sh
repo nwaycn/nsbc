@@ -121,7 +121,7 @@ install -d -o nsbc -g nsbc -m 0755 "$RUN_DIR"
 install -d -o root -g nsbc -m 0750 "$ETC_DIR"
 
 # ---- 2. 二进制、动态模块与控制台静态资源 ----
-echo "==> installing core, sidecar, modules, and console"
+echo "==> installing core, sidecar, modules, and webui"
 install -o root -g nsbc -m 0750 "$CORE_BIN"    "$PREFIX/nsbcd"
 install -o root -g nsbc -m 0750 "$CLI_BIN"     "$PREFIX/nsbc_cli"
 install -o root -g nsbc -m 0750 "$SIDECAR_BIN" "$PREFIX/nsbc-web"

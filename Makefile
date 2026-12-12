@@ -58,12 +58,12 @@ endif
 
 # =====================================================================
 # Auto-configure: if config.mk missing and configure script exists, run it.
-# Skip for clean / container packaging / console / verification goals so
+# Skip for clean / container packaging / webui / verification goals so
 # macOS or container-driven packaging never requires host Linux headers.
 # =====================================================================
 HAVE_CONFIGURE := $(wildcard ./configure)
 HAVE_CONFIG_MK := $(wildcard $(CONFIG_MK))
-NO_AUTOCONF_GOALS := clean web-clean build-console dev-docker dev-docker-down dev-docker-logs \
+NO_AUTOCONF_GOALS := clean web-clean build-webui dev-webui dev-docker dev-docker-down dev-docker-logs \
                      verify-packaging sync-systemd stage pkg-deb pkg-rpm pkg-tar \
                      pkg-docker pkg-docker-hostfw deb rpm tarball checksums
 
@@ -297,7 +297,7 @@ endif
 
 .PHONY: all check clean asan tsan ubsan debug install cli modules sync-mod \
         web web-acme web-check web-clean build-acme \
-        build build-core build-sidecar build-console \
+        build build-core build-sidecar build-webui dev-webui \
         dev-docker dev-docker-down dev-docker-logs \
         verify-packaging sync-systemd stage \
         pkg-deb pkg-rpm pkg-tar pkg-docker pkg-docker-hostfw \
@@ -494,12 +494,13 @@ DESTDIR ?=
 WITH_WEB ?= 1
 
 # ============================================================
-# 统一构建体系入口（core / sidecar / console 命名消歧，保留旧目标兼容）
+# 统一构建体系入口（core / sidecar / webui 命名消歧，保留旧目标兼容）
 #   NSBC_SIDECAR_FEATURES ?= acme   # 内网精简构建传空：NSBC_SIDECAR_FEATURES=
 #   ARCH                  ?= amd64  # amd64 | arm64
 #   DISTRO                ?= debian12 # debian12 | el9（stage / pkg-tar 用）
 # ============================================================
 NSBC_SIDECAR_FEATURES ?= acme
+WITH_WEBUI            ?= 1
 ARCH                  ?= amd64
 DISTRO                ?= debian12
 DOCKER_TAG            ?= nsbc:local
@@ -515,26 +516,30 @@ build-sidecar:
 	    cargo build --release --locked --bin nsbc-web; \
 	  fi
 
-build-console:
-	@echo "=== [console] pnpm build (web/ui2 -> web/static/ui2) ==="
-	@cd web/ui2 && CI=true pnpm install --frozen-lockfile && pnpm run build
+build-webui:
+	@bash scripts/build/build-webui.sh
 
-build: build-core build-sidecar build-console
+dev-webui:
+	@bash scripts/build/build-webui.sh --dev
 
-# 兼容既有开发快捷目标（指向 sidecar）
+build: build-core build-sidecar build-webui
+
+# 兼容既有开发快捷目标（指向 sidecar；WITH_WEBUI=1 时顺带编 UI2，缺 Node/Docker 仅警告不中断）
 web:
 	@echo "=== [sidecar] build (acme mode) ==="
-	$(MAKE) -C web build
+	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
+	$(MAKE) -C web build WITH_WEBUI=0
 	cp -f web/target/release/nsbc-web .
 	cp -rf web/static .
-	@echo "✅ nsbc-web + static → ./ (和 nsbcd/nsbc_cli 并列)"
+	@echo "✅ nsbc-web + static（含 ui2）→ ./ (和 nsbcd/nsbc_cli 并列)"
 
 web-acme:
 	@echo "=== [sidecar] build-acme (public ACME TLS-ALPN-01) ==="
-	$(MAKE) -C web build-acme
+	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
+	$(MAKE) -C web build-acme WITH_WEBUI=0
 	cp -f web/target/release/nsbc-web .
 	cp -rf web/static .
-	@echo "✅ nsbc-web + static → ./ (和 nsbcd/nsbc_cli 并列)"
+	@echo "✅ nsbc-web + static（含 ui2）→ ./ (和 nsbcd/nsbc_cli 并列)"
 
 web-check:
 	$(MAKE) -C web check

@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.7
 # ============================================================
-# NSBC 一体化生产镜像：core (nsbcd) + sidecar (nsbc-web) + console (Vue3)
+# NSBC 一体化生产镜像：core (nsbcd) + sidecar (nsbc-web) + webui (Vue3)
 # 三个编译阶段完全并行，互不污染层缓存：
 #   1) core-builder     -> nsbcd, nsbc_cli, mod/*.so
 #   2) sidecar-builder  -> nsbc-web（默认启用 --features acme）
-#   3) console-builder  -> web/static/ui2
+#   3) webui-builder    -> web/static/ui2
 #   4) runtime          -> 默认运行镜像（非 root nsbc，CAP_NET_BIND_SERVICE）
 #   5) runtime-hostfw   -> 生产宿主机网络镜像（含 nftables + CAP_NET_ADMIN）
 #
@@ -80,8 +80,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
          cargo build --release --locked --bin nsbc-web; \
        fi
 
-# ---------- Stage 3 (并行): 编译 Vue3 管理台 (console) ----------
-FROM ${NODE_IMAGE} AS console-builder
+# ---------- Stage 3 (并行): 编译 Vue3 网页管理界面 (webui) ----------
+FROM ${NODE_IMAGE} AS webui-builder
 
 ENV PNPM_STORE_DIR=/pnpm/store
 WORKDIR /build/web/ui2
@@ -107,7 +107,7 @@ ARG NSBC_VERSION=1.0.0
 ARG NSBC_GIT_SHA=unknown
 
 LABEL org.opencontainers.image.title="NSBC" \
-      org.opencontainers.image.description="NSBC unified SIP/Media SBC (core + sidecar + console)" \
+      org.opencontainers.image.description="NSBC unified SIP/Media SBC (core + sidecar + webui)" \
       org.opencontainers.image.version="${NSBC_VERSION}" \
       org.opencontainers.image.revision="${NSBC_GIT_SHA}" \
       org.opencontainers.image.licenses="Apache-2.0"
@@ -129,7 +129,7 @@ COPY --from=core-builder    /build/mod                       /opt/nsbc/mod
 COPY --from=core-builder    /build/conf                      /opt/nsbc/conf
 COPY --from=sidecar-builder /build/web/target/release/nsbc-web /opt/nsbc/nsbc-web
 COPY web/static                                              /opt/nsbc/web/static
-COPY --from=console-builder /build/web/static/ui2            /opt/nsbc/web/static/ui2
+COPY --from=webui-builder   /build/web/static/ui2            /opt/nsbc/web/static/ui2
 COPY packaging/docker/entrypoint.sh                          /opt/nsbc/entrypoint.sh
 
 # 独立非特权系统账号 nsbc（uid/gid 固定 1000，便于 bind mount 属主对齐）
