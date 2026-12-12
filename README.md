@@ -654,7 +654,7 @@ The root [Makefile](Makefile) exposes a unified set of targets across **core / s
 | | `make build` | Build all three layers (`build-core` + `build-sidecar` + `build-webui`) |
 | **Dev & Test** | `make dev-docker` | Start the local Docker dev stack (`https://127.0.0.1:8443`; use `dev-docker-logs` / `dev-docker-down` for logs/stop) |
 | | `make dev-webui` | Start the UI2 Vite HMR dev server (see [web/ui2/README.md](web/ui2/README.md)) |
-| | `make check` | Run C core unit tests (also supports `make asan check`, `make tsan check`, `make debug`) |
+| | `make check` | Run C core unit tests (also supports `make asan`, `make tsan`, `make debug`) |
 | **Packaging** | `make pkg-deb` / `make pkg-rpm` | Build Debian 12 `.deb` / EL9 `.rpm` packages into `dist/` (UI2 bundled automatically) |
 | | `make pkg-tar` | Build the generic Linux offline tarball (`dist/nsbc-<ver>-linux-<arch>.tar.gz`) |
 | | `make pkg-docker` | Build the production runtime image (use `make pkg-docker-hostfw` for host-firewall integration) |

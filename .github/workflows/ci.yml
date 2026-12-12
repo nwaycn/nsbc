@@ -10,6 +10,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# 最小权限原则：CI 仅需要只读仓库内容权限
+permissions:
+  contents: read
+
 jobs:
   verify-packaging:
     name: Verify Packaging & Scripts
@@ -22,10 +26,14 @@ jobs:
         run: ./scripts/build/render-systemd.sh --check
       - name: Shell & Python syntax check
         run: |
-          bash -n scripts/build/*.sh scripts/dev/*.sh scripts/release/*.sh \
+          bash -n scripts/build/*.sh scripts/dev/*.sh scripts/ops/*.sh scripts/release/*.sh \
                   packaging/common/scripts/*.sh packaging/docker/entrypoint.sh \
                   packaging/tarball/*.sh
-          python3 -m py_compile packaging/common/scripts/patch_config.py
+          python3 -m py_compile packaging/common/scripts/patch_config.py tools/ha_init.py
+      - name: Verify default config security baseline
+        run: |
+          grep -Eq '^[[:space:]]*force_register_ok:[[:space:]]*0([[:space:]]|$|#)' conf/nsbc.yaml
+          grep -Eq '^[[:space:]]*jwt_secret:[[:space:]]*""([[:space:]]|$|#)' conf/nsbc.yaml
 
   core:
     name: Core (C) Build & Test

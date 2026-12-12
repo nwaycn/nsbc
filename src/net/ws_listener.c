@@ -92,6 +92,11 @@ typedef struct ws_conn {
     int            closed;      /* 1=已关闭（ws_conn_alive 判死） */
     struct ws_conn *next;
 
+    /* ★ 真实对端地址（accept 时保存）：WS 桥的 src 在 b2b 层是 AF_UNSPEC
+     * + hidden conn*，安全围栏/封禁需要从这里还原客户端 IP。 */
+    struct sockaddr_storage peer;
+    socklen_t      peer_len;
+
     /* ── 内部私有（状态机 + 发送队列） ──────────────────── */
     int            worker_idx;   /* 所属 worker 下标 */
     int            close_notified; /* REQ-CALL-HANGUP-001：关闭回调只发一次 */
@@ -1092,6 +1097,13 @@ static void *ws_accept_thread(void *ud)
         c->fd = fd;
         c->ssl = ssl;
         c->rbio = rbio;
+        /* ★ 保存 accept 得到的真实对端地址（IPv4；sockaddr_in 兼容 storage） */
+        {
+            size_t cp = cli_len;
+            if (cp > sizeof(c->peer)) cp = sizeof(c->peer);
+            memcpy(&c->peer, &cli, cp);
+            c->peer_len = (socklen_t)cp;
+        }
         /* P2-2：TLS 连接先进握手态，由 worker 非阻塞推进；明文直接进 HTTP upgrade */
         c->state = ssl ? CS_TLS_HANDSHAKE : CS_HANDSHAKE;
         if (ssl) {
@@ -1462,6 +1474,19 @@ int ws_conn_alive(void *conn)
     }
     pthread_mutex_unlock(&g_ws.conn_mtx);
     return alive;
+}
+
+/* ==== ws_conn_peer_sa — 公开（安全围栏用）====
+ * 取 accept 时保存的真实对端地址。成功返回 1（out 为 AF_INET/AF_INET6），
+ * conn 无效 / 无 peer 信息返回 0。conn 惰性保留（不 free），裸指针可安全解引用。 */
+int ws_conn_peer_sa(void *conn, struct sockaddr_storage *out, socklen_t *out_len)
+{
+    if (!conn || !out) return 0;
+    ws_conn_t *c = (ws_conn_t *)conn;
+    if (c->peer_len == 0 || c->peer.ss_family == AF_UNSPEC) return 0;
+    memcpy(out, &c->peer, sizeof(*out));
+    if (out_len) *out_len = c->peer_len;
+    return 1;
 }
 
 /*

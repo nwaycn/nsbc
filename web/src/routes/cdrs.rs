@@ -8,12 +8,13 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::auth::Identity;
 use crate::db::{self, CdrQuery};
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, CoreApi};
@@ -64,8 +65,13 @@ fn default_limit() -> Option<u32> { Some(20) }
 ///   disposition=answered|failed|busy     → cause_text = ?
 ///   malicious=1|0                        → is_malicious filter（metadata JSON）
 ///   sort_by=duration|answer|caller|callee|start_time  sort_dir=asc|desc
+///
+/// ★ P1-32: 租户过滤强制生效 — JWT 的 tenant_id 必须匹配；
+///   L0 平台管理员（tenant=None）不受限。
 async fn list_cdrs<C: CoreApi + Clone + 'static>(
     State(st): State<Arc<AppState<C>>>,
+    /* ★ P1-32: 从 Identity 取 tenant_id */
+    Extension(Identity(access)): Extension<Identity>,
     Query(p): Query<CdrQueryParams>,
 ) -> ApiResult<Json<Value>> {
     let pool = st.db.pool().ok_or(ApiError::DbUnavailable)?;
@@ -85,6 +91,8 @@ async fn list_cdrs<C: CoreApi + Clone + 'static>(
         is_malicious: p.malicious,
         sort_by: p.sort_by,
         sort_dir: p.sort_dir,
+        /* ★ P1-32: tenant_id 进查询；None = 不追加过滤（L2 平台管理员跨租户）*/
+        tenant_id: access.tenant_id,
     };
     let (rows, total) = db::query_cdrs(pool, &q, backend)
         .await

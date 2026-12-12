@@ -15,10 +15,26 @@ SIP方法实现完整性审计.md
 /config/
 .worktrees/
 
-# Rust 构建产物
-/web/target
+# Rust 构建产物（覆盖所有子目录，避免示例/SDK target 误提交）
+**/target/
 /web/vendor
 /examples/event_client/python/__pycache__/
+
+# 通用日志、打包产物、临时备份与密钥（禁止误入库）
+*.log
+*.tar.gz
+*.tgz
+*.deb
+*.rpm
+*.bak
+*.py[cod]
+.DS_Store
+*.pem
+*.key
+*.secret
+.env
+.env.*
+/static/
 
 # Build artifacts (configure + make outputs)
 /config.mk
@@ -34,9 +50,9 @@ SIP方法实现完整性审计.md
 # scripts/ 是本地约定的已跟踪运维脚本目录（docker.sh 等），不忽略
 __pycache__/
 
-# 运行时产物（nsbc-web 边车自动生成）
-db/
-acme-cache/
+# 运行时产物（nsbc-web 边车自动生成，限定仓库根路径避免误伤 web/src/db/ 源码）
+/db/
+/acme-cache/
 
 # Website docs & drafts
 /website/SKILL.md

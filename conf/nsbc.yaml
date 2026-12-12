@@ -121,7 +121,7 @@ registrar:
   #
   # 生产环境必须显式配置。如果客户端未配置 SIP 密码，把这行改成 force_register_ok: 1
   # 排完后请务必改回 0，并在 Web 端给分机设置密码
-  force_register_ok: 1
+  force_register_ok: 0
 
   # ---- Expires 基础裁剪 ----
   # min_expires: 客户端发来的 expires 低于此值 → 423 Min-Expires 拒绝
@@ -234,7 +234,7 @@ web:
 
     # ---- intranet self-signed mode ----
     validity_days: 2                     # very short validity (security first), background auto-renew
-    san: "10.0.0.80"                    # comma-separated; empty = auto-fill bind IP + localhost
+    san: ""                              # comma-separated; empty = auto-fill bind IP + localhost
                                          # public mode appends domain to SAN list
     # renewal loop parameters (check every check_interval_secs)
     check_interval_secs: 3600            # default check interval: 1h
@@ -251,8 +251,8 @@ web:
     #   - port 8443 must be externally reachable (certmagic handles ACME challenge inside TLS handshake)
     #   - staging=true for first rollout (avoid production 5/week/domain rate limit)
     public: false                        # <- change to true to enable public ACME
-    domain: "nsbc.opensips.net.cn"           # <- real domain, Let's Encrypt uses this to sign
-    acme_email: "1354608370@qq.com"        # <- expiry/revocation notifications (can be empty but strongly recommended)
+    domain: ""                               # <- real domain, Let's Encrypt uses this to sign
+    acme_email: ""                           # <- expiry/revocation notifications (can be empty but strongly recommended)
     acme_cache_dir: "../acme-cache"      # <- account + cert cache (avoids re-request on restart)
     acme_staging: false                   # <- true for testing, false for production
 
@@ -267,7 +267,7 @@ web:
 auth:
   # JWT signing secret (>=32 bytes; production MUST replace with a random value!)
   # openssl rand -hex 32 -> 64-char hex
-  jwt_secret: "9b3dfd84a988ac85f1f21d42d50a046314932b49d738bb0e3fc3dd570d07f7bf99a8d042ddda65fb12285573ceed0832"
+  jwt_secret: ""
 
   # default account passwords (only effective when web_users table is empty; production must change DB explicitly)
   # priority: NSBC_DEFAULT_ADMIN_PW env > cfg here > hardcoded "Admin123"

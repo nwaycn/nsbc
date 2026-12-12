@@ -29,7 +29,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -270,6 +270,8 @@ pub struct RefundBody {
     /// 退款金额（正数，单位微元）
     pub delta_uc: i64,
     /// 操作员（可选，审计用）
+    /// 兼容旧请求字段：审计操作人强制取自已认证 JWT Identity，忽略客户端传入值
+    #[allow(dead_code)]
     pub operator: Option<String>,
     /// 退款备注/原因（可选，审计用）
     pub remark: Option<String>,
@@ -395,14 +397,15 @@ async fn topup_account<C: CoreApi + Clone + Send + Sync + 'static>(
 ///     core 侧通过 account_topup 同步，失败走 accounts.reload 安全网。
 async fn refund_account<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
+    Extension(id_ctx): Extension<crate::auth::Identity>,
     Path(id): Path<i64>,
     Json(body): Json<RefundBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     st.db.pool().ok_or(ApiError::DbUnavailable)?;
 
-    // 退款金额必须正数
-    if body.delta_uc <= 0 {
-        return Err(ApiError::BadRequest("delta_uc must be positive (refund amount)".into()));
+    // 退款金额必须正数且在合理上限内（防整数溢出）
+    if body.delta_uc <= 0 || body.delta_uc > 1_000_000_000_000_000 {
+        return Err(ApiError::BadRequest("delta_uc must be positive and within safe bounds".into()));
     }
 
     // Look up account first
@@ -410,10 +413,12 @@ async fn refund_account<C: CoreApi + Clone + Send + Sync + 'static>(
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("account not found".into()))?;
 
+    // 审计操作人强制取自已认证 JWT Identity，不可信客户端传入字段
+    let actor = id_ctx.0.sub.as_str();
     let row = st.db.refund_account(
         id,
         body.delta_uc,
-        body.operator.as_deref(),
+        Some(actor),
         body.remark.as_deref(),
     ).await.map_err(|e| {
         match e {
@@ -431,7 +436,7 @@ async fn refund_account<C: CoreApi + Clone + Send + Sync + 'static>(
     }
 
     let _ = st.db.insert_config_history(
-        body.operator.as_deref().unwrap_or("api"), "refund",
+        actor, "refund",
         &format!("balances/{}", row.id),
         Some(&format!("balance_uc={}", acct.balance_uc)),
         &format!("balance_uc={} refund_delta={} remark={}", row.balance_uc, body.delta_uc, body.remark.as_deref().unwrap_or("")),
@@ -441,8 +446,9 @@ async fn refund_account<C: CoreApi + Clone + Send + Sync + 'static>(
 }
 
 /// PUT /balances/:id — update account (description + credit_limit only; balance managed by billing system)
-async fn update_account<C: CoreApi + Clone + Send + Sync>(
+async fn update_account<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
+    Extension(id_ctx): Extension<crate::auth::Identity>,
     Path(id): Path<i64>,
     Json(body): Json<AccountCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -452,8 +458,11 @@ async fn update_account<C: CoreApi + Clone + Send + Sync>(
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("account not found".into()))?;
 
+    // 信用额度变更同步推送到 Core 内存计费态，避免与 DB 长期漂移
+    sync::spawn_push(st.clone(), sync::Kind::Accounts);
+
     let _ = st.db.insert_config_history(
-        "api", "update",
+        &id_ctx.0.sub, "update",
         &format!("balances/{}", row.id),
         None,
         &format!("description={}, credit_limit_uc={}", row.description, row.credit_limit_uc),

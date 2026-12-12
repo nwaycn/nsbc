@@ -37,7 +37,7 @@ services:
       - NSBC_RECORDING_PATH=/var/lib/nsbc/recordings
       - RUST_LOG=info
     volumes:
-      - /etc/nsbc/nsbc.yaml:/opt/nsbc/conf/nsbc.yaml
+      - /etc/nsbc/nsbc.yaml:/opt/nsbc/conf/nsbc.yaml:ro
       - /etc/nsbc/jwt.secret:/etc/nsbc/jwt.secret:ro
       - /var/lib/nsbc/db:/opt/nsbc/db
       - /var/lib/nsbc/tls:/opt/nsbc/tls

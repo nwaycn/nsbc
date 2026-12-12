@@ -9,6 +9,9 @@
 //!
 //! Only carries required session claims: sub (account name), role (0/1/2), iat/exp, jti, typ.
 //! Does NOT carry any sensitive information (tokens may appear in gateway logs, REQ-WEB-018).
+//!
+//! ★ P1-32: tenant_id 新增 — None 表示平台管理员（L2），可跨租户；
+//!   Some(id) 表示租户内账号（L0/L1），查询必须追加 tenant_id 过滤。
 
 use std::time::Duration;
 
@@ -44,6 +47,10 @@ impl TokenKind {
 pub struct Claims {
     pub sub: String,
     pub role: u8,
+    /// ★ P1-32: None=平台管理员（L0），Some(id)=租户内账号（L1/L2）。
+    /// 用 Option 而非默认 0 —— 区分"未设置"与"租户 0"（合法租户从 1 起）。
+    #[serde(default)]
+    pub tenant_id: Option<i64>,
     pub iat: u64,
     pub exp: u64,
     pub jti: String,
@@ -105,24 +112,40 @@ impl TokenSvc {
 
     /// Sign a pair of tokens; returns (access, refresh) each as (string, payload),
     /// caller is responsible for registering refresh jti into the server-side session table.
+    /// ★ P1-32: tenant_id 必须显式传入；L2 平台管理员传 None。
     pub fn issue_pair(
         &self,
         sub: &str,
         role: u8,
+        tenant_id: Option<i64>,
         now: u64,
     ) -> ((String, Claims), (String, Claims)) {
         (
-            self.issue(sub, role, TokenKind::Access, now),
-            self.issue(sub, role, TokenKind::Refresh, now),
+            self.issue(sub, role, tenant_id, TokenKind::Access, now),
+            self.issue(sub, role, tenant_id, TokenKind::Refresh, now),
         )
     }
 
     /// RW-C3 hardening: issue a short-lived step-up token (60s) for L2 ops.
-    pub fn issue_step_up(&self, sub: &str, role: u8, now: u64) -> (String, Claims) {
-        self.issue(sub, role, TokenKind::StepUp, now)
+    /// ★ P1-32: 同步带 tenant_id。
+    pub fn issue_step_up(
+        &self,
+        sub: &str,
+        role: u8,
+        tenant_id: Option<i64>,
+        now: u64,
+    ) -> (String, Claims) {
+        self.issue(sub, role, tenant_id, TokenKind::StepUp, now)
     }
 
-    fn issue(&self, sub: &str, role: u8, kind: TokenKind, now: u64) -> (String, Claims) {
+    fn issue(
+        &self,
+        sub: &str,
+        role: u8,
+        tenant_id: Option<i64>,
+        kind: TokenKind,
+        now: u64,
+    ) -> (String, Claims) {
         let ttl = match kind {
             TokenKind::Access => self.access_ttl,
             TokenKind::Refresh => self.refresh_ttl,
@@ -131,6 +154,7 @@ impl TokenSvc {
         let claims = Claims {
             sub: sub.to_string(),
             role,
+            tenant_id,
             iat: now,
             exp: now.saturating_add(ttl.as_secs()),
             jti: new_jti(),
@@ -208,22 +232,32 @@ mod tests {
     #[test]
     fn issue_and_verify_roundtrip() {
         let t = svc();
-        let ((at, ac), (rt, rc)) = t.issue_pair("u0", 0, 1000);
+        let ((at, ac), (rt, rc)) = t.issue_pair("u0", 0, None, 1000);
         assert_eq!(ac.typ, "a");
         assert_eq!(rc.typ, "r");
         assert_eq!(ac.jti.len(), 32);
         assert_ne!(ac.jti, rc.jti);
         let v = t.verify(&at, TokenKind::Access, 1001).unwrap();
         assert_eq!(v, ac);
+        assert!(v.tenant_id.is_none()); // L0 平台管理员
         // access TTL=900: 1000+900=1900 (refresh is 1000+28800)
         assert_eq!(v.exp, 1900);
         assert_eq!(t.verify(&rt, TokenKind::Refresh, 1001).unwrap(), rc);
     }
 
     #[test]
+    fn tenant_id_roundtrip() {
+        let t = svc();
+        let ((at, _), _) = t.issue_pair("u1", 1, Some(42), 2000);
+        let v = t.verify(&at, TokenKind::Access, 2001).unwrap();
+        assert_eq!(v.tenant_id, Some(42));
+        assert_eq!(v.role, 1);
+    }
+
+    #[test]
     fn rejects_wrong_kind_crossuse() {
         let t = svc();
-        let ((at, _), (rt, _)) = t.issue_pair("u0", 0, 1000);
+        let ((at, _), (rt, _)) = t.issue_pair("u0", 0, None, 1000);
         assert_eq!(
             t.verify(&rt, TokenKind::Access, 1001),
             Err(TokenError::WrongKind)
@@ -237,7 +271,7 @@ mod tests {
     #[test]
     fn rejects_expiry_at_boundary() {
         let t = svc();
-        let ((at, ac), _) = t.issue_pair("u0", 0, 1000);
+        let ((at, ac), _) = t.issue_pair("u0", 0, None, 1000);
         // exp boundary: now < exp means valid; now == exp means expired
         assert!(t.verify(&at, TokenKind::Access, ac.exp - 1).is_ok());
         assert_eq!(
@@ -249,7 +283,7 @@ mod tests {
     #[test]
     fn rejects_tampered_and_malformed() {
         let t = svc();
-        let ((at, _), _) = t.issue_pair("u0", 0, 1000);
+        let ((at, _), _) = t.issue_pair("u0", 0, None, 1000);
         let mut parts: Vec<String> = at.split('.').map(str::to_string).collect();
         // Flip first char of signature field: unpadded base64 has ignore bits in last block, changing last char may
         // cause direct decode failure (Malformed); first char 6 bits all participate, so always valid decode but signature fails.
@@ -284,7 +318,7 @@ mod tests {
             Duration::from_secs(28800),
         )
         .unwrap();
-        let ((at, _), _) = t1.issue_pair("u0", 0, 1000);
+        let ((at, _), _) = t1.issue_pair("u0", 0, None, 1000);
         assert_eq!(
             t2.verify(&at, TokenKind::Access, 1001),
             Err(TokenError::BadSignature)

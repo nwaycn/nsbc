@@ -115,9 +115,9 @@ install -d -o root -g root -m 0755 \
     "$PREFIX" "$PREFIX/conf" "$PREFIX/web" "$PREFIX/mod" "$PREFIX/web/static"
 install -d -o nsbc -g nsbc -m 0750 \
     "$PREFIX/tls" "$PREFIX/logs" "$PREFIX/db" "$PREFIX/data" "$PREFIX/data/snapshots" \
-    "$STATE_DIR" "$STATE_DIR/recordings" "$STATE_DIR/acme-cache" \
+    "$PREFIX/geo" "$STATE_DIR" "$STATE_DIR/recordings" "$STATE_DIR/acme-cache" \
     /var/log/nsbc /var/cache/nsbc-geoip
-install -d -o nsbc -g nsbc -m 0755 "$RUN_DIR"
+install -d -o nsbc -g nsbc -m 0750 "$RUN_DIR"
 install -d -o root -g nsbc -m 0750 "$ETC_DIR"
 
 # ---- 2. 二进制、动态模块与控制台静态资源 ----
@@ -158,12 +158,21 @@ render_config() {
             --ip "$IP" \
             --web-bind "0.0.0.0:443" \
             --db-dsn "sqlite://$PREFIX/db/web.db" \
-            --recording-dir "$STATE_DIR/recordings"
+            --recording-dir "$STATE_DIR/recordings" \
+            --set "web.tls.acme_cache_dir=$STATE_DIR/acme-cache"
     else
-        # 无 python3 时的纯 sed 兜底
+        # 无 python3 时的纯 sed 兜底（先校验 IP 与目录仅含安全字符，防 sed 分隔符注入）
+        case "$IP" in
+            ''|*[!0-9a-fA-F.:_-]*) echo "invalid --ip: $IP" >&2; exit 2 ;;
+        esac
+        case "$STATE_DIR" in
+            ''|*[!0-9a-zA-Z./_-]*) echo "invalid STATE_DIR: $STATE_DIR" >&2; exit 2 ;;
+        esac
         cp -f "$SRC/conf/nsbc.yaml" "$dst"
         sed -i "s|^\([[:space:]]*san:[[:space:]]*\)\"[^\"]*\"|\1\"$IP\"|" "$dst"
         sed -i "s|^\([[:space:]]*jwt_secret:[[:space:]]*\)\"[^\"]*\"|\1\"\"|" "$dst"
+        sed -i "s|^\([[:space:]]*force_register_ok:[[:space:]]*\)[0-9]*|\10|" "$dst"
+        sed -i "s|^\([[:space:]]*acme_cache_dir:[[:space:]]*\)\"[^\"]*\"|\1\"$STATE_DIR/acme-cache\"|" "$dst"
     fi
     chown root:nsbc "$dst"
     chmod 0640 "$dst"
@@ -177,14 +186,18 @@ else
     render_config "$PREFIX/conf/nsbc.yaml"
 fi
 
-# ---- 4. JWT 签名密钥（仅不存在时生成）----
+# ---- 4. JWT 签名密钥（仅不存在时生成，umask 077 防权限竞态）----
 echo "==> ensuring JWT secret"
 if [ ! -s "$ETC_DIR/jwt.secret" ]; then
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -hex 32 | tr -d '\n' > "$ETC_DIR/jwt.secret"
-    else
-        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$ETC_DIR/jwt.secret"
-    fi
+    (
+        umask 077
+        install -o root -g nsbc -m 0640 /dev/null "$ETC_DIR/jwt.secret"
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 32 | tr -d '\n' > "$ETC_DIR/jwt.secret"
+        else
+            head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$ETC_DIR/jwt.secret"
+        fi
+    )
     echo "    generated a new secret at $ETC_DIR/jwt.secret"
 else
     echo "    keeping existing secret at $ETC_DIR/jwt.secret"

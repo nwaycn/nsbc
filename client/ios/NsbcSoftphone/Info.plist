@@ -28,11 +28,6 @@
     <string>语音通话需要使用麦克风采集音频。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>软电话需要访问局域网内的 NSBC 服务器。</string>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsArbitraryLoads</key>
-        <true/>
-    </dict>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UISupportedInterfaceOrientations</key>

@@ -386,12 +386,19 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
-            o[0] == 0
-                || o[0] == 10
-                || o[0] == 127
-                || (o[0] == 172 && (o[1] & 0xf0) == 16)
-                || (o[0] == 192 && o[1] == 168)
-                || (o[0] == 169 && o[1] == 254)
+            o[0] == 0                                          // 0.0.0.0/8 未指定
+                || o[0] == 10                                  // 10.0.0.0/8 私网
+                || o[0] == 127                                 // 127.0.0.0/8 环回
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)        // 100.64.0.0/10 CGNAT / 云元数据 (100.100.100.200)
+                || (o[0] == 169 && o[1] == 254)                // 169.254.0.0/16 链路本地 / 云元数据
+                || (o[0] == 172 && (o[1] & 0xf0) == 16)        // 172.16.0.0/12 私网
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)     // 192.0.0.0/24 IETF 协议保留
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)     // 192.0.2.0/24 TEST-NET-1
+                || (o[0] == 192 && o[1] == 168)                // 192.168.0.0/16 私网
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 基准测试段
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)  // 198.51.100.0/24 TEST-NET-2
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)   // 203.0.113.0/24 TEST-NET-3
+                || o[0] >= 224                                 // 224.0.0.0/4 组播 & 240.0.0.0/4 保留/广播
         }
         std::net::IpAddr::V6(v6) => {
             let o = v6.octets();
@@ -399,12 +406,16 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
             let unspecified = o.iter().all(|b| *b == 0);
             let unique_local = (o[0] & 0xfe) == 0xfc;                 // fc00::/7
             let link_local = o[0] == 0xfe && (o[1] & 0xc0) == 0x80;   // fe80::/10
+            let multicast = o[0] == 0xff;                             // ff00::/8
+            let nat64 = o[0] == 0x00 && o[1] == 0x64 && o[2] == 0xff && o[3] == 0x9b; // 64:ff9b::/96
+            let six_to_four = o[0] == 0x20 && o[1] == 0x02;           // 2002::/16
             let v4_mapped = o[..10].iter().all(|b| *b == 0) && o[10] == 0xff && o[11] == 0xff;
             let mapped_forbidden = v4_mapped
                 && is_forbidden_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
                     o[12], o[13], o[14], o[15],
                 )));
-            loopback || unspecified || unique_local || link_local || mapped_forbidden
+            loopback || unspecified || unique_local || link_local || multicast
+                || nat64 || six_to_four || mapped_forbidden
         }
     }
 }

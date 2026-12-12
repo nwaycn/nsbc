@@ -11,6 +11,7 @@
 #include "nsbc_id.h"    /* nsbc_rand_token — 401/403 响应自动生成 To tag */
 #include "sip_txn.h"
 #include "security.h"   /* security_check_fence — REGISTER 也走全局围栏（deny + allow + method 禁用） */
+#include "endpoints.h"  /* ★ REG-FIX: ep_auth_backend_down — 区分后端故障与用户不存在 */
 #include "uDS_client.h"
 #include "log.h"
 #include "net_sock.h"
@@ -19,6 +20,8 @@
 /* signaling.c：从 AF_UNSPEC nsbc_sa_t padding 提取 ws_conn*
  * （WS/WSS REGISTER 的 src 藏有 conn 指针，见 sig_ws_bridge_rx） */
 extern void *sig_ws_bridge_conn_from_sa(const nsbc_sa_t *sa);
+/* signaling.c：WS 桥 src → 真实对端 sockaddr（安全围栏按 IP 判定用） */
+extern int sig_ws_src_real_sa(const nsbc_sa_t *src, nsbc_sa_t *out);
 
 #include <cjson/cJSON.h>
 #include <arpa/inet.h>
@@ -767,8 +770,22 @@ int reg_on_register(sip_tr_proto_t proto, const nsbc_sa_t *src,
         if (toh_pre && sip_hdr_parse_addr(toh_pre) == NSBC_OK && toh_pre->u.addr.uri.user.p)
             snprintf(f_to, sizeof(f_to), "%.*s", (int)toh_pre->u.addr.uri.user.len, toh_pre->u.addr.uri.user.p);
 
+        /* ★ WS 桥 src 是 AF_UNSPEC + hidden ws_conn* —— 围栏需要真实对端 IP，
+         * 否则配了 allow CIDR 时 WebRTC 注册必然 allowlist-miss 被静默丢弃。 */
+        nsbc_sa_t fence_src;
+        const nsbc_sa_t *fsrc = sig_ws_src_real_sa(src, &fence_src) ? &fence_src : src;
+        char fence_ip[INET6_ADDRSTRLEN] = "-";
+        if (fsrc) {
+            if (fsrc->ss.ss_family == AF_INET) {
+                struct sockaddr_in *fsin = (struct sockaddr_in *)&fsrc->ss;
+                inet_ntop(AF_INET, &fsin->sin_addr, fence_ip, sizeof(fence_ip));
+            } else if (fsrc->ss.ss_family == AF_INET6) {
+                struct sockaddr_in6 *fsin6 = (struct sockaddr_in6 *)&fsrc->ss;
+                inet_ntop(AF_INET6, &fsin6->sin6_addr, fence_ip, sizeof(fence_ip));
+            }
+        }
         security_fence_ctx_t fctx = {0};
-        fctx.src    = (const struct sockaddr *)src;
+        fctx.src    = (const struct sockaddr *)fsrc;
         fctx.method = SIP_M_REGISTER;
         fctx.ua     = f_ua[0]   ? f_ua   : NULL;
         fctx.caller = f_from[0] ? f_from : NULL;
@@ -778,8 +795,8 @@ int reg_on_register(sip_tr_proto_t proto, const nsbc_sa_t *src,
             llog(LOG_INFO, "reg",
                  "REGISTER → drop by security fence hit=%d"
                  " aor=%s from=%s src_ip=%s ua=%s",
-                 fctx.hit, f_to, f_from, src_ip, f_ua);
-            security_fence_log_drop(fctx.hit, src_ip, f_ua, "REGISTER", f_from, f_to);
+                 fctx.hit, f_to, f_from, fence_ip, f_ua);
+            security_fence_log_drop(fctx.hit, fence_ip, f_ua, "REGISTER", f_from, f_to);
             _rc = NSBC_OK; goto reg_out;  /* silent drop，不回任何响应 */
         }
     }
@@ -953,6 +970,22 @@ int reg_on_register(sip_tr_proto_t proto, const nsbc_sa_t *src,
                                    u->user.p, u->user.len, dig.ha1_ud);
         }
         if (!skip_ha1_check && !ha1_found) {
+            /* ★ REG-FIX: 必须区分"后端不可用"与"用户不存在"。
+             * ha1_cb 在 UDS 未连接/超时/DB 报错时同样返回 NULL，之前一律
+             * silent drop → 后端一抖，所有合法分机静默注册失败，客户端只
+             * 能超时，运维也无法从 SIP 侧判断根因。
+             * RFC 3261 §21.5.4：临时故障回 503 + Retry-After，客户端会重试。 */
+            if (ep_auth_backend_down()) {
+                char extra_503[64];
+                snprintf(extra_503, sizeof(extra_503), "Retry-After: %d\r\n",
+                         r->cfg.retry_after_s);
+                llog(LOG_WARN, "reg",
+                     "REGISTER → 503: auth backend unavailable "
+                     "aor=%s realm=%s src_ip=%s (UDS/DB down, not a user-exists verdict)",
+                     aor, reg_realm, src_ip);
+                respond(r, proto, src, m, 503, extra_503, NULL, 0, txn);
+                _rc = NSBC_OK; goto reg_out;
+            }
             /* 用户不存在 → silent drop（既不发 401 也不发 403） */
             llog(LOG_NOTICE, "reg",
                  "REGISTER → silent drop: user NOT FOUND "
@@ -1380,15 +1413,20 @@ reg_auth_ok:
              * 每条都命中 NAT → 日志刷屏。但 public_contact 变了（端口变）必须打新的。 */
             {
                 /* P1: static __thread — 每个 worker 线程独立节流，避免跨线程竞态。
-                 * GCC 要求函数内 __thread 必须配 static（file-scope 隐式有 static）。 */
+                 * GCC 要求函数内 __thread 必须配 static（file-scope 隐式有 static）。
+                 * ★ P1-28 FIX: strncpy 移到 strcmp 之前 + 显式写终止符。原实现
+                 * strcmp 在 strncpy 之前 → 第一次进入 last_aor=""（BSS 零初始化）
+                 * 能正常返回 false；但如果 b.aor/contact 长度 >= 目标缓冲大小，
+                 * strncpy 不会加 '\0'，下一次 strcmp 越界读栈内存。 */
                 static __thread char last_aor[128];
                 static __thread char last_pub[256];
                 static __thread uint64_t last_log_ms;
                 uint64_t now_ms = now * 1000ULL;
+                /* 先比较再更新缓存（snprintf 保证 '\0' 终止，避免先覆写导致 same 恒为 1） */
                 int same = (strcmp(last_aor, b.aor) == 0 && strcmp(last_pub, b.public_contact) == 0);
                 if (!same || now_ms - last_log_ms > 30000) {
-                    strncpy(last_aor, b.aor, sizeof(last_aor) - 1);
-                    strncpy(last_pub, b.public_contact, sizeof(last_pub) - 1);
+                    snprintf(last_aor, sizeof(last_aor), "%s", b.aor);
+                    snprintf(last_pub, sizeof(last_pub), "%s", b.public_contact);
                     last_log_ms = now_ms;
                     llog(LOG_DEBUG, "reg",
                          "NAT detected contact=%s → public_contact=%s src=%s via_recv=%s",

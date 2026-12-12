@@ -456,8 +456,9 @@ func (e *AIEngine) handleVAD(ctx context.Context, ev *VadEvent) {
 	case "SILENCE":
 		log.Printf("[vad] SILENCE call_key=%s rms=%d", ev.CallKey, ev.RMS)
 		sess.mu.Lock()
-		if sess.AIMuted {
-			sess.mu.Unlock()
+		wasMuted := sess.AIMuted
+		sess.mu.Unlock()
+		if wasMuted {
 			if err := e.http.UUIDMute(ctx, callID, false, 1); err != nil {
 				log.Printf("[vad] ⚠️  mute off failed: %v", err)
 			} else {

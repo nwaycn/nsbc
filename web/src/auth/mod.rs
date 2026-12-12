@@ -130,7 +130,7 @@ impl AuthSvc {
         } else {
             AccountStore::parse(&accounts_text)?
         };
-        Self::build_from_parts(secret, accounts, None, None)
+        Self::build_from_parts(secret, accounts, None, None, None)
     }
 
     /// Construct from WebConfig::AuthSection (env > file > cfg > fail-closed).
@@ -216,6 +216,7 @@ impl AuthSvc {
         Self::build_from_parts(
             secret, accounts,
             cfg.access_ttl_secs, cfg.refresh_ttl_secs,
+            if cfg.audit_file.trim().is_empty() { None } else { Some(cfg.audit_file.as_str()) },
         )
     }
 
@@ -231,6 +232,7 @@ impl AuthSvc {
         accounts: AccountStore,
         cfg_access_ttl: Option<u64>,
         cfg_refresh_ttl: Option<u64>,
+        cfg_audit_file: Option<&str>,
     ) -> Result<AuthSvc, String> {
         if accounts.is_empty() {
             tracing::warn!(
@@ -262,11 +264,15 @@ impl AuthSvc {
             rl_ext: env_u64_or("NSBC_RL_EXT_PER_MIN", 6000)? as u32,
             window_secs: 60,
         };
-        let audit = match std::env::var("NSBC_AUDIT_FILE") {
-            Ok(p) if !p.is_empty() => AuditLog::open(&p)?,
-            _ => {
+        let audit_path = std::env::var("NSBC_AUDIT_FILE")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| cfg_audit_file.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        let audit = match audit_path {
+            Some(p) => AuditLog::open(&p)?,
+            None => {
                 tracing::warn!(
-                    "NSBC_AUDIT_FILE not set; security audit log disabled \
+                    "NSBC_AUDIT_FILE / auth.audit_file not set; security audit log disabled \
                      (configure an append-only file for production)"
                 );
                 AuditLog::disabled()

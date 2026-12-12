@@ -114,21 +114,28 @@ static int cfg_pull_all_once(char *out_err, size_t err_sz)
 {
     /* 1. 发请求 */
     static const char req[] = "{\"cmd\":\"cfg.pull_all\"}";
-    /* 512KB — 8 张表（extensions/gateways/trunks/dialplan_rules/sip_profiles/
-     * queues/ivr_menus/security_blacklist）按最宽松估 ≈ 400KB；
-     * uds_request resp_cap 会截断，给足空间避免半截 JSON */
-    char resp[512 * 1024];
-    int rc = uds_request(req, UDS_REQ_TIMEOUT_MS, resp, sizeof(resp));
+    /* ★ P1-24 FIX: 512KB 栈缓冲 → 堆分配。on_signal 在 reactor 线程，
+     * reactor 栈默认 8MB（通常更小），512KB + cJSON 解析栈叠加易溢出；
+     * 且 reactor 内联执行会阻塞 UDP epoll 事件循环 ~2s。 */
+    const size_t resp_cap = 512u * 1024u;
+    char *resp = (char *)malloc(resp_cap);
+    if (!resp) {
+        if (out_err && err_sz > 0) snprintf(out_err, err_sz, "OOM");
+        return NSBC_ERR;
+    }
+    int rc = uds_request(req, UDS_REQ_TIMEOUT_MS, resp, (int)resp_cap);
     if (rc != NSBC_OK) {
+        free(resp);
         if (out_err && err_sz > 0)
             snprintf(out_err, err_sz, "uds_request failed rc=%d", rc);
         return NSBC_ERR;
     }
     /* 确认响应有 NUL 结尾（uds_request 应该保证，但防御性校验） */
-    resp[sizeof(resp) - 1] = '\0';
+    resp[resp_cap - 1] = '\0';
 
     /* 2. 解析 JSON */
     cJSON *root = cJSON_Parse(resp);
+    free(resp);  /* ★ P1-24: 尽早释放大缓冲，JSON parse 完立即没用了 */
     if (!root) {
         if (out_err && err_sz > 0) snprintf(out_err, err_sz, "cJSON parse failed");
         return NSBC_ERR;

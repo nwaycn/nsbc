@@ -305,7 +305,7 @@ app.component('ext-webhooks', {
 // =============================================================================
 // 外部 API 使用说明页 + 高可用配置指南
 // —— 外部 API 数据从后端 GET /api/v1/ext-docs 动态拉取
-// —— HA 配置内容来自 conf/ha配置.md（Active-Standby 双机主备模型）
+// —— HA 配置内容来自 docs/ha-guide.md（Active-Standby 双机主备模型）
 // =============================================================================
 
 app.component('ext-api-guide', {
@@ -392,7 +392,7 @@ app.component('ext-api-guide', {
           <div class="bg-gray-50 border rounded-lg p-4 mb-4">
             <el-alert type="warning" :closable="false" show-icon>
               <b>双机主备（Active-Standby）模式</b> —— VIP 漂移由外部 keepalived / HAProxy 执行，本进程只出角色状态 + 信令门控。
-              完整细节见项目文档 <code>conf/ha配置.md</code>。
+              完整细节见项目文档 <code>docs/ha-guide.md</code>。
             </el-alert>
           </div>
 

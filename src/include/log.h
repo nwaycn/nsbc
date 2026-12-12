@@ -39,6 +39,7 @@ int log_audit_open(const char *path);
 void log_set_level(log_level_t level);
 log_level_t log_get_level(void);  /* 当前级别（供 console loglevel 回显） */
 void log_set_rotate(long long max_bytes, int keep);  /* size-based self-rotate; 0 bytes = off */
+void log_reopen(void); /* 外部 SIGHUP 接管时显式触发日志文件重开 */
 void log_stop(void); /* 排空并停日志线程 */
 
 /* 工作线程显式登记（worker/net/timer 线程创建时调用，退出时 detach） */

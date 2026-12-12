@@ -39,6 +39,7 @@ typedef struct esl_conn {
     int authed;            /* 1=已认证 */
     char buf[ESL_BUF_MAX]; /* 接收缓冲 */
     int  buf_len;
+    pthread_mutex_t out_lock;  /* 保护 out/out_len，锁序恒为 g_conn_lock -> out_lock */
     char out[ESL_BUF_MAX * 2]; /* 发送缓冲（可能多条事件） */
     int  out_len;
     struct esl_conn *next;
@@ -72,39 +73,44 @@ static uint64_t g_events_fired = 0;
 static void conn_send(esl_conn_t *c, const char *data, int len)
 {
     if (!c || !data || len <= 0) return;
-    if (c->out_len + len > (int)sizeof(c->out)) {
-        return; /* 缓冲满，丢弃这次 push，下次再推 */
+    pthread_mutex_lock(&c->out_lock);
+    if (c->out_len + len <= (int)sizeof(c->out)) {
+        memcpy(c->out + c->out_len, data, (size_t)len);
+        c->out_len += len;
     }
-    memcpy(c->out + c->out_len, data, len);
-    c->out_len += len;
+    pthread_mutex_unlock(&c->out_lock);
 }
 
 static int conn_flush(esl_conn_t *c)
 {
-    ssize_t n;
-    if (!c || c->out_len <= 0) return 0;
-    n = write(c->fd, c->out, c->out_len);
+    if (!c) return 0;
+    pthread_mutex_lock(&c->out_lock);
+    if (c->out_len <= 0) {
+        pthread_mutex_unlock(&c->out_lock);
+        return 0;
+    }
+    ssize_t n = write(c->fd, c->out, (size_t)c->out_len);
     if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        int err = errno;
+        pthread_mutex_unlock(&c->out_lock);
+        if (err == EAGAIN || err == EWOULDBLOCK)
             return 0;
         return -1;
     }
     if (n < c->out_len) {
-        memmove(c->out, c->out + n, c->out_len - n);
-        c->out_len -= n;
+        memmove(c->out, c->out + n, (size_t)(c->out_len - n));
+        c->out_len -= (int)n;
     } else {
         c->out_len = 0;
     }
+    pthread_mutex_unlock(&c->out_lock);
     return 0;
 }
 
 static void conn_close(esl_conn_t *c)
 {
     if (!c) return;
-    /* ★ P0-3 RACE-FIX: 先摘 reactor slot，再释放连接对象。
-     * 同一 epoll batch 可能对同一 fd 同时派发 IN+HUP；若不清 slots[fd]，
-     * 第二个事件会拿到已 free 的 arg 再次进入回调 → UAF。
-     * reactor_del 会先置 slots[fd].cb/arg=NULL，后续 dispatch 直接跳过。 */
+    /* ★ P0-3 RACE-FIX: 先摘 reactor slot，再释放连接对象。 */
     if (g_reactor)
         reactor_del((reactor_t *)g_reactor, c->fd);
     pthread_mutex_lock(&g_conn_lock);
@@ -114,6 +120,7 @@ static void conn_close(esl_conn_t *c)
         *pp = c->next;
         close(c->fd);
         g_client_count--;
+        pthread_mutex_destroy(&c->out_lock);
         free(c);
     }
     pthread_mutex_unlock(&g_conn_lock);
@@ -156,7 +163,7 @@ const char *esl_event_class_to_name(uint32_t bit)
  * 命令执行：tokenize → cmd_execute（用项目注册表 API）
  * ================================================================ */
 
-/* io_printf 回调（给 cmd_ctx_t 用）——命令处理函数的输出通过这个写回连接 */
+/* io_printf 回调（给 cmd_ctx_t 用）——钳制 vsnprintf 截断长度，防止越界读栈内存 */
 static int conn_io_cb(void *ud, const char *fmt, ...)
 {
     esl_conn_t *c = (esl_conn_t *)ud;
@@ -165,7 +172,10 @@ static int conn_io_cb(void *ud, const char *fmt, ...)
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    if (n > 0) conn_send(c, tmp, n);
+    if (n > 0) {
+        int send_len = (size_t)n < sizeof(tmp) ? n : (int)(sizeof(tmp) - 1);
+        conn_send(c, tmp, send_len);
+    }
     return n;
 }
 
@@ -208,11 +218,16 @@ static int exec_api(esl_conn_t *c, const char *line)
         return 0;
     }
 
+    if (!c->authed) {
+        conn_send(c, "-ERR authentication required\n\n", 30);
+        return 0;
+    }
+
     cmd_ctx_t cx;
     memset(&cx, 0, sizeof(cx));
     cx.uid = c;
-    cx.authed_level = c->authed ? CMD_L2_ADMIN : CMD_L1_MONITOR;
-    cx.l2_confirmed = c->authed;
+    cx.authed_level = CMD_L2_ADMIN;
+    cx.l2_confirmed = 1;
     cx.io_printf = conn_io_cb;
     cx.io_ud = c;
 
@@ -242,7 +257,16 @@ static int exec_api(esl_conn_t *c, const char *line)
 
 static int parse_event_cmd(esl_conn_t *c, const char *line)
 {
-    if (strncmp(line, "event plain", 11) == 0) {
+    int is_event = (strncmp(line, "event plain", 11) == 0);
+    int is_noevents = (strncmp(line, "noevents", 8) == 0);
+    if (!is_event && !is_noevents)
+        return -1;
+    /* ★ P1-25 FIX: 仅针对 event/noevents 拦截未认证连接，避免越界截胡其他命令 */
+    if (!c->authed) {
+        conn_send(c, "-ERR authentication required\n\n", 30);
+        return 0;
+    }
+    if (is_event) {
         uint32_t bits = 0;
         const char *p = line + 11;
         while (*p) {
@@ -280,8 +304,17 @@ static int parse_auth_cmd(esl_conn_t *c, const char *line)
     }
     const char *pw = line + 4;
     while (*pw == ' ') pw++;
-    /* TODO: 后续改 constant-time compare（CRYPTO_memcmp）防时序攻击 */
-    if (strcmp(pw, g_password) == 0) {
+    /* 常量时间比较，避免密码长度/前缀时序侧信道 */
+    size_t a_len = strlen(pw);
+    size_t b_len = strlen(g_password);
+    size_t max_len = a_len > b_len ? a_len : b_len;
+    unsigned char diff = (unsigned char)(a_len != b_len);
+    for (size_t i = 0; i < max_len; ++i) {
+        unsigned char ca = i < a_len ? (unsigned char)pw[i] : 0;
+        unsigned char cb = i < b_len ? (unsigned char)g_password[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    if (diff == 0) {
         c->authed = 1;
         conn_send(c, "+OK accepted\n\n", 14);
     } else {
@@ -303,7 +336,9 @@ void esl_event_fire(const char *name, const char *json_body, size_t json_len)
     esl_conn_t *c = g_conn_head;
     while (c) {
         esl_conn_t *next = c->next;
-        if (c->subscribed & bit) {
+        /* ★ P1-25 FIX: 未认证连接即便残留 subscribed bit 也不推事件
+         * （parse_event_cmd 已强制 auth 才能 subscribe，但 esl_event_fire 再加一层兜底） */
+        if (c->subscribed & bit && c->authed) {
             char hdr[256];
             int hl = snprintf(hdr, sizeof(hdr),
                 "Event-Name: %s\n"
@@ -420,6 +455,9 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
 
     char tmp[ESL_BUF_MAX];
     ssize_t n = recv(c->fd, tmp, sizeof(tmp), 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return;
+    }
     if (n <= 0) {
         conn_close(c);
         return;
@@ -429,13 +467,13 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
         conn_close(c);
         return;
     }
-    memcpy(c->buf + c->buf_len, tmp, n);
-    c->buf_len += n;
+    memcpy(c->buf + c->buf_len, tmp, (size_t)n);
+    c->buf_len += (int)n;
 
     char *start = c->buf;
     char *end = c->buf + c->buf_len;
     char *nl;
-    while ((nl = memchr(start, '\n', end - start)) != NULL) {
+    while ((nl = memchr(start, '\n', (size_t)(end - start))) != NULL) {
         *nl = '\0';
         if (nl > start && nl[-1] == '\r') nl[-1] = '\0';
         handle_line(c, start);
@@ -443,11 +481,10 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
     }
     if (start > c->buf) {
         int remain = (int)(end - start);
-        memmove(c->buf, start, remain);
+        if (remain > 0) memmove(c->buf, start, (size_t)remain);
         c->buf_len = remain;
-    } else {
-        c->buf_len = 0;
     }
+    conn_flush(c);
 }
 
 static void on_accept_event(int fd, uint32_t ev, void *arg)
@@ -464,16 +501,21 @@ static void on_accept_event(int fd, uint32_t ev, void *arg)
         esl_conn_t *c = (esl_conn_t *)calloc(1, sizeof(*c));
         if (!c) { close(cfd); return; }
         c->fd = cfd;
+        /* 本机 0600 UDS 连接默认可信；TCP 连接必须显式通过 auth 认证 */
+        c->authed = (fd == g_uds_fd) ? 1 : 0;
+        pthread_mutex_init(&c->out_lock, NULL);
         if (reactor_add(g_reactor, cfd, EPOLLIN, on_conn_event, c) != 0) {
+            pthread_mutex_destroy(&c->out_lock);
             close(cfd); free(c); return;
         }
-        c->next = g_conn_head;
         pthread_mutex_lock(&g_conn_lock);
+        c->next = g_conn_head;
         g_conn_head = c;
         g_client_count++;
         pthread_mutex_unlock(&g_conn_lock);
         const char banner[] = "+OK\nContent-Type: command/reply\n\n";
         conn_send(c, banner, sizeof(banner) - 1);
+        conn_flush(c);
         llog(LOG_INFO, "esl", "client connected (fd=%d total=%d)", cfd, g_client_count);
     }
 }
@@ -615,6 +657,7 @@ void esl_stop(void)
         if (g_reactor)
             reactor_del((reactor_t *)g_reactor, c->fd);
         close(c->fd);
+        pthread_mutex_destroy(&c->out_lock);
         free(c);
         c = next;
     }

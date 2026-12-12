@@ -13,7 +13,7 @@ import CrudTable from '@/components/CrudTable.vue';
 import { t } from '@/stores/i18n.js';
 
 // 旧版：web/static/js/pages-crud.js:1532 app.component('ha-groups', crudTable(...))
-// 字段 1:1 对齐 conf/ha配置.md 的 yaml 配置模型（双机主备 Active-Standby）
+// 字段 1:1 对齐 docs/ha-guide.md 的 yaml 配置模型（双机主备 Active-Standby）
 const entity = computed(() => ({
   label: '高可用组',
   icon: 'fa-solid fa-server',

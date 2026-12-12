@@ -499,21 +499,28 @@ static int uds_io_printf(void *io_ud, const char *fmt, ...)
 {
     uds_io_ctx_t *io = (uds_io_ctx_t *)io_ud;
     if (!io || !fmt) return -1;
-    char tmp[1024];
-    va_list ap;
+    va_list ap, ap2;
     va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (n < 0) return -1;
+    if (n < 0) {
+        va_end(ap2);
+        return -1;
+    }
     size_t need = io->len + (size_t)n + 1;
     if (need > io->cap) {
         size_t newcap = need < 4096 ? 4096 : need;
         char *nb = (char *)realloc(io->buf, newcap);
-        if (!nb) return -1;
+        if (!nb) {
+            va_end(ap2);
+            return -1;
+        }
         io->buf = nb;
         io->cap = newcap;
     }
-    memcpy(io->buf + io->len, tmp, (size_t)n);
+    vsnprintf(io->buf + io->len, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
     io->len += (size_t)n;
     io->buf[io->len] = '\0';
     return n;
@@ -1384,11 +1391,28 @@ int uds_client_init(const char *sock_path)
     uds_derive_paths(p, g.path_push, sizeof(g.path_push),
                          g.path_cmd,  sizeof(g.path_cmd));
 
-    /* 派生自身 bind 路径（客户端源路径） */
-    snprintf(g.path_bind_push, sizeof(g.path_bind_push),
-             "/tmp/nsbc_client_%d_push.sock", (int)getpid());
-    snprintf(g.path_bind_cmd, sizeof(g.path_bind_cmd),
-             "/tmp/nsbc_client_%d_cmd.sock", (int)getpid());
+    /* 派生自身 bind 路径（客户端源路径）。
+     * ★ 放在服务端 socket 同一目录，而不是 /tmp：
+     *   systemd PrivateTmp=yes 时 Web 与 Core 的 /tmp 不是同一个 mount
+     *   namespace，Rust 侧 send_to("/tmp/nsbc_client_*.sock") 会 ENOENT，
+     *   表现为"C 侧 connect 成功、HELLO 已发出，但永远收不到任何回包"。
+     *   与 data_cmd.sock 同目录 → 两侧必然共享同一路径命名空间。 */
+    {
+        const char *slash = strrchr(p, '/');
+        if (slash && (size_t)(slash - p) < sizeof(g.path_bind_push) - 48) {
+            int dlen = (int)(slash - p);
+            if (dlen == 0) dlen = 1;   /* p="/xx" → 目录是 "/" */
+            snprintf(g.path_bind_push, sizeof(g.path_bind_push),
+                     "%.*s/nsbc_client_%d_push.sock", dlen, p, (int)getpid());
+            snprintf(g.path_bind_cmd, sizeof(g.path_bind_cmd),
+                     "%.*s/nsbc_client_%d_cmd.sock", dlen, p, (int)getpid());
+        } else {
+            snprintf(g.path_bind_push, sizeof(g.path_bind_push),
+                     "/tmp/nsbc_client_%d_push.sock", (int)getpid());
+            snprintf(g.path_bind_cmd, sizeof(g.path_bind_cmd),
+                     "/tmp/nsbc_client_%d_cmd.sock", (int)getpid());
+        }
+    }
 
     /* 探测核数 + 初始化 shards */
     g.n_shards = detect_ncpu();

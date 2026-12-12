@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -434,7 +434,13 @@ fn clear_kind_cooldown(kind: Kind) {
 /// C core 重新连上时，清除所有 kind 的 cooldown，让后续的 push_all 立即生效。
 /// （否则 Web 启动后周期性同步先跑失败会让所有 kind 进入 15s cooldown，
 ///  C 连上触发的 push_all 会全部被跳过）。
+///
+/// ★ 同时清掉 global 熔断（CORE_DOWN_COOLDOWN）：该熔断是"C 链路断了"的判定，
+/// 而调用本函数的前提就是 C 已重新发帧（通道确认活着）。不清的话每次重连后
+/// 立刻触发的 push_all 会被 14×2 条 "core unreachable (global 熔断)" 全部打回，
+/// 配置要等到 60s 周期推送才会下发。
 pub fn clear_all_cooldowns() {
+    clear_core_down();
     let mut cds = kind_cooldowns().lock().unwrap();
     if !cds.is_empty() {
         let n = cds.len();
@@ -604,6 +610,11 @@ async fn push_kind<C: CoreApi + Clone + Send + Sync>(
     unreachable!()
 }
 
+/// 单飞标志：同一次重连会从两条路径各触发一次 push_all
+/// （cmd 首帧记录 peer path 后一次 + 随后 FT_HELLO 的 on_hello 一次），
+/// 并发跑两轮会让 14 kinds 各被推两遍（extensions 大表时双倍耗时/双倍 DB 快照）。
+static PUSH_ALL_RUNNING: AtomicBool = AtomicBool::new(false);
+
 /// Full push —— 14 kinds **并发**发送。
 ///
 /// 为什么必须并发：C 侧 recv_cmd_once 是单线程 poll 循环，所有 CMD_REQ 串行处理
@@ -614,6 +625,17 @@ async fn push_kind<C: CoreApi + Clone + Send + Sync>(
 ///
 /// 每种 kind 内部仍保留独立的 retry backoff (500ms→8s) 和 per-kind cooldown 逻辑。
 pub async fn push_all<C: CoreApi + Clone + Send + Sync + 'static>(st: Arc<AppState<C>>) {
+    /* 已有 full push 在跑 → 直接跳过；它覆盖的是同一份 DB 快照。 */
+    if PUSH_ALL_RUNNING.swap(true, Ordering::AcqRel) {
+        tracing::info!("full config push already running — skip duplicate");
+        return;
+    }
+    struct RunningGuard;
+    impl Drop for RunningGuard {
+        fn drop(&mut self) { PUSH_ALL_RUNNING.store(false, Ordering::Release); }
+    }
+    let _running = RunningGuard;
+
     tracing::info!("full config push begin (concurrent x{})", Kind::ALL.len());
 
     // 每种 kind spawn 独立 task —— 14 种同时 sendto C 侧 kernel queue

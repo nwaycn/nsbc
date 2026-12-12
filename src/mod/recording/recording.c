@@ -21,9 +21,8 @@
 #include "dp_sleep.h"       /* dp_sleep_app_reg() 全局注册表 getter */
 #include "b2bua.h"          /* b2b_call_t (bridge 回调 call_key) */
 
-/* sig_bridge_instance() 定义在 signaling.c（core 层），无独立 header ——
- * extern 声明让 dlopen 模块能 link（主二进制 -export-dynamic 已加）*/
-extern bridge_mgr_t *sig_bridge_instance(struct nsbc_ctx *ctx);
+/* sig_bridge_instance() 定义在 signaling.c（0 参数），与定义保持严格 ABI 一致 */
+extern bridge_mgr_t *sig_bridge_instance(void);
 
 #include <pthread.h>
 #include <string.h>
@@ -516,7 +515,7 @@ static app_rc_t app_record_exec(app_ctx_t *c, const char *data, void *ud)
              call->leg[0].callid, leg, (void *)sess);
         /* ★ late-start 录像补建视频转码节点（bridge_plan_video_recording 幂等）*/
         {
-            bridge_mgr_t *bm = sig_bridge_instance(g_ctx);
+            bridge_mgr_t *bm = sig_bridge_instance();
             if (bm) {
                 int rc = bridge_plan_video_recording(bm, call);
                 if (rc != NSBC_OK) {
@@ -791,12 +790,14 @@ int recording_apply_dp_action(rec_mgr_t *mgr, uint8_t rec_action,
             resolve_rec_path_template(mix_name, sizeof(mix_name),
                                       tpl, cal, cl,
                                       callid, "");  // base_dir="" → 走默认 "./"
-            /* 如果 mix_name 带了目录路径（模板里写了 path/name），提取最后的文件名 */
+            /* 如果 mix_name 带了目录路径（模板里写了 path/name），提取最后的文件名（用 memmove 避免重叠 snprintf UB） */
             char *last_sl = strrchr(mix_name, '/');
             if (last_sl) {
-                /* 确保路径分隔符和系统一致，用最后一段作文件名 */
                 char *fname = last_sl + 1;
-                if (fname[0]) snprintf(mix_name, sizeof(mix_name), "%s", fname);
+                if (fname[0]) {
+                    size_t flen = strlen(fname);
+                    memmove(mix_name, fname, flen + 1);
+                }
             }
 
             char mix_path[REC_PATH_MAX];
@@ -1049,7 +1050,7 @@ static int recording_init(struct nsbc_ctx *ctx)
 
     /* Phase 0: 自注册 bridge rec_feed hook（替代 signaling.c cfg.rec_feed_fn 硬编码）*/
     g_ctx = ctx;
-    bridge_mgr_t *br = sig_bridge_instance(ctx);
+    bridge_mgr_t *br = sig_bridge_instance();
     if (br) {
         g_rec_bridge_hook = bridge_add_rec_feed_hook(br, recording_rec_feed, NULL);
         if (g_rec_bridge_hook)
@@ -1090,7 +1091,7 @@ static void recording_fini(struct nsbc_ctx *ctx)
 {
     /* Phase 0: 先清理自注册（rec_mgr_destroy 之前，因为 bridge hook 回调还需要 rec_mgr）*/
     if (g_rec_bridge_hook && ctx) {
-        bridge_mgr_t *br = sig_bridge_instance(ctx);
+        bridge_mgr_t *br = sig_bridge_instance();
         if (br) {
             bridge_remove_rec_feed_hook(br, g_rec_bridge_hook);
             llog(LOG_INFO, "rec", "Phase 0: bridge rec_feed_hook removed");

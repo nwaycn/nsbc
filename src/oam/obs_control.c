@@ -528,20 +528,28 @@ int cmd_reg_line_cb(const loc_binding_t *b, void *ud)
     int64_t alive = 3600 - rem; /* 默认 expires=3600s → 已注册时长 */
     if (alive < 0) alive = 0;
     int64_t q = b->q;
-    u->pos += snprintf(u->out + u->pos, u->cap - u->pos,
-                       "reg aor=%s user=%s contact=%s expires_sec=%lld alive_sec=%lld q=%lld"
-                       " nat=%d transport=%s received_ip=%s received_port=%u pub_contact=%s\n",
-                       b->aor, user, b->contact,
-                       (long long)rem, (long long)alive, (long long)q,
-                       /* REQ-NAT-001：NAT 元数据，拆分 ip/port 独立 kv 便于 Rust split_whitespace 解析 */
-                       b->nat_detected,
-                       b->transport_proto == 4 ? "ws" :
-                       b->transport_proto == 5 ? "wss" :
-                       b->transport_proto == 3 ? "tls" :
-                       b->transport_proto == 2 ? "tcp" : "udp",
-                       b->received_ip[0] ? b->received_ip : "-",
-                       (unsigned)b->received_port,
-                       b->public_contact[0] ? b->public_contact : b->contact);
+    if (u->pos >= u->cap) return 1;
+    size_t rem_cap = u->cap - u->pos;
+    int wn = snprintf(u->out + u->pos, rem_cap,
+                      "reg aor=%s user=%s contact=%s expires_sec=%lld alive_sec=%lld q=%lld"
+                      " nat=%d transport=%s received_ip=%s received_port=%u pub_contact=%s\n",
+                      b->aor, user, b->contact,
+                      (long long)rem, (long long)alive, (long long)q,
+                      /* REQ-NAT-001：NAT 元数据，拆分 ip/port 独立 kv 便于 Rust split_whitespace 解析 */
+                      b->nat_detected,
+                      b->transport_proto == 4 ? "ws" :
+                      b->transport_proto == 5 ? "wss" :
+                      b->transport_proto == 3 ? "tls" :
+                      b->transport_proto == 2 ? "tcp" : "udp",
+                      b->received_ip[0] ? b->received_ip : "-",
+                      (unsigned)b->received_port,
+                      b->public_contact[0] ? b->public_contact : b->contact);
+    if (wn < 0 || (size_t)wn >= rem_cap) {
+        /* 截断时回退本行并停止迭代，防止 u->pos 超出容量引发后续下溢 */
+        u->out[u->pos] = '\0';
+        return 1;
+    }
+    u->pos += (size_t)wn;
     return 0; /* continue */
 }
 
@@ -1114,9 +1122,15 @@ static void dispatch(ctl_conn_t *c, char *line)
             int shown = loc_db_foreach(db, now, cmd_reg_line_cb, &ud);
             uint64_t total = loc_db_count(db);
             int truncated = (shown < (int)total) || (ud.pos + 256 >= REG_OUT_MAX);
-            ud.pos += snprintf(ud.out + ud.pos, REG_OUT_MAX - ud.pos,
-                               "registrations=%llu shown=%d truncated=%d\n",
-                               (unsigned long long)total, shown, truncated);
+            if (ud.pos < REG_OUT_MAX) {
+                size_t rem_cap = REG_OUT_MAX - ud.pos;
+                int tn = snprintf(ud.out + ud.pos, rem_cap,
+                                  "registrations=%llu shown=%d truncated=%d\n",
+                                  (unsigned long long)total, shown, truncated);
+                if (tn > 0) {
+                    ud.pos += (size_t)tn < rem_cap ? (size_t)tn : rem_cap - 1;
+                }
+            }
             ctl_write(c, body, ud.pos);
         } else {
             ctl_printf(c, "registrations=0\n");

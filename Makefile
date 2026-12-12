@@ -209,7 +209,14 @@ LIB_SRCS := $(filter-out src/core/main.c,$(SRCS))
 HDRS     := $(shell find src/include -name '*.h')
 
 CFLAGS  += -std=gnu99 -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-array-bounds \
-           -Wno-missing-braces -Wno-missing-field-initializers -O2 -g -pthread
+           -Wno-missing-braces -Wno-missing-field-initializers -O2 -g -pthread \
+           -Wformat -Wformat-security
+# Linux 生产构建默认开启二进制安全加固（栈金丝雀 / FORTIFY / Full RELRO / 不可执行栈）
+UNAME_S := $(shell uname -s 2>/dev/null)
+ifeq ($(UNAME_S),Linux)
+CFLAGS  += -fstack-protector-strong -Wno-unused-result
+LDFLAGS += -Wl,-z,relro,-z,now -Wl,-z,noexecstack
+endif
 GCC_VER := $(shell $(CC) -dumpfullversion -dumpversion 2>/dev/null | awk -F. '{print $$1*100+$$2}')
 ifeq ($(shell test $(GCC_VER) -ge 409 && echo 1),1)
 CFLAGS += -Wno-format-truncation
@@ -250,6 +257,12 @@ endif
 ifeq ($(NSBC_WITH_BCG729),1)
 CPPFLAGS += -DHAVE_BCG729 -I3rd/bcg729/include -I3rd/bcg729/src
 $(BUILD)/3rd/bcg729/src/%.o: CFLAGS += -Wno-error -Wno-unused-parameter -Wno-maybe-uninitialized
+endif
+
+# Linux 生产构建在 CPPFLAGS 末尾统一覆写 _FORTIFY_SOURCE=2，
+# 兼容 GCC 13+ 内置 _FORTIFY_SOURCE=3 及 dpkg-buildflags 外部传入的 CPPFLAGS
+ifeq ($(UNAME_S),Linux)
+override CPPFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 endif
 
 # sanitizer variants
@@ -454,6 +467,16 @@ $(BUILD)/3rd/cjson/cJSON.o: CFLAGS += -Wno-error
 $(BUILD)/%.o: %.c $(HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
+
+# 内部共享头文件不在 src/include/ 下，显式补齐增量构建依赖
+$(BUILD)/src/sip/b2b%.o: src/sip/b2b_internal.h
+$(BUILD)/tests/unit/t_b2b_split: src/sip/b2b_internal.h
+$(BUILD)/src/media/bridge/media_bridge.o: src/media/bridge/bridge_internal.h
+$(BUILD)/src/media/bridge/bridge_%.o: src/media/bridge/bridge_internal.h
+$(BUILD)/tests/unit/t_media_bridge_split: src/media/bridge/bridge_internal.h
+$(BUILD)/src/mod/security/security.o: src/mod/security/sec_internal.h
+$(BUILD)/src/mod/security/sec_%.o: src/mod/security/sec_internal.h
+$(BUILD)/tests/unit/t_security_split: src/mod/security/sec_internal.h
 
 $(BUILD)/tests/unit/%: tests/unit/%.c $(OBJS) $(HDRS)
 	@mkdir -p $(dir $@)

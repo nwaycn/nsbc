@@ -128,7 +128,30 @@ func (r *Repo[T]) List(ctx context.Context, opts ListOptions) (*Page[T], error) 
 	colsSQL := strings.Join(r.meta.SelectCols, ", ")
 	orderSQL := ""
 	if opts.OrderBy != "" {
-		orderSQL = "ORDER BY " + opts.OrderBy
+		// 安全修复：严格白名单校验 ORDER BY 列名与排序方向，阻断 SQL 注入
+		parts := strings.Fields(opts.OrderBy)
+		if len(parts) == 0 || len(parts) > 2 {
+			return nil, fmt.Errorf("invalid order_by")
+		}
+		colAllowed := false
+		for _, col := range r.meta.SelectCols {
+			if col == parts[0] {
+				colAllowed = true
+				break
+			}
+		}
+		if !colAllowed {
+			return nil, fmt.Errorf("invalid order_by column")
+		}
+		dir := "ASC"
+		if len(parts) == 2 {
+			upper := strings.ToUpper(parts[1])
+			if upper != "ASC" && upper != "DESC" {
+				return nil, fmt.Errorf("invalid order_by direction")
+			}
+			dir = upper
+		}
+		orderSQL = fmt.Sprintf("ORDER BY %s %s", parts[0], dir)
 	} else if r.meta.IDKind == IDKindInt64 {
 		orderSQL = fmt.Sprintf("ORDER BY %s DESC", r.meta.PKColumn)
 	} else {

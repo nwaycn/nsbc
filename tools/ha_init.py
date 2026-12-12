@@ -30,6 +30,8 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import os
+import re
+import secrets
 import sys
 import textwrap
 from pathlib import Path
@@ -165,7 +167,7 @@ def build_keepalived_conf(
     vip: str,
     interface: str,
     peer_port: int = 5070,  # vrrp 心跳端口不用这个；这个是 nsbcd 心跳 UDP，供 track_service 参考
-    auth_pass: str = "nsbc_ha",
+    auth_pass: str,
     router_id: str = "NSBC_HA",
 ) -> str:
     """
@@ -309,9 +311,23 @@ def _validate_args(args) -> None:
         errs.append(f"--node-b '{args.node_b}' 不是合法 IP")
     if args.vip:
         try:
-            ipaddress.ip_address(args.vip.split("/")[0])
+            # 完整校验 IP 或 IP/前缀，防止在斜杠后注入换行/配置指令
+            ipaddress.ip_interface(args.vip)
         except ValueError:
-            errs.append(f"--vip '{args.vip}' 不是合法 IP")
+            errs.append(f"--vip '{args.vip}' 不是合法 IP 或 IP/掩码")
+
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", args.interface or ""):
+        errs.append(f"--interface '{args.interface}' 包含非法字符")
+
+    if args.auth_pass is not None:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,8}", args.auth_pass):
+            errs.append("--auth-pass 需为 1-8 位字母/数字/._-（VRRP PASS 协议上限 8 字节）")
+
+    if not (1 <= args.a_prio <= 254 and 1 <= args.b_prio <= 254):
+        errs.append("--a-prio / --b-prio 需在 1..254 范围内")
+
+    if not (1 <= args.ha_port <= 65535 and 1 <= args.repl_port <= 65535):
+        errs.append("--ha-port / --repl-port 需在 1..65535 范围内")
 
     # priority 必须不同（否则 hostname tie-break 不确定谁是主）
     if args.a_prio == args.b_prio:
@@ -345,6 +361,7 @@ def main() -> None:
     ap.add_argument("--node-b", required=True, help="备节点 IP (例 10.0.0.81)")
     ap.add_argument("--vip", required=False, help="Keepalived VIP (例 139.226.66.211) — 不填则跳过 keepalived 输出")
     ap.add_argument("--interface", default="eth0", help="VIP 绑定物理网卡 (默认 eth0)")
+    ap.add_argument("--auth-pass", default=None, help="VRRP 认证密码 (1-8 位；默认随机生成 8 位十六进制)")
     ap.add_argument("--a-prio", type=int, default=150, help="节点 A priority (默认 150, 高=主)")
     ap.add_argument("--b-prio", type=int, default=140, help="节点 B priority (默认 140, 低=备)")
     ap.add_argument("--ha-port", type=int, default=5070, help="HA 心跳 UDP 端口 (默认 5070)")
@@ -383,16 +400,17 @@ def main() -> None:
         hitless_enabled=args.hitless,
     )
 
-    # ---- 生成 keepalived.conf (只有 VIP 填了才生成) ----
+    # ---- 生成 keepalived.conf (只有 VIP 填了才生成；默认随机 8 位 VRRP 密码) ----
     ka_a = ka_b = None
     if args.vip:
+        vrrp_pass = args.auth_pass or secrets.token_hex(4)
         ka_a = build_keepalived_conf(
             state="MASTER", priority=args.a_prio, vip=args.vip,
-            interface=args.interface,
+            interface=args.interface, auth_pass=vrrp_pass,
         )
         ka_b = build_keepalived_conf(
             state="BACKUP", priority=args.b_prio, vip=args.vip,
-            interface=args.interface,
+            interface=args.interface, auth_pass=vrrp_pass,
         )
 
     # ---- 输出 ----
@@ -402,8 +420,15 @@ def main() -> None:
         (out / "node-a.yaml").write_text(ha_a, encoding="utf-8")
         (out / "node-b.yaml").write_text(ha_b, encoding="utf-8")
         if ka_a and ka_b:
-            (out / "node-a-keepalived.conf").write_text(ka_a, encoding="utf-8")
-            (out / "node-b-keepalived.conf").write_text(ka_b, encoding="utf-8")
+            for fname, content in (
+                ("node-a-keepalived.conf", ka_a),
+                ("node-b-keepalived.conf", ka_b),
+            ):
+                kp = out / fname
+                fd = os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(content)
+                os.chmod(kp, 0o600)
         (out / "README.md").write_text(_build_readme(args), encoding="utf-8")
         print(f"[OK] 输出到 {out.resolve()}/")
         print(f"     node-a.yaml               ← 贴到 {args.node_a} 的 nsbc.yaml")
@@ -516,11 +541,11 @@ def _build_readme(args) -> str:
     | bfd | 关 | {'开' if args.bfd else '关'} | BFD 亚秒探测 |
     | hitless | 关 | {'开' if args.hitless else '关'} | Hitless Upgrade |
 
-    全部参数可热加载（除 enabled / peer / bfd.enabled / replica.enabled 等需重启），详见 `conf/ha配置.md` §配置变更生效方式。
+    全部参数可热加载（除 enabled / peer / bfd.enabled / replica.enabled 等需重启），详见 `docs/ha-guide.md` §配置变更生效方式。
 
     ## 源
 
-    - `conf/ha配置.md` — 完整设计文档
+    - `docs/ha-guide.md` — 完整设计文档
     - `src/ha/ha.c` — 心跳/仲裁/Hitless Upgrade 实现
     - `src/ha/ha_repl_transport.c` — 状态复制 TCP transport
     - `src/ha/ha_bfd.c` — BFD RFC 5881 实现

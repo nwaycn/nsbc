@@ -168,13 +168,33 @@ fn write_pems(
 
     std::fs::write(cert_path, cert)
         .map_err(|e| format!("write cert {}: {e}", cert_path.display()))?;
-    std::fs::write(key_path, key)
-        .map_err(|e| format!("write key {}: {e}", key_path.display()))?;
-
-    #[cfg(unix)]
+    // 安全修复：私钥直接以 0600 原子创建并 rename，消除 0644 -> 0600 权限竞态窗口
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let tmp_key = key_path.with_extension("pem.tmp");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_key)
+            .map_err(|e| format!("create temp key {}: {e}", tmp_key.display()))?;
+        f.write_all(key)
+            .map_err(|e| format!("write temp key {}: {e}", tmp_key.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync temp key {}: {e}", tmp_key.display()))?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod key {}: {e}", tmp_key.display()))?;
+        }
+        std::fs::rename(&tmp_key, key_path)
+            .map_err(|e| format!("rename key {}: {e}", key_path.display()))?;
     }
 
     let meta_path = cert_path.with_extension("meta.json");
@@ -637,16 +657,23 @@ fn notify_nsbcd_reload()
             return;
         }
     };
-    let pid: &str = &pid_str;
-    match std::process::Command::new("kill").args(["-HUP", pid]).status() {
+    let pid_num: u32 = match pid_str.parse::<u32>() {
+        Ok(p) if p > 1 => p,
+        _ => {
+            tracing::warn!(pid_path, raw = %pid_str, "invalid nsbcd pid — refusing to send SIGHUP");
+            return;
+        }
+    };
+    let pid_arg = pid_num.to_string();
+    match std::process::Command::new("kill").args(["-HUP", &pid_arg]).status() {
         Ok(st) if st.success() => {
-            tracing::info!(pid, "nsbcd SIGHUP sent — nsbcd will reload TLS certs");
+            tracing::info!(pid = pid_num, "nsbcd SIGHUP sent — nsbcd will reload TLS certs");
         }
         Ok(st) => {
-            tracing::warn!(pid, ?st, "kill -HUP failed (non-zero exit)");
+            tracing::warn!(pid = pid_num, ?st, "kill -HUP failed (non-zero exit)");
         }
         Err(e) => {
-            tracing::warn!(pid, error = %e, "kill -HUP failed (no kill binary?)");
+            tracing::warn!(pid = pid_num, error = %e, "kill -HUP failed (no kill binary?)");
         }
     }
 }

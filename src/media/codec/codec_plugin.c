@@ -10,9 +10,13 @@
 #include "log.h"
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CODEC_PLUGIN_MAX 8
 #define CODEC_PLUGIN_PATH_MAX 240
@@ -27,8 +31,8 @@ static codec_plugin_slot_t g_plugins[CODEC_PLUGIN_MAX];
 static int                 g_plugin_count;
 static pthread_mutex_t     g_plugin_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* 路径白名单式校验：绝对路径、.so 结尾、无路径穿越、长度受限。 */
-static int plugin_path_ok(const char *path)
+/* 路径与文件权限安全校验：绝对路径、.so 结尾、realpath 规范化、常规文件且非 group/other 可写。 */
+static int plugin_path_ok(const char *path, char *resolved, size_t rcap)
 {
     size_t n;
     if (path == NULL || path[0] != '/')
@@ -40,6 +44,19 @@ static int plugin_path_ok(const char *path)
         return 0;
     if (strstr(path, "..") != NULL)
         return 0;
+    char rp[PATH_MAX];
+    if (realpath(path, rp) == NULL)
+        return 0;
+    size_t rn = strlen(rp);
+    if (rn < 4 || rn >= rcap || strcmp(rp + rn - 3, ".so") != 0)
+        return 0;
+    struct stat st;
+    if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode))
+        return 0;
+    /* 拒绝 group/other 可写插件，且仅允许 root 或当前服务用户拥有 */
+    if ((st.st_mode & 0022) != 0 || (st.st_uid != 0 && st.st_uid != geteuid()))
+        return 0;
+    memcpy(resolved, rp, rn + 1);
     return 1;
 }
 
@@ -50,16 +67,17 @@ int codec_plugin_load(const char *path, char *name_out, size_t cap)
     codec_id_t id;
     int i;
     int rc = NSBC_ERR;
+    char real_path[CODEC_PLUGIN_PATH_MAX];
 
     if (name_out != NULL && cap > 0)
         name_out[0] = '\0';
-    if (!plugin_path_ok(path))
+    if (!plugin_path_ok(path, real_path, sizeof(real_path)))
         return NSBC_INVAL;
 
     pthread_mutex_lock(&g_plugin_lock);
 
     for (i = 0; i < g_plugin_count; ++i) {
-        if (strcmp(g_plugins[i].path, path) == 0) {
+        if (strcmp(g_plugins[i].path, real_path) == 0) {
             rc = NSBC_EXISTS;
             goto out;
         }
@@ -70,7 +88,7 @@ int codec_plugin_load(const char *path, char *name_out, size_t cap)
         goto out;
     }
 
-    h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    h = dlopen(real_path, RTLD_NOW | RTLD_LOCAL);
     if (h == NULL) {
         llog(LOG_ERR, "codec", "dlopen(%s) failed: %s", path, dlerror());
         rc = NSBC_ERR;
@@ -120,7 +138,7 @@ int codec_plugin_load(const char *path, char *name_out, size_t cap)
     g_plugins[g_plugin_count].handle = h;
     g_plugins[g_plugin_count].plugin = p;
     snprintf(g_plugins[g_plugin_count].path,
-             sizeof(g_plugins[g_plugin_count].path), "%s", path);
+             sizeof(g_plugins[g_plugin_count].path), "%s", real_path);
     ++g_plugin_count;
 
     if (name_out != NULL && cap > 0)
@@ -129,7 +147,7 @@ int codec_plugin_load(const char *path, char *name_out, size_t cap)
     llog(LOG_INFO, "codec",
          "plugin '%s' v%s loaded: codec=%s id=%u path=%s",
          p->name, p->version != NULL ? p->version : "-",
-         p->ops->name, (unsigned)id, path);
+         p->ops->name, (unsigned)id, real_path);
     rc = NSBC_OK;
 
 out:

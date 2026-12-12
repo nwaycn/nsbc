@@ -1092,13 +1092,18 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
             llog(LOG_WARN, "sig", "resolve: queue '%s' → cq_mgr not ready, skip", qname);
             return NSBC_NOENT;
         }
-        /* ---- Phase 2 多租户：cq_get 用呼入 SIP realm 作为 tenant 匹配 ----
+        /* Phase 2 多租户：cq_get 用呼入 SIP realm 作为 tenant 匹配 ----
          * s->realm 即租户名（tenant_name），来自 INVITE realm 字段；
          * queue_table_reload_json 从 Rust sync.rs 收到的 JSON 已用 tenant_name
          * 存 slot.q.tenant（如 "nsbc.local"、"acme.com"）。
          * slot_find 仍保留空串 wildcard fallback（Rust 未 reload 的过渡期）。 */
         const char *caller_tenant = (s && s->realm[0]) ? s->realm : "";
-        const cq_queue_t *q = cq_get(mgr, caller_tenant, qname);
+        /* ★ P1-23 FIX: 用 cq_get_copy 锁内值拷贝，避免持有内部指针期间被
+         * reload swap-remove。q 在栈上，生命周期覆盖后续 ~70 行完整 resolve。 */
+        cq_queue_t qcopy;
+        memset(&qcopy, 0, sizeof(qcopy));
+        int q_rc = cq_get_copy(mgr, caller_tenant, qname, &qcopy);
+        const cq_queue_t *q = (q_rc == 0) ? &qcopy : NULL;
         if (!q || !q->enabled || q->n_members <= 0) {
             llog(LOG_WARN, "sig",
                  "resolve: queue '%s' (tenant='%s') not found/disabled/empty "
@@ -1840,6 +1845,7 @@ static void sig_ws_bridge_shutdown(void);
 static void sig_ws_bridge_rx(void *ud, const char *buf, size_t len, void *conn);
 static void sig_ws_close_cb(void *ud, void *conn);
 void *sig_ws_bridge_conn_from_sa(const nsbc_sa_t *sa);
+int sig_ws_src_real_sa(const nsbc_sa_t *src, nsbc_sa_t *out);
 
 static int sig_init(struct nsbc_ctx *ctx)
 {
@@ -2042,11 +2048,14 @@ int sig_reload_tls_certs(struct nsbc_ctx *ctx)
         return NSBC_ERR;
     }
 
-    /* 原子替换：所有引用点一次性切到新 ctx */
+    /* 串行保护 s->tls 指针替换与旧 ctx 释放，避免 SIGHUP worker 与控制面并发 reload 触发 Double-Free */
+    static pthread_mutex_t g_tls_reload_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&g_tls_reload_lock);
     tls_ctx_t *old = s->tls;
     s->tls = new_tls;
     sip_tr_set_tls_ctx(s->tr, new_tls);
     ws_listener_set_tls_ctx(new_tls);
+    pthread_mutex_unlock(&g_tls_reload_lock);
 
     /* 释放旧 ctx（OpenSSL 1.1+ 引用计数：老连接还活着就延迟 free） */
     tls_ctx_free(old);
@@ -2825,6 +2834,34 @@ void *sig_ws_bridge_conn_from_sa(const nsbc_sa_t *sa)
     memcpy(&conn, ((const char *)&sa->ss) + sizeof(struct sockaddr_storage) - sz, sz);
     llog(LOG_INFO, "ws-bridge", "conn_from_sa: extracted conn=%p", conn);
     return conn;
+}
+
+/* 供安全围栏/封禁调用：把 WS 桥的 AF_UNSPEC src（hidden ws_conn*）还原成真实
+ * 对端 sockaddr。返回 1=out 已填；0=非 WS 源、conn 无效或无 peer 信息，
+ * 调用方沿用原 src（保持旧行为）。
+ * 背景：WS/WSS 入向的 src.ss_family 必须是 AF_UNSPEC（sip_tr_send 用 padding
+ * 藏 ws_conn* 回发），围栏按 IP 的 allow/deny 维度对这个 src 永远"不可知"，
+ * 配了 allow CIDR 时会 allowlist-miss 把 WebRTC 注册/呼叫全部静默丢弃。 */
+int sig_ws_src_real_sa(const nsbc_sa_t *src, nsbc_sa_t *out)
+{
+    if (!src || !out || src->ss.ss_family != AF_UNSPEC)
+        return 0;
+    /* 直接按 sig_ws_bridge_rx 的 padding 约定取 conn —— 不调
+     * sig_ws_bridge_conn_from_sa（那条路径每条消息打 3 行 INFO 日志，
+     * 围栏是热路径不能带日志放大）。 */
+    size_t sz = sizeof(void *);
+    void *conn = NULL;
+    memcpy(&conn, ((const char *)&src->ss) + sizeof(struct sockaddr_storage) - sz, sz);
+    if (!conn)
+        return 0;
+    struct sockaddr_storage ss;
+    socklen_t sl = 0;
+    if (!ws_conn_peer_sa(conn, &ss, &sl))
+        return 0;
+    nsbc_sa_clear(out);
+    memcpy(&out->ss, &ss, sizeof(ss));
+    out->len = sl;
+    return 1;
 }
 
 /* REQ-AI-001：供 ai_dialog / 未来 audio-bridge 等可选模块拿到 bridge_mgr 实例。

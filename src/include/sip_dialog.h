@@ -79,6 +79,9 @@ sip_dialog_t *dlg_match_msg(dlg_mgr_t *m, const sip_msg_t *msg,
                             dlg_dir_t dir);
 
 void dlg_close(dlg_mgr_t *m, sip_dialog_t *d);
+/* ★ P1-36: 释放 dlg_find/dlg_from_msg/dlg_uac_on_response 返回的引用；
+ * dlg_close 内部已放掉 obj_new 的初始 ref，调用方持有的 ref 必须显式 unref。 */
+void dlg_unref(dlg_mgr_t *m, sip_dialog_t *d);
 uint64_t dlg_mgr_active(dlg_mgr_t *m);
 
 #ifdef __cplusplus
