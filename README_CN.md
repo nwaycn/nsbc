@@ -45,6 +45,9 @@
   - [2. 克隆、配置与构建](#2-克隆配置与构建)
   - [3. 构建 nsbc-web（Rust 边车）](#3-构建-nsbc-webrust-边车)
   - [4. 获取数字 TLS 证书（可选但推荐）](#4-获取数字-tls-证书可选但推荐)
+    - [4.1 安装 `acme.sh`](#41-安装-acmesh)
+    - [4.2 签发证书](#42-签发证书)
+    - [4.3 部署证书](#43-部署证书)
   - [5. 运行](#5-运行)
   - [6. Debian 包部署](#6-debian-包部署)
   - [7. 打开并测试](#7-打开并测试)
@@ -53,11 +56,17 @@
 - [内部架构](#内部架构)
   - [核心组件](#核心组件)
   - [模块系统](#模块系统)
+    - [mod.load —— 动态模块清单](#modload--动态模块清单)
 - [模块清单](#模块清单)
   - [静态链接（内置 nsbcd）](#静态链接内置-nsbcd)
   - [动态加载（`mod_*.so`）](#动态加载mod_so)
 - [可观测性](#可观测性)
+  - [Prometheus 指标](#prometheus-指标)
+  - [结构化日志](#结构化日志)
+  - [HEPv3 抓包](#hepv3-抓包)
 - [API 参考](#api-参考)
+  - [`nsbc_cli`（本地 Esl / JSON-RPC）](#nsbc_cli本地-esl--json-rpc)
+  - [Web 管理 API](#web-管理-api)
 - [性能基准](#性能基准)
 - [路线图](#路线图)
 - [开发者指南](#开发者指南)
@@ -235,6 +244,45 @@ source $HOME/.cargo/env
 
 # 可选：sipp 用于 SIP 压测
 apt-get install -y sipp
+
+# Node.js（用于 UI2 Vue3 + Vite 前端，推荐 Node 22 LTS）
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y nodejs
+
+# Docker（CE 引擎 + buildx + compose 插件）
+sudo apt-get install -y ca-certificates curl gnupg lsb-release
+
+sudo mkdir -p /etc/apt/keyrings
+curl -fsSL https://mirrors.aliyun.com/docker-ce/linux/debian/gpg \
+    | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+https://mirrors.aliyun.com/docker-ce/linux/debian $(lsb_release -cs) stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# ★ 新增软件源后必须 update，否则 apt 找不到 docker-ce 包
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io \
+                        docker-buildx-plugin docker-compose-plugin
+
+# --- 可选：国内用户配置镜像加速器 ---
+# 把 <你的专属加速器地址> 替换为阿里云控制台专属加速 ID。
+# 海外用户跳过本段（默认 Docker Hub 即可）。
+sudo mkdir -p /etc/docker
+sudo tee /etc/docker/daemon.json > /dev/null <<-'EOF'
+{
+  "registry-mirrors": ["https://<你的专属加速器地址>.mirror.aliyuncs.com"]
+}
+EOF
+sudo systemctl daemon-reload
+
+# 设置开机自启
+sudo systemctl enable --now docker
+
+# 装后收尾：让当前用户免 sudo 直接 docker
+# （退出再登录，或执行 `newgrp docker`，立即生效）
+sudo usermod -aG docker $USER
 ```
 
 ### 2. 克隆、配置与构建

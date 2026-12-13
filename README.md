@@ -45,6 +45,9 @@
   - [2. Clone, configure and build](#2-clone-configure-and-build)
   - [3. Build nsbc-web (Rust sidecar)](#3-build-nsbc-web-rust-sidecar)
   - [4. Obtain a Digital TLS Certificate (Optional but Recommended)](#4-obtain-a-digital-tls-certificate-optional-but-recommended)
+    - [4.1 Install `acme.sh`](#41-install-acmesh)
+    - [4.2 Issue a Certificate](#42-issue-a-certificate)
+    - [4.3 Deploy the Certificate](#43-deploy-the-certificate)
   - [5. Run](#5-run)
   - [6. Debian package deployment](#6-debian-package-deployment)
   - [7. Open and test](#7-open-and-test)
@@ -53,11 +56,17 @@
 - [Architecture](#architecture)
   - [Core Components](#core-components)
   - [Module System](#module-system)
+    - [mod.load — The Dynamic Module Manifest](#modload--the-dynamic-module-manifest)
 - [Module List](#module-list)
   - [Statically linked (built into `nsbcd`)](#statically-linked-built-into-nsbcd)
   - [Dynamically loaded (`mod_*.so`)](#dynamically-loaded-mod_so)
 - [Observability](#observability)
+  - [Prometheus metrics](#prometheus-metrics)
+  - [Structured logging](#structured-logging)
+  - [HEPv3 capture](#hepv3-capture)
 - [API Reference](#api-reference)
+  - [`nsbc_cli` (local Esl/JSON-RPC)](#nsbc_cli-local-esljson-rpc)
+  - [Web management API](#web-management-api)
 - [Performance Benchmarks](#performance-benchmarks)
 - [Roadmap](#roadmap)
 - [Developer Guide](#developer-guide)
@@ -234,6 +243,45 @@ source $HOME/.cargo/env
 
 # Optional: sipp for SIP stress testing
 apt-get install -y sipp
+
+# Node.js (for UI2 Vue3 + Vite frontend, Node 22 LTS recommended)
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y nodejs
+
+# Docker (CE engine + buildx + compose plugin)
+sudo apt-get install -y ca-certificates curl gnupg lsb-release
+
+sudo mkdir -p /etc/apt/keyrings
+curl -fsSL https://mirrors.aliyun.com/docker-ce/linux/debian/gpg \
+    | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+https://mirrors.aliyun.com/docker-ce/linux/debian $(lsb_release -cs) stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# ★ must refresh after adding a new repo, otherwise apt cannot find docker-ce
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io \
+                        docker-buildx-plugin docker-compose-plugin
+
+# --- OPTIONAL: registry mirror for users in mainland China ---
+# Replace <your-mirror-id> with the Aliyun accelerator id from your Aliyun console.
+# Skip this block if you are outside China (default Docker Hub is fine).
+sudo mkdir -p /etc/docker
+sudo tee /etc/docker/daemon.json > /dev/null <<-'EOF'
+{
+  "registry-mirrors": ["https://<your-mirror-id>.mirror.aliyuncs.com"]
+}
+EOF
+sudo systemctl daemon-reload
+
+# Auto-start on boot
+sudo systemctl enable --now docker
+
+# Post-install: allow current user to run docker without sudo
+# (log out and back in, or run `newgrp docker`, for the group change to take effect)
+sudo usermod -aG docker $USER
 ```
 
 ### 2. Clone, configure and build
