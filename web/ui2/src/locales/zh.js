@@ -425,6 +425,8 @@ export default {
   "B-Leg Call-ID": "B-Leg Call-ID",
   "B-RTP": "B-RTP",
   "Ban Now": "立即封禁",
+  "Ban this IP": "封禁此 IP",
+  "Ban failed": "封禁失败",
   "Banned": "已封禁",
   "Billsec": "计费时长",
   "Call Key": "Call Key",

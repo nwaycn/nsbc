@@ -98,9 +98,14 @@
             ]">
           <td class="px-3 py-2 font-mono text-xs">{{ row.caller || '-' }}</td>
           <td class="px-3 py-2 font-mono text-xs">{{ row.callee || '-' }}</td>
-          <td class="px-3 py-2 font-mono text-xs"
+          <td class="px-3 py-2 font-mono text-xs whitespace-nowrap"
               :class="row.is_malicious ? 'text-red-600 font-semibold' : 'text-blue-600'">
-            {{ row.from_ip || getMeta(row, 'from_ip') || '-' }}
+            <span>{{ srcIp(row) || '-' }}</span>
+            <button v-if="srcIp(row)" @click="banIp(srcIp(row))"
+              :title="t('Ban this IP')"
+              class="ml-2 px-1.5 py-0.5 text-[10px] leading-none border border-red-300 text-red-600 rounded hover:bg-red-50 align-middle">
+              <i class="fa-solid fa-ban"></i>
+            </button>
           </td>
           <td class="px-3 py-2 font-mono text-xs">{{ getMeta(row, 'codec_a') || '-' }}</td>
           <td class="px-3 py-2 font-mono text-xs">{{ getMeta(row, 'codec_b') || '-' }}</td>
@@ -166,7 +171,7 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
 import { fmtIso, isoMs, isCoreOfflineError } from '@/utils/formatters.js';
@@ -227,6 +232,28 @@ function getMeta(row, key) {
     const m = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata;
     return m[key] || null;
   } catch (e) { return null; }
+}
+
+// 来源 IP：优先取 CDR 主字段，回落 metadata.from_ip（老记录可能只有 metadata）
+function srcIp(row) {
+  return row.from_ip || getMeta(row, 'from_ip') || '';
+}
+
+// 直接封禁来源 IP：POST /security/bans → core ban 表 + nftables 同步生效。
+// 该端点是 L2，API 客户端会在 403 step-up 时自动弹密码框并重放。
+async function banIp(ip) {
+  if (!ip) return;
+  try {
+    await ElMessageBox.confirm(`${ip} — ${t('Ban this IP')}?`, t('Confirm'), { type: 'warning' });
+  } catch (e) {
+    return; // 用户取消
+  }
+  try {
+    await API.post('/security/bans', { ip });
+    ElMessage.success(t('Banned') + ' ' + ip);
+  } catch (e) {
+    ElMessage.error(t('Ban failed') + ': ' + (e.message || String(e)));
+  }
 }
 
 function getRecUrl(row) {

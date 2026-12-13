@@ -390,9 +390,14 @@ app.component('cdrs-live', {
               ]">
             <td class="px-3 py-2 font-mono text-xs">{{ row.caller || '-' }}</td>
             <td class="px-3 py-2 font-mono text-xs">{{ row.callee || '-' }}</td>
-            <td class="px-3 py-2 font-mono text-xs"
+            <td class="px-3 py-2 font-mono text-xs whitespace-nowrap"
                 :class="row.is_malicious ? 'text-red-600 font-semibold' : 'text-blue-600'">
-              {{ row.from_ip || getMeta(row, 'from_ip') || '-' }}
+              <span>{{ srcIp(row) || '-' }}</span>
+              <button v-if="srcIp(row)" @click="banIp(srcIp(row))"
+                :title="t('Ban this IP')"
+                class="ml-2 px-1.5 py-0.5 text-[10px] leading-none border border-red-300 text-red-600 rounded hover:bg-red-50 align-middle">
+                <i class="fa-solid fa-ban"></i>
+              </button>
             </td>
             <td class="px-3 py-2 font-mono text-xs">{{ getMeta(row, 'codec_a') || '-' }}</td>
             <td class="px-3 py-2 font-mono text-xs">{{ getMeta(row, 'codec_b') || '-' }}</td>
@@ -505,6 +510,26 @@ app.component('cdrs-live', {
         return m[key] || null;
       } catch { return null; }
     }
+    // 来源 IP：优先取 CDR 主字段，回落 metadata.from_ip（老记录可能只有 metadata）
+    function srcIp(row) {
+      return row.from_ip || getMeta(row, 'from_ip') || '';
+    }
+
+    // 直接封禁来源 IP：POST /security/bans → core ban 表 + nftables 同步生效。
+    // 该端点需要 L2 权限，API 层会在 403 step-up 时自动弹密码框并重放。
+    async function banIp(ip) {
+      if (!ip) return;
+      try {
+        await window.ElMessageBox.confirm(`${ip} — ${t('Ban this IP')}?`, t('Confirm'), { type: 'warning' });
+      } catch { return; } // 用户取消
+      try {
+        await API.post('/security/bans', { ip });
+        if (window.ElMessage) window.ElMessage.success(t('Banned') + ' ' + ip);
+      } catch (e) {
+        if (window.ElMessage) window.ElMessage.error(t('Ban failed') + ': ' + (e.message || String(e)));
+      }
+    }
+
     function getRecUrl(row) {
       if (!row.metadata) return null;
       let recPath = null;
@@ -597,7 +622,7 @@ app.component('cdrs-live', {
     });
     return { rows, total, loading, error, pageSize, currentPage, totalPages, goPage,
              getRecUrl, isVideoRec, getMeta, ringTime, formatBillsec, fmtIso, isoMs,
-             recUrls, loadRec, recName,
+             recUrls, loadRec, recName, srcIp, banIp,
              tabs, activeTab, q, sortBy, sortDir, resetFilters,
              load };  // ← load + pageSize 必须都 return，模板 v-if="total > pageSize" 靠它
   },
