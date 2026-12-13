@@ -2499,6 +2499,10 @@ static int b2b_send_preanswer_183(b2b_call_t *c)
         }
     }
     respond_a(c, 183, sdp, (size_t)n);
+    /* ★ OAM：本地生成的 183+SDP（回铃/放音）→ events 主题可见 */
+    obs_event(6, "SIP_PROGRESS_LOCAL",
+        "call_id=%s status=183 sdp=%d tone_pt=%d",
+        a->callid, n, tone_pt);
     /* 记录已发 A 的早期 answer：200 OK 若 m= 行未变则逐字节复用 */
     if ((size_t)n < sizeof(c->early_answer)) {
         memcpy(c->early_answer, sdp, (size_t)n);
@@ -4070,6 +4074,17 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                                       m->body.p ? m->body.p : NULL,
                                       m->body.len);
                         c->leg[1].last_prov_status = m->status;
+                        /* ★ OAM：B 腿 180/183 已透传给 A → events 主题可见 */
+                        if (m->status == 180) {
+                            obs_event(6, "SIP_RINGING",
+                                "call_id=%s dir=B2A status=180",
+                                c->leg[0].callid);
+                        } else {
+                            obs_event(6, "SIP_PROGRESS",
+                                "call_id=%s dir=B2A status=%d sdp=%d",
+                                c->leg[0].callid, m->status,
+                                m->body.len > 0 ? 1 : 0);
+                        }
                         /* RFC 3262 §3：已向 A 发出带 RSeq 的 reliable 1xx，
                          * 必须持续重传直到收到 PRACK（本地 183 已清零
                          * local_rseq，不会被 arm）。 */
@@ -4519,6 +4534,10 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     respond_a(c, st, c->leg[1].answer,
                               c->leg[1].answer_len);
                     c->a_final = st;
+                    /* ★ OAM：B 腿 2xx 接听 → events 主题可见 */
+                    obs_event(6, "SIP_ANSWER",
+                        "call_id=%s status=%d",
+                        c->leg[0].callid, st);
                     {
                         char sess[384];
                         char efrom[256], eruri[256];
@@ -4863,6 +4882,10 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     return;
                 }
                 c->leg[1].state = LEG_TERMINATED;
+                /* ★ OAM：B 腿 3xx-6xx 终态 → events 主题可见 */
+                obs_event(st >= 500 ? 4 : 6, "SIP_FAILED",
+                    "call_id=%s status=%d reason=%s",
+                    c->leg[0].callid, st, sip_reason_phrase(st));
                 {
                     char sess[384];
                     char efrom[256], eruri[256];
@@ -5919,21 +5942,9 @@ static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
             obs_event(6, "CALL_ANSWERED",
                 "call_id=%s orig=%s to=%s trunk=%s prof=%s oprof=%s dp=%s dir=%s",
                 call_id, orig, to_uri, trunk, prof, oprof, dp_tag, dir_tag);
-        } else if (phase == CDR_PHASE_END) {
-            /* ★ term 精确区分挂断发起方：
-             *   hangup_by=1 (A腿收到BYE) → term=A_UA 主叫/用户侧主动挂机
-             *   hangup_by=2 (B腿收到BYE) → term=B_UA 被叫/对端侧主动挂机
-             *   hangup_by=0 且 a_final=200 → term=LOCAL nbs本地收尾(双腿都收BYE)
-             *   hangup_by=0 且 a_final!=200 → term=LOCAL nbs内部处理(拒接/超时/404) */
-            const char *term;
-            if (c->hangup_by == 1)      term = "A_UA";
-            else if (c->hangup_by == 2) term = "B_UA";
-            else                        term = "LOCAL";
-            obs_event(c->a_final >= 400 && c->a_final < 500 ? 4 : 6,  /* 4xx client-error → WARN */
-                "CALL_END",
-                "call_id=%s orig=%s to=%s trunk=%s prof=%s oprof=%s dp=%s final=%d term=%s dir=%s",
-                call_id, orig, to_uri, trunk, prof, oprof, dp_tag, c->a_final, term, dir_tag);
         }
+        /* ★ CALL_END 已由 signaling.c sig_on_end_cb 统一 emit（带 duration_s），
+         * 此处不再重复发，避免每通电话 CALL_END 在 events 主题出现两次。 */
     }
 
     /* ---- 2. 话单 emit（多槽链，billing/recording/event_handlers 都能收到）---- */
@@ -7843,6 +7854,12 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                  matched_leg);
         }
 
+        /* ★ OAM：CANCEL 入向请求 → events 主题可见（域内已持 call 锁） */
+        obs_event(6, "SIP_CANCEL",
+            "call_id=%s leg=%d from=%s to=%s",
+            c->leg[0].callid, matched_leg,
+            c->leg[matched_leg].from, c->leg[matched_leg].to);
+
         /* 200 给 CANCEL 本身 —— 锁外发（原代码位置，避免自锁） */
         respond_txn(co, t, 200, NULL, NULL, NULL, 0);
         b2b_leg_t *target = &c->leg[matched_leg];
@@ -7947,6 +7964,11 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         llog(LOG_INFO, "b2b",
              "★BYE_PREP leg=%d leg_state=%d other_state=%d dead=0",
              leg, c->leg[leg].state, c->leg[leg ^ 1].state);
+        /* ★ OAM：BYE 入向请求 → events 主题可见（记录哪条腿发起挂断） */
+        obs_event(6, "SIP_BYE",
+            "call_id=%s leg=%d state=%d from=%s to=%s",
+            c->leg[0].callid, leg, c->leg[leg].state,
+            c->leg[leg].from, c->leg[leg].to);
         /* ★ BYE 入站 NIST 不挂到 leg->srv_txn，也不绑定 ud/tu：
          *  1) 一旦挂上，call_destroy 的 leg_txn_detach 会 force_terminate，
          *     事务立刻从 hash 摘除 → 主叫重传 BYE 被当成新请求，走
@@ -8025,6 +8047,12 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         b2b_leg_t *l = &c->leg[leg];
         int other = leg ^ 1;
         b2b_leg_t *o = &c->leg[other];
+
+        /* ★ OAM：re-INVITE 入向请求 → events 主题可见 */
+        obs_event(6, "SIP_REINVITE",
+            "call_id=%s leg=%d sdp=%d from=%s to=%s",
+            c->leg[0].callid, leg, m->body.len > 0 ? 1 : 0,
+            c->leg[leg].from, c->leg[leg].to);
 
         /* re-INVITE 需要 dialog 至少有一条腿 CONFIRMED/EARLY（初始 INVITE 完成了） */
         if (o->state != LEG_CONFIRMED && o->state != LEG_EARLY) {
@@ -8223,6 +8251,11 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             return;
         }
 
+        /* ★ OAM：REFER 入向请求 → events 主题可见 */
+        obs_event(6, "SIP_REFER",
+            "call_id=%s leg=%d attended=%d target=%s",
+            c->leg[0].callid, leg, is_attended, refer_to);
+
         c->refer_leg = leg;
         c->xfer_ua_leg = leg;
         c->xfer_norefersub = rq.no_refersub ? 1 : 0;
@@ -8350,6 +8383,10 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         b2b_leg_t *l = &c->leg[leg];
         int other = leg ^ 1;
         b2b_leg_t *o = &c->leg[other];
+        /* ★ OAM：UPDATE 入向请求 → events 主题可见 */
+        obs_event(6, "SIP_UPDATE",
+            "call_id=%s leg=%d sdp=%d",
+            c->leg[0].callid, leg, m->body.len > 0 ? 1 : 0);
         /* UPDATE 可在 EARLY 或 CONFIRMED 状态发送（RFC 3311） */
         if (o->state != LEG_CONFIRMED && o->state != LEG_EARLY) {
             call_unlock(c);
@@ -8585,6 +8622,11 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             return;
         }
 
+        /* ★ OAM：MESSAGE 入向请求 → events 主题可见 */
+        obs_event(6, "SIP_MESSAGE",
+            "call_id=%s leg=%d body=%zu",
+            c->leg[0].callid, leg, m->body.len);
+
         /* 延迟响应（B2BUA 端到端语义）：存 srv_txn，等 B 腿终响应
          * 由 cli_tu 回 A 腿——A 收到 200 时 guard 已释放，连续
          * MESSAGE/INFO 不会 491。CONFIRMED 后 INVITE 的 inv_txn 已
@@ -8719,6 +8761,22 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
             call_put(c);
             respond_txn(co, t, 491, NULL, NULL, NULL, 0);
             return;
+        }
+
+        /* ★ OAM：INFO 入向请求 → events 主题可见（附 Content-Type） */
+        {
+            char info_ct_ev[64] = "";
+            sip_hdr_t *ct_ev = sip_hdr_get(m, SIP_H_CONTENT_TYPE);
+            if (ct_ev && ct_ev->value.p && ct_ev->value.len) {
+                size_t cl = ct_ev->value.len < sizeof(info_ct_ev) - 1
+                            ? ct_ev->value.len : sizeof(info_ct_ev) - 1;
+                memcpy(info_ct_ev, ct_ev->value.p, cl);
+                info_ct_ev[cl] = '\0';
+            }
+            obs_event(6, "SIP_INFO",
+                "call_id=%s leg=%d body=%zu ct=%s",
+                c->leg[0].callid, leg, m->body.len,
+                info_ct_ev[0] ? info_ct_ev : "-");
         }
 
         /* 延迟响应：同 MESSAGE，存 srv_txn 等 B 腿终响应再回 A */

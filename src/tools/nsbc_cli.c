@@ -149,6 +149,9 @@ static char  g_pattern_filter[PATTERN_MAX] = "";
 static int   g_events_on = 1;
 static int   g_cdr_on    = 1;
 static int   g_log_on    = 1;
+/* events 主题本地过滤器（对整行做大小写不敏感子串匹配，可填事件域名
+ * 如 SIP_INVITE / SIP_BYE / PLAYBACK_START / CALL_END，或 call_id 片段） */
+static char  g_event_filter[PATTERN_MAX] = "";
 
 /* P2 sip-trace 模式 */
 static int   g_sip_trace_mode = 0;
@@ -426,6 +429,9 @@ static int filter_pass(frame_kind_t kind, int level, const char *tag,
         }
     } else if (kind == FRAME_EVENTS) {
         if (!g_events_on || g_sip_trace_mode) return 0;
+        /* events filter：整行大小写不敏感子串匹配（域名 / call_id 都行） */
+        if (g_event_filter[0] && line &&
+            strcasestr(line, g_event_filter) == NULL) return 0;
     } else if (kind == FRAME_CDR) {
         if (!g_cdr_on || g_sip_trace_mode) return 0;
     }
@@ -478,6 +484,19 @@ static void write_colored(frame_kind_t kind, int level,
         }
         color = (ev_lvl >= 0 && ev_lvl <= 7) ? g_level_color[ev_lvl] : C_EVENTS;
         prefix = (ev_lvl >= 0 && ev_lvl <= 7) ? g_level_name[ev_lvl] : "EVENT ";
+        /* 事件域名着色：SIP_* 青、PLAYBACK_* 绿、CALL_END 红、其他 CALL_* 洋红，
+         * 覆盖级别色，让呼叫信令/放音/挂断在滚屏中一眼可见 */
+        {
+            const char *rb = memchr(line, ']', len);
+            if (rb) {
+                const char *dom = rb + 1;
+                while (dom < bend && *dom == ' ') ++dom;
+                if (strncmp(dom, "PLAYBACK_", 9) == 0)      color = C_CDR;
+                else if (strncmp(dom, "CALL_END", 8) == 0)  color = C_ERR;
+                else if (strncmp(dom, "SIP_", 4) == 0)      color = C_NOTICE;
+                else if (strncmp(dom, "CALL_", 5) == 0)     color = C_EVENTS;
+            }
+        }
     } else if (kind == FRAME_CDR) {
         color = C_CDR;  prefix = "CDR   ";
     } else if (kind == FRAME_METRICS) {
@@ -806,6 +825,9 @@ static const struct cmd_entry g_cmds_all[] = {
     { "log status",     CMD_LOCAL,   "查看当前过滤器设置" },
     { "log on|off",     CMD_LOCAL,   "显示/隐藏 [log] 帧" },
     { "events on|off",  CMD_LOCAL,   "显示/隐藏 [events] 帧" },
+    { "events filter <pat>", CMD_LOCAL, "只显示匹配的事件（SIP_/PLAYBACK_/CALL_ 或 call_id）" },
+    { "events filter clear", CMD_LOCAL, "清除事件过滤器" },
+    { "events status",  CMD_LOCAL,   "查看事件订阅/过滤状态" },
     { "cdr on|off",     CMD_LOCAL,   "显示/隐藏 [cdr] 帧" },
     { "sip-trace",      CMD_LOCAL,   "一键 SIP 包抓包（Ctrl-C 停止，自动 sofia siptrace off）" },
     { "sip-filter <pat>",CMD_LOCAL,  "按 Call-ID 子串过滤 siptrace 包（sip-filter clear 清除）" },
@@ -1036,6 +1058,7 @@ static void repl_show_status(void)
     printf("\n  pattern='%s'\n", g_pattern_filter[0] ? g_pattern_filter : "(none)");
     printf("  log=%s  events=%s  cdr=%s\n",
            g_log_on ? "on" : "off", g_events_on ? "on" : "off", g_cdr_on ? "on" : "off");
+    printf("  events_filter='%s'\n", g_event_filter[0] ? g_event_filter : "(none)");
     printf("  sip_trace_mode=%d  focus='%s'\n",
            g_sip_trace_mode, g_focus[0] ? g_focus : "(none)");
 }
@@ -1134,7 +1157,7 @@ static const struct subcmd_entry g_subcmds[] = {
     { "uuid_media_bug ",(const char *[]){ "start", "stop", "list", NULL } },
     { "media_bug ",    (const char *[]){ "purge_all", NULL } },
     { "hep ",          (const char *[]){ "status", "flush", "reload", NULL } },
-    { "events ",       (const char *[]){ "on", "off", NULL } },
+    { "events ",       (const char *[]){ "on", "off", "filter", "status", NULL } },
     { "cdr ",          (const char *[]){ "on", "off", NULL } },
     { "focus ",        (const char *[]){ "clear", NULL } },
     { "color ",        (const char *[]){ "on", "off", NULL } },
@@ -1367,6 +1390,27 @@ static void run_repl(int fd)
         }
         if (strcmp(line, "events on") == 0) { handled = 1; g_events_on = 1; printf("events on\n"); }
         else if (strcmp(line, "events off") == 0) { handled = 1; g_events_on = 0; printf("events off (hidden)\n"); }
+        else if (strncmp(line, "events filter", 13) == 0) {
+            handled = 1;
+            const char *pat = line + 13;
+            while (*pat == ' ') pat++;
+            if (strcasecmp(pat, "clear") == 0 || pat[0] == '\0') {
+                g_event_filter[0] = '\0';
+                printf("events filter: cleared (showing all events)\n");
+            } else {
+                size_t plen = strlen(pat);
+                if (plen >= sizeof(g_event_filter)) plen = sizeof(g_event_filter) - 1;
+                memcpy(g_event_filter, pat, plen);
+                g_event_filter[plen] = '\0';
+                printf("events filter: '%s'  (case-insensitive substring match)\n",
+                       g_event_filter);
+            }
+        }
+        else if (strcmp(line, "events status") == 0) {
+            handled = 1;
+            printf("events: %s  filter=%s\n", g_events_on ? "on" : "off",
+                   g_event_filter[0] ? g_event_filter : "(none)");
+        }
         if (strcmp(line, "cdr on") == 0) { handled = 1; g_cdr_on = 1; printf("cdr on\n"); }
         else if (strcmp(line, "cdr off") == 0) { handled = 1; g_cdr_on = 0; printf("cdr off (hidden)\n"); }
         if (strcmp(line, "log on") == 0) { handled = 1; g_log_on = 1; printf("log on\n"); }

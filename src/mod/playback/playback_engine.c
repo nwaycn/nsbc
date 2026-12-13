@@ -17,6 +17,7 @@
 #include "app_ctx.h"
 #include "nsbc_common.h"
 #include "log.h"
+#include "obs.h"          /* PLAYBACK_START/STOP 事件推 events 主题 */
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -466,6 +467,11 @@ int pb_start_ex(void *call_key, const char *wav_path, int side, int loop,
     llog(LOG_INFO, "pb", "START call=%p side=%d loop=%d pt=%u wav=%s",
          call_key, side, loop, pb->pt, wav_path);
 
+    /* ★ OAM：放音开始 → events 主题可见（非热路径，每次 start 一次） */
+    obs_event(6, "PLAYBACK_START",
+        "call=%p side=%d wav=%s loop=%d",
+        call_key, side, wav_path, loop);
+
     /* 6. fire ESL PLAYBACK_START */
     if (ctx->esl_event_fire) {
         char jbuf[512];
@@ -562,6 +568,11 @@ int pb_start_ringback(void *call_key, int side, int pt)
     llog(LOG_NOTICE, "pb", "RINGBACK START call=%p side=%d pt=%u",
          call_key, side, pb->pt);
 
+    /* ★ OAM：回铃音开始 → events 主题可见 */
+    obs_event(6, "PLAYBACK_START",
+        "call=%p side=%d wav=tone:ringback loop=1",
+        call_key, side);
+
     /* 与 pb_start_ex 对齐：ESL 事件让上层能看到振铃期放音 */
     if (ctx->esl_event_fire) {
         char jbuf[512];
@@ -601,6 +612,11 @@ int pb_stop(void *call_key)
     }
 
     llog(LOG_INFO, "pb", "STOP call=%p side=%d", call_key, pb->side);
+
+    /* ★ OAM：放音结束 → events 主题可见 */
+    obs_event(6, "PLAYBACK_STOP",
+        "call=%p side=%d wav=%s",
+        call_key, pb->side, pb->wav_path);
 
     if (ctx->esl_event_fire) {
         ctx->esl_event_fire("PLAYBACK_STOP", pb->wav_path, strlen(pb->wav_path));
