@@ -49,6 +49,7 @@ struct cdr_sink {
     int             ring_head;   /* 最旧槽位（满时被覆盖 → 自动推进）*/
     int             ring_tail;   /* 下一个写位置 */
     uint64_t        ring_seq[CDR_RING_CAP];
+    uint8_t         ring_replayed[CDR_RING_CAP]; /* 1=来自 WAL 恢复，flush 时不再回写 WAL */
     uint64_t        flush_seq;
     uint64_t        total_emitted;
     uint64_t        total_persisted;
@@ -264,7 +265,25 @@ static void spool_replay(cdr_sink_t *s)
     pthread_mutex_unlock(&s->lock);
 
     free(tmp);
-    unlink(s->spool_path); /* replay 完清文件——flush 成功后 DBAL 已有 */
+
+    /* 关键修复：必须先把 spool 里的兜底话单真正持久化（落 WAL/DB），
+     * 成功后才删除 spool 文件。旧实现 push 进 ring 后立即 unlink，
+     * 若随后 flush 失败或进程崩溃，这批话单就永久丢失了。
+     * 注意：若 persist 再次失败而回落到 spool_write（total_spooled 增长），
+     * 不能删文件——那正是新的兜底副本。 */
+    uint64_t spooled_before = s->total_spooled;
+    cdr_sink_drain_inline(s, 0);
+
+    pthread_mutex_lock(&s->lock);
+    int pending = (ring_count(s) > 0 && s->flush_seq < s->total_emitted);
+    pthread_mutex_unlock(&s->lock);
+
+    if (!pending && s->total_spooled == spooled_before) {
+        unlink(s->spool_path); /* 已真正持久化，安全清理 */
+    } else {
+        log_warn("cdr", "spool retained after replay: pending=%d spooled=%llu (persist failed)",
+                 pending ? 1 : 0, (unsigned long long)s->total_spooled);
+    }
 }
 
 /* ---------- ring push & emit ---------- */
@@ -276,6 +295,23 @@ static void ring_push_locked(cdr_sink_t *s, const cdr_event_t *ev)
         s->ring_head = (s->ring_head + 1) % CDR_RING_CAP;
     }
     s->ring[s->ring_tail] = *ev;
+    s->ring_replayed[s->ring_tail] = 0;
+    s->ring_tail = (s->ring_tail + 1) % CDR_RING_CAP;
+    s->ring_seq[(s->ring_tail + CDR_RING_CAP - 1) % CDR_RING_CAP] =
+        ++s->total_emitted;
+}
+
+/* 崩溃恢复专用：与 ring_push_locked 相同，但打上 replayed 标记。
+ * 这些事件上次启动时已持久化进 WAL，本次只做投递（UDS + poller），
+ * 绝不能在 flush 时再次 append WAL，否则跨重启会无限重复、WAL 永不清理。 */
+static void ring_push_restore_locked(cdr_sink_t *s, const cdr_event_t *ev)
+{
+    if (ring_full(s)) {
+        ++s->total_dropped;
+        s->ring_head = (s->ring_head + 1) % CDR_RING_CAP;
+    }
+    s->ring[s->ring_tail] = *ev;
+    s->ring_replayed[s->ring_tail] = 1;
     s->ring_tail = (s->ring_tail + 1) % CDR_RING_CAP;
     s->ring_seq[(s->ring_tail + CDR_RING_CAP - 1) % CDR_RING_CAP] =
         ++s->total_emitted;
@@ -369,6 +405,19 @@ static void cdr_sink_schedule_flush(cdr_sink_t *s)
     pthread_mutex_unlock(&s->lock);
     log_warn("cdr", "background flush rejected rc=%d; flushing synchronously", rc);
     cdr_sink_drain_inline(s, 4);
+}
+
+/* 崩溃恢复注入（cdr_sink_restore，见 cdr.h）：WAL replay 调用。
+ * 只入 ring、不在 WAL replay 持锁期间触发 flush（避免 w->lock 递归）。
+ * 调用方在 replay 结束后显式 flush 一次即可。 */
+int cdr_sink_restore(cdr_sink_t *s, const cdr_event_t *ev)
+{
+    if (s == NULL || ev == NULL || ev->call_id[0] == '\0')
+        return NSBC_INVAL;
+    pthread_mutex_lock(&s->lock);
+    ring_push_restore_locked(s, ev);
+    pthread_mutex_unlock(&s->lock);
+    return NSBC_OK;
 }
 
 void cdr_sink_emit(void *ud, const cdr_event_t *ev)
@@ -555,6 +604,108 @@ char *cdr_event_to_json(const cdr_event_t *ev)
     return json;
 }
 
+/* ---------- JSON → cdr_event_t（cdr_event_to_json 的逆过程） ---------- */
+
+static void jcopy_str(cJSON *o, const char *k, char *dst, size_t cap)
+{
+    cJSON *it = cJSON_GetObjectItemCaseSensitive(o, k);
+    if (it && cJSON_IsString(it) && it->valuestring)
+        snprintf(dst, cap, "%s", it->valuestring);
+}
+
+static uint64_t jget_u64(cJSON *o, const char *k)
+{
+    cJSON *it = cJSON_GetObjectItemCaseSensitive(o, k);
+    return (it && cJSON_IsNumber(it)) ? (uint64_t)it->valuedouble : 0;
+}
+
+static int jget_int(cJSON *o, const char *k, int def)
+{
+    cJSON *it = cJSON_GetObjectItemCaseSensitive(o, k);
+    return (it && cJSON_IsNumber(it)) ? (int)it->valuedouble : def;
+}
+
+static cdr_dir_t dir_from_name(const char *s)
+{
+    if (!s) return CDR_DIR_UNKNOWN;
+    if (strcmp(s, "inbound")  == 0) return CDR_DIR_INBOUND;
+    if (strcmp(s, "outbound") == 0) return CDR_DIR_OUTBOUND;
+    if (strcmp(s, "internal") == 0) return CDR_DIR_INTERNAL;
+    return CDR_DIR_UNKNOWN;
+}
+
+static cdr_phase_t phase_from_name(const char *s)
+{
+    if (!s) return CDR_PHASE_END;
+    if (strcmp(s, "start")  == 0) return CDR_PHASE_START;
+    if (strcmp(s, "answer") == 0) return CDR_PHASE_ANSWER;
+    return CDR_PHASE_END;
+}
+
+static cdr_disp_t disp_from_name(const char *s)
+{
+    if (!s) return CDR_DISP_FAILED;
+    if (strcmp(s, "answered")  == 0) return CDR_DISP_ANSWERED;
+    if (strcmp(s, "noanswer")  == 0) return CDR_DISP_NOANSWER;
+    if (strcmp(s, "busy")      == 0) return CDR_DISP_BUSY;
+    if (strcmp(s, "abandoned") == 0) return CDR_DISP_ABANDONED;
+    return CDR_DISP_FAILED;
+}
+
+int cdr_event_from_json(const char *json, cdr_event_t *out)
+{
+    cJSON *o;
+    char tmp[64];
+    if (json == NULL || out == NULL)
+        return NSBC_INVAL;
+
+    o = cJSON_Parse(json);
+    if (o == NULL)
+        return NSBC_ERR;
+
+    memset(out, 0, sizeof(*out));
+    jcopy_str(o, "call_id",    out->call_id,  sizeof(out->call_id));
+    if (out->call_id[0] == '\0') {
+        cJSON_Delete(o);
+        return NSBC_ERR;
+    }
+    jcopy_str(o, "tenant",     out->tenant,   sizeof(out->tenant));
+    jcopy_str(o, "from",       out->from,     sizeof(out->from));
+    jcopy_str(o, "to",         out->to,       sizeof(out->to));
+    jcopy_str(o, "trunk",      out->trunk,    sizeof(out->trunk));
+    jcopy_str(o, "rec_path",   out->rec_path, sizeof(out->rec_path));
+
+    tmp[0] = '\0';
+    jcopy_str(o, "dir", tmp, sizeof(tmp));
+    out->dir = dir_from_name(tmp);
+    jcopy_str(o, "phase", tmp, sizeof(tmp));
+    out->phase = phase_from_name(tmp);
+    jcopy_str(o, "disposition", tmp, sizeof(tmp));
+    out->disposition = disp_from_name(tmp);
+
+    out->start_ms    = jget_u64(o, "start_ms");
+    out->answer_ms   = jget_u64(o, "answer_ms");
+    out->end_ms      = jget_u64(o, "end_ms");
+    out->billsec     = (uint32_t)jget_u64(o, "billsec");
+    out->duration_s  = (uint32_t)jget_u64(o, "duration_s");
+    out->cause       = jget_int(o, "cause", 0);
+    out->emergency   = jget_int(o, "emergency", 0);
+
+    jcopy_str(o, "from_ip",    out->from_ip,   sizeof(out->from_ip));
+    jcopy_str(o, "a_peer_ip",  out->a_peer_ip, sizeof(out->a_peer_ip));
+    jcopy_str(o, "b_peer_ip",  out->b_peer_ip, sizeof(out->b_peer_ip));
+    jcopy_str(o, "codec_a",    out->codec_a,   sizeof(out->codec_a));
+    jcopy_str(o, "codec_b",    out->codec_b,   sizeof(out->codec_b));
+    out->rtp_loss_pct  = (uint8_t)jget_int(o, "rtp_loss_pct", 0);
+    out->rtp_jitter_ms = (uint16_t)jget_int(o, "rtp_jitter_ms", 0);
+    out->mos_x1000     = (int32_t)jget_int(o, "mos_x1000", -1);
+    out->is_malicious  = (uint8_t)(jget_int(o, "is_malicious", 0) ? 1 : 0);
+    jcopy_str(o, "threat_reason", out->threat_reason, sizeof(out->threat_reason));
+
+    cJSON_Delete(o);
+    return NSBC_OK;
+}
+
 /* 增量推送：按单调序号取尚未处理的 CDR → UDS write-through → persist。
  *
  * 关键设计变化：**flush 不再推进 ring_head 清空 ring**。ring 生命周期完全由
@@ -568,6 +719,8 @@ char *cdr_event_to_json(const cdr_event_t *ev)
 static int cdr_sink_flush_inner(cdr_sink_t *s)
 {
     cdr_event_t batch[CDR_BATCH_MAX];
+    uint8_t replayed[CDR_BATCH_MAX];
+    int np = 0;
     int n = 0;
     int rc;
     if (s == NULL)
@@ -593,7 +746,9 @@ static int cdr_sink_flush_inner(cdr_sink_t *s)
     }
     int idx = (s->ring_head + (int)(first_seq - oldest_seq)) % CDR_RING_CAP;
     while (idx != s->ring_tail && n < CDR_BATCH_MAX) {
-        batch[n++] = s->ring[idx];
+        batch[n] = s->ring[idx];
+        replayed[n] = s->ring_replayed[idx];
+        ++n;
         idx = (idx + 1) % CDR_RING_CAP;
     }
     s->flush_seq = first_seq + (uint64_t)n - 1;
@@ -615,17 +770,29 @@ static int cdr_sink_flush_inner(cdr_sink_t *s)
         }
     }
 
-    /* === 2) persist_batch（WAL） ===
-     * WAL append 成功 → 这些 CDR 已落盘，下次 init replay 还能捞回来。
+    /* 只把**非 replay** 事件落 WAL：replayed 事件上次启动已持久化过，
+     * 本次只需投递；再写一遍会导致跨重启无限重复、WAL 永不清理。
+     * 就地压缩 batch 前 np 个为非 replay 事件，省一份 256×CDR 的栈缓冲。
      * persist 失败降级 spool（原子写+rename，比 WAL 弱但比丢强）。*/
+    for (i = 0; i < n; i++) {
+        if (!replayed[i])
+            batch[np++] = batch[i];
+    }
+
+    if (np == 0) {
+        /* 整批都是恢复事件：已在 WAL 中持久化，投递即完成 */
+        s->total_persisted += (uint64_t)n;
+        return n;
+    }
+
     if (s->ops.persist_batch != NULL) {
-        rc = s->ops.persist_batch(s->ops.ud, batch, n);
+        rc = s->ops.persist_batch(s->ops.ud, batch, np);
         if (rc == NSBC_OK) {
             s->total_persisted += (uint64_t)n;
             return n;
         }
     }
-    rc = spool_write(s, batch, n);
+    rc = spool_write(s, batch, np);
     if (rc == NSBC_OK) {
         s->total_spooled += (uint64_t)n;
         return n;

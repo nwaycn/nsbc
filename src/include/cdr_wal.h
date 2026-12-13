@@ -14,7 +14,7 @@
  *   ✓ 纯文本 JSON payload（可读性好，tail -f 能直接看）
  *
  * Phase 5 升级路径：引入 sqlite3
- *   PRAGMA journal_mode=WAL + synchronous=NORMAL
+ *   PRAGMA journal_mode=WAL + synchronous=FULL（每次提交 fsync，掉电不丢）
  *   CREATE TABLE cdr_events(id INTEGER PK AUTOINCREMENT, event_json TEXT, ts INTEGER, committed INTEGER DEFAULT 0)
  *   cdr_wal_append → INSERT + PRAGMA wal_checkpoint(PASSIVE)
  *   cdr_wal_replay → SELECT WHERE committed=0 → dbal_cdr_batch → UPDATE committed=1
@@ -43,9 +43,22 @@ void cdr_wal_destroy(cdr_wal_t *w);
  *        NSBC_ERR = 都失败（spool.bin 再兜）*/
 int  cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev);
 
-/* 启动时 replay：从 WAL 文件读未提交事件，补进 DBAL 再落库。
- * 返回补写条数；<0 错误。*/
+/* replay 回调：ud 由调用方持有；json/len 是一条完整话单的 JSON。
+ * 返回 0=已成功交付（可标记 committed / truncate）；非 0=交付失败，
+ * replay 停止并保留剩余记录，等下次启动重试。 */
+typedef int (*cdr_wal_replay_cb)(void *ud, const char *json, size_t len);
+
+/* 启动时 replay：从 WAL 读未提交事件，逐条交给 cb 重新投递。
+ * max_events<=0 表示不限制（文本后端会做尾部截断以适配 ring）。
+ * 返回成功交付条数；<0 错误。cb 为 NULL 时退化为"仅清空"（旧行为）。
+ * 只有全部交付成功后才清空 WAL；任一失败则保留，不丢话单。 */
+int  cdr_wal_replay_ex(cdr_wal_t *w, cdr_wal_replay_cb cb, void *ud, int max_events);
+
+/* 兼容旧调用：等价于 replay_ex(w, NULL, NULL, 0)（只清空不重投）。*/
 int  cdr_wal_replay(cdr_wal_t *w);
+
+/* 清空 WAL（已确认交付后调用；文本后端重建文件头，SQLite 删除全部行）。*/
+void cdr_wal_clear(cdr_wal_t *w);
 
 /* 查询 WAL 里未提交事件数（OAM `show cdr_wal` 用）*/
 int  cdr_wal_uncommitted_count(cdr_wal_t *w);

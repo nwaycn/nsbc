@@ -60,6 +60,13 @@ uint64_t cdr_sink_total_dropped(const cdr_sink_t *s);
 void cdr_sink_set_spool_path(cdr_sink_t *s, const char *path);
 void cdr_sink_replay_spool(cdr_sink_t *s);
 
+/* 崩溃恢复注入：把 WAL 里已落盘但尚未投递的话单重新放回 ring。
+ * 与 emit 的区别：这些事件已持久化在 WAL，flush 时只做 UDS write-through
+ * 与 poller 兜底，**不再重复追加 WAL**（避免跨重启无限重复）。
+ * 本函数只入 ring 不触发 flush —— 调用方在 replay 结束后用
+ * cdr_sink_flush() 循环 drain 一次。返回 NSBC_OK 或负错误码。 */
+int  cdr_sink_restore(cdr_sink_t *s, const cdr_event_t *ev);
+
 #ifdef __cplusplus
 }
 #endif

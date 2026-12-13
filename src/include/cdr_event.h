@@ -85,6 +85,11 @@ typedef struct {
  * NULL 输入 → 返回 NULL。 */
 char *cdr_event_to_json(const cdr_event_t *ev);
 
+/* JSON → cdr_event_t（cdr_event_to_json 的逆过程，cdr.c 内实现）。
+ * WAL replay 用：把持久化下来的完整话单还原成事件后重新注入 sink。
+ * 解析失败或缺少 call_id 返回 NSBC_ERR，调用方跳过该条。 */
+int cdr_event_from_json(const char *json, cdr_event_t *out);
+
 static inline const char *cdr_dir_name(cdr_dir_t d)
 {
     switch (d) {

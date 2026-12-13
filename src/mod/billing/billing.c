@@ -79,6 +79,21 @@ static int billing_persist_batch(void *ud, const cdr_event_t *ev, int n)
     return NSBC_ERR;
 }
 
+/* WAL replay 回调：把持久化话单还原成事件后重新注入 sink。
+ * sink 会走 UDS write-through + poller 兜底重新投递到 Web，但不会再次
+ * 追加 WAL（见 cdr_sink_restore 的 replayed 标记），避免跨重启无限重复。*/
+static int billing_wal_replay_cb(void *ud, const char *json, size_t len)
+{
+    cdr_event_t ev;
+    (void)ud;
+    (void)len;
+    if (cdr_event_from_json(json, &ev) != NSBC_OK) {
+        log_warn("billing", "WAL replay: unparsable CDR record skipped");
+        return 0;   /* 坏记录无从投递，按已处理跳过，避免卡住整条队列 */
+    }
+    return cdr_sink_restore(g_sink, &ev) == NSBC_OK ? 0 : -1;
+}
+
 /* Phase 0: b2b_cdr_hook_add 回调 —— b2bua call_end 三阶段（START/ANSWER/END）
  * 多槽链里 billing 自己注册的入口。内部直接调 cdr_sink_emit(ud, ev)，
  * ud 就是 billing_init 时传的 g_sink。比旧 ctx->cdr_emit 路径更强：
@@ -270,20 +285,9 @@ static int billing_init(struct nsbc_ctx *ctx)
         snprintf(wal_path,   sizeof(wal_path),   "./nsbc-cdr-wal.bin");
     }
 
-    /* Phase 6: 创建 cdr_wal（带 CRC + 文件头 + replay truncate）*/
-    rc = cdr_wal_create(wal_path, &g_wal);
-    if (rc == NSBC_OK) {
-        cdr_wal_set_global(g_wal);  /* Phase 6: 全局入口供 OAM show cdr_wal */
-        /* 先 replay WAL（优先，CRC 校验 + 完 truncate）*/
-        int n = cdr_wal_replay(g_wal);
-        if (n > 0)
-            log_info("billing", "Phase 6: WAL replay ok events=%d", n);
-        else
-            log_debug("billing", "Phase 6: WAL empty or truncated, no replay needed");
-    } else {
-        log_warn("billing", "Phase 6: cdr_wal_create rc=%d, falling back to spool only", rc);
-    }
-
+    /* 先建 sink：WAL replay 需要把话单「重新注入」sink 的 ring，再经
+     * UDS write-through / poller 兜底投递到 Web。旧顺序先 replay 后建 sink，
+     * 导致没法重投递，只能计数后丢弃——崩溃/重启即永久丢话单。 */
     ops.persist_batch = billing_persist_batch;
     ops.ud = NULL;
     ops.workers = ctx->wpool;
@@ -293,7 +297,25 @@ static int billing_init(struct nsbc_ctx *ctx)
 
     cdr_sink_set_spool_path(g_sink, spool_path);
 
-    /* Phase 6: replay spool 兜底（WAL 之后）*/
+    /* Phase 6: 创建 cdr_wal，并把未交付话单真正重投递进 sink。
+     * 只有全部投递成功才清空 WAL；任一失败保留，下次启动重试。*/
+    rc = cdr_wal_create(wal_path, &g_wal);
+    if (rc == NSBC_OK) {
+        cdr_wal_set_global(g_wal);  /* Phase 6: 全局入口供 OAM show cdr_wal */
+        int n = cdr_wal_replay_ex(g_wal, billing_wal_replay_cb, NULL, CDR_RING_CAP);
+        if (n > 0) {
+            log_info("billing", "Phase 6: WAL replay restored %d CDRs → re-delivering", n);
+            /* replay 只把话单放回 ring，这里立即 drain 一次投递到 Web
+             * （UDS write-through + 留在 ring 供 poller 兜底）。*/
+            while (cdr_sink_flush(g_sink) > 0) { }
+        } else {
+            log_debug("billing", "Phase 6: WAL empty or already delivered");
+        }
+    } else {
+        log_warn("billing", "Phase 6: cdr_wal_create rc=%d, falling back to spool only", rc);
+    }
+
+    /* Phase 6: replay spool 兜底（WAL 之后；持久化成功才删文件）*/
     cdr_sink_replay_spool(g_sink);
 
     /* Phase 0: 多槽自注册 —— billing 不再硬编码 ctx->cdr_emit 桥接，

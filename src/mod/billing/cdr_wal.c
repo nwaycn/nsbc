@@ -10,7 +10,7 @@
  *   ✓ create 时自动补写文件头（若文件为空或不存在）
  *
  * Phase 5 升级路径：引入 sqlite3，WRITER 线程 + b2b_cdr_batch WAL 自动 flush
- *   PRAGMA journal_mode=WAL + synchronous=NORMAL
+ *   PRAGMA journal_mode=WAL + synchronous=FULL
  *   CREATE TABLE cdr_events(id INTEGER PK AUTOINCREMENT, event_json TEXT, ts INTEGER, committed INTEGER DEFAULT 0)
  *
  * 为什么 Phase 4 还不用 sqlite3？
@@ -166,7 +166,7 @@ int cdr_wal_create(const char *db_path, cdr_wal_t **out)
      * sqlite3_open_v2 + SQLITE_OPEN_FULLMUTEX 让 sqlite3 内部自己加锁，
      * 我们的 pthread_mutex 额外保护 billing 级别的批量调用。
      * PRAGMA journal_mode=WAL — SQLite 自身 WAL（不是我们的文本 WAL！）
-     * PRAGMA synchronous=NORMAL — 平衡安全（OS cache）与性能
+     * PRAGMA synchronous=FULL — 每次提交 fsync，掉电/进程被杀后事务不丢
      * PRAGMA journal_size_limit=32MB — 防止 WAL 膨胀
      * CREATE TABLE IF NOT EXISTS — re-open 不重复创建 */
     {
@@ -177,7 +177,7 @@ int cdr_wal_create(const char *db_path, cdr_wal_t **out)
             /* 一组 PRAGMA（必须在事务外执行，直接 sqlite3_exec 即可）*/
             if (sqlite3_exec(w->db,
                 "PRAGMA journal_mode=WAL;"
-                "PRAGMA synchronous=NORMAL;"
+                "PRAGMA synchronous=FULL;"
                 "PRAGMA busy_timeout=5000;"
                 "PRAGMA journal_size_limit=32000000;"
                 "CREATE TABLE IF NOT EXISTS cdr_events ("
@@ -275,16 +275,13 @@ void cdr_wal_destroy(cdr_wal_t *w)
 
 /* ------------------------------------------------------------------ */
 
-static int serialize_event(const cdr_event_t *ev, char *buf, size_t buflen)
+/* 序列化一条完整话单为 JSON（malloc，调用方 free）。
+ * 关键：必须与 Web / poller 看到的字段完全一致（cdr_event_to_json），
+ * 否则崩溃恢复后的话单会缺 codec / IP / 时间戳等列。
+ * 旧实现只序列化 6 个字段，replay 时话单不完整。 */
+static char *serialize_event_alloc(const cdr_event_t *ev)
 {
-    int n = snprintf(buf, buflen,
-        "{\"call_id\":\"%s\",\"tenant\":\"%s\",\"from\":\"%s\",\"to\":\"%s\","
-        "\"phase\":%d,\"billsec\":%u,\"duration\":%u,\"disposition\":%d,"
-        "\"ts\":%llu}",
-        ev->call_id, ev->tenant, ev->from, ev->to,
-        (int)ev->phase, (unsigned)ev->billsec, (unsigned)ev->duration_s, (int)ev->disposition,
-        (unsigned long long)nsbc_now_ms());
-    return n;
+    return cdr_event_to_json(ev);
 }
 
 /* 把一条完整记录序列化为带 CRC32 的二进制格式
@@ -339,6 +336,7 @@ static int wal_batch_flush_locked(cdr_wal_t *w)
         w->batch.count = 0;
         w->batch.dirty = 0;
         fflush(w->fp);
+        fsync(fileno(w->fp));
         return NSBC_OK;
     }
 
@@ -360,6 +358,7 @@ static int wal_batch_flush_locked(cdr_wal_t *w)
     }
 
     fflush(w->fp);
+    fsync(fileno(w->fp));
     w->batch.count = 0;
     w->batch.dirty = 0;
     w->batch.last_flush_time = time(NULL);
@@ -370,15 +369,11 @@ int cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev)
 {
     if (!w || !ev) return NSBC_INVAL;
 
-    pthread_mutex_lock(&w->lock);
+    /* 序列化到堆：完整话单 JSON 可能超过 1KB（含录音路径/IP/codec）*/
+    char *json = serialize_event_alloc(ev);
+    if (!json) return NSBC_ERR;
 
-    /* 先序列化（SQLite 和文本 WAL 共用同一个 serialize_event 函数）*/
-    char json[1024];
-    int jn = serialize_event(ev, json, sizeof(json));
-    if (jn < 0 || (size_t)jn >= sizeof(json)) {
-        pthread_mutex_unlock(&w->lock);
-        return NSBC_ERR;
-    }
+    pthread_mutex_lock(&w->lock);
 
 #ifdef NSBC_WITH_SQLITE
     if (w->db && w->insert_stmt) {
@@ -388,6 +383,7 @@ int cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev)
          * sqlite3_step 执行 INSERT（PRAGMA journal_mode=WAL → sqlite3 自身 WAL 保证原子性）
          * sqlite3_reset + sqlite3_clear_bindings — 复用 stmt，避免每次 prepare
          *
+         * synchronous=FULL — 每次提交 fsync，掉电/进程被杀后事务不丢
          * busy_timeout=5000 — 磁盘 WAL checkpoint 时可能临时阻塞，等 5s 够了 */
         sqlite3_bind_text(w->insert_stmt, 1, json, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(w->insert_stmt, 2, (sqlite3_int64)nsbc_now_ms());
@@ -397,24 +393,28 @@ int cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev)
 
         if (rc == SQLITE_DONE) {
             pthread_mutex_unlock(&w->lock);
+            free(json);
             return NSBC_OK;
         }
         /* SQLite 写失败 — 日志后 return NSBC_ERR 让 billing persist_batch 降级 spool */
         log_warn("cdr_wal", "Phase E-04: sqlite3_step rc=%d (%s)",
                  rc, sqlite3_errmsg(w->db));
         pthread_mutex_unlock(&w->lock);
+        free(json);
         return NSBC_ERR;
     }
 #endif
 
-    /* 文本 WAL fallback（Phase 4 CRC+batch）— 代码块与 Phase 4 完全一致 */
-    /* 打包成带 CRC 的二进制格式 */
-    char packed[2048];
+    /* 文本 WAL fallback（Phase 4 CRC+batch）*/
+    /* 打包成带 CRC 的二进制格式（完整 JSON 可达数 KB，缓冲区留足）*/
+    char packed[8192];
     int pn = pack_record(json, packed, sizeof(packed));
     if (pn < 0 || pn >= (int)sizeof(packed)) {
         pthread_mutex_unlock(&w->lock);
+        free(json);
         return NSBC_ERR;
     }
+    free(json);
 
     /* 放进 batch */
     if (w->batch.count >= WAL_BATCH_MAX) {
@@ -450,56 +450,75 @@ int cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev)
  *
  * 本函数 Phase 4 只负责：识别合法事件 + 返回 replay 条数 + truncate 文件
  * 真正的 DBAL 补写在 Phase 5 sqlite3 引入后加 */
-int cdr_wal_replay(cdr_wal_t *w)
+int cdr_wal_replay_ex(cdr_wal_t *w, cdr_wal_replay_cb cb, void *ud, int max_events)
 {
     if (!w) return 0;
 
 #ifdef NSBC_WITH_SQLITE
     if (w->db) {
-        /* Phase E-04: SQLite WAL replay — SELECT committed=0 未补写事件
-         *
-         * SQLite WAL 的好处：断电半写 → WAL checkpoint 自动合并回主表 → committed=0 事件仍然可见
-         * 对比文本 WAL：断电半写文件尾部损坏 → CRC 校验跳过 → 剩余事件全部丢失
-         *
-         * Phase 5 补 DBAL sqlite3 后：逐条调 dbal_cdr_batch → UPDATE committed=1
-         * 当前先只计数（证明 replay 骨架通）*/
         pthread_mutex_lock(&w->lock);
 
-        const char *sel_sql =
-            "SELECT event_json FROM cdr_events WHERE committed=0 ORDER BY id ASC";
+        /* 取未提交事件：有上限时只处理最新 max_events 条（崩溃窗口内最可能
+         * 未投递的就是尾部），否则按 id 升序全量处理。
+         * 关键：必须真正调用 cb 重新投递，交付成功才 committed=1。
+         * 旧实现只计数然后直接 UPDATE committed=1 —— 等于把话单悄悄丢掉。 */
+        const char *sel_sql = (max_events > 0)
+            ? "SELECT id, event_json FROM cdr_events WHERE committed=0 ORDER BY id DESC LIMIT ?;"
+            : "SELECT id, event_json FROM cdr_events WHERE committed=0 ORDER BY id ASC;";
         sqlite3_stmt *sel = NULL;
         if (sqlite3_prepare_v2(w->db, sel_sql, -1, &sel, NULL) != SQLITE_OK) {
             pthread_mutex_unlock(&w->lock);
             return 0;
         }
+        if (max_events > 0)
+            sqlite3_bind_int(sel, 1, max_events);
 
-        int valid = 0;
-        while (sqlite3_step(sel) == SQLITE_ROW) {
-            const char *json = (const char *)sqlite3_column_text(sel, 0);
-            if (json) {
-                log_debug("cdr_wal", "replay valid event %d: %s", valid, json);
-                valid++;
-            }
+        sqlite3_stmt *upd = NULL;
+        if (sqlite3_prepare_v2(w->db,
+                "UPDATE cdr_events SET committed=1 WHERE id=?;", -1, &upd, NULL) != SQLITE_OK) {
+            sqlite3_finalize(sel);
+            pthread_mutex_unlock(&w->lock);
+            return 0;
         }
+
+        int ok = 0;
+        int failed = 0;
+        while (sqlite3_step(sel) == SQLITE_ROW) {
+            sqlite3_int64 id = sqlite3_column_int64(sel, 0);
+            const char *json = (const char *)sqlite3_column_text(sel, 1);
+            int rc = 0;
+            if (!json) rc = -1;
+            else if (cb) rc = cb(ud, json, strlen(json));
+            if (rc != 0) { failed = 1; break; }
+            sqlite3_bind_int64(upd, 1, id);
+            sqlite3_step(upd);
+            sqlite3_reset(upd);
+            sqlite3_clear_bindings(upd);
+            ok++;
+        }
+        sqlite3_finalize(upd);
         sqlite3_finalize(sel);
 
-        if (valid > 0) {
-            log_info("cdr_wal", "Phase E-04: sqlite3 replay %d events → marking committed", valid);
-            /* 标记已 replay（Phase 5 DBAL 接入后，应该是 DBAL 成功后才 committed=1）*/
-            sqlite3_exec(w->db, "UPDATE cdr_events SET committed=1 WHERE committed=0;",
-                         NULL, NULL, NULL);
+        /* 全部交付成功 → 只删除已 committed 的行；未处理到的旧行保留，
+         * 下次启动继续按"最新优先"重投递，绝不把未交付话单直接删掉。 */
+        if (!failed) {
+            sqlite3_exec(w->db, "DELETE FROM cdr_events WHERE committed=1;", NULL, NULL, NULL);
+            sqlite3_exec(w->db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+        } else {
+            sqlite3_exec(w->db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+            log_warn("cdr_wal", "replay: delivery failed after %d events — WAL retained", ok);
         }
 
-        /* checkpoint + 截断 WAL 文件（让磁盘空间回收）*/
-        sqlite3_exec(w->db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+        if (ok > 0)
+            log_info("cdr_wal", "replay: %d events re-delivered%s", ok,
+                     failed ? " (partial)" : " → WAL cleared");
 
         pthread_mutex_unlock(&w->lock);
-        return valid;
+        return ok;
     }
 #endif
 
-    /* ---- Fallback: 文本 WAL replay（Phase 4 CRC+校验）----
-     * 与 Phase 4 完全一致 */
+    /* ---- Fallback: 文本 WAL replay（CRC 校验 + 真重投递）---- */
     if (!w->fp) return 0;
 
     pthread_mutex_lock(&w->lock);
@@ -519,68 +538,100 @@ int cdr_wal_replay(cdr_wal_t *w)
         return 0;
     }
 
-    int valid = 0;
-    int corrupted = 0;
-
+    /* Pass 1：统计合法记录数（遇到损坏半写即止）*/
+    int total = 0;
     while (1) {
         uint8_t crc_buf[4], len_buf[4];
-        size_t hdr_rd = fread(crc_buf, 1, 4, w->fp);
-        if (hdr_rd < 4) break;  /* EOF：正常结束 */
-        size_t len_rd = fread(len_buf, 1, 4, w->fp);
-        if (len_rd < 4) { corrupted++; break; }
-
-        /* 大端解 len */
+        if (fread(crc_buf, 1, 4, w->fp) < 4) break;
+        if (fread(len_buf, 1, 4, w->fp) < 4) break;
         uint32_t plen = ((uint32_t)len_buf[0] << 24) | ((uint32_t)len_buf[1] << 16)
-                       | ((uint32_t)len_buf[2] << 8)  |  (uint32_t)len_buf[3];
-        if (plen == 0 || plen > 8192) { corrupted++; break; }  /* 异常长度 */
-
-        /* Phase 7 性能审计：replay 循环里每条都 malloc(plen+1)/free —— 一次性启动期 replay，
-         * 但 8KB stack buffer 零开销更好。payload 最大 8192，stack 上完全塞得下 */
-        char payload[8193];  /* stack buffer，零 malloc */
-        size_t prd = fread(payload, 1, plen, w->fp);
-        if (prd != plen) { corrupted++; break; }
-
-        /* 跳过 \n */
-        int c = fgetc(w->fp);
-        if (c != '\n') { corrupted++; break; }
-
-        /* CRC 校验：覆盖 LEN + PAYLOAD（crc_buf 里存的是 CRC32(LEN+PAYLOAD)）*/
-        /* 简单做法：把 len_buf + payload 拼一起算 crc */
+                      | ((uint32_t)len_buf[2] << 8)  |  (uint32_t)len_buf[3];
+        if (plen == 0 || plen > 8192) break;
+        char payload[8193];
+        if (fread(payload, 1, plen, w->fp) != plen) break;
+        if (fgetc(w->fp) != '\n') break;
         uint8_t *check = (uint8_t *)malloc(4 + plen);
-        if (check) {
-            memcpy(check, len_buf, 4);
-            memcpy(check + 4, payload, plen);
-            uint32_t calc_crc = crc32_buf(check, 4 + plen);
-            free(check);
-
-            uint32_t rec_crc = ((uint32_t)crc_buf[0] << 24) | ((uint32_t)crc_buf[1] << 16)
-                              | ((uint32_t)crc_buf[2] << 8)  |  (uint32_t)crc_buf[3];
-
-            if (calc_crc != rec_crc) {
-                corrupted++;
-                /* CRC 错 → 文件可能断电半写，剩余数据全部跳过 */
-                log_warn("cdr_wal", "replay: CRC mismatch at payload[0..%u], corrupted=%d",
-                         (unsigned)(plen < 16 ? plen : 16), corrupted);
-                break;
-            }
-        }
-
-        /* 合法事件 — Phase 5 补 json parse → dbal_cdr_batch
-         * 当前只计数 + 打 debug（证明 replay 骨架通）*/
-        log_debug("cdr_wal", "replay valid event %d: %s", valid, payload);
-        valid++;
+        if (!check) break;
+        memcpy(check, len_buf, 4);
+        memcpy(check + 4, payload, plen);
+        uint32_t calc = crc32_buf(check, 4 + plen);
+        free(check);
+        uint32_t rec = ((uint32_t)crc_buf[0] << 24) | ((uint32_t)crc_buf[1] << 16)
+                     | ((uint32_t)crc_buf[2] << 8)  |  (uint32_t)crc_buf[3];
+        if (calc != rec) break;
+        total++;
     }
 
-    /* replay 完 truncate 文件（已落库不再需要）+ 重建文件头 */
-    if (valid > 0 || corrupted > 0) {
-        log_info("cdr_wal", "replay done: valid=%d corrupted=%d → truncating WAL",
-                 valid, corrupted);
-        ftruncate(fileno(w->fp), 0);
-        wal_ensure_header(w->fp);
+    /* 有上限时只重投最新 max_events 条（旧记录视为早已交付）*/
+    int skip = (max_events > 0 && total > max_events) ? total - max_events : 0;
+
+    /* Pass 2：跳过最旧 skip 条，逐条真正交付；keep_end 记录"已交付区"起点，
+     * 成功后只截掉已交付的尾部，未交付的旧记录保留，等下次启动继续投。*/
+    fseek(w->fp, 12, SEEK_SET);
+    int idx = 0, ok = 0, failed = 0;
+    long keep_end = 12;
+    while (idx < total) {
+        uint8_t crc_buf[4], len_buf[4];
+        if (fread(crc_buf, 1, 4, w->fp) < 4) { failed = 1; break; }
+        if (fread(len_buf, 1, 4, w->fp) < 4) { failed = 1; break; }
+        uint32_t plen = ((uint32_t)len_buf[0] << 24) | ((uint32_t)len_buf[1] << 16)
+                      | ((uint32_t)len_buf[2] << 8)  |  (uint32_t)len_buf[3];
+        if (plen == 0 || plen > 8192) { failed = 1; break; }
+        char payload[8193];
+        if (fread(payload, 1, plen, w->fp) != plen) { failed = 1; break; }
+        if (fgetc(w->fp) != '\n') { failed = 1; break; }
+        payload[plen] = '\0';
+        idx++;
+        if (idx <= skip) {
+            keep_end = ftell(w->fp);   /* 未交付的旧记录：保留 */
+            continue;
+        }
+        int rc = 0;
+        if (cb) rc = cb(ud, payload, plen);
+        if (rc != 0) { failed = 1; break; }
+        ok++;
+    }
+
+    if (!failed) {
+        /* 只截掉已交付的尾部，保留 [12, keep_end) 未交付旧记录 */
+        fflush(w->fp);
+        if (ftruncate(fileno(w->fp), keep_end) != 0) {
+            ftruncate(fileno(w->fp), 0);
+            wal_ensure_header(w->fp);
+        }
+        fseek(w->fp, 0, SEEK_END);
+        log_info("cdr_wal", "replay: %d events re-delivered (kept=%d old) → tail truncated",
+                 ok, skip);
+    } else {
+        log_warn("cdr_wal", "replay: delivery failed after %d events — WAL retained", ok);
     }
 
     pthread_mutex_unlock(&w->lock);
-    return valid;
+    return ok;
+}
+
+int cdr_wal_replay(cdr_wal_t *w)
+{
+    return cdr_wal_replay_ex(w, NULL, NULL, 0);
+}
+
+void cdr_wal_clear(cdr_wal_t *w)
+{
+    if (!w) return;
+    pthread_mutex_lock(&w->lock);
+#ifdef NSBC_WITH_SQLITE
+    if (w->db) {
+        sqlite3_exec(w->db, "DELETE FROM cdr_events;", NULL, NULL, NULL);
+        sqlite3_exec(w->db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+        pthread_mutex_unlock(&w->lock);
+        return;
+    }
+#endif
+    if (w->fp) {
+        ftruncate(fileno(w->fp), 0);
+        wal_ensure_header(w->fp);
+    }
+    pthread_mutex_unlock(&w->lock);
 }
 
 /* ------------------------------------------------------------------ */
