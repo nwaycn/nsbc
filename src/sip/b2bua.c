@@ -5952,12 +5952,25 @@ static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
         snprintf(ev.from, sizeof(ev.from), "%s", user);
     }
     /* leg[1].to 在 CDR_PHASE_START 时尚未赋值（send_invite_b 在 emit 之后），
-     * fallback 到 A 腿原始 To（已在 L1681 copy_strip_tag 赋值） */
+     * fallback 到 A 腿原始 To（已在 L1681 copy_strip_tag 赋值）。
+     * 再兜底 leg[0].ruri → dst_number：扫描器 INVITE 的 To 头可能缺 user 或
+     * 以引号显示名开头（sip_uri_extract_user 见到首字符 '"' 直接返回空），
+     * 导致 ev.to 为空 → C 侧 fmt_one 打成 "to=-" → Web poller 的 cdr.recent
+     * 解析报 "cdr missing to" 整批失败（Rust 侧已做单条容错，此处保证话单
+     * 本身仍带正确的被叫号）。 */
     const char *to = c->leg[1].to[0] ? c->leg[1].to
-                   : (c->leg[0].to[0] ? c->leg[0].to : "");
-    if (to[0]) {
-        char user[128]; sip_uri_extract_user(user, sizeof(user), to);
-        snprintf(ev.to, sizeof(ev.to), "%s", user);
+                   : (c->leg[0].to[0] ? c->leg[0].to
+                   : (c->leg[0].ruri[0] ? c->leg[0].ruri : ""));
+    {
+        char user[128] = {0};
+        if (to[0]) {
+            const char *lt = strchr(to, '<');   /* 跳过 "显示名" 引号段 */
+            sip_uri_extract_user(user, sizeof(user), lt ? lt : to);
+        }
+        if (!user[0] && c->dst_number[0])
+            snprintf(user, sizeof(user), "%s", c->dst_number);
+        if (user[0])
+            snprintf(ev.to, sizeof(ev.to), "%s", user);
     }
     /* dir 判定与 SESSION_* 推送点同逻辑：originate 路设置 orig_caller_id_num，
      * 入向 INVITE 不会 → inbound；internal（分机互拨）细分后续需要 host 域判定再补 */
@@ -7112,14 +7125,30 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
                  * 正常场景（新号未配规则）不会短时间大量失败，攻击者扫号才会。 */
                 llog(LOG_NOTICE, "b2b",
                      "dp_precheck: NO RULE MATCHED → silent drop "
-                     "callid=%s called=%s caller=%s prof=%s src_ip=%s dp_rc=%d",
+                     "callid=%s called=%s caller=%s prof=%s src_ip=%s dp_rc=%d "
+                     "in_cseq=%ld",
                      c->leg[0].callid,
                      dcall_pre.called ? dcall_pre.called : "-",
                      dcall_pre.caller ? dcall_pre.caller : "-",
                      c->prof->name,
-                     ip_buf, dp_rc);
+                     ip_buf, dp_rc, (long)a->cseq);
                 b2b_guard_notify(ip_buf, B2B_GUARD_INVITE_COUNT);
                 a->state = LEG_TERMINATED;
+                /* ★ 不要走 call_destroy 里的 leg_txn_detach：它调用
+                 * txn_force_terminate → t_remove_hash 立刻销毁入站 IST。
+                 * 扫描器收不到任何响应会按 Timer B 窗口重传同 branch 的
+                 * INVITE；事务被摘链后重传匹配不到既有事务 → 当作全新
+                 * INVITE 再次进入本函数 → 新建 call → 同一 Call-ID 再发一条
+                 * END CDR（生产 22:35:00 与 22:35:07 那两条重复话单）。
+                 * 这里只切断 TU 回调并释放 leg 槽引用，事务留在 hash 中，
+                 * 由创建时 arm 的 Timer P（64*T2=256s）兜底回收；窗口内的
+                 * 重传命中 sip_txn.c 「t->resp==NULL → 吸收重传」分支。 */
+                sip_txn_t *keep = __atomic_exchange_n(&a->inv_txn, NULL,
+                                                      __ATOMIC_ACQ_REL);
+                if (keep) {
+                    txn_set_ud(keep, NULL);
+                    txn_unref(keep);
+                }
                 call_destroy(c);
                 return;
             }

@@ -373,6 +373,8 @@ pub fn parse_config_validate(body: &str) -> Result<(), CoreError> {
 /// Trailing `cdrs=N` summary anchor line possible; when no CDRs, only `cdrs=0`.
 pub fn parse_cdr_recent(body: &str) -> Result<Vec<CdrEvent>, CoreError> {
     let mut cdrs = Vec::new();
+    let mut skipped: u32 = 0;
+    let mut first_bad = String::new();
     for line in body.lines() {
         let line = line.trim();
         if line.is_empty() { continue; }
@@ -381,9 +383,24 @@ pub fn parse_cdr_recent(body: &str) -> Result<Vec<CdrEvent>, CoreError> {
         }
         if let Some(rest) = line.strip_prefix("cdr ") {
             let toks: Vec<&str> = rest.split_whitespace().collect();
-            cdrs.push(parse_cdr_line(&toks)?);
+            /* 单条坏记录不能让整批失败：cdr.recent 是 poller 唯一兜底通道，
+             * 一条毒记录（例如扫描器 INVITE 触发 dp silent-drop，C 侧
+             * fmt_one 把空 to 打成 "to=-"）会让后续每次轮询都返回 Err，
+             * 直到 ring 被覆盖（CDR_RING_CAP=8192）——生产表现为
+             * "cdr missing to" 每 4 分钟刷一次、poller 永久瘫痪。 */
+            match parse_cdr_line(&toks) {
+                Ok(c) => cdrs.push(c),
+                Err(e) => {
+                    skipped += 1;
+                    if first_bad.is_empty() { first_bad = format!("{e} | {line}"); }
+                }
+            }
         }
         // Skip `cdrs=N` summary line (already parsed line by line)
+    }
+    if skipped > 0 {
+        tracing::warn!(skipped, first_bad = %first_bad,
+                       "cdr.recent: skipped malformed record(s)");
     }
     Ok(cdrs)
 }
@@ -396,8 +413,11 @@ fn parse_cdr_line(toks: &[&str]) -> Result<CdrEvent, CoreError> {
     let kvu32 = |k: &str| kv_opt(toks.iter().copied(), k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
 
     let call_id = kv("call_id").ok_or_else(|| CoreError::Protocol("cdr missing call_id".into()))?;
-    let from_num = kv("from").ok_or_else(|| CoreError::Protocol("cdr missing from".into()))?;
-    let to_num = kv("to").ok_or_else(|| CoreError::Protocol("cdr missing to".into()))?;
+    /* from/to 允许缺失（空串）：C 侧 fmt_one 把空值打成 "-"（kv_opt 过滤为 None），
+     * 扫描器触发 dp silent-drop 的话单就是这种。与 UDS write-through 的
+     * submit_cdr（空串照收）保持同口径 —— 不能因为缺 to 丢掉整条话单。 */
+    let from_num = kv("from").unwrap_or_default();
+    let to_num = kv("to").unwrap_or_default();
     let dir = kv("dir").unwrap_or_else(|| "unknown".into());
     let phase = kv("phase").unwrap_or_else(|| "end".into());
     let disp = kv("disp").unwrap_or_else(|| "failed".into());

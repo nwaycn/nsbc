@@ -34,7 +34,6 @@ mod uds_server;
 mod ws;                          // REQ-AI-WS-001: Self-implemented WebSocket
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use axum::{middleware as axmw, Router};
 use axum::http::{HeaderName, HeaderValue};
@@ -136,10 +135,6 @@ pub struct AppState<C: CoreApi + Clone> {
     pub require_loopback_auth: bool,
     /// P2-13：是否信任反向代理的 X-Forwarded-For（默认 false，见 WebSection::trust_proxy）
     pub trust_proxy: bool,
-    /// C→Web data.sock channel established (set true on UDS connect to let poller skip
-    /// polling). Two tasks (uds_server accept loop + poller interval loop) live across
-    /// tokio tasks; AtomicBool provides lock-free coordination.
-    pub data_pushed:   Arc<AtomicBool>,
     /// SESSION real-time event broadcast (nsbc-esl-web §8#1): SESSION events pushed via
     /// C→Web data.sock are fan-out'd through this channel to all `/calls/stream` (SSE)
     /// subscribers — front-end uses this to replace 5-second polling with real-time
@@ -620,7 +615,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sounds_root: sounds_root.clone(),
         require_loopback_auth: cfg.web.ext.require_loopback_auth,
         trust_proxy: cfg.web.trust_proxy,
-        data_pushed: Arc::new(AtomicBool::new(false)),
         calls_tx: tokio::sync::broadcast::channel(256).0,
         vad_tx:   tokio::sync::broadcast::channel(1024).0,
     });
@@ -854,7 +848,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     use axum::body::Body;
     use axum::http::{HeaderName, Method, Request, StatusCode};
@@ -945,7 +938,6 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
             sounds_root: std::path::PathBuf::from("/tmp/nsbc-test-sounds"),
             require_loopback_auth: false,
             trust_proxy: false,
-            data_pushed: Arc::new(AtomicBool::new(false)),
             calls_tx: tokio::sync::broadcast::channel(256).0,
             vad_tx:   tokio::sync::broadcast::channel(1024).0,
         });

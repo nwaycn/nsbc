@@ -8,7 +8,6 @@
 //! initial warn then silently skips to avoid spamming logs.
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::time::MissedTickBehavior;
@@ -41,14 +40,6 @@ where
 
         loop {
             interval.tick().await;
-
-            // If the C→Web data.sock channel is already established (set true on uds_server
-            // accept) → skip polling (write-through real-time insertion is more timely
-            // than poller; UDS disconnect does NOT automatically fall back to polling —
-            // nsbc-web needs restart; avoids duplicate/out-of-order writes from two paths).
-            if state.data_pushed.load(Ordering::Relaxed) {
-                continue;
-            }
 
             match state.core.cdr_recent(limit_per_poll).await {
                 Ok(cdrs) => {

@@ -175,6 +175,30 @@ fn cdr_recent_minimal_line_sets_defaults() {
     assert_eq!(c.emergency, false);
 }
 
+/// 回归：C 侧 fmt_one 把空 to 打成 "to=-"（扫描器 INVITE 触发 dp silent-drop
+/// 时 To user 解析为空）。旧实现硬要求 to → 整批 Err → poller 永久瘫痪；
+/// 现在允许空 to，同批其余记录照常入库。
+#[test]
+fn cdr_recent_tolerates_empty_to() {
+    let body = "\
+cdr call_id=scan-1 from=100 to=- dir=in phase=end disp=failed\n\
+cdr call_id=ok-2 from=1012 to=1007 dir=in phase=end disp=answered\ncdrs=2\n";
+    let cdrs = parse_cdr_recent(body).unwrap();
+    assert_eq!(cdrs.len(), 2);
+    assert_eq!(cdrs[0].call_id, "scan-1");
+    assert_eq!(cdrs[0].to_num, "");
+    assert_eq!(cdrs[1].to_num, "1007");
+}
+
+/// 回归：单条坏记录（缺 call_id，无法落库）只跳过该条，不影响同批其余记录。
+#[test]
+fn cdr_recent_skips_record_without_call_id() {
+    let body = "cdr from=100 to=200 dir=in phase=end\ncdr call_id=ok from=1 to=2\n";
+    let cdrs = parse_cdr_recent(body).unwrap();
+    assert_eq!(cdrs.len(), 1);
+    assert_eq!(cdrs[0].call_id, "ok");
+}
+
 #[test]
 fn call_list_ok_dash_and_truncated() {
     let body = "\
