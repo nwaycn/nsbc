@@ -5,6 +5,157 @@ use tracing::{info, warn};
 
 use super::dialect::{detect_public_ip, ensure_column, ensure_index, ensure_unique_index, ha1_of};
 
+/// 把 cdr 唯一键从 (call_id) 迁移到 (call_id, start_time)，跨三库幂等。
+/// 背景：话单 call_id 来自入站 SIP Call-ID，客户端可能跨通话复用同一值；
+/// 旧 UNIQUE(call_id) 会让新通话被 ON CONFLICT 合并进旧行（身份字段不更新）。
+/// SQLite 列级 UNIQUE 生成不可 DROP 的自动索引，因此必须重建表（事务内完成，
+/// 且只拷贝旧表实际存在的列，兼容缺 answer_time/billsec 的老库）。
+async fn migrate_cdr_unique_key(pool: &Pool<Any>, backend: &str) {
+    if backend == "sqlite" {
+        let idx_list: Vec<(i64, String, i64)> =
+            match sqlx::query_as("PRAGMA index_list(cdr)").fetch_all(pool).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("cdr unique-key: PRAGMA index_list failed: {}", e);
+                    return;
+                }
+            };
+        let mut has_composite = false;
+        let mut has_single_callid = false;
+        for (_seq, name, unique) in &idx_list {
+            if *unique == 0 {
+                continue;
+            }
+            let cols: Vec<(i64, i64, Option<String>)> = sqlx::query_as(&format!(
+                "PRAGMA index_info('{}')",
+                name.replace('\'', "")
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+            let names: Vec<String> = cols.into_iter().filter_map(|(_, _, n)| n).collect();
+            if names.len() == 2 && names[0].as_str() == "call_id" && names[1].as_str() == "start_time" {
+                has_composite = true;
+            } else if names.len() == 1 && names[0].as_str() == "call_id" {
+                has_single_callid = true;
+            }
+        }
+        if has_composite && !has_single_callid {
+            return; // 已是目标结构
+        }
+
+        // 取旧表实际存在的列（交集），避免 ALTER 过列的老库报错
+        let info: Vec<(i64, String)> = sqlx::query_as("PRAGMA table_info(cdr)")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+        let existing: Vec<String> = info.into_iter().map(|(_, n)| n).collect();
+        let all_cols = [
+            "id", "call_id", "a_call_id", "b_call_id", "caller", "callee", "start_time",
+            "answer_time", "end_time", "duration_sec", "billsec", "cause_code", "cause_text",
+            "leg_a_final", "leg_b_final", "metadata", "created_at",
+        ];
+        let cols: Vec<&str> = all_cols
+            .iter()
+            .copied()
+            .filter(|c| existing.iter().any(|e| e.as_str() == *c))
+            .collect();
+        let collist = cols.join(", ");
+
+        let new_ddl = "CREATE TABLE cdr_new (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_id      TEXT    NOT NULL,
+                a_call_id    TEXT,
+                b_call_id    TEXT,
+                caller       TEXT,
+                callee       TEXT,
+                start_time   TEXT    NOT NULL,
+                answer_time  TEXT,
+                end_time     TEXT,
+                duration_sec INTEGER,
+                billsec      INTEGER,
+                cause_code   INTEGER,
+                cause_text   TEXT,
+                leg_a_final  INTEGER,
+                leg_b_final  INTEGER,
+                metadata     TEXT,
+                created_at   TEXT    NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (call_id, start_time)
+            )";
+
+        let mut tx = match pool.begin().await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("cdr unique-key: begin tx failed: {}", e);
+                return;
+            }
+        };
+        let steps = [
+            new_ddl.to_string(),
+            format!("INSERT INTO cdr_new ({}) SELECT {} FROM cdr", collist, collist),
+            "DROP TABLE cdr".to_string(),
+            "ALTER TABLE cdr_new RENAME TO cdr".to_string(),
+        ];
+        for s in &steps {
+            if let Err(e) = sqlx::query(s).execute(&mut *tx).await {
+                warn!("cdr unique-key: migration step failed: {} ({})", e, s);
+                return; // tx drop → rollback
+            }
+        }
+        match tx.commit().await {
+            Ok(_) => info!("cdr: unique key migrated to (call_id, start_time)"),
+            Err(e) => warn!("cdr unique-key: commit failed: {}", e),
+        }
+        return;
+    }
+
+    if backend == "postgres" {
+        // 列级 UNIQUE 在 PG 里生成约束 cdr_call_id_key
+        let _ = sqlx::query("ALTER TABLE cdr DROP CONSTRAINT IF EXISTS cdr_call_id_key")
+            .execute(pool)
+            .await;
+        if let Err(e) = sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_cdr_callid_start ON cdr(call_id, start_time)",
+        )
+        .execute(pool)
+        .await
+        {
+            warn!("cdr unique-key: postgres create composite index failed: {}", e);
+        }
+        return;
+    }
+
+    // mysql：列级 UNIQUE 的索引名默认是列名 call_id
+    let has_composite: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.statistics \
+         WHERE table_schema = DATABASE() AND table_name = 'cdr' \
+           AND index_name = 'uq_cdr_callid_start'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if has_composite > 0 {
+        return;
+    }
+    let has_single: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.statistics \
+         WHERE table_schema = DATABASE() AND table_name = 'cdr' AND index_name = 'call_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if has_single > 0 {
+        let _ = sqlx::query("ALTER TABLE cdr DROP INDEX call_id").execute(pool).await;
+    }
+    if let Err(e) =
+        sqlx::query("ALTER TABLE cdr ADD UNIQUE KEY uq_cdr_callid_start (call_id, start_time)")
+            .execute(pool)
+            .await
+    {
+        warn!("cdr unique-key: mysql add composite key failed: {}", e);
+    }
+}
+
 /// Execute DDL (idempotent, all statements carry IF NOT EXISTS).
 /// Cross-backend syntax differences handled in each branch.
 pub(super) async fn run_migrations(pool: &Pool<Any>, backend: &str) -> Result<(), sqlx::Error> {
@@ -89,7 +240,7 @@ pub(super) async fn run_migrations(pool: &Pool<Any>, backend: &str) -> Result<()
         "sqlite" =>
             "CREATE TABLE IF NOT EXISTS cdr (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                call_id      TEXT    NOT NULL UNIQUE,
+                call_id      TEXT    NOT NULL,
                 a_call_id    TEXT,
                 b_call_id    TEXT,
                 caller       TEXT,
@@ -104,12 +255,13 @@ pub(super) async fn run_migrations(pool: &Pool<Any>, backend: &str) -> Result<()
                 leg_a_final  INTEGER,
                 leg_b_final  INTEGER,
                 metadata     TEXT,
-                created_at   TEXT    NOT NULL DEFAULT (datetime('now'))
+                created_at   TEXT    NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (call_id, start_time)
             )",
         "postgres" =>
             "CREATE TABLE IF NOT EXISTS cdr (
                 id           BIGSERIAL PRIMARY KEY,
-                call_id      VARCHAR(127) NOT NULL UNIQUE,
+                call_id      VARCHAR(127) NOT NULL,
                 a_call_id    VARCHAR(127),
                 b_call_id    VARCHAR(127),
                 caller       VARCHAR(64),
@@ -124,12 +276,13 @@ pub(super) async fn run_migrations(pool: &Pool<Any>, backend: &str) -> Result<()
                 leg_a_final  INTEGER,
                 leg_b_final  INTEGER,
                 metadata     TEXT,
-                created_at   TEXT    NOT NULL DEFAULT (to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') || 'T' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI:SS.MS') || 'Z')
+                created_at   TEXT    NOT NULL DEFAULT (to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') || 'T' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI:SS.MS') || 'Z'),
+                UNIQUE (call_id, start_time)
             )",
         "mysql" =>
             "CREATE TABLE IF NOT EXISTS cdr (
                 id           BIGINT AUTO_INCREMENT PRIMARY KEY,
-                call_id      VARCHAR(127) NOT NULL UNIQUE,
+                call_id      VARCHAR(127) NOT NULL,
                 a_call_id    VARCHAR(127),
                 b_call_id    VARCHAR(127),
                 caller       VARCHAR(64),
@@ -144,7 +297,8 @@ pub(super) async fn run_migrations(pool: &Pool<Any>, backend: &str) -> Result<()
                 leg_a_final  INT,
                 leg_b_final  INT,
                 metadata     JSON,
-                created_at   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+                created_at   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+                UNIQUE KEY uq_cdr_callid_start (call_id, start_time)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
         _ => {
             return Err(sqlx::Error::Configuration(
@@ -153,6 +307,13 @@ pub(super) async fn run_migrations(pool: &Pool<Any>, backend: &str) -> Result<()
         }
     };
     sqlx::query(cdr_ddl).execute(pool).await?;
+
+    // --- cdr 唯一键迁移：call_id 单列唯一 → (call_id, start_time) 复合唯一 ---
+    // 背景：话单 call_id 取自入站 SIP Call-ID，客户端可能跨通话复用同一个值。
+    // 旧实现 UNIQUE(call_id) + ON CONFLICT(call_id) 会把新通话合并进旧行
+    // （caller/callee/start_time 不更新），导致新话单"看不到"。改用复合键后
+    // 同一 Call-ID 的每次呼叫各占一行。详见 migrate_cdr_unique_key()。
+    migrate_cdr_unique_key(pool, backend).await;
 
     // --- cdr indexes (idempotent, IF NOT EXISTS) ---
     // Single-column: caller / callee / start_time / cause_code for basic filtering;

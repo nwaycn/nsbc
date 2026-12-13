@@ -1209,7 +1209,7 @@ impl Db {
                              (call_id, caller, callee, start_time, answer_time, end_time, \
                               duration_sec, billsec, cause_code, cause_text, metadata) \
                              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
-                             ON CONFLICT(call_id) DO UPDATE SET \
+                             ON CONFLICT(call_id, start_time) DO UPDATE SET \
                              answer_time = COALESCE(excluded.answer_time, cdr.answer_time), \
                              end_time    = COALESCE(excluded.end_time,    cdr.end_time), \
                              duration_sec = excluded.duration_sec, \

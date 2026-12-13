@@ -253,7 +253,11 @@ where
     keep
 }
 
-/// 同一批内同一 call_id 的 start/answer/end 合并为一条。
+/// 同一批内同一 (call_id, start_ms) 的 start/answer/end 合并为一条。
+///
+/// 注意：DB 唯一键已改为 (call_id, start_time)，同一 SIP Call-ID 被客户端
+/// 复用时（不同 start_ms）是两通不同的呼叫，必须保持为两行，不能按 call_id
+/// 直接合并。因此这里的去重键改为 (call_id, start_ms)。
 ///
 /// 以最后一条为基（END payload 最全），但把更早条目里的非零
 /// `start_ms` / `answer_ms` / `end_ms` 补进来 —— 避免 END 行本身不带
@@ -264,14 +268,20 @@ fn merge_cdr_entries(bucket: &mut Vec<DbBatchItem>) {
     let mut out: Vec<DbBatchItem> = Vec::with_capacity(bucket.len());
 
     for item in bucket.drain(..) {
-        let call_id = match &item {
-            DbBatchItem::Cdr { call_id, .. } => call_id.clone(),
+        let key = match &item {
+            DbBatchItem::Cdr { call_id, start_ms, .. } => {
+                if *start_ms != 0 {
+                    format!("{}\u{1}{}", call_id, start_ms)
+                } else {
+                    call_id.clone()
+                }
+            }
             _ => {
                 out.push(item);
                 continue;
             }
         };
-        if let Some(&idx) = index.get(&call_id) {
+        if let Some(&idx) = index.get(&key) {
             let (old_start, old_ans, old_end) = match &out[idx] {
                 DbBatchItem::Cdr { start_ms, answer_ms, end_ms, .. } =>
                     (*start_ms, *answer_ms, *end_ms),
@@ -284,7 +294,7 @@ fn merge_cdr_entries(bucket: &mut Vec<DbBatchItem>) {
                 if *end_ms == 0    { *end_ms = old_end; }
             }
         } else {
-            index.insert(call_id, out.len());
+            index.insert(key, out.len());
             out.push(item);
         }
     }
@@ -556,7 +566,7 @@ async fn flush_cdrs(
              (call_id, caller, callee, start_time, answer_time, end_time, \
               duration_sec, billsec, cause_code, cause_text, metadata) \
              VALUES ({}) \
-             ON CONFLICT(call_id) DO UPDATE SET \
+             ON CONFLICT(call_id, start_time) DO UPDATE SET \
              answer_time = COALESCE(excluded.answer_time, cdr.answer_time), \
              end_time    = COALESCE(excluded.end_time,    cdr.end_time), \
              duration_sec = excluded.duration_sec, \
