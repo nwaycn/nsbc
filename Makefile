@@ -535,11 +535,18 @@ build-sidecar:
 
 build-webui:
 	@bash scripts/build/build-webui.sh
+	@echo "=== rm -rf + cp web/static → ./static （确保 ui2 干净覆盖） ==="
+	rm -rf static
+	cp -a web/static .
+	@echo "✅ ./static/ ready（含 ui2 + 旧版 console + 全部资源）"
 
 dev-webui:
 	@bash scripts/build/build-webui.sh --dev
 
 build: build-core build-sidecar build-webui
+	@echo "=== cp sidecar binary → project root ==="
+	cp -f web/target/release/nsbc-web .
+	@echo "✅ build done → nsbcd + nsbc-web + static/ui2 → ./"
 
 # 兼容既有开发快捷目标（指向 sidecar；WITH_WEBUI=1 时顺带编 UI2，缺 Node/Docker 仅警告不中断）
 web:
@@ -547,7 +554,7 @@ web:
 	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
 	$(MAKE) -C web build WITH_WEBUI=0
 	cp -f web/target/release/nsbc-web .
-	cp -rf web/static .
+	rm -rf static && cp -a web/static .
 	@echo "✅ nsbc-web + static（含 ui2）→ ./ (和 nsbcd/nsbc_cli 并列)"
 
 web-acme:
@@ -555,7 +562,7 @@ web-acme:
 	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
 	$(MAKE) -C web build-acme WITH_WEBUI=0
 	cp -f web/target/release/nsbc-web .
-	cp -rf web/static .
+	rm -rf static && cp -a web/static .
 	@echo "✅ nsbc-web + static（含 ui2）→ ./ (和 nsbcd/nsbc_cli 并列)"
 
 web-check:

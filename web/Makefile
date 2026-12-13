@@ -117,7 +117,7 @@ build:
 	@echo "✅ build done → $(BINARY)"
 	@echo "=== cp to parent directory (dev convenience) ==="
 	cp -f target/release/nsbc-web ../.
-	cp -rf static ../.
+	rm -rf ../static && cp -a static ../.
 	@echo "✅ local copy done (nsbc-web + static → project root)"
 
 build-acme:
@@ -128,7 +128,7 @@ build-acme:
 	$(CARGO) build --release $(CARGO_LOCK_FLAGS) --features acme
 	@echo "=== cp to parent directory (dev convenience) ==="
 	cp -f target/release/nsbc-web ../.
-	cp -rf static ../.
+	rm -rf ../static && cp -a static ../.
 	@echo "✅ local copy done (nsbc-web + static → project root)"
 
 # install: 正式部署安装（由根 Makefile install 调，或单独调）
