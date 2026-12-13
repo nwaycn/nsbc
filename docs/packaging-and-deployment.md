@@ -69,9 +69,16 @@
   AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
   CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
   ```
+  宿主机需安装 `nftables` 包（提供 `nft` 二进制；缺失时该层自动 fail-open，
+  应用层动态封禁不受影响）。
 - **Docker**：
   - `runtime`（默认 bridge 形态）：仅授予 `cap_net_bind_service=+ep`，不含 `nftables`。
   - `runtime-hostfw`（生产宿主机网络形态）：安装 `nftables` 并授予 `cap_net_bind_service,cap_net_admin=+ep`，搭配 [ops/compose/compose.prod.yml](../ops/compose/compose.prod.yml) 的 `network_mode: host` 与 `cap_add: [NET_BIND_SERVICE, NET_ADMIN]` 使用。
+
+**不需要以 root 手工执行 nft**：`inet nsbc_ban` 的表、链、集合与两条 drop 规则
+全部由边车自己创建与维护（`web/src/fw.rs` 的 `ensure_table()` 幂等），
+并每 60s 与核心封禁表同步一次。运维只负责把 `CAP_NET_ADMIN` 授给边车；
+手工 `nft add` / `flush` 这张表会被下一轮同步冲掉（同步语义是全量替换）。
 
 ---
 
