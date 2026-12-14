@@ -9,8 +9,7 @@ platform. Built as a pure-Rust stack with zero C FFI, nsip covers
 SRTP encryption, TLS signaling, ICE connectivity establishment,
 multi-account management, and live MOS call-quality assessment.
 
-> This directory ships **signed prebuilt binaries only — the source
-> code is not open-sourced**. To report bugs or request new features
+> This directory ships **signed prebuilt binaries only**. To report bugs or request new features
 > please file an Issue against the NSBC open-source repository.
 
 ---
