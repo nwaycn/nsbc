@@ -107,3 +107,11 @@ client/android/.gradle/
 .pnpm-store/
 web/ui2/node_modules/
 web/static/ui2/
+
+# nsip 闭源客户端：大体积预编译二进制默认不入库，发布版本显式 git add -f
+client/*/*.apk
+client/*/*.exe
+client/*/*.dmg
+client/*/*.pkg
+client/*/*.deb
+client/*/*.AppImage

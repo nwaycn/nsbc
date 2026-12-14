@@ -1,349 +1,158 @@
-# NSBC 软电话客户端
+# nsip — NSBC 配套音视频软电话（使用说明）
 
-NSBC（Nway SBC）官方客户端套件，三套独立工程，共享一套跨端对齐的 SIP over WebSocket + WebRTC 协议栈。
+> **简体中文** · [English](README_EN.md) · 版本：v0.5.2
 
-| 目录 | 平台 | 语言 | UI 框架 | 说明 |
-|---|---|---|---|---|
-| `android/` | Android (手机 / 平板) | Kotlin | 原生 Activity | 含可复用的 **`nsbc-sdk`** 模块，主工程 `app` 是一套完整 Demo |
-| `desktop/` | Windows + macOS | JavaScript (ES Modules) | Electron | 一套代码跨两个桌面平台 |
-| `ios/` | iPhone / iPad | Swift 5.9 | SwiftUI | 含可复用的 **`NsbcSDK`** SwiftPM 包，App 工程 `NsbcSoftphone` |
+nsip 是 **NSBC** 开源 SIP 全栈平台的配套软电话客户端，使用 Rust 原生栈构建，
+覆盖 **Android / Windows / macOS / Linux** 四大平台，支持音视频呼叫、SRTP 加密、
+TLS 信令、ICE 穿透、多账号管理，并具备通话质量 MOS 实时评估。
 
-> 三套客户端的协议行为**严格对齐**：Via 全方法带 `;rport`、`Supported: replaces, outbound`、`Session-ID`（RFC 7989）、REGISTER 200 后 OPTIONS keepalive、ICE failed → `restartIce()` 一次、SDP 过滤（H.264 → baseline `profile-level-id=42e01f;packetization-mode=1`、Opus `maxplaybackrate=8000`）。
+> 本目录仅分发 **已签名的预编译二进制**，**源码不开源**。
+> 如需向 NSBC 开源仓库报告 bug 或建议新特性，请在该仓库提交 Issue。
 
 ---
 
-## 一、通用前置条件
+## 下载与版本
 
-### 1. NSBC 服务端
+最新版 v0.5.2 二进制存放于本仓库 `client/0.5.2/`：
 
-所有客户端默认连接 `wss://<nsbc-host>:5062/ws`（SIP over WebSocket，NSBC 默认端口 `sip.ws.port=5062`）：
+| 平台 | 文件 | 大小 | 备注 |
+|------|------|------|------|
+| Windows x64 | `0.5.2/windows/nsip-desktop.exe` | ~81 MB | 单文件绿色版，双击运行 |
+| Android | `0.5.2/android/nsip.apk` | ~28 MB | 直接安装包 |
+| macOS | 待发布 | — | 将提供 `.dmg`（Intel + Apple Silicon） |
+| Linux | 待发布 | — | 将提供 `.AppImage` / `.deb` |
 
-- 首次启动 NSBC 会自动生成**自签 TLS 证书**，因此客户端侧需打开「允许自签证书」开关（UI 设置里叫 `allowSelfSignedCert`）。
-- 如果你的 NSBC 已接入 CA 签发证书，建议在所有客户端里关闭这个开关。
-- STUN 服务端建议同时启用（NSBC 默认内建 `3478/udp`），公网场景下否则直连媒体难以打通。
+> **Gitee 下载镜像（推荐）**：<https://gitee.com/nwaycn/nsip-bin/tree/master/v0.1.0>
+> 微信公众号：**宁卫智能** 搜索「nsip」获取最新版本与图文教程。
 
-### 2. 三方账号
+---
 
-客户端只需知道四个值即可注册：
+## 快速上手（3 步）
+
+### 1. 安装
+
+- **Windows**：`nsip-desktop.exe` 双击即可运行（绿色版，首次运行会弹出 Windows Defender SmartScreen 提示，点「更多信息」→「仍要运行」）。
+- **Android**：下载 `nsip.apk`，在「安全设置」允许未知来源后安装。首次启动需授予麦克风、摄像头、通知权限。
+- **macOS / Linux**：待发布。
+
+### 2. 添加 SIP 账号
+
+设置 → 账号 → 「+ 添加」：
 
 | 字段 | 示例 |
-|---|---|
-| 服务器 | `10.0.0.80` 或 `sip.example.com` |
-| Realm | `nsbc.local` |
-| 用户名 | `1000` |
-| 密码 | `secret123` |
+|------|------|
+| 服务器 | `sip.nsbc.local` 或公网 IP |
+| 传输 | UDP / TCP / TLS |
+| 端口 | `5060`（TLS 用 `5061`） |
+| 用户名 / 认证名 | `1001` |
+| 密码 | 对应分机密码 |
+| 显示名 | `张三` |
+| 域 | 通常与服务器相同，留空则自动填充 |
 
-### 3. 操作系统与工具总览
+密码在 Windows 上走 **DPAPI / Credential Manager**、macOS 走 **Keychain**，不明文落盘。
 
-| 客户端 | 最低操作系统 | 构建工具 | 版本 |
-|---|---|---|---|
-| Android | Android 7.0 (API 24) | Android Studio + Gradle | AS Flamingo / Hedgehog，AGP 8.2.2，Kotlin 1.9.22，JDK 17 |
-| desktop | Windows 10 (64-bit) / macOS 11 | Node.js + npm + Electron | Node.js ≥ 18，Electron 31.x，electron-builder 24.x |
-| iOS | iOS 14.0 | Xcode + XcodeGen + SwiftPM | Xcode 15+，Swift 5.9，CocoaPods 可选 |
+### 3. 拨打
 
-> desktop **不需要 Mac 也能跑起来**（开发态 `npm start` 在 Windows 即可调试），但打 DMG 安装包必须在 macOS 上执行（Apple 签名机制）。
+主界面拨号盘输入号码，点击绿色接听按钮即可发起呼叫。通话中可：
+
+- 🎙 **静音 / 取消静音**
+- 🔔 **DTMF**（RFC 2833/4733，SIP INFO 可选）
+- 🎥 **视频开关 / 前后镜头切换**（Android）
+- ⏸ **保持 / 恢复**
+- 📳 **蓝牙 / 有线耳机路由**
 
 ---
 
-## 二、Android
+## 功能矩阵
 
-### 要求
+### SIP 账号与注册
 
-| 项 | 值 |
-|---|---|
-| compileSdk | 34 |
-| minSdk | 24 |
-| AGP | 8.2.2 |
-| Kotlin | 1.9.22 |
-| JDK | 17（Android Studio 自带） |
-| WebRTC | `io.github.webrtc-sdk:android:125.6422.07`（Maven Central） |
+- ✅ UDP / TCP / TLS 三种传输
+- ✅ Digest 认证（401 / 407 挑战）
+- ✅ 注册自动刷新与过期恢复
+- ✅ NAT 穿透（rport + STUN）
+- ✅ **多账号独立注册**（≥ 2）
+- ✅ 凭据安全存储（DPAPI / Keychain，不明文）
 
-### 工程结构
+### 呼叫控制
 
-```
-client/android/
-├── build.gradle.kts          # 根工程（AGP/Kotlin 版本）
-├── settings.gradle.kts       # 包含 app + nsbc-sdk，mavenCentral() 已配置
-├── gradle.properties
-├── gradle/wrapper/            # 如缺失可用 Android Studio 自动生成
-├── nsbc-sdk/                  # 可复用 SDK（发布 AAR 给别的 App）
-│   └── src/main/java/com/nway/nsbc/sdk/
-│       ├── NsbcConfig.kt      # 配置模型
-│       ├── NsbcClient.kt      # 对外门面
-│       ├── sip/               # SIP over WSS
-│       └── media/             # WebRTC 媒体层
-└── app/                       # Demo App
-    └── src/main/...
-        ├── java/.../MainActivity.kt
-        ├── res/               # 四屏 UI（拨号/设置/通话/来电）
-        └── assets/nsbc.json   # 默认配置（首次启动读取）
-```
+- ✅ 发起 / 接听 / 拒接（200 / 486 / 603）
+- ✅ 挂断：CANCEL（主叫振铃期）/ BYE（通话中）
+- ✅ 通话中：静音、DTMF、保持 / 恢复
+- ✅ 通话计时与状态（呼出 / 振铃 / 接通 / 结束）
+- ✅ 早期媒体 / 回铃音（180 / 183）
+- ✅ 盲转 / 咨询转（REFER）
+- ✅ 呼叫等待与两路切换
 
-### 构建步骤
+### 音视频媒体
 
-**方式 A：Android Studio（推荐）**
+- 音频编码：**G.711 A/U / G.729 / G.722 / AMR-NB / AMR-WB**
+- 视频编码：**H.264 / H.265 / VP8 / VP9**（严格 `m=video`，绝不混在 `m=audio`）
+- ✅ RTP / RTCP，实时码率、丢包、抖动、RTT 统计
+- ✅ **SRTP 加密媒体**（SDES + DTLS-SRTP）
+- ✅ ICE / STUN / TURN 弱网穿透
+- ✅ 回声消除 / 噪声抑制 / 自动增益
+- ✅ 设备切换：麦克风 / 扬声器 / 摄像头（Windows 还支持独立振铃设备）
+- ✅ 视频预览、前后镜头切换（移动端）
 
-```
-Open → 选择 client/android → 等待 Gradle Sync 完成 → Run ▶
-```
+### 界面与诊断
 
-首次 Sync 会从 Maven Central 下载 `io.github.webrtc-sdk:android:125.6422.07`（约 200 MB），请确保网络通畅。
+- ✅ 拨号盘、通话历史（呼入 / 呼出 / 未接，可回拨）
+- ✅ 账号状态（注册中 / 在线 / 失败 / 过期）
+- ✅ 通话中操作面板
+- ✅ 设置页：账号、音频、视频、网络、日志
+- ✅ **通话质量 MOS 实时评估**（音频 MOS / 视频 MOS）
+- ✅ SIP 消息日志导出（密码、Authorization 头等敏感字段自动脱敏）
+- ✅ 移动端系统托盘常驻（呼出 / 快捷接听）
+- ✅ **多语言**：中文 / 英文
 
-**方式 B：命令行（需要先让 AS 生成 gradle wrapper）**
+---
 
-```powershell
-cd client/android
-# 首次在 Android Studio 打开过之后，会自动生成 gradlew/gradlew.bat
-.\gradlew.bat :app:assembleDebug     # 输出 app\build\outputs\apk\debug\app-debug.apk
-.\gradlew.bat :nsbc-sdk:assembleRelease   # 输出 AAR
-```
+## 日志与排障
 
-### SDK 接入最小代码
+### 导出日志
 
-```kotlin
-val client = NsbcClient.builder(context)
-    .configJson(assets.open("nsbc.json").bufferedReader().readText())
-    .listener(object : NsbcClient.Listener {
-        override fun onRegistrationChanged(state: RegistrationState, detail: String?) {}
-        override fun onIncomingCall(call: NsbcCall) {}
-        override fun onCallStateChanged(call: NsbcCall) {}
-    })
-    .build()
+**设置 → 日志 → 导出**。日志文件为纯文本，SIP 报文已脱敏：
 
-client.bindRenderers(localSurface, remoteSurface)  // SurfaceViewRenderer
-client.connect()
-client.call("1001")
-```
+- Authorization / Proxy-Authorization 头
+- WWW-Authenticate / Proxy-Authenticate 挑战
+- Via / From / To 的敏感 URI 字段
 
 ### 常见问题
 
-| 现象 | 原因 / 解决 |
-|---|---|
-| Gradle Sync 卡在 `io.github.webrtc-sdk` | 国内镜像可在 `settings.gradle.kts` 的 pluginManagement / dependencyResolutionManagement 里加 Aliyun 源，或让 Gradle 使用代理 |
-| 运行时报 `MediaCodecVideoEncoder not found` | 部分模拟器镜像缺少硬编支持，换真机或系统映像里带 Google Play 的模拟器 |
-| 自签证书 WSS 连不上 | 设置里打开「允许自签证书」或在 `NsbcConfig` 里设 `allowSelfSignedCert = true` |
-| SIP 注册失败 401 | 账号/密码/Realm 任一错误；Realm 通常等于 NSBC 服务器地址 |
-| 通话无视频 | 对方 offer 不含 `m=video`（已在 SDK 里自动降级为音频），或 AndroidManifest 里 CAMERA/RECORD_AUDIO 权限未授予 |
+| 现象 | 原因 / 排查 |
+|------|------------|
+| 注册一直「失败」 | 1) 服务器地址 / 端口是否可达（telnet 5060 测试）<br>2) 传输协议选错：TLS 需 5061 且服务器开 TLS 监听<br>3) 账号密码是否与 PBX 分机密码一致 |
+| 注册成功但呼叫无振铃 | PBX 是否把 nsip 注册的 Contact 作为被叫；抓 SIP 日志看 INVITE 是否到达 |
+| 对方听不到我声音 | 1) 麦克风权限未授予（Windows → 设置 → 隐私 → 麦克风）<br>2) 通话中点一下「静音」再取消 |
+| 视频黑屏 | 摄像头权限；Windows 多摄像头场景需在设置里显式选择 |
+| TLS / SRTP 协商失败 | 服务器必须开启对应监听；证书问题看 SIP 日志是否有 `untrusted` |
+
+### 上报 Bug
+
+nsip 源码闭源，但请将问题报告提交到本仓库的 Issues：
+- 请附带：**导出的日志**、**客户端版本号**、**PBX 类型 / 版本**、**现象复现步骤**
 
 ---
 
-## 三、desktop（Windows + macOS）
-
-### 要求
-
-| 项 | 值 |
-|---|---|
-| Node.js | ≥ 18.17（LTS） |
-| npm | ≥ 9（Electron 31 的最低要求） |
-| Electron | `^31.0.0` |
-| electron-builder | `^24.13.3` |
-
-> 开发态在 Windows / macOS 上都可 `npm start` 运行，**打 DMG 安装包必须在 macOS 上执行**（Apple notarization 机制）。
-
-### 工程结构
+## 目录结构
 
 ```
-client/desktop/
-├── package.json            # name=nsbc-softphone-desktop, main=main.js
-├── main.js                 # BrowserWindow + 自签证书 IPC + 媒体权限
-├── preload.js              # contextBridge 仅暴露 config 读写与自签开关
-└── src/
-    ├── index.html          # 四屏单页
-    ├── styles.css           # 暗色主题
-    ├── sip.js              # 自研 SIP/WSS 栈
-    ├── digest.js           # 纯 JS MD5 + qop=auth
-    ├── media.js            # WebRtcMedia 封装
-    └── renderer.js         # 状态机 + UI 绑定 + 持久化
+client/
+├── README.md            ← 本文件（简体中文）
+├── README_EN.md         ← 英文使用说明
+└── 0.5.2/
+    ├── android/
+    │   └── nsip.apk
+    └── windows/
+        └── nsip-desktop.exe
 ```
-
-### 构建步骤
-
-#### 1. 安装依赖（Windows / macOS 相同）
-
-```bash
-cd client/desktop
-npm install
-```
-
-首次 `npm install` 会下载 Electron 预编译二进制（约 150 MB）。如国内网络不通，设置 Electron 镜像：
-
-```bash
-# Windows PowerShell
-$env:ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
-npm install
-```
-
-#### 2. 开发运行
-
-```bash
-npm start            # 启动 Electron 窗口，窗口比例约 420×860
-```
-
-#### 3. 打包
-
-```bash
-# Windows — 生成 dist/nsbc-softphone-desktop-Setup-x.y.z.exe（NSIS）
-npm run dist:win
-
-# macOS — 必须在 macOS 上执行
-npm run dist:mac     # 生成 dist/nsbc-softphone-desktop-x.y.z.dmg
-```
-
-### 常见问题
-
-| 现象 | 原因 / 解决 |
-|---|---|
-| `npm start` 报 `... is not defined` | 旧 Node.js 版本，升级到 18+；Electron 31 不支持 Node 16 |
-| 首次启动弹窗「麦克风/摄像头权限」 | macOS 首次调用 `getUserMedia()` 时系统会弹窗；Windows 上需要在「隐私与安全性」里允许 |
-| WSS 自签证书报「ERR_CERT_AUTHORITY_INVALID」 | 主进程 `session.defaultSession.setCertificateVerifyProc` 会根据 preload 传来的开关放行；在 UI 设置里打开「允许自签证书」即可 |
-| `file://` 下 ES Module 加载失败 | `main.js` 里已加 `webSecurity: false` + `allow-file-access-from-files` 开关；如仍异常我会改成自定义协议（`protocol.registerFileProtocol`），告知我 |
-| macOS 上 `npm run dist:mac` 报 codesign 错 | 需要 Apple Developer 证书；如仅自用，可跳过 electron-builder 的 notarization，在 `package.json` 的 build.mac 里加 `hardenedRuntime: false` |
 
 ---
 
-## 四、iOS（iPhone / iPad）
+## 许可证声明
 
-### 要求
+nsip 客户端 **闭源分发**。二进制不可二次打包、不可反编译用于商业产品集成。
+NSBC 开源部分（SIP 服务器、Web 控制台、CLI）遵循本仓库根目录 [LICENSE](../LICENSE)。
 
-| 项 | 值 |
-|---|---|
-| macOS | 13.5+（Ventura） |
-| Xcode | 15.0+（App Store 免费下载） |
-| Swift | 5.9 |
-| iOS 部署目标 | 14.0 |
-| XcodeGen | `brew install xcodegen`（2.40+） |
-| 设备 | 真机（模拟器不支持 WebRTC 的 H.264 硬编） |
-
-> 本项目使用 **XcodeGen** 生成 `.xcodeproj`（`project.yml` 单一来源），不需要手写工程文件或 CocoaPods。依赖的 WebRTC 是 SwiftPM 二进制包 `https://github.com/stasel/WebRTC`（走 `master` 分支，体积约 350 MB）。
-
-### 工程结构
-
-```
-client/ios/
-├── Package.swift                      # NsbcSDK SwiftPM 库
-├── project.yml                         # XcodeGen 配置
-├── README.md                           # iOS 侧说明
-├── Sources/NsbcSDK/                    # 可复用 SDK
-│   ├── NsbcConfig.swift
-│   ├── NsbcTypes.swift
-│   ├── NsbcClient.swift
-│   ├── sip/                            # SipEngine + SipMessage + Digest + Socket
-│   └── media/MediaEngine.swift         # WebRtcMediaEngine
-└── NsbcSoftphone/                      # SwiftUI App
-    ├── NsbcSoftphoneApp.swift
-    ├── AppModel.swift                  # ObservableObject + 配置持久化
-    ├── Info.plist
-    └── Views/                          # Dialer / Settings / Call / IncomingCall / Video
-```
-
-### 构建步骤
-
-#### 1. 安装 XcodeGen（仅首次）
-
-```bash
-brew install xcodegen
-# 或 pip3 install xcodegen
-```
-
-#### 2. 生成 Xcode 工程
-
-```bash
-cd client/ios
-xcodegen generate          # 读取 project.yml，生成 NsbcSoftphone.xcodeproj
-```
-
-#### 3. 打开工程、设置签名
-
-```bash
-open NsbcSoftphone.xcodeproj
-```
-
-Xcode 里：
-
-1. 选 `NsbcSoftphone` target → Signing & Capabilities → Team（你的免费 Apple ID）
-2. Bundle Identifier 改成自己的（如 `com.you.nsbcsoftphone`）
-3. Connect 真机，信任开发者（`设置 → 通用 → VPN与设备管理`）
-4. Run ▶
-
-#### 4. 编译命令行（可选，CI 用）
-
-```bash
-xcodebuild \
-  -scheme NsbcSoftphone \
-  -configuration Release \
-  -destination 'generic/platform=iOS' \
-  build
-```
-
-### SDK 接入最小代码
-
-```swift
-let config = NsbcConfig(
-    server: "10.0.0.80",
-    realm: "nsbc.local",
-    username: "1000",
-    password: "secret123",
-    allowSelfSignedCert: true
-)
-let client = NsbcClient(config: config, delegate: self)
-client.connect()
-client.call(target: "1001")
-```
-
-### 常见问题
-
-| 现象 | 原因 / 解决 |
-|---|---|
-| `xcodegen generate` 报 YAML 错 | `project.yml` 缩进必须 2 空格；用 `xcodegen spec` 校验 |
-| SwiftPM 解析 WebRTC 包卡很久 | 国内建议用代理；或本地 fork `https://github.com/stasel/WebRTC` 镜像 |
-| 真机 Run 报「未信任开发者」 | 设置 → 通用 → VPN 与设备管理 → 信任你的 Team |
-| App 启动即退出 / `dyld` 报错 | 通常是 SwiftPM 缓存损坏：`rm -rf ~/Library/Developer/Xcode/DerivedData && rm -rf ~/Library/Caches/org.swift.swiftpm` 后重开 Xcode |
-| 摄像头/麦克风权限弹一次就不再弹 | Info.plist 已包含 `NSCameraUsageDescription` / `NSMicrophoneUsageDescription`；若想强制重置，iOS 设置 → NsbcSoftphone → 开关权限 |
-| 自签 WSS 报 TLS error | 打开「允许自签证书」（Info.plist 里已加 `NSAllowsArbitraryLoads` + App Transport Security 的 exception 域） |
-| 无声音 / 无画面 | 检查 iOS 系统音频路由（「设置 → 辅助功能 → 音频/视觉」关闭蓝牙路由）；摄像头权限；对方 offer 是否含 `m=video` |
-
----
-
-## 五、版本对齐矩阵
-
-| 项 | Android | desktop | iOS |
-|---|---|---|---|
-| SIP 传输 | WSS (WebSocket over TLS) | WSS | WSS |
-| SIP Via 头 | `;rport` + `z9hG4bK-` | 同左 | 同左 |
-| Supported | `replaces, outbound` | 同左 | 同左 |
-| Session-ID | RFC 7989（`tag@host`） | 同左 | 同左 |
-| Keepalive | OPTIONS 30s × miss=3 → 重注册 | 同左 | 同左 |
-| 重注册周期 | `Expires/2` | 同左 | 同左 |
-| Media | WebRTC Unified Plan | 同左（浏览器原生） | 同左 |
-| bundlePolicy | MAXBUNDLE | 同左 | 同左 |
-| rtcpMuxPolicy | REQUIRE | 同左 | 同左 |
-| iceCandidatePoolSize | 10 | 同左 | 同左 |
-| ICE 失败恢复 | restartIce() 一次 | 同左 | 同左 |
-| H.264 兼容 | 强制 baseline 42e01f + packetization-mode=1 | 同左 | 同左 |
-| Opus 兼容 | maxplaybackrate=8000 | 同左 | 同左 |
-| STUN/TURN | NsbcConfig 字段 | renderer.js config | NsbcConfig Swift |
-| 自签证书 | `allowSelfSignedCert` | preload → main 证书回调 | URLSessionDelegate |
-| 配置持久化 | SharedPreferences + assets 回退 | Electron userData/config.json | UserDefaults + 首次 JSON |
-
-## 六、可选后续扩展
-
-| 方向 | 收益 | 难度 |
-|---|---|---|
-| **TelecomManager 集成**（Android） | 锁屏拨号、通话记录、车载蓝牙 | 中 |
-| **屏幕共享**（desktop） | getDisplayMedia + video track | 低 |
-| **AudioSession routeChange 监听**（iOS） | 耳机/蓝牙切换自动恢复会话 | 低 |
-| **TCP/TLS transport**（三端） | 绕过 WebSocket 某些代理 | 中（需 NSBC 支持） |
-| **SRTP 加密**（三端） | 媒体层鉴权，依赖 SDES-DTLS 当前已协商 | 低 |
-| **T.38 Fax** | 依赖 NSBC 侧媒体桥支持 | 高 |
-| **APNs 推送唤醒**（iOS） | 后台收 INVITE，需服务端配合 | 中 |
-| **Android Auto / CarPlay** | 车载场景 | 中 |
-| **桌面端 Squirrel 自动更新** | 增量更新 | 中 |
-
----
-
-## 七、文档索引
-
-- Android SDK 参考：`client/android/README.md`
-- desktop 开发说明：`client/desktop/README.md`
-- iOS 构建说明：`client/ios/README.md`
-- 本仓库根 README：`../README.md`
+© 2026 上海宁卫信息技术有限公司（Nway Communication）
