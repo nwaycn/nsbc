@@ -137,6 +137,13 @@ int security_fence_mode_get(void);
  * 性能敏感：内部原子读 fence_mode + 哈希桶链表，无 parse 成本。 */
 int security_is_blocked(const nsbc_sa_t *src);
 
+/* 把单个 IP/CIDR 追加进 GeoIP allowlist（trunk/gateway 对端永久放行）。
+ * 已配置的中继对端不应被 fail2ban 误封，否则其 SIP 回包会在 reactor 层被
+ * security_is_blocked 静默丢弃。仅接受字面量 IP/CIDR；hostname 返回 -2。
+ * 线程安全、按 CIDR 去重（reload 反复调用不会膨胀）。
+ * @return 0=已加入或已存在；-1=参数非法；-2=非字面量 IP/CIDR；-3=表满。 */
+int security_allow_add(const char *cidr_or_ip, const char *comment);
+
 /* INVITE 入口专用 ban 检查（b2bua.c INVITE 处理前调用）：
  * 与 security_is_blocked 的关键区别：
  *   security_is_blocked → reactor 层前置，**排除 INVITE flood ban**

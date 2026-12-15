@@ -11,6 +11,7 @@
 #include "outbound_reg.h"
 #include "recorder.h"
 #include "log.h"
+#include "security.h"   /* security_allow_add — trunk 对端 IP 加入 allowlist */
 
 #include <pthread.h>
 #include <stdio.h>
@@ -423,6 +424,21 @@ int trunk_table_reload_json(const char *json, char *out_err, size_t err_sz)
                 goto rollback;
             }
             ++loaded;
+            /* ★ trunk 对端 IP 永久放行：fail2ban 绝不能封已配置的对端，
+             * 否则其 100/183/200/BYE 会在 reactor 层被 security_is_blocked
+             * 静默丢弃（表现为「我们发得出去、对端回了、我们没处理」）。
+             * host 多为字面量 IP；hostname 时 security_allow_add 返回 -2 忽略。 */
+            if (tr.host[0])
+                (void)security_allow_add(tr.host, "trunk");
+            if (tr.peer_ip[0]) {
+                /* peer_ip 可能是逗号/空格分隔的 CIDR 列表，逐个加入 */
+                char pbuf[sizeof(tr.peer_ip)];
+                char *save = NULL;
+                snprintf(pbuf, sizeof(pbuf), "%s", tr.peer_ip);
+                for (char *tok = strtok_r(pbuf, ", \t", &save); tok;
+                     tok = strtok_r(NULL, ", \t", &save))
+                    (void)security_allow_add(tok, "trunk-peer");
+            }
             if (tr.kind == TRUNK_REGISTER && reg_cnt < OUTREG_MAX) {
                 reg_list[reg_cnt++] = tr;
             } else if (tr.kind == TRUNK_REGISTER) {

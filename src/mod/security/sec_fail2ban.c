@@ -352,6 +352,54 @@ int ip_in_allowlist(const char *ip_str)
         : bl_index_find_v6(&g_allow_index, ip_host);
 }
 
+/* ★ 把单个 IP / CIDR 追加进 GeoIP allowlist（trunk 对端永久放行）。
+ *
+ * 目的：已配置的 trunk/gateway 对端 IP 不该被 fail2ban 误封；一旦被封，
+ * 它回给我们的 100/183/200/BYE 会在 reactor 层被 security_is_blocked 静默丢弃，
+ * 表现为「我们发得出去、对端回了、我们却没处理」。
+ *
+ * @param cidr_or_ip 字面量 IP 或 CIDR（"1.2.3.4" / "1.2.3.0/24" / IPv6）；
+ *                   hostname 无法在此处解析，返回 -2 由调用方忽略。
+ * @param comment    备注（写入表供 OAM 展示），NULL 默认 "trunk"。
+ * @return 0=已加入或已存在；-1=参数非法；-2=非字面量 IP/CIDR；-3=表满。
+ * 线程安全：wrlock 下追加并重建索引；同一 CIDR 去重，reload 反复调用不会膨胀。 */
+int security_allow_add(const char *cidr_or_ip, const char *comment)
+{
+    if (!cidr_or_ip || !cidr_or_ip[0]) return -1;
+    int fam = 0, prefix = 0;
+    uint32_t net[4] = {0};
+    if (bl_parse_cidr(cidr_or_ip, &fam, net, &prefix) != 0)
+        return -2;   /* hostname / 非法串：由调用方跳过 */
+
+    pthread_rwlock_wrlock(&g_bl_rwlock);
+    for (int i = 0; i < g_allow_cidr_n; ++i) {
+        bl_cidr_t *e = &g_allow_cidr[i];
+        if (e->enabled && e->family == fam && e->prefix == prefix &&
+            memcmp(e->net, net, sizeof(net)) == 0) {
+            pthread_rwlock_unlock(&g_bl_rwlock);
+            return 0;   /* 已存在，去重 */
+        }
+    }
+    if (g_allow_cidr_n >= BL_CIDR_MAX) {
+        pthread_rwlock_unlock(&g_bl_rwlock);
+        return -3;
+    }
+    bl_cidr_t *r = &g_allow_cidr[g_allow_cidr_n++];
+    memset(r, 0, sizeof(*r));
+    r->family  = fam;
+    memcpy(r->net, net, sizeof(net));
+    r->prefix  = prefix;
+    r->enabled = 1;
+    snprintf(r->value, sizeof(r->value), "%s", cidr_or_ip);
+    snprintf(r->comment, sizeof(r->comment), "%s", comment ? comment : "trunk");
+    bl_rebuild_indexes_locked();
+    pthread_rwlock_unlock(&g_bl_rwlock);
+
+    log_notice("security", "allow_add: %s (%s) → allowlist n=%d",
+               cidr_or_ip, comment ? comment : "trunk", g_allow_cidr_n);
+    return 0;
+}
+
 int ip_in_deny_cidr(const char *ip_str)
 {
     if (!ip_str || !ip_str[0] || g_deny_cidr_n == 0) return 0;
@@ -530,6 +578,32 @@ int ban_is_banned(const char *ip, int allow_reasons)
     return ban_is_banned_nopriv(ip, allow_reasons);
 }
 
+/* ★ 首次丢弃告警：同一 IP 只打一次 NOTICE，避免每包刷屏。
+ * 仅在「确定要 drop」的分支调用（不是正常放行热路径），
+ * 否则 security_is_blocked 的每 1024 次节流日志会掩盖首次误封，
+ * 典型场景：配置好的 trunk 对端被 auto-ban 后其回包在 reactor 层被静默丢弃。 */
+static void bl_log_first_drop(const char *ip, const char *why)
+{
+    static char s_seen[64][INET6_ADDRSTRLEN];
+    static int  s_seen_n = 0;
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    if (!ip || !ip[0]) return;
+    pthread_mutex_lock(&lk);
+    for (int i = 0; i < s_seen_n; ++i) {
+        if (strcmp(s_seen[i], ip) == 0) { pthread_mutex_unlock(&lk); return; }
+    }
+    /* 表满：不再逐 IP 打（防大规模攻击刷屏），交给上层 1024 节流日志 */
+    if (s_seen_n >= (int)(sizeof(s_seen) / sizeof(s_seen[0]))) {
+        pthread_mutex_unlock(&lk);
+        return;
+    }
+    snprintf(s_seen[s_seen_n++], INET6_ADDRSTRLEN, "%s", ip);
+    pthread_mutex_unlock(&lk);
+    log_notice("security",
+               "security_is_blocked FIRST-DROP ip=%s via %s (further drops for this IP are silent)",
+               ip, why);
+}
+
 /* reactor 层前置封禁/黑名单查询（recvfrom 后 parse 前调用）。
  * 只查 IP：ban_is_banned（动态 auto-ban 表）+ security_check_ip（静态 CIDR 黑名单）。
  * 不查 UA/号码前缀——它们需要 parse 后的 SIP 头，放在 b2bua 层更合适。
@@ -537,12 +611,17 @@ int ban_is_banned(const char *ip, int allow_reasons)
 int security_is_blocked(const nsbc_sa_t *src)
 {
     if (!src) return 0;
-    /* P1-1 快速路径：deny/allow CIDR 与封禁表全空、且静态黑名单未启用时，
+    /* P1-1 快速路径：无 deny CIDR、静态黑名单未启用、封禁表为空时，
      * 直接放行，不做 inet_ntop/inet_pton、不取任何全局锁。
      * g_ban_count 用原子读作提示——即便与并发插入存在极窄竞争而漏判一包，
-     * 下一包即恢复，符合“尽力而为”的封禁语义，但不影响已存在的封禁条目
-     * （因为一旦非 0，就会走完整路径）。 */
-    if (g_allow_cidr_n == 0 && g_deny_cidr_n == 0 &&
+     * 下一包即恢复，符合"尽力而为"的封禁语义，但不影响已存在的封禁条目
+     * （因为一旦非 0，就会走完整路径）。
+     *
+     * ★ 不把 g_allow_cidr_n 放进条件：allowlist 只用于"覆盖" deny/ban；
+     * 在 deny 空、无 block 开关、ban 表空时，有 allow 项与否结论都是放行。
+     * 若把 g_allow_cidr_n!=0 当慢路径条件，trunk 对端预置 allowlist 后
+     * 每个 SIP 包都会走 inet_ntop + CIDR 索引 + ban hash，热路径白白变慢。 */
+    if (g_deny_cidr_n == 0 &&
         !g_cfg.block_on_register && !g_cfg.block_on_invite &&
         __atomic_load_n(&g_ban_count, __ATOMIC_RELAXED) == 0)
         return 0;
@@ -561,6 +640,7 @@ int security_is_blocked(const nsbc_sa_t *src)
         if (dcnt++ % 1024 == 0)
             log_notice("security",
                        "security_is_blocked ip=%s via deny CIDR (GeoIP)", ip);
+        bl_log_first_drop(ip, "deny CIDR (GeoIP)");
         return 1;
     }
 
@@ -584,6 +664,7 @@ int security_is_blocked(const nsbc_sa_t *src)
             log_notice("security",
                        "security_is_blocked ip=%s via ban_is_banned (auth_fail|reg_req|inv_req)",
                        ip);
+        bl_log_first_drop(ip, "ban_is_banned (auto-ban)");
         return 1;
     }
     /* 2. 静态 CIDR 黑名单（仅 block_on_register/invite 启用时） */
@@ -594,6 +675,7 @@ int security_is_blocked(const nsbc_sa_t *src)
             log_notice("security",
                        "security_is_blocked ip=%s via security_check_ip CIDR (block_on_reg=%d block_on_inv=%d)",
                        ip, g_cfg.block_on_register, g_cfg.block_on_invite);
+        bl_log_first_drop(ip, "security_check_ip CIDR");
         return 1;
     }
     return 0;
