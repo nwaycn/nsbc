@@ -342,6 +342,16 @@ struct sip_transport {
     int tcp_count;
     int tls_lfds[SIP_TR_FD_MAX];
     int tls_count;
+    /* ★ 延迟注册：reactor loop 启动前 add_listeners 的 fd。
+     * 启动阶段 profile 由 UDS 线程推送 reload，此时 reactor[0] 的 task_started
+     * 仍为 0，sip_tr_reactor_add→reactor_call 返回 NSBC_AGAIN；若忽略会让 fd
+     * 「bind 成功能发包，但永不进 epoll → 入站静默丢失」。故先挂这里，由 main
+     * 线程进入 loop 后调用 sip_tr_flush_pending() 以 owner 内联路径补注册。
+     * udp 用 on_udp_event，tcp/tls 共用 on_tcp_accept（handler 内查 tls_lfds）。 */
+    int pend_udp[SIP_TR_FD_MAX];
+    int pend_udp_n;
+    int pend_tcp[SIP_TR_FD_MAX];
+    int pend_tcp_n;
     /* P3: per-reactor UDP 接收缓冲——原来 t->rx/t->dg 是 per-transport 共享字段，
      * 多 reactor UDP SO_REUSEPORT 后 N 个 reactor 线程同时跑 on_udp_event 并发写 → data race。
      * 修复：按 reactor 数量分配 N 组 rx + dg 数组；on_udp_event 里通过 fd 反查 reactor index
@@ -1581,9 +1591,19 @@ int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
             }
             t->udp_fds[t->udp_fd_count++] = fd;
             __atomic_store_n(&t->udp_port_cache_valid, 0, __ATOMIC_RELEASE);
-            sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_udp_event, t);
-            llog(LOG_NOTICE, "sip", "added udp listener %s:%u (total=%d)",
-                 listen_ip, udp_port, t->udp_fd_count);
+            int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_udp_event, t);
+            if (arc != NSBC_OK) {
+                /* loop 未启动（reactor_call → NSBC_AGAIN）：fd 已 bind 能发包，
+                 * 但不能丢——挂起等 main 线程补注册，否则入站永远收不到。 */
+                if (t->pend_udp_n < SIP_TR_FD_MAX)
+                    t->pend_udp[t->pend_udp_n++] = fd;
+                llog(LOG_WARN, "sip",
+                     "udp %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
+                     listen_ip, udp_port, arc, t->pend_udp_n);
+            } else {
+                llog(LOG_NOTICE, "sip", "added udp listener %s:%u (total=%d)",
+                     listen_ip, udp_port, t->udp_fd_count);
+            }
             added++;
         }
     }
@@ -1611,9 +1631,17 @@ int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
                 return NSBC_ERR;
             }
             t->tcp_lfds[t->tcp_count++] = fd;
-            sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t);
-            llog(LOG_NOTICE, "sip", "added tcp listener %s:%u (total=%d)",
-                 listen_ip, tcp_port, t->tcp_count);
+            int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t);
+            if (arc != NSBC_OK) {
+                if (t->pend_tcp_n < SIP_TR_FD_MAX)
+                    t->pend_tcp[t->pend_tcp_n++] = fd;
+                llog(LOG_WARN, "sip",
+                     "tcp %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
+                     listen_ip, tcp_port, arc, t->pend_tcp_n);
+            } else {
+                llog(LOG_NOTICE, "sip", "added tcp listener %s:%u (total=%d)",
+                     listen_ip, tcp_port, t->tcp_count);
+            }
             added++;
         }
     }
@@ -1642,9 +1670,17 @@ int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
                 return NSBC_ERR;
             }
             t->tls_lfds[t->tls_count++] = fd;
-            sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t);
-            llog(LOG_NOTICE, "sip", "added tls listener %s:%u (total=%d)",
-                 listen_ip, tls_port, t->tls_count);
+            int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t);
+            if (arc != NSBC_OK) {
+                if (t->pend_tcp_n < SIP_TR_FD_MAX)
+                    t->pend_tcp[t->pend_tcp_n++] = fd;
+                llog(LOG_WARN, "sip",
+                     "tls %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
+                     listen_ip, tls_port, arc, t->pend_tcp_n);
+            } else {
+                llog(LOG_NOTICE, "sip", "added tls listener %s:%u (total=%d)",
+                     listen_ip, tls_port, t->tls_count);
+            }
             added++;
         }
     }
@@ -1659,6 +1695,40 @@ int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
         llog(LOG_DEBUG, "sip",
              "add_listeners done (dup): added=0 udp=%d tcp=%d tls=%d",
              t->udp_fd_count, t->tcp_count, t->tls_count);
+    return NSBC_OK;
+}
+
+/* ★ 补注册启动期挂起的监听 fd。
+ * 必须在 reactor loop 已启动、且在 **owner 线程（main）** 上调用：
+ * 此时 reactor_call 走 pthread_equal(owner) 内联路径，直接 reactor_add 成功。
+ * 幂等：已成功注册的从挂起数组移除；失败的下次再试。 */
+int sip_tr_flush_pending(sip_transport_t *t)
+{
+    if (!t) return NSBC_INVAL;
+    int ok = 0, i = 0;
+    while (i < t->pend_udp_n) {
+        int fd = t->pend_udp[i];
+        if (sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_udp_event, t) == NSBC_OK) {
+            t->pend_udp[i] = t->pend_udp[--t->pend_udp_n]; /* swap-remove */
+            ++ok;
+        } else {
+            ++i;
+        }
+    }
+    i = 0;
+    while (i < t->pend_tcp_n) {
+        int fd = t->pend_tcp[i];
+        if (sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t) == NSBC_OK) {
+            t->pend_tcp[i] = t->pend_tcp[--t->pend_tcp_n];
+            ++ok;
+        } else {
+            ++i;
+        }
+    }
+    if (ok > 0 || t->pend_udp_n || t->pend_tcp_n)
+        llog(LOG_NOTICE, "sip",
+             "flush pending listeners: registered=%d remain(udp=%d tcp=%d)",
+             ok, t->pend_udp_n, t->pend_tcp_n);
     return NSBC_OK;
 }
 

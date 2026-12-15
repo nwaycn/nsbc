@@ -94,6 +94,12 @@ int sip_tr_udp_fd_at(const sip_transport_t *t, int idx);
 int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
                          uint16_t udp_port, uint16_t tcp_port, uint16_t tls_port);
 
+/* 启动期延迟注册补洞：profile 在 reactor loop 启动前推送 reload 时，
+ * sip_tr_add_listeners 的 reactor_call 会返回 NSBC_AGAIN，fd 先挂起；
+ * main 线程进入事件循环后调用本函数（owner 内联路径）补注册，避免
+ * 「bind 成功能发包但不进 epoll、入站静默丢失」。幂等，可重复调用。 */
+int sip_tr_flush_pending(sip_transport_t *t);
+
 /* 从所有 enabled sip_profile_t 收集不同的 UDP/TCP 端口，
  * 按需追加到 transport 监听 fd 列表（内部已去重）。
  * 在 profiles.reload 成功后调用，确保新端口被监听。 */

@@ -66,6 +66,12 @@ typedef struct b2b_leg {
     sip_tr_proto_t proto;
     int reliable;
     nsbc_sa_t dst;
+    /* 本腿 SIP 本地端口：入向 INVITE 到达的端口（A 腿=leg0）或出向 INVITE 使用的
+     * adv_port（B 腿=leg1）。给本腿回包/发请求时用它作源端口，避免沿用线程全局
+     * g_rx_local_port 被另一条腿的端口污染（如收到 B 腿 5080 的 200 后，给 A 腿
+     * 的 200/BYE 误从 5080 发出 → 客户端事务不认、反复重传、无法挂断）。
+     * 0 = 未知（如 WS），发送时回退旧行为。 */
+    uint16_t local_port;
     /* === NAT / Transport 元数据（REQ-NAT-002：resolve_cb 从 loc_binding 传入）===
      * 为什么不在 resolve_cb 里用 loc_binding_t 的 public_contact 替代？
      * 因为 public_contact 只改了 host:port，SDP 里的 a=candidate ICE candidate

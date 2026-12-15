@@ -1031,15 +1031,51 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
     }
     if (dp_ok && dres.layer == DP_LAYER_EXT) {
         /* target 空 = 不改写被叫（Internal 分机对打场景，变换后号码直达）；
-         * target 非空 = 显式指定目标分机/业务号 */
-        const char *ext_user = dres.target[0] ? dres.target
-                                              : dres.dst_number;
+         * target 非空 = 显式指定目标分机/业务号（如 "extension:<n>"）。
+         *
+         * ★★ 中继呼入 → 本地分机 自环修复（根因）：
+         *   中继是从 external 进来的，s->realm 是 external/中继域；而内部分机
+         *   一律注册在 internal profile。用 s->realm 去查 1012 必然 miss，旧逻辑
+         *   随后 fall through 到 external 出站，把 INVITE 发到本机 external 口
+         *   （39.105.3.177:5080）→ 5080↔5080 自环、端到端 408。
+         *   此处改为：剥离 "extension:" 前缀；固定用 internal profile 的 realm
+         *   做 AoR 查询；命中后强制 out_prof=internal；显式目标未注册直接 404，
+         *   绝不 fall through 到 external/自身。 */
+        const char *ext_user = dres.target[0] ? dres.target : dres.dst_number;
+        if (!strncmp(ext_user, "extension:", 10))
+            ext_user += 10;
+        /* ★ 产品把 target 存成字面量 "extension:"（号码在 dst_number 里），
+         * 剥前缀后为空时回落到被叫号码（如 dst_number='1012'）。 */
+        if (!ext_user[0])
+            ext_user = dres.dst_number;
+        /* 显式目标（EXT 规则里写了 target）未注册时直接 404；空 target 的分机
+         * 对打保持旧的 fall through 行为。 */
+        int explicit_ext = (dres.target[0] != '\0');
+        /* 找 internal profile（内部分机的归属 profile） */
+        sip_profile_t *iprof = NULL;
+        for (unsigned i = 0; i < sip_profile_count(); ++i) {
+            sip_profile_t *p = sip_profile_at(i);
+            if (p && p->enabled && strcasecmp(p->name, "internal") == 0) {
+                iprof = p;
+                break;
+            }
+        }
+        const char *ext_realm = (iprof && iprof->realm[0]) ? iprof->realm
+                                                           : s->realm;
         if (ext_user[0]) {
-            char aor[256];
-            int al = snprintf(aor, sizeof(aor), "%s@%s", ext_user, s->realm);
-            if (al > 0 && al < (int)sizeof(aor)) {
+            /* 先按 internal realm 查；若与入向 realm 不同再兜底查一次 */
+            const char *try_realms[2];
+            int nt = 0;
+            try_realms[nt++] = ext_realm;
+            if (strcmp(ext_realm, s->realm) != 0)
+                try_realms[nt++] = s->realm;
+            for (int ri = 0; ri < nt; ++ri) {
+                char aor[256];
+                int al = snprintf(aor, sizeof(aor), "%s@%s", ext_user,
+                                  try_realms[ri]);
                 loc_binding_t b;
-                int n = loc_query(s->loc, aor, &b, 1, nsbc_now_ms());
+                int n = (al > 0 && al < (int)sizeof(aor))
+                        ? loc_query(s->loc, aor, &b, 1, nsbc_now_ms()) : 0;
                 llog(LOG_INFO, "sig", "resolve: dp_ext target=%s aor=%s loc_n=%d contact=%s",
                      ext_user, aor, n, n > 0 ? b.contact : "(none)");
                 if (n > 0) {
@@ -1057,21 +1093,36 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
                         ruri_from_contact(route_contact, out_ruri, outsz);
                         if (out_to && out_to_sz)
                             snprintf(out_to, out_to_sz, "<sip:%s@%s>",
-                                     ext_user, s->realm);
+                                     ext_user, try_realms[ri]);
+                        /* ★ 内部分机一律走 internal profile 出站（覆盖
+                         * call->out_prof=call->prof 的默认：中继入向时那会是
+                         * external，导致从 5080 发回自己） */
+                        if (call && iprof)
+                            call->out_prof = iprof;
                         /* 直呼分机：登记忙线，队列派发时跳过正在振铃/通话的分机 */
                         if (call && s->ctx && s->ctx->cq_mgr)
                             cq_ext_mark_busy((cc_mgr_t *)s->ctx->cq_mgr, call,
-                                             s->realm, ext_user);
+                                             try_realms[ri], ext_user);
                         return NSBC_OK;
                     }
-                    /* deliver 失败 → fall through 到 dp_ext 失败分支 */
+                    /* deliver 失败 → 继续尝试下一个 realm / 最终 404 */
                 }
             }
         }
-        /* dialplan 命中但 target 未注册：fall through 到原逻辑（兜底查
-         * 原 user，仍可能路由成功，此处不预设 404 结论） */
+        if (explicit_ext && !in_domain) {
+            /* ★ 仅“外部/中继入向（in_domain=0）”才硬 404：
+             * 防止中继呼入→未注册分机时 fall through 到 external/自身造成
+             * 5080↔5080 自环。内部发起的对打（in_domain=1）必须保留 fall
+             * through —— 分机可能只在 endpoints 表有效（loc_db 无 binding），
+             * 由后续通用解析（ep_lookup / 原 user 查表）兜底。 */
+            llog(LOG_WARN, "sig",
+                 "resolve: extension '%s' 未在 internal(realm=%s) 注册 → 404",
+                 ext_user, ext_realm);
+            return NSBC_NOENT;
+        }
+        /* 非显式 target（如空 target 的分机对打）：保持原兜底逻辑 */
         llog(LOG_WARN, "sig", "resolve: dp_ext target %s@%s unregistered, "
-             "fall through to location lookup", ext_user, s->realm);
+             "fall through to location lookup", ext_user, ext_realm);
     }
 
     /* ---- DP_LAYER_BIZ queue:（REQ-PBX-CC-002 外部分机振铃）----

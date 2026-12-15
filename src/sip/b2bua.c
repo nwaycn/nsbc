@@ -1379,10 +1379,19 @@ static int build_dlg_req(b2b_core_t *co, b2b_leg_t *l,
                     : l->proto == SIP_TR_WSS ? "WSS"
                     : l->proto == SIP_TR_WS  ? "WS"
                     : "UDP";
-    /* REQ-NAT-003：dialog 内请求也走 per-call profile 的 sip_udp_port */
+    /* REQ-NAT-003：dialog 内请求也走 per-call profile 的 sip_udp_port。
+     * ★★ 481 根因：原来这里只用 `call_ref->prof`（= 入向 profile 的 sip_udp_port），
+     * 导致给 B 腿(trunk/external 5080)发的 CANCEL/BYE，Via/Contact 的端口被写成
+     * 入向 profile 的 5060，而 INVITE（send_invite_b 自建）Via 是 5080
+     * → FreeSWITCH 按 branch+sent-by 匹配不到 → 481 Call/Transaction Does Not Exist。
+     * 现优先用「目标腿自己的 local_port」（leg0=入向端口，leg1=出向 adv_port），
+     * local_port=0（WS）时再回退 profile 端口，保持旧行为。 */
     char contact[B2B_HDR_MAX];
-    uint16_t dlg_port = (call_ref && call_ref->prof && call_ref->prof->sip_udp_port)
-                        ? call_ref->prof->sip_udp_port : (uint16_t)co->cfg.local_udp_port;
+    uint16_t dlg_port = l->local_port
+                        ? l->local_port
+                        : ((call_ref && call_ref->prof && call_ref->prof->sip_udp_port)
+                           ? call_ref->prof->sip_udp_port
+                           : (uint16_t)co->cfg.local_udp_port);
     /* GRUU（RFC 5627）：全局唯一 instance-id 拼到 Contact URI 参数 */
     if (co->cfg.gruu_instance_id[0]) {
         snprintf(contact, sizeof(contact),
@@ -2055,6 +2064,8 @@ static sip_txn_t *send_invite_b(b2b_call_t *c, int leg_idx,
     /* 设本地发送端口 = adv_port（与 Via/Contact 宣告一致）
      * —— WS 入向场景 g_rx_local_port 为 0，必须显式设 */
     g_rx_local_port = adv_port;
+    /* ★ 记录 B 腿（出向腿）本地端口，后续给 B 腿发 BYE/CANCEL 用它作源端口 */
+    b->local_port = adv_port;
     return txn_client_new(co->cfg.txn, TXN_ICT, branch, strlen(branch),
                           SIP_M_INVITE, &b->dst, b->reliable,
                           out, (size_t)n, cli_tu, c, now_ms());
@@ -2416,7 +2427,15 @@ static void respond_a(b2b_call_t *c, int status, const char *body,
              "via_hdr=%.120s",
              status, fam, src_ip, src_port, before_patch, len, out);
     }
+    /* ★ 源端口切回 A 腿自身本地端口：处理 B 腿(如 5080)的 2xx/挂断时
+     * g_rx_local_port 仍是 B 腿端口，若直接回 A 腿(5060)会让 200 从 5080 发出，
+     * 客户端 INVITE 事务不认 → 反复重传、无法接通/挂断。
+     * local_port=0（WS）时不动，保持旧行为。 */
+    uint16_t _save_port = g_rx_local_port;
+    if (a->local_port > 0)
+        g_rx_local_port = a->local_port;
     int trc = txn_send_response(t, out, len, now_ms());
+    g_rx_local_port = _save_port;   /* 还原，避免影响同线程后续 B 腿出站 */
     llog(LOG_INFO, "b2b", "respond_a: txn_send_response rc=%d len=%zu t=%p status=%d", trc, len, t, status);
 out:
     txn_unref(t);
@@ -5397,8 +5416,37 @@ static void send_cancel_req(b2b_call_t *c, int leg)
     if (l->reinv && l->out_txn && txn_method(l->out_txn) == SIP_M_INVITE)
         it = l->out_txn;
     if (txn_branch_cseq(it, branch, sizeof(branch), &cancel_cseq) != 0) {
-        /* 没有可复用的 INVITE 事务（已终结）：只能新建 branch 尽力而为 */
-        new_branch(branch, sizeof(branch));
+        /* ★ 取不到 INVITE 首请求时，绝不能 new_branch：CANCEL 必须复用出局
+         * INVITE 的 branch + CSeq number，否则对端回 481（Call/Transaction
+         * Does Not Exist）—— 实测"1012 挂断、FS 没收到挂断"就是这个原因。
+         * 退回 send_invite_b 里保存的 last_branch + 腿 cseq（二者即 INVITE 原值）。 */
+        if (l->last_branch[0]) {
+            snprintf(branch, sizeof(branch), "%s", l->last_branch);
+            cancel_cseq = l->cseq;
+            llog(LOG_WARN, "b2b",
+                 "send_cancel_req: inv_txn 首请求不可用 → 复用 last_branch=%s cseq=%ld",
+                 branch, cancel_cseq);
+        } else {
+            new_branch(branch, sizeof(branch));
+            llog(LOG_WARN, "b2b",
+                 "send_cancel_req: 无 inv_txn 且无 last_branch → new branch（对端可能 481）");
+        }
+    }
+    /* ★★ 根因修复（481）：build_dlg_req 用 g_rx_local_port 生成 Via 的 sent-by
+     * 端口。CANCEL 必须与出局 INVITE 的 Via sent-by 完全一致（branch 相同还不够），
+     * FreeSWITCH 按 branch+sent-by 匹配事务。原先端口设置在 build 之后，导致：
+     *   处理 A 腿(5060)的 CANCEL 时，CANCEL 的 Via 被写成 39.105.3.177:5060，
+     *   而 INVITE 的 Via 是 :5080 → FS 匹配不到 → 481 Call/Transaction Does Not Exist。
+     * 实测抓包正是 recv CANCEL via=...:5060 branch=与INVITE相同 → 481。
+     * 所以必须在 build_dlg_req 之前把源端口切到目标腿的 local_port。 */
+    {
+        uint16_t lp = l->local_port;
+        if (lp == 0) {
+            struct sip_profile *op = c->out_prof ? c->out_prof : c->prof;
+            lp = (op && op->sip_udp_port) ? op->sip_udp_port
+                                          : (uint16_t)co->cfg.local_udp_port;
+        }
+        g_rx_local_port = lp;
     }
     char out[SIP_MAX_MSG];
     /* 初始 INVITE 的 CANCEL 无 To tag；re-INVITE 的 CANCEL 必须带对话 tag */
@@ -5415,13 +5463,10 @@ static void send_cancel_req(b2b_call_t *c, int leg)
                           NULL, NULL, 0, NULL, out, sizeof(out));
     if (n <= 0)
         return;
-    /* 设本地发送端口：与初始 INVITE 一致，用 out_prof */
-    {
-        struct sip_profile *op = c->out_prof ? c->out_prof : c->prof;
-        g_rx_local_port = (op && op->sip_udp_port)
-                          ? op->sip_udp_port
-                          : (uint16_t)co->cfg.local_udp_port;
-    }
+    llog(LOG_INFO, "b2b",
+         "send_cancel_req: leg=%d branch=%s cseq=%ld via_port=%u it=%p inv_txn=%p reinv=%d to=%s",
+         leg, branch, cancel_cseq, (unsigned)g_rx_local_port, (const void *)it,
+         (void *)l->inv_txn, l->reinv, cancel_to ? cancel_to : "(invite-to)");
     sip_txn_t *t = txn_client_new(co->cfg.txn, TXN_NICT, branch,
                                   strlen(branch), SIP_M_CANCEL, &l->dst,
                                   l->reliable, out, (size_t)n, cli_tu, c,
@@ -5664,6 +5709,18 @@ static void send_bye_leg(b2b_call_t *c, int leg)
         snprintf(to, sizeof(to), "%s", l->to);
     }
     long cs = ++l->cseq;
+    /* ★ 同 CANCEL：build_dlg_req 用 g_rx_local_port 生成 Via 的 sent-by 端口，
+     * 必须在 build 之前切到目标腿端口，保证 BYE 的 Via 与对端对话一致，
+     * 且对端的 200 OK 能回到正确端口。原先在 build 之后设置 → Via 端口错。 */
+    {
+        uint16_t lp = l->local_port;
+        if (lp == 0) {
+            struct sip_profile *op = c->out_prof ? c->out_prof : c->prof;
+            lp = (op && op->sip_udp_port) ? op->sip_udp_port
+                                          : (uint16_t)co->cfg.local_udp_port;
+        }
+        g_rx_local_port = lp;
+    }
     char branch[40];
     new_branch(branch, sizeof(branch));
     char out[SIP_MAX_MSG];
@@ -5726,13 +5783,7 @@ static void send_bye_leg(b2b_call_t *c, int leg)
              leg, check_from_tag);
     }
 
-    /* 设本地发送端口：与初始 INVITE 一致，用 out_prof */
-    {
-        struct sip_profile *op = c->out_prof ? c->out_prof : c->prof;
-        g_rx_local_port = (op && op->sip_udp_port)
-                          ? op->sip_udp_port
-                          : (uint16_t)co->cfg.local_udp_port;
-    }
+    /* 源端口已在 build_dlg_req 之前设置（见函数上部），此处无需重复。 */
 
     /* ★ 根因修复：pong miss 会 close fd 并置 ws_conn.closed=1，但
      * leg[].dst 里存的 ws_conn 指针不会主动清理 → 后续 BYE/CANCEL
@@ -6974,6 +7025,10 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
      * 此时需要 peer_tag 来构造 ACK 的 To 头。空也没关系 — send_ack_leg 会 fallback。 */
     tok_to_tag(m, a->peer_tag, DLG_TAG_MAX);
     copy_tok(a->ruri, sizeof(a->ruri), m->ruri_raw);
+    /* ★ 记录 A 腿（入向腿）本地端口：此刻 g_rx_local_port 仍是该 INVITE 到达的
+     * 端口（5060/5080），必须在 send_invite_b 把它改成 B 腿 adv_port 之前存下来。
+     * 后续 respond_a / BYE 回 A 腿用它作源端口，避免被 B 腿端口污染。 */
+    a->local_port = g_rx_local_port;
 
     /* ★ REQ-OBS-010 呼叫表显示：从 From header 提取主叫 user
      * （之前 signaling.c resolve_cb 错把 R-URI user = 被叫 塞进 orig_number

@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #endif
 #include "app_ctx.h"
+#include "sip_transport.h"   /* sip_tr_flush_pending — 启动期延迟注册补洞 */
 #include "cfg_sync.h"   /* P0: SIGHUP reload 后同步 DB 配置，与 control.sock reload 行为对齐 */
 #include "cfg.h"
 #include "cfg_schema.h"
@@ -948,6 +949,13 @@ int main(int argc, char **argv)
         llog(LOG_WARN, "event_bus", "drain thread start failed — async CDR path offline");
     else
         llog(LOG_INFO, "event_bus", "drain thread running (async CDR ready)");
+
+    /* ★ 补注册启动期挂起的动态监听器（如 external 5080）。
+     * 首轮 profiles reload 由 UDS 线程在 reactor loop 启动前推送，add_listeners
+     * 的 reactor_call 返回 NSBC_AGAIN，fd 只 bind 未入 epoll → 入站静默丢失。
+     * 此刻在 main 线程（reactor[0] owner），reactor_call 走内联路径，必成功。 */
+    if (ctx.sip_tr)
+        sip_tr_flush_pending((sip_transport_t *)ctx.sip_tr);
 
     /* ---- 主事件循环：reactor[0] + ticker 时间轮耦合 ---- */
     while (!ctx_stopping(&ctx) && !reactor_stopping(ctx.re)) {
