@@ -470,16 +470,42 @@ static int sig_deliver_via_binding(nsbc_sa_t *dst, const loc_binding_t *b)
 static int q_member_avail_cb(const char *ext, void *ud)
 {
     sig_runtime_t *s = (sig_runtime_t *)ud;
-    const struct ep_ext *ep;
-    char aor[256];
+    const struct ep_ext *ep = NULL;
     loc_binding_t b;
     if (!s || !ext || !ext[0]) return 0;
-    ep = ep_lookup(ext, s->realm);
+    /* ★★ realm 查找对齐 dp_ext 路径：external profile 的 INVITE 进来时
+     * s->realm 可能不是 internal profile 的 realm，而分机一律注册在 internal
+     * profile。此处先找 internal profile 的 realm，miss 再用 s->realm 兜底。 */
+    sip_profile_t *iprof = NULL;
+    for (unsigned i = 0; i < sip_profile_count(); ++i) {
+        sip_profile_t *p = sip_profile_at(i);
+        if (p && p->enabled && strcasecmp(p->name, "internal") == 0) {
+            iprof = p;
+            break;
+        }
+    }
+    const char *primary_realm = (iprof && iprof->realm[0]) ? iprof->realm : s->realm;
+    ep = ep_lookup(ext, primary_realm);
+    if (!ep && strcmp(primary_realm, s->realm) != 0)
+        ep = ep_lookup(ext, s->realm);
     if (!ep) return 0;
     if (strcmp(ep->ext_type, "external") == 0 && ep->trunk_name[0])
         return 1;
-    snprintf(aor, sizeof(aor), "%s@%s", ext, s->realm);
-    return s->loc ? (loc_query(s->loc, aor, &b, 1, nsbc_now_ms()) > 0) : 0;
+    /* 内部分机：多 realm 顺序查注册 binding */
+    const char *try_realms[2];
+    int nt = 0;
+    try_realms[nt++] = primary_realm;
+    if (strcmp(primary_realm, s->realm) != 0)
+        try_realms[nt++] = s->realm;
+    for (int ri = 0; ri < nt; ++ri) {
+        char aor[256];
+        int al = snprintf(aor, sizeof(aor), "%s@%s", ext, try_realms[ri]);
+        int n = (al > 0 && al < (int)sizeof(aor))
+                ? (s->loc ? loc_query(s->loc, aor, &b, 1, nsbc_now_ms()) : 0)
+                : 0;
+        if (n > 0) return 1;
+    }
+    return 0;
 }
 
 /* A 腿主叫忙线登记：入站 INVITE 解析出主叫号后由 b2bua 回调。
@@ -506,7 +532,20 @@ static int sig_route_queue_member(sig_runtime_t *s, b2b_call_t *call,
                                   b2b_resolve_meta_t *out_meta,
                                   const char *qname)
 {
-    const struct ep_ext *ep = ep_lookup(ext_user, s->realm);
+    /* ★ ep_lookup 同样对齐多 realm 查找：internal profile 的分机 realm 可能
+     * 与 s->realm（全局 sip.realm）不同。 */
+    sip_profile_t *iprof = NULL;
+    for (unsigned i = 0; i < sip_profile_count(); ++i) {
+        sip_profile_t *p = sip_profile_at(i);
+        if (p && p->enabled && strcasecmp(p->name, "internal") == 0) {
+            iprof = p;
+            break;
+        }
+    }
+    const char *primary_realm = (iprof && iprof->realm[0]) ? iprof->realm : s->realm;
+    const struct ep_ext *ep = ep_lookup(ext_user, primary_realm);
+    if (!ep && strcmp(primary_realm, s->realm) != 0)
+        ep = ep_lookup(ext_user, s->realm);
     if (!ep) {
         llog(LOG_WARN, "sig", "resolve: queue member '%s' not in ext table", ext_user);
         return NSBC_NOENT;
@@ -559,30 +598,63 @@ static int sig_route_queue_member(sig_runtime_t *s, b2b_call_t *call,
         return NSBC_OK;
     }
 
-    /* --- 内部分机：loc_query 走注册地址 --- */
-    {
+    /* --- 内部分机：loc_query 走注册地址 ---
+     * ★★ 中继呼入→队列→内部分机 realm 自环修复（对齐 dp_ext 路径）：
+     *   external profile 的 INVITE 进来时 s->realm 可能不是 internal 的 realm，
+     *   用 s->realm 去 loc_query 内部分机必然 miss；随后 fall through 到
+     *   external 出站 → 5080↔5080 自环 → 408。
+     *   此处复用函数开头已查到的 iprof/primary_realm，loc_query 先用
+     *   internal realm 查，miss 再用 s->realm 兜底；命中后强制 out_prof=internal。 */
+    const char *ext_realm = primary_realm;
+    b2b_leg_t *target_leg = call ? &call->leg[1] : NULL;
+    const char *hit_realm = NULL;
+    loc_binding_t b;
+    int found = 0;
+    const char *try_realms[2];
+    int nt = 0;
+    try_realms[nt++] = ext_realm;
+    if (strcmp(ext_realm, s->realm) != 0)
+        try_realms[nt++] = s->realm;
+    for (int ri = 0; ri < nt; ++ri) {
         char aor[256];
-        loc_binding_t b;
-        b2b_leg_t *target_leg = call ? &call->leg[1] : NULL;
-        int n;
-        snprintf(aor, sizeof(aor), "%s@%s", ext_user, s->realm);
-        n = s->loc ? loc_query(s->loc, aor, &b, 1, nsbc_now_ms()) : 0;
-        if (n <= 0) {
-            llog(LOG_WARN, "sig", "resolve: queue member '%s' (internal) not registered",
-                 ext_user);
-            return NSBC_NOENT;
-        }
-        sig_fill_meta_from_binding(out_meta, target_leg, &b, call);
-        if (sig_deliver_via_binding(dst, &b) != NSBC_OK) {
-            llog(LOG_WARN, "sig", "resolve: queue member '%s' contact → no route",
-                 ext_user);
-            return NSBC_NOENT;
+        loc_binding_t tb;
+        int al = snprintf(aor, sizeof(aor), "%s@%s", ext_user, try_realms[ri]);
+        int n = (al > 0 && al < (int)sizeof(aor))
+                ? (s->loc ? loc_query(s->loc, aor, &tb, 1, nsbc_now_ms()) : 0)
+                : 0;
+        llog(LOG_INFO, "sig",
+             "resolve: queue member '%s' loc aor=%s n=%d realm=%s",
+             ext_user, aor, n, try_realms[ri]);
+        if (n > 0) {
+            b = tb;
+            hit_realm = try_realms[ri];
+            found = 1;
+            break;
         }
     }
+    if (!found) {
+        llog(LOG_WARN, "sig",
+             "resolve: queue member '%s' (internal) not registered "
+             "(tried internal_realm='%s', s->realm='%s')",
+             ext_user, ext_realm, s->realm);
+        return NSBC_NOENT;
+    }
+    sig_fill_meta_from_binding(out_meta, target_leg, &b, call);
+    if (sig_deliver_via_binding(dst, &b) != NSBC_OK) {
+        llog(LOG_WARN, "sig", "resolve: queue member '%s' contact → no route",
+             ext_user);
+        return NSBC_NOENT;
+    }
+    /* ★ 内部分机一律走 internal profile 出站（覆盖 call->out_prof=call->prof 的默认：
+     * 中继入向时那会是 external，导致从 5080 发回自己） */
+    if (call && iprof)
+        call->out_prof = iprof;
     if (out_ruri && outsz)
-        snprintf(out_ruri, outsz, "sip:%s@%s", ext_user, s->realm);
+        snprintf(out_ruri, outsz, "sip:%s@%s",
+                 ext_user, hit_realm ? hit_realm : s->realm);
     if (out_to && out_to_sz)
-        snprintf(out_to, out_to_sz, "<sip:%s@%s>", ext_user, s->realm);
+        snprintf(out_to, out_to_sz, "<sip:%s@%s>",
+                 ext_user, hit_realm ? hit_realm : s->realm);
     llog(LOG_INFO, "sig", "resolve: queue '%s' member '%s' INTERNAL → resolved",
          qname, ext_user);
     return NSBC_OK;
