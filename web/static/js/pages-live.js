@@ -1260,8 +1260,11 @@ app.component('codecs-live', livePanel(t('Codec Registry'), 'fa-solid fa-code', 
   { key: 'name',         label: t('Codec Name') },
   { key: 'pt',           label: t('PT') },
   { key: 'sample_rate',  label: t('Sample Rate') },
-  { key: 'impl_module',  label: t('Impl Module') },
-  { key: 'fmtp_default', label: t('FMTP Default') },
+  { key: 'channels',     label: t('Channels') },
+  { key: 'ptime_ms',     label: t('PTIME (ms)') },
+  { key: 'decode',       label: t('Dec'),   fmt: (v) => (v ? '✓' : '-') },
+  { key: 'encode',       label: t('Enc'),   fmt: (v) => (v ? '✓' : '-') },
+  { key: 'source',       label: t('Source') },
   { key: 'media_type',   label: t('Media Type') },
 ], '/codecs', { refreshMs: 10000 }));
 

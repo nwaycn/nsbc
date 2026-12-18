@@ -126,10 +126,37 @@ fn parse_config_metrics_and_codecs() {
     assert!(!m.0.contains_key("nsbc_bad_nan"));
     assert!(!m.0.contains_key("nsbc_bad_inf"));
 
-    let codecs = parse_show_codecs("codecs=2\ng711u PT=0 rate=8000 ch=1 ptime=20ms\nopus PT=111 rate=48000 ch=2 ptime=20ms\n");
-    assert_eq!(codecs.len(), 2);
-    assert_eq!(codecs[0].name, "g711u");
-    assert_eq!(codecs[1].pt, 111);
+    // 真实 C 侧表格输出（含 dyn PT、视频分区、SOURCE 带空格）
+    let codecs = parse_show_codecs(
+        "codecs=4 (audio=3, video=1)\n\
+         \n--- Audio Codecs ---\n\
+         NAME               PT    RATE   CH   PTIME   DEC   ENC SOURCE\n\
+         PCMU             0       8000 1       20ms   ✓   ✓ built-in\n\
+         avcodec_g722     9      16000 1       20ms   ✓   ✓ FFmpeg (mod_av)\n\
+         telephone-event  dyn     8000 1        0ms     -     - built-in\n\
+         \n--- Video Codecs ---\n\
+         NAME               PT    RATE   CH   PTIME   DEC   ENC SOURCE\n\
+         avcodec_h264     96     90000 -        0ms   ✓   ✓ FFmpeg (mod_av)\n",
+    );
+    assert_eq!(codecs.len(), 4);
+    assert_eq!(codecs[0].name, "PCMU");
+    assert_eq!(codecs[0].pt, Some(0));
+    assert_eq!(codecs[1].pt, Some(9));
+    assert_eq!(codecs[1].sample_rate, 16000);
+    assert_eq!(codecs[1].source, "FFmpeg (mod_av)");
+    assert_eq!(codecs[2].pt, None);
+    assert!(!codecs[2].decode);
+    assert_eq!(codecs[3].media_type, "video");
+    assert_eq!(codecs[3].channels, 0);
+
+    // 旧 k=v 单行格式仍需可用
+    let kv = parse_show_codecs("codecs=2\ng711u PT=0 rate=8000 ch=1 ptime=20ms\n");
+    assert_eq!(kv.len(), 1);
+    assert_eq!(kv[0].name, "g711u");
+    assert_eq!(kv[0].pt, Some(0));
+
+    // 未加载 codec 模块时的提示行不得产出条目
+    assert!(parse_show_codecs("codecs=0\n  (no codecs registered — mod_codecs/mod_av may not be loaded)\n").is_empty());
 
     let apps = parse_show_apps("apps=2\nbridge\npark\n");
     assert_eq!(apps.len(), 2);

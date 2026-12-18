@@ -205,9 +205,9 @@ impl CoreApi for RealCore {
         Ok(parse_show_apps(&body))
     }
     async fn show_codecs(&self) -> Result<Vec<CodecInfo>, CoreError> {
-        // show codecs -> header codecs=N + each line "NAME PT SRATE IMPL FMTP MEDIA";
-        // when codec module not loaded output is "(no codec registry ...)", parse_show_codecs
-        // skips it and returns empty array. C side codec_registry self-registering entries auto-display.
+        // show codecs -> header "codecs=N (audio=.., video=..)" + audio/video 两张表
+        // (NAME PT RATE CH PTIME DEC ENC SOURCE)；when codec module not loaded output is
+        // "(no codecs registered ...)", parse_show_codecs skips it and returns empty array.
         let body = send_cmd(&self.sock_path, self.timeout, "show codecs").await?;
         Ok(parse_show_codecs(&body))
     }

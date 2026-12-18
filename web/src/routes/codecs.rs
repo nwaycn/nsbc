@@ -1,9 +1,10 @@
 //! Codec registry REST (W-06 / Phase 3 mod_av aligned).
 //!
 //! Single endpoint: `GET /codecs`
-//!   → JSON array [{ "name": "PCMA", "pt": 8, "sample_rate": 8000,
-//!                  "impl_module": "mod_codecs", "fmtp_default": "-",
-//!                  "media_type": "audio"}, ...]
+//!   → JSON array [{ "name": "PCMA", "pt": "8", "sample_rate": 8000,
+//!                  "channels": 1, "ptime_ms": 20, "decode": true, "encode": true,
+//!                  "source": "built-in", "media_type": "audio"}, ...]
+//!   pt 为 "dyn" 表示动态 PT（对应 core 侧 dyn）。
 //!
 //! Data source: core-side UDS `show codecs` command (codec_registry is
 //! self-registered at init time by mod_codecs (G711/G729), mod_av
@@ -45,10 +46,14 @@ where
 #[derive(Debug, Serialize)]
 pub struct CodecEntry {
     pub name: String,
-    pub pt: u8,
+    /// 静态 PT 的十进制字符串，动态 PT 为 "dyn"
+    pub pt: String,
     pub sample_rate: u32,
-    pub impl_module: String,
-    pub fmtp_default: String,
+    pub channels: u32,
+    pub ptime_ms: u32,
+    pub decode: bool,
+    pub encode: bool,
+    pub source: String,
     pub media_type: String,
 }
 
@@ -61,10 +66,13 @@ pub async fn list<C: CoreApi + Clone + Send + Sync>(
         .into_iter()
         .map(|c: CodecInfo| CodecEntry {
             name: c.name,
-            pt: c.pt,
+            pt: c.pt.map(|p| p.to_string()).unwrap_or_else(|| "dyn".to_string()),
             sample_rate: c.sample_rate,
-            impl_module: c.impl_module,
-            fmtp_default: c.fmtp_default,
+            channels: c.channels,
+            ptime_ms: c.ptime_ms,
+            decode: c.decode,
+            encode: c.encode,
+            source: c.source,
             media_type: c.media_type,
         })
         .collect();

@@ -4,62 +4,75 @@ use std::collections::BTreeMap;
 
 use super::types::*;
 
-/// Parse show codecs output:
-///   codecs=N
-///   g711a PT=8 rate=8000 ch=1 ptime=20ms
-///   g729  PT=18 rate=8000 ch=1 ptime=20ms
-///   g722  PT=9 rate=16000 ch=1 ptime=20ms
-///   opus  PT=111 rate=48000 ch=2 ptime=20ms
-/// (obs_control.c cmd_show_codecs emits k=v tokens per codec line;
-///  legacy 6-column "NAME PT SRATE IMPL FMTP MEDIA" lines are also accepted)
+/// Parse `show codecs` output (obs_control.c 表格格式):
+///   codecs=19 (audio=16, video=3)
+///   --- Audio Codecs ---
+///   NAME          PT   RATE   CH   PTIME   DEC   ENC   SOURCE
+///   PCMU           0   8000    1    20ms    ✓     ✓     built-in
+///   avcodec_g722   9  16000    1    20ms    ✓     ✓     FFmpeg (mod_av)
+///   ...（动态 PT 打印为 dyn，SOURCE 可含空格）
+/// 兼容旧 k=v 单行格式： NAME PT=8 rate=8000 ch=1 ptime=20ms
 pub(super) fn parse_show_codecs(buf: &str) -> Vec<CodecInfo> {
     let mut out = Vec::new();
+    let mut media_type = "audio";
     for line in buf.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }
-        if let Some(rest) = trimmed.strip_prefix("codecs=") {
-            // Header line codecs=N
-            if rest.trim().is_empty() { continue; }
+        // 头行 codecs=N (audio=M, video=K)
+        if trimmed.starts_with("codecs=") { continue; }
+        // 分区标题 --- Audio Codecs --- / --- Video Codecs ---
+        if trimmed.starts_with("---") {
+            media_type = if trimmed.to_ascii_lowercase().contains("video") { "video" } else { "audio" };
             continue;
         }
-        // Skip header/prompt lines
-        let low = trimmed.to_ascii_lowercase();
-        if low.starts_with("name") || low.starts_with('(') { continue; }
-
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.len() < 2 { continue; }
-        let name = parts[0].to_string();
+        // 表头 NAME/PT/... 与 "(no codecs registered ...)" 提示行
+        if parts[0].eq_ignore_ascii_case("NAME") || parts[0].starts_with('(') { continue; }
 
-        // Format 1 (current C output): NAME PT=8 rate=8000 ch=1 ptime=20ms
-        if let Some(info) = parse_codec_kv_line(&name, &parts[1..]) {
+        if let Some(info) = parse_codec_table_row(&parts, media_type) {
             out.push(info);
-            continue;
+        } else if let Some(info) = parse_codec_kv_line(parts[0], &parts[1..], media_type) {
+            out.push(info);
         }
-
-        // Format 2 (legacy columns): NAME PT SRATE IMPL FMTP MEDIA_TYPE
-        // (FMTP can contain spaces like "annexb=yes")
-        if parts.len() < 5 { continue; }
-        let pt: u8 = match parts[1].parse() { Ok(v) => v, Err(_) => continue };
-        let sample_rate: u32 = match parts[2].parse() { Ok(v) => v, Err(_) => continue };
-        let impl_module = parts[3].to_string();
-        // MEDIA_TYPE fixed at last column; FMTP is the concatenation of the middle columns
-        let media_type = parts.last().unwrap_or(&"audio").to_string();
-        let fmtp_default = if parts.len() >= 6 {
-            parts[4..parts.len()-1].join(" ")
-        } else {
-            "-".to_string()
-        };
-
-        out.push(CodecInfo { name, pt, sample_rate, impl_module, fmtp_default, media_type });
     }
     out
 }
 
+/// 表格行：name pt rate ch ptime dec enc source...
+/// pt 为 "dyn"（动态）或静态 PT；ch 为 "-"（视频）或声道数；SOURCE 是剩余全部 token。
+fn parse_codec_table_row(parts: &[&str], media_type: &str) -> Option<CodecInfo> {
+    if parts.len() < 8 { return None; }
+    let pt = if parts[1].eq_ignore_ascii_case("dyn") {
+        None
+    } else {
+        Some(parts[1].parse::<u8>().ok()?)
+    };
+    let sample_rate: u32 = parts[2].parse().ok()?;
+    let channels: u32 = if parts[3] == "-" { 0 } else { parts[3].parse().ok()? };
+    let ptime_ms: u32 = parts[4].strip_suffix("ms")?.trim().parse().ok()?;
+    let flag = |t: &str| t == "✓" || t.eq_ignore_ascii_case("yes");
+    let source = parts[7..].join(" ");
+    Some(CodecInfo {
+        name: parts[0].to_string(),
+        pt,
+        sample_rate,
+        channels,
+        ptime_ms,
+        decode: flag(parts[5]),
+        encode: flag(parts[6]),
+        source,
+        media_type: media_type.to_string(),
+    })
+}
+
 /// Parse k=v tokens of the C-side `show codecs` line, e.g. `PT=8 rate=8000 ch=1 ptime=20ms`.
-/// PT is required; rate defaults to 8000; ch/ptime are informational (not in CodecInfo).
-fn parse_codec_kv_line(name: &str, tokens: &[&str]) -> Option<CodecInfo> {
+/// rate defaults to 8000; 无法从 k=v 判断解码/编码能力，按支持处理。
+fn parse_codec_kv_line(name: &str, tokens: &[&str], media_type: &str) -> Option<CodecInfo> {
     let mut pt: Option<u8> = None;
     let mut sample_rate: u32 = 8000;
+    let mut channels: u32 = 1;
+    let mut ptime_ms: u32 = 0;
     let mut has_kv = false;
     for t in tokens {
         if let Some(v) = t.strip_prefix("PT=") {
@@ -68,17 +81,27 @@ fn parse_codec_kv_line(name: &str, tokens: &[&str]) -> Option<CodecInfo> {
         } else if let Some(v) = t.strip_prefix("rate=") {
             if let Ok(r) = v.parse() { sample_rate = r; }
             has_kv = true;
+        } else if let Some(v) = t.strip_prefix("ch=") {
+            if let Ok(c) = v.parse() { channels = c; }
+            has_kv = true;
+        } else if let Some(v) = t.strip_prefix("ptime=") {
+            if let Some(ms) = v.strip_suffix("ms") {
+                if let Ok(p) = ms.parse() { ptime_ms = p; }
+            }
+            has_kv = true;
         }
     }
-    let pt = pt?;
     if !has_kv { return None; }
     Some(CodecInfo {
         name: name.to_string(),
         pt,
         sample_rate,
-        impl_module: "core".to_string(),
-        fmtp_default: "-".to_string(),
-        media_type: "audio".to_string(),
+        channels,
+        ptime_ms,
+        decode: true,
+        encode: true,
+        source: "-".to_string(),
+        media_type: media_type.to_string(),
     })
 }
 

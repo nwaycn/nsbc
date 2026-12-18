@@ -68,22 +68,28 @@ pub struct AppInfo {
     pub help: String,
 }
 
-/// Single Codec description (show codecs per line: name,pt,sample_rate,impl,fmtp).
+/// Single Codec description —— 对应 core 侧 `show codecs` 表格的一行
+/// （obs_control.c：NAME PT RATE CH PTIME DEC ENC SOURCE）。
 /// Source: core-side codec_registry self-registered entries; mod_codecs (G711/G729),
 /// mod_av (G722/Opus/H264/VP8/VP9), or future iLBC/AMR modules fill them at init.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CodecInfo {
-    /// Codec name, e.g. "PCMA" / "G729" / "G722" / "Opus" / "H264"
+    /// Codec name, e.g. "PCMA" / "G729" / "avcodec_g722" / "avcodec_h264"
     pub name: String,
-    /// RTP Payload Type (static 0-95 or dynamic 96+)
-    pub pt: u8,
+    /// RTP 静态 PT；动态协商（C 侧打印 dyn）为 None
+    pub pt: Option<u8>,
     /// Sample rate (Hz): 8000 / 16000 / 48000 / 90000 (video)
     pub sample_rate: u32,
-    /// Registering module name, e.g. "mod_codecs" / "mod_av" — helps ops judge which .so
-    /// provided this codec
-    pub impl_module: String,
-    /// Optional default fmtp, e.g. "annexb=yes" / "maxplaybackrate=16000" / "packetization-mode=0"
-    pub fmtp_default: String,
+    /// 声道数；0 = 视频/无声道
+    pub channels: u32,
+    /// 建议帧长（ms）；0 = 不适用
+    pub ptime_ms: u32,
+    /// 支持解码
+    pub decode: bool,
+    /// 支持编码
+    pub encode: bool,
+    /// 实现来源：built-in / bcg729/vendor / FFmpeg (mod_av)
+    pub source: String,
     /// Media type: "audio" / "video" — front-end extension editor groups codec dropdown by type
     pub media_type: String,
 }
