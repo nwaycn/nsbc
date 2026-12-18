@@ -251,7 +251,7 @@ sudo chown -R nsbc:nsbc /var/run/nsbc /var/log/nsbc /var/lib/nsbc
 > 表现为 Security Center 的「nftables 防火墙」页报错、被封 IP 不在内核层丢包
 > （nsbc 内部动态封禁、CDR、审计仍然正常 —— 这一层是加固，缺失时 fail-open）。
 > 核心 `nsbcd` 不需要这项能力。作用范围与两种形态的授予方式详见
-> [打包与部署形态](packaging-and-deployment.md#31-边车需要的两项能力都不是-root)。
+> [打包与部署形态](packaging-and-deployment.md#边车的两项-linux-capability均非-root)。
 
 ---
 
