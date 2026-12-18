@@ -31,10 +31,10 @@ import (
 
 // DaemonDeps 把 SSE Gateway 对外部系统的依赖全部集中起来，方便测试替换。
 type DaemonDeps struct {
-	ApiClient *ApiClient      // nsbc-web HTTP ext/v1/cmd
-	BaseURL   string          // nsbc-web API base（"https://127.0.0.1:443"）
-	APIToken  string          // nsbc-web ext API key
-	SSEURL    string          // 显式 SSE URL — 空则拼 BaseURL + /ext/v1/events/stream
+	ApiClient *ApiClient // nsbc-web HTTP ext/v1/cmd
+	BaseURL   string     // nsbc-web API base（"https://127.0.0.1:443"）
+	APIToken  string     // nsbc-web ext API key
+	SSEURL    string     // 显式 SSE URL — 空则拼 BaseURL + /ext/v1/events/stream
 
 	// SessionDeps 工厂 — 每通电话新 session 注入一组 deps
 	// ASR/TTS/LLM 从 ProviderPool 动态取（可能跨 tenant 路由）
@@ -42,6 +42,9 @@ type DaemonDeps struct {
 
 	// SessionContext 工厂 — 从 SSE CALL_ANSWERED 事件字段构建初始 SessionContext
 	BuildSessionCtx func(callID, tenantID, orig, to string) *session.SessionContext
+
+	// 可选: 全局 SessionManager — 注册进它才能让 /health 的 sessions 计数准确
+	SessionMgr *session.SessionManager
 
 	// 可选: tenant 路由 — 从主叫号匹配租户。空则走 default-tenant
 	RouteTenant func(orig, to string) string
@@ -264,6 +267,9 @@ func (g *SseGateway) onCallAnswered(ctx context.Context, callID, orig, to string
 	g.mu.Lock()
 	g.sessions[callID] = sess
 	g.mu.Unlock()
+	if g.deps.SessionMgr != nil {
+		g.deps.SessionMgr.Register(sess)
+	}
 
 	// 5. 启动音频双向 goroutine（WS → Session.InAudio，Session.OutAudio → WS/HTTP）
 	//    + Session.Run() 主循环 goroutine
@@ -309,6 +315,16 @@ func (g *SseGateway) runCall(ctx context.Context, callID string, sess *session.S
 		runErrCh <- sess.Run()
 	}()
 
+	// --- TTS 播放器（串行 + 实时节奏 + barge-in）---
+	// C 侧 bridge_send_raw 单帧上限 2048B，且必须按 20~40ms 节奏推，
+	// 整段直塞会被拒绝或直接把对端 jitter buffer 冲爆 → 必须切片 + 节流。
+	ttsQ := make(chan []byte, 8)
+	go func() {
+		defer func() { _ = recover() }()
+		g.playLoop(ctx, callID, sess, ws, ttsQ)
+	}()
+	defer close(ttsQ)
+
 	// --- 主事件循环：三路汇合 ---
 	for {
 		select {
@@ -351,13 +367,94 @@ func (g *SseGateway) runCall(ctx context.Context, callID string, sess *session.S
 			return
 
 		case ttsAudio := <-sess.OutAudio:
-			// Session.speak() TTS 合成后 → 发给 C 侧播放
-			if g.deps.ApiClient != nil {
-				// 首选 WS 直推
-				ws.SendAudio(ttsAudio)
+			// Session.speak() 合成后 → 交给播放器按实时节奏切片推给 C 侧
+			select {
+			case ttsQ <- ttsAudio:
+			case <-ctx.Done():
+				return
+			case <-sess.End:
+				return
 			}
 		}
 	}
+}
+
+// =============================================================================
+// TTS 实时播放器 — 切片 + 40ms 节奏 + barge-in 打断
+// =============================================================================
+
+const (
+	ttsFrameBytes = 640 // 40ms PCM16_LE @8kHz (320 samples × 2B)
+	ttsFrameMs    = 40  // 每帧对应时长
+)
+
+// playLoop — 串行消费 Session.OutAudio 的整段 TTS 音频。
+// 串行是刻意的：同一时刻只允许一段 AI 语音在播，避免多轮回复叠音。
+func (g *SseGateway) playLoop(ctx context.Context, callID string, sess *session.Session, ws *wsTransport, q <-chan []byte) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sess.End:
+			return
+		case audio, ok := <-q:
+			if !ok {
+				return
+			}
+			aborted := g.sendPaced(ctx, callID, sess, ws, audio)
+			sess.MarkPlaybackDone(aborted)
+			if aborted {
+				// 打断后丢弃队列里排着的剩余音频（属于上一轮被打断的回复）
+			drain:
+				for {
+					select {
+					case <-q:
+					default:
+						break drain
+					}
+				}
+			}
+		}
+	}
+}
+
+// sendPaced — 把整段 PCM16_LE 8kHz 按 40ms/帧 节奏推给 C 侧。
+// 返回 true 表示播放被提前终止（barge-in / 通话结束 / 发送失败）。
+func (g *SseGateway) sendPaced(ctx context.Context, callID string, sess *session.Session, ws *wsTransport, pcm []byte) bool {
+	start := time.Now()
+	sent := 0
+	for off := 0; off < len(pcm); off += ttsFrameBytes {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-sess.End:
+			return true
+		default:
+		}
+
+		// barge-in：VAD ticker 在 Session 侧已判定用户抢话
+		if sess.ConsumeBargeIn() {
+			slog.Info("barge-in → TTS 播放中断", "call", callID, "sent_frames", sent,
+				"remain_frames", (len(pcm)-off)/ttsFrameBytes)
+			return true
+		}
+
+		end := off + ttsFrameBytes
+		if end > len(pcm) {
+			end = len(pcm)
+		}
+		if !ws.SendAudio(pcm[off:end]) {
+			slog.Warn("ws send audio failed", "call", callID, "sent_frames", sent)
+			return true
+		}
+		sent++
+
+		due := start.Add(time.Duration(sent*ttsFrameMs) * time.Millisecond)
+		if d := time.Until(due); d > 0 {
+			time.Sleep(d)
+		}
+	}
+	return false
 }
 
 func (g *SseGateway) cleanupSession(callID string, sess *session.Session) {
@@ -366,6 +463,9 @@ func (g *SseGateway) cleanupSession(callID string, sess *session.Session) {
 	g.mu.Lock()
 	delete(g.sessions, callID)
 	g.mu.Unlock()
+	if g.deps.SessionMgr != nil {
+		g.deps.SessionMgr.Close(sess.Sess.SessionID)
+	}
 }
 
 // =============================================================================
@@ -383,22 +483,15 @@ func (g *SseGateway) onCallEnd(callID, disposition string) {
 	g.mu.Unlock()
 
 	if ok {
-		// 通知 runCall goroutine 退出
-		select {
-		case sess.End <- struct{}{}:
-		default:
-			// 可能已经在 cleanup
-		}
+		// 通知 runCall / 播放器 / Session.Run 退出（close 语义，多方可见）
+		sess.SignalEnd()
 	}
 }
 
 func (g *SseGateway) stopAll() {
 	g.mu.Lock()
 	for callID, sess := range g.sessions {
-		select {
-		case sess.End <- struct{}{}:
-		default:
-		}
+		sess.SignalEnd()
 		go sess.Close()
 		delete(g.sessions, callID)
 	}

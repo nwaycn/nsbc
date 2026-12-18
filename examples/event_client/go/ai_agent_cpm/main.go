@@ -6,16 +6,17 @@
  * 架构：
  *   sentenceBuf (PCM16 LE 8kHz)
  *     → upsample 16k float32
- *     → Ollama /api/chat (audio content)
+ *     → Ollama /api/chat (stream=true, audio content + 历史轮次)
  *     → MiniCPM-o: Whisper-medium ASR → Qwen3-8B LLM → CosyVoice2 TTS
- *     → 16k float32 → downsample 8k PCM16 → sendAudioPaced
+ *     → 16k float32 → downsample 8k PCM16 → audioPlayer（边到边播）
+ *     → 模型不给音频时，NWAY TTS 兜底（--tts-addr）
  *
  * 依赖：
- *   Ollama 同机运行 + ollama pull openbmb/minicpm-o4.5
- *   CPU 推理 ~3-5s (6.1GB Q4_K_M 模型)
+ *   Ollama 同机运行 + 模型（在线 pull 或本地 GGUF 封装，见 docs/debian12-deploy.md）
+ *   RTX 2060 6GB 需分层 offload，单轮约 2-3s；纯 CPU 3-5s
  *
  * 用法：
- *   go run main.go --api-base https://127.0.0.1:8080 --api-token <ext_key> \
+ *   go run . --api-base https://127.0.0.1:8080 --api-token <ext_key> \
  *       --ollama-endpoint http://127.0.0.1:11434 --ollama-model openbmb/minicpm-o4.5
  */
 package main
@@ -39,6 +40,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -60,10 +62,10 @@ var cachedGreeting []byte
 // ★ 全局共享 http.Transport —— 复用 TCP 连接，避免 TIME_WAIT 爆炸
 var (
 	globalTransport = &http.Transport{
-		TLSClientConfig:    &tls.Config{InsecureSkipVerify: true},
-		MaxIdleConns:       32,
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 32,
-		IdleConnTimeout:    90 * time.Second,
+		IdleConnTimeout:     90 * time.Second,
 	}
 	globalHTTPClient = &http.Client{Transport: globalTransport, Timeout: 30 * time.Second}
 )
@@ -494,24 +496,44 @@ func buildCPM(endpoint, model, transferDest string) *CPMOllamaProvider {
 }
 
 // =============================================================================
+// 运行期配置（一次 daemon 运行内不变，避免 handleCall 尾巴拖十几个参数）
+// =============================================================================
+
+type agentConfig struct {
+	APIBase      string
+	APIToken     string
+	TransferDest string
+	ChunkBytes   int
+	BargeIn      bool
+	BargeInRMS   int
+	Transport    string
+	RecordDir    string
+	VADMode      string
+
+	HistoryTurns      int // 历史总轮数上限（0 → 默认 6）
+	HistoryAudioTurns int // 保留原始音频的 user 轮数
+	HistoryAudioSec   int // 单轮历史音频最长秒数
+}
+
+// =============================================================================
 // 每通电话的运行状态
 // =============================================================================
 
 type callSession struct {
-	callID    string
-	orig, to  string // 主被叫
-	done      chan struct{} // 关闭时表示该通话已结束
-	stopped   chan struct{} // 收到 hangup 事件时关闭
-	stopOnce  sync.Once
+	callID   string
+	orig, to string        // 主被叫
+	done     chan struct{} // 关闭时表示该通话已结束
+	stopped  chan struct{} // 收到 hangup 事件时关闭
+	stopOnce sync.Once
 }
 
 func newCallSession(callID, orig, to string) *callSession {
 	return &callSession{
-		callID:   callID,
-		orig:     orig,
-		to:       to,
-		done:     make(chan struct{}),
-		stopped:  make(chan struct{}),
+		callID:  callID,
+		orig:    orig,
+		to:      to,
+		done:    make(chan struct{}),
+		stopped: make(chan struct{}),
 	}
 }
 
@@ -525,8 +547,8 @@ func (s *callSession) markStopped() {
 
 // callTracker — 跟踪所有活跃的 per-call goroutine
 type callTracker struct {
-	mu     sync.Mutex
-	calls  map[string]*callSession
+	mu    sync.Mutex
+	calls map[string]*callSession
 }
 
 func newCallTracker() *callTracker {
@@ -570,34 +592,34 @@ func (t *callTracker) activeCount() int {
 
 func handleCall(
 	cs *callSession,
-	apiBase, apiToken string,
-	transferDest string,
-	chunkBytes int,
-	bargeInEnabled bool,
-	bargeInRMS int,
-	transport string,
-	recordDir string,
-	vadMode string,
+	cfg *agentConfig,
 	cpm *CPMOllamaProvider,
+	tts *nwayTTS,
 ) {
 	callID := cs.callID
 	fmt.Printf("\n%s\n", strings.Repeat("═", 70))
 	fmt.Printf("[ai_agent_cpm] ★ 接管通话 call=%s  %s → %s\n", callID, cs.orig, cs.to)
-	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d  vad_mode=%s\n", transport, bargeInEnabled, chunkBytes, vadMode)
+	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d  vad_mode=%s\n",
+		cfg.Transport, cfg.BargeIn, cfg.ChunkBytes, cfg.VADMode)
 	fmt.Printf("  Ollama endpoint=%s model=%s\n", cpm.Endpoint, cpm.Model)
+	if tts != nil {
+		fmt.Printf("  TTS 兜底=%s（模型不给音频时启用）\n", tts.Addr)
+	} else {
+		fmt.Printf("  TTS 兜底=未启用\n")
+	}
 	fmt.Printf("%s\n\n", strings.Repeat("═", 70))
 
 	// --- 录音落盘（★ PCM16 LE 8kHz mono，C 侧 ai_rec_feed ulaw_decode 后 ring buffer 存 PCM16）---
 	var recPCM16 *os.File
 	var recWAVPath string
 	var recAllPCM16 []byte
-	if recordDir != "" {
-		_ = os.MkdirAll(recordDir, 0o755)
-		pcm16Path := fmt.Sprintf("%s/%s_%s_%s.pcm16", recordDir, callID, cs.orig, cs.to)
+	if cfg.RecordDir != "" {
+		_ = os.MkdirAll(cfg.RecordDir, 0o755)
+		pcm16Path := fmt.Sprintf("%s/%s_%s_%s.pcm16", cfg.RecordDir, callID, cs.orig, cs.to)
 		if f, err := os.Create(pcm16Path); err == nil {
 			recPCM16 = f
 			fmt.Printf("[ai_agent] ★ 录音 PCM16 LE 8kHz → %s\n", pcm16Path)
-			recWAVPath = fmt.Sprintf("%s/%s_%s_%s.wav", recordDir, callID, cs.orig, cs.to)
+			recWAVPath = fmt.Sprintf("%s/%s_%s_%s.wav", cfg.RecordDir, callID, cs.orig, cs.to)
 		} else {
 			fmt.Fprintf(stderr, "[ai_agent] ⚠ 录音创建失败: %v\n", err)
 		}
@@ -609,8 +631,8 @@ func handleCall(
 	var wsRxCh chan []byte
 	var wsErrCh chan error
 
-	if transport == "ws" || transport == "auto" {
-		w, err := newWsTransport(apiBase, apiToken, callID)
+	if cfg.Transport == "ws" || cfg.Transport == "auto" {
+		w, err := newWsTransport(cfg.APIBase, cfg.APIToken, callID)
 		if err == nil {
 			ws = w
 			httpMode = false
@@ -618,7 +640,7 @@ func handleCall(
 			wsErrCh = make(chan error, 1)
 			go ws.runReadLoop(wsRxCh, wsErrCh)
 		} else {
-			if transport == "ws" {
+			if cfg.Transport == "ws" {
 				fmt.Fprintf(stderr, "[ai_agent] 指定 --transport ws 但连接失败: %v\n", err)
 				ws = nil
 				httpMode = true
@@ -632,7 +654,7 @@ func handleCall(
 	}
 
 	if httpMode {
-		if !aiSetProducer(apiBase, apiToken, callID, 1) {
+		if !aiSetProducer(cfg.APIBase, cfg.APIToken, callID, 1) {
 			fmt.Fprintln(stderr, "[ai_agent] producer 设置失败")
 			cs.markDone()
 			return
@@ -645,14 +667,22 @@ func handleCall(
 		if ws != nil {
 			ws.close()
 		} else {
-			aiSetProducer(apiBase, apiToken, callID, 0)
+			aiSetProducer(cfg.APIBase, cfg.APIToken, callID, 0)
 		}
 		cs.markDone()
 	}()
 
-	// --- ★ 必须在欢迎语 goroutine 之前声明的 channel ---
-	// 所有 TTS 播放（欢迎语 + MiniCPM-o 原生 TTS）都用这个 channel 通知主循环
-	ttsPlayingCh := make(chan bool, 1)
+	// --- ★ 播放器 ---
+	// 欢迎语、模型原生 TTS、兜底 TTS 共用：绝对时钟控节奏 + barge-in + 流式分块入队。
+	// ttsPlaying 用原子标志而不是 channel，主循环阻塞在推理时也不会把播放卡死。
+	var ttsPlaying atomic.Bool
+	audioCh := make(chan []byte, 128)
+	player := newAudioPlayer(cfg, callID, ws, cs, &ttsPlaying)
+	go player.run(audioCh)
+	defer func() {
+		player.stop()
+		close(audioCh)
+	}()
 
 	// --- welcome greeting ---
 	// 如果有预合成的 PCM16 欢迎语就异步播；没有则跳过（用户说第一句 MiniCPM-o 自动回复）
@@ -660,9 +690,9 @@ func handleCall(
 		fmt.Printf("[ai_agent_cpm] → TTS 欢迎语 (%d bytes, 异步)\n", len(cachedGreeting))
 		welcome := cachedGreeting
 		go func() {
-			ttsPlayingCh <- true
-			sendAudioPaced(apiBase, apiToken, callID, welcome, ws, cs, bargeInEnabled, bargeInRMS)
-			ttsPlayingCh <- false
+			ttsPlaying.Store(true)
+			sendAudioPaced(cfg.APIBase, cfg.APIToken, callID, welcome, ws, cs, cfg.BargeIn, cfg.BargeInRMS)
+			ttsPlaying.Store(false)
 		}()
 	} else {
 		fmt.Printf("[ai_agent_cpm] (无预合成欢迎语，等用户先说)\n")
@@ -671,19 +701,20 @@ func handleCall(
 	fmt.Printf("[ai_agent] 循环开始 — 等待用户说话 ...\n")
 
 	// --- 主循环 ---
-	// ★ 关键设计：主循环 goroutine 永不阻塞！
+	// ★ 设计：
 	//   - VAD ticker select：只做快速状态检测 + 设 flag，不做任何阻塞操作
-	//   - flushSentence（ASR+LLM+TTS）：标记 needFlush=true，主循环尾部在非 ticker 路径异步处理
-	//   - sendAudioPaced：TTS 播放放在独立 goroutine，通过 channel 同步 ttsPlaying 状态
+	//   - flushSentence（ASR+LLM+TTS）：在非 ticker 路径串行执行，推理期间主循环暂停拉帧
+	//   - 音频播放放在独立播放器 goroutine，通过原子标志 ttsPlaying 与主循环同步
+	//   - 流式推理的音频块边到边播，flush 结束前用户已经能听到开头
 	//
-	// 为什么？上一版 flushSentence 在 ticker select 里同步阻塞 ~5 秒（ASR 1s + TTS 4.4s），
-	// 主 goroutine 停转期间 ring buffer 里塞满陈旧数据，后续 sentenceBuf 累积的都是静音/回声。
+	// 为什么 flush 前要先清空 sentenceBuf：推理期间主 goroutine 停转，ring buffer 里
+	// 会继续堆积音频；先清空可保证下一句从干净缓冲区开始，不会和正在推理的那句混在一起。
 	vadTicker := time.NewTicker(100 * time.Millisecond)
 	defer vadTicker.Stop()
 
 	const (
-		vadGraceMs     = 400     // SILENCE 后 400ms 才真正 flush
-		asrBufMaxBytes = 40000   // 5000ms PCMU @ 8kHz safety limit
+		vadGraceMs     = 400   // SILENCE 后 400ms 才真正 flush
+		asrBufMaxBytes = 40000 // 5000ms PCMU @ 8kHz safety limit
 	)
 
 	var (
@@ -693,14 +724,15 @@ func handleCall(
 		sentenceSilenceStart time.Time
 		sentenceIdx          int
 
-		// --- 异步 TTS 状态（channel 驱动，主循环永不阻塞）---
-		// ★ ttsPlayingCh 已在欢迎语之前声明（L656），避免 forward reference
-		ttsPlaying     bool
-		needFlush      bool                   // ticker 检测到 grace DONE → 主循环尾部异步处理
-		flushReason    string
+		// --- 异步状态 ---
+		needFlush   bool // ticker 检测到 grace DONE → 主循环尾部处理
+		flushReason string
 	)
 
-	// --- flushSentence：MiniCPM-o 一体化 ChatAudio ---
+	// 每通电话独立的多轮上下文（user 轮存原始音频，assistant 轮存文本）
+	hist := newDialogHistory(cfg.HistoryTurns, cfg.HistoryAudioTurns, cfg.HistoryAudioSec)
+
+	// --- flushSentence：MiniCPM-o 一体化 ChatAudio（流式 + 多轮） ---
 	flushSentence := func(reason string) {
 		if len(sentenceBuf) == 0 {
 			return
@@ -710,75 +742,97 @@ func handleCall(
 		audioBytes := make([]byte, len(sentenceBuf))
 		copy(audioBytes, sentenceBuf)
 
-		// Step 1: per-sentence wav 落盘
-		sentenceIdx++
-		sentenceWAV := fmt.Sprintf("%s/%s_sentence_%03d.wav", recordDir, callID, sentenceIdx)
-		wav := pcm16BytesToWav(audioBytes, 8000)
-		if err := os.WriteFile(sentenceWAV, wav, 0o644); err == nil {
-			fmt.Printf("[ai_agent_cpm] ★ sentence WAV → %s (%d bytes = %d ms)\n",
-				sentenceWAV, len(wav), len(audioBytes)/320*20)
+		// Step 1: per-sentence wav 落盘（未配置录音目录就跳过）
+		if cfg.RecordDir != "" {
+			sentenceIdx++
+			sentenceWAV := fmt.Sprintf("%s/%s_sentence_%03d.wav", cfg.RecordDir, callID, sentenceIdx)
+			wav := pcm16BytesToWav(audioBytes, 8000)
+			if err := os.WriteFile(sentenceWAV, wav, 0o644); err == nil {
+				fmt.Printf("[ai_agent_cpm] ★ sentence WAV → %s (%d bytes = %d ms)\n",
+					sentenceWAV, len(wav), len(audioBytes)/320*20)
+			}
 		}
 
 		// ★ Step 2: 立即清空 sentenceBuf — 让下一句干净累积
-		// MiniCPM-o 推理 ~3-5s，期间主循环继续拉帧 → 累积到干净 buffer
+		// MiniCPM-o 推理 ~2-5s，期间主循环继续拉帧 → 累积到干净 buffer
 		sentenceBuf = sentenceBuf[:0]
 		sentenceActive = false
 		sentenceSilenceStart = time.Time{}
 
-		fmt.Printf("[ai_agent_cpm] ★ flush reason=%s buf=%d bytes (%d ms) → MiniCPM-o ChatAudio\n",
-			reason, len(audioBytes), len(audioBytes)/320*20)
+		history := hist.Snapshot()
+		fmt.Printf("[ai_agent_cpm] ★ flush reason=%s buf=%d bytes (%d ms) history=%d 轮 → MiniCPM-o ChatAudioStream\n",
+			reason, len(audioBytes), len(audioBytes)/320*20, len(history))
 
-		// Step 3: MiniCPM-o 一体化：音频 → (文字决策 + 可选 TTS 音频)
+		// Step 3: 流式一体化：音频 → (文字决策 + 逐块 TTS 音频)
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		reply, err := cpm.ChatAudio(ctx, audioBytes)
+
+		streamedAudio := 0
+		reply, err := cpm.ChatAudioStream(ctx, audioBytes, history,
+			func(pcm []byte) {
+				streamedAudio += len(pcm)
+				player.enqueue(audioCh, pcm)
+			}, nil)
 		if err != nil {
-			fmt.Printf("[ai_agent_cpm] ❌ ChatAudio failed: %v\n", err)
+			fmt.Printf("[ai_agent_cpm] ❌ ChatAudio 失败: %v\n", err)
 			return
 		}
-		fmt.Printf("[ai_agent_cpm] ChatAudio → text=%q action=%s\n", reply.Text, reply.Action)
 
-		// Step 4: 处理 action
+		// Step 4: 记录本轮上下文。模型不返回用户转写，user 轮保留原始音频。
+		hist.AppendUser(audioBytes)
+		hist.AppendAssistant(reply.Text)
+
+		fmt.Printf("[ai_agent_cpm] ChatAudio → text=%q action=%s streamed_audio=%d bytes\n",
+			reply.Text, reply.Action, streamedAudio)
+
+		// Step 5: 处理 action
 		switch reply.Action {
 		case "transfer":
 			dest := reply.TransferDest
 			if dest == "" {
-				dest = transferDest
+				dest = cfg.TransferDest
 			}
 			fmt.Printf("[ai_agent_cpm] ★ → transfer dest=%s\n", dest)
-			aiRequestTransfer(apiBase, apiToken, callID, dest)
+			aiRequestTransfer(cfg.APIBase, cfg.APIToken, callID, dest)
 			return
 
 		case "hangup":
 			fmt.Printf("[ai_agent_cpm] ★ → hangup\n")
-			aiHangup(apiBase, apiToken, callID)
+			aiHangup(cfg.APIBase, cfg.APIToken, callID)
 			return
 
 		case "say":
 			fmt.Printf("[ai_agent_cpm] → say: %q\n", reply.Text)
 
-			// ★ 优先用 MiniCPM-o 原生 TTS 音频（最高精度）
-			var ttsAudio []byte
-			if len(reply.AudioPCM16) > 0 {
-				ttsAudio = reply.AudioPCM16
-				fmt.Printf("[ai_agent_cpm] ★ using MiniCPM-o native TTS (%d bytes, %d ms)\n",
-					len(ttsAudio), len(ttsAudio)/320*20)
-			} else {
-				// MiniCPM-o 可能没给 audio — 就把文字打印一下，暂不播
-				// （将来可以 fallback NWAYTTS）
-				fmt.Printf("[ai_agent_cpm] (MiniCPM-o 没给 audio，跳过 TTS 播放)\n")
+			if streamedAudio > 0 {
+				// 模型原生 TTS 已经边出边播，无需再做任何事
+				return
+			}
+			if tts == nil || reply.Text == "" {
+				fmt.Printf("[ai_agent_cpm] (模型未给音频且未配置 --tts-addr，跳过播放)\n")
 				return
 			}
 
-			// ★ 异步播 TTS（goroutine + channel，主循环永不阻塞）
-			go func() {
-				ttsPlayingCh <- true
-				fmt.Printf("[ai_agent_cpm] ★ TTS play start (%d bytes, %d ms)\n",
-					len(ttsAudio), len(ttsAudio)/320*20)
-				sendAudioPaced(apiBase, apiToken, callID, ttsAudio, ws, cs, bargeInEnabled, bargeInRMS)
-				fmt.Printf("[ai_agent_cpm] ← TTS done\n")
-				ttsPlayingCh <- false
-			}()
+			// ★ 兜底：模型没给原生 TTS → NWAY TTS 合成
+			pcm, terr := tts.Synthesize(ctx, reply.Text)
+			if terr != nil {
+				fmt.Printf("[ai_agent_cpm] ⚠ TTS 兜底失败: %v\n", terr)
+				return
+			}
+			if len(pcm) == 0 {
+				fmt.Printf("[ai_agent_cpm] ⚠ TTS 兜底返回空音频\n")
+				return
+			}
+			fmt.Printf("[ai_agent_cpm] ★ TTS 兜底 → PCM16 8kHz %d bytes (%d ms)\n",
+				len(pcm), len(pcm)/320*20)
+			const ttsChunk = 640 * 25 // 1s 一块入队，避免一次性压满 channel
+			for off := 0; off < len(pcm); off += ttsChunk {
+				end := off + ttsChunk
+				if end > len(pcm) {
+					end = len(pcm)
+				}
+				player.enqueue(audioCh, pcm[off:end])
+			}
 		}
 	}
 
@@ -806,27 +860,19 @@ func handleCall(
 		case <-cs.done:
 			return
 
-		// ★ ttsPlayingCh — TTS goroutine 通知主循环 TTS 开始/结束
-		// 这是唯一改 ttsPlaying 的路径（避免 race）
-		case playing := <-ttsPlayingCh:
-			ttsPlaying = playing
-			fmt.Printf("[ai_agent] ★ ttsPlaying=%v\n", ttsPlaying)
-			continue
-
 		// ★ 主事件：VAD ticker + grace period 边界检测
 		case <-vadTicker.C:
-			vad := aiVadState(apiBase, apiToken, callID)
+			vad := aiVadState(cfg.APIBase, cfg.APIToken, callID)
 			var nowVadSpeech bool
 			if vad.aState == "SPEECH" || vad.bState == "SPEECH" {
 				nowVadSpeech = true
 			}
 
 			// --- barge-in ---
-			if nowVadSpeech && ttsPlaying {
+			if nowVadSpeech && ttsPlaying.Load() {
 				fmt.Printf("[ai_agent] ★ barge-in! 用户说话 (aRms=%d bRms=%d) → 停 TTS\n",
 					vad.aRms, vad.bRms)
-				// ttsPlaying flag 会被 goroutine 里的 barge-in 检测触发提前 return，
-				// 主循环这里只标记即可
+				// 真正的停播在 player.play() 里按 200ms 轮询 VAD 完成，这里只记录
 			}
 
 			// --- grace period 切句（只设 flag，不阻塞）---
@@ -854,10 +900,11 @@ func handleCall(
 			// 非 ticker 路径 — 处理 pending flush + 拉音频帧
 		}
 
-		// ★ 异步 flush（主循环尾部，永不阻塞 VAD ticker）
+		// ★ flush 在主循环尾部串行执行，推理期间主循环不拉帧；
+		//   推理产出的音频块由播放器 goroutine 实时推给内核
 		if needFlush {
 			needFlush = false
-			flushSentence(flushReason)  // ASR+LLM+TTS-Synthesize 同步，TTS 播放异步
+			flushSentence(flushReason) // 推理同步、播放异步
 		}
 
 		// --- 拉用户语音帧 ---
@@ -872,7 +919,7 @@ func handleCall(
 				continue
 			}
 		} else {
-			rx = aiGetRx(apiBase, apiToken, callID, chunkBytes)
+			rx = aiGetRx(cfg.APIBase, cfg.APIToken, callID, cfg.ChunkBytes)
 			if len(rx) == 0 {
 				time.Sleep(50 * time.Millisecond)
 				continue
@@ -883,7 +930,7 @@ func handleCall(
 		// external 模式：C 侧 VAD SPEECH 期间才累积（sentenceActive 门控）
 		// passthrough 模式：Provider 自带 VAD（MiniCPM-o 内置 Whisper-medium），
 		// Go 端全量 stream 无条件累积，避免 C 侧 VAD 门控丢音频前导
-		if vadMode == "passthrough" || sentenceActive {
+		if cfg.VADMode == "passthrough" || sentenceActive {
 			sentenceBuf = append(sentenceBuf, rx...)
 		}
 
@@ -924,6 +971,14 @@ func main() {
 	ollamaModel := flag.String("ollama-model", "openbmb/minicpm-o4.5", "Ollama 模型名")
 	recordDir := flag.String("record-dir", "records", "录音落盘目录")
 
+	// ★ 多轮上下文（Ollama 无状态，历史由 Go 侧维护）
+	historyTurns := flag.Int("history-turns", 6, "多轮上下文保留轮数（user+assistant 合计，<=0 关闭）")
+	historyAudioTurns := flag.Int("history-audio-turns", 2, "保留原始音频的 user 轮数（模型靠音频理解上下文）")
+	historyAudioSec := flag.Int("history-audio-sec", 6, "每轮历史音频最长秒数")
+
+	// ★ TTS 兜底（模型不返回原生音频时用）
+	ttsAddr := flag.String("tts-addr", "", "NWAY TTS 兜底地址（如 127.0.0.1:8090，空=不启用）")
+
 	flag.Parse()
 
 	if *apiToken == "" {
@@ -936,8 +991,24 @@ func main() {
 		nsbc_sdk.SetSSLVerify(false)
 	}
 
+	cfg := &agentConfig{
+		APIBase:           *apiBase,
+		APIToken:          *apiToken,
+		TransferDest:      *transferDest,
+		ChunkBytes:        *chunkBytes,
+		BargeIn:           *bargeInEnabled,
+		BargeInRMS:        *bargeInRMS,
+		Transport:         *transport,
+		RecordDir:         *recordDir,
+		VADMode:           *vadMode,
+		HistoryTurns:      *historyTurns,
+		HistoryAudioTurns: *historyAudioTurns,
+		HistoryAudioSec:   *historyAudioSec,
+	}
+
 	// --- MiniCPM-o Provider（一体化：ASR+LLM+TTS）---
 	cpm := buildCPM(*ollamaEndpoint, *ollamaModel, *transferDest)
+	tts := newNwayTTS(*ttsAddr)
 
 	// ============================================================
 	// 单通模式：--call-id 已指定 → 直接跑，不启 daemon
@@ -947,11 +1018,12 @@ func main() {
 		fmt.Printf("[ai_agent_cpm] 单通模式 call=%s transfer_dest=%s\n", *callID, *transferDest)
 		fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, *bargeInEnabled, *chunkBytes)
 		fmt.Printf("  Ollama endpoint=%s model=%s\n", cpm.Endpoint, cpm.Model)
+		fmt.Printf("  history=%d 轮（音频 %d 轮 × %ds）  tts_fallback=%s\n",
+			*historyTurns, *historyAudioTurns, *historyAudioSec, *ttsAddr)
 		fmt.Printf("%s\n\n", strings.Repeat("=", 70))
 
 		cs := newCallSession(*callID, "?", "?")
-		handleCall(cs, *apiBase, *apiToken, *transferDest, *chunkBytes,
-			*bargeInEnabled, *bargeInRMS, *transport, *recordDir, *vadMode, cpm)
+		handleCall(cs, cfg, cpm, tts)
 		return
 	}
 
@@ -963,6 +1035,8 @@ func main() {
 	fmt.Printf("  api_base=%s\n", *apiBase)
 	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, *bargeInEnabled, *chunkBytes)
 	fmt.Printf("  Ollama endpoint=%s model=%s\n", cpm.Endpoint, cpm.Model)
+	fmt.Printf("  history=%d 轮（音频 %d 轮 × %ds）  tts_fallback=%s\n",
+		*historyTurns, *historyAudioTurns, *historyAudioSec, *ttsAddr)
 	fmt.Printf("  等待新来电 ... (Ctrl+C 退出)\n")
 	fmt.Printf("%s\n\n", strings.Repeat("=", 70))
 
@@ -1054,8 +1128,7 @@ func main() {
 				if tracker.add(cs) {
 					go func() {
 						defer tracker.remove(callID)
-						handleCall(cs, *apiBase, *apiToken, *transferDest, *chunkBytes,
-							*bargeInEnabled, *bargeInRMS, *transport, *recordDir, *vadMode, cpm)
+						handleCall(cs, cfg, cpm, tts)
 					}()
 				} else {
 					fmt.Printf("[sse] ⚠ 该通话已在处理中，跳过\n")

@@ -1,23 +1,25 @@
 package main
 
 /*
- * ai_agent_cpm — MiniCPM-o 4.5 一体化语音 provider
+ * ai_agent_cpm — MiniCPM-o 4.5 一体化语音 provider（流式 + 多轮）
  *
  * 架构：
- *   sentenceBuf (PCM16 LE 8kHz, int16)
+ *   本轮音频 (PCM16 LE 8kHz, int16)
+ *     + 历史轮次（user 轮原始音频 / assistant 轮文本）
  *       │
- *       ├─ upsample8k16kFloat32 → float32 16kHz
- *       ├─ Ollama /api/chat (model=openbmb/minicpm-o4.5, audio content)
+ *       ├─ 8k PCM16 → 16k float32 → base64
+ *       ├─ Ollama /api/chat (stream=true, model=openbmb/minicpm-o4.5)
  *       │
- *       ├─ 返回 text: 匹配 keyword → transfer/hangup/say
- *       └─ 返回 audio (float32 16kHz) → downsample16k8k → PCM16 LE 8kHz → sendAudioPaced
+ *       ├─ NDJSON 流：message.content 增量 → 文本累积
+ *       └─            message.audio 增量 → 解码成 PCM16 8kHz → 回调实时播放
  *
  * 依赖：
- *   Ollama 同机运行 + ollama pull openbmb/minicpm-o4.5
- *   CPU 推理 ~3-5s (10.0.0.80 需要 2GB+ swap)
+ *   Ollama 同机运行 + 模型（在线 pull 或本地 GGUF 封装，见 docs/debian12-deploy.md）
+ *   6GB 显存（RTX 2060）需要按 docs 里 num_gpu 分层 offload
  */
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -36,7 +38,7 @@ type LLMReply struct {
 	Text         string // 文字回复（用于 action 决策 + 日志）
 	Action       string // "say" / "transfer" / "hangup"
 	TransferDest string
-	AudioPCM16   []byte // ★ MiniCPM-o 原生 TTS 输出，PCM16 LE 8kHz int16
+	AudioPCM16   []byte // 仅非流式 ChatAudio 收集用；流式走 onAudio 回调
 }
 
 // LLMProvider — CPM 版用 ChatAudio 一体化
@@ -73,21 +75,62 @@ func Float32ToPCM16Int16LE(samples []float32) []byte {
 	return out
 }
 
-// Upsample8kTo16kFloat32 — 8kHz float32 → 16kHz float32（每个样本复制 2 次）
+// Upsample8kTo16kFloat32 — 8kHz → 16kHz（相邻样本线性插值，比直接复制频谱更干净）
 func Upsample8kTo16kFloat32(in []float32) []float32 {
+	if len(in) == 0 {
+		return nil
+	}
 	out := make([]float32, len(in)*2)
-	for i, s := range in {
-		out[i*2] = s
-		out[i*2+1] = s
+	for i := 0; i < len(in); i++ {
+		out[i*2] = in[i]
+		if i+1 < len(in) {
+			out[i*2+1] = (in[i] + in[i+1]) * 0.5
+		} else {
+			out[i*2+1] = in[i]
+		}
 	}
 	return out
 }
 
-// Downsample16kTo8kFloat32 — 16kHz float32 → 8kHz float32（每 2 取 1）
+// Downsample16kTo8kFloat32 — 16kHz → 8kHz（相邻两点取均值，等效一阶低通，抑制混叠）
 func Downsample16kTo8kFloat32(in []float32) []float32 {
-	out := make([]float32, len(in)/2)
-	for i := range out {
-		out[i] = in[i*2]
+	n := len(in) / 2
+	out := make([]float32, n)
+	for i := 0; i < n; i++ {
+		out[i] = (in[i*2] + in[i*2+1]) * 0.5
+	}
+	return out
+}
+
+// resampleFloat32 — 任意采样率 → 目标采样率（线性插值）
+func resampleFloat32(in []float32, srcRate, dstRate int) []float32 {
+	if srcRate == dstRate || len(in) == 0 || srcRate <= 0 || dstRate <= 0 {
+		return in
+	}
+	// 整数倍降采样走均值，避免直接抽取带来的混叠
+	if srcRate == dstRate*2 {
+		out := make([]float32, len(in)/2)
+		for i := range out {
+			out[i] = (in[i*2] + in[i*2+1]) * 0.5
+		}
+		return out
+	}
+	outLen := int(int64(len(in)) * int64(dstRate) / int64(srcRate))
+	if outLen <= 0 {
+		return nil
+	}
+	out := make([]float32, outLen)
+	ratio := float64(srcRate) / float64(dstRate)
+	last := len(in) - 1
+	for i := 0; i < outLen; i++ {
+		pos := float64(i) * ratio
+		i0 := int(pos)
+		if i0 >= last {
+			out[i] = in[last]
+			continue
+		}
+		frac := pos - float64(i0)
+		out[i] = in[i0]*(1-frac) + in[i0+1]*frac
 	}
 	return out
 }
@@ -129,206 +172,312 @@ func NewCPMOllamaProvider(endpoint, model, systemPrompt, transferDest string,
 	}
 }
 
-// ChatAudio — MiniCPM-o 一体化语音交互
-// 输入: PCM16 LE 8kHz int16 字节流
-// 输出: LLMReply（文字决策 + 可选 TTS 音频）
+// ChatAudio — 非流式封装：跑完整个流，把音频拼起来返回（单通调试/兼容旧调用）
 func (p *CPMOllamaProvider) ChatAudio(ctx context.Context, pcm16_8k []byte) (*LLMReply, error) {
+	var audio []byte
+	reply, err := p.ChatAudioStream(ctx, pcm16_8k, nil, func(pcm []byte) {
+		audio = append(audio, pcm...)
+	}, nil)
+	if reply != nil {
+		reply.AudioPCM16 = audio
+	}
+	return reply, err
+}
+
+// ChatAudioStream — 流式一体化语音交互
+//
+// 输入:
+//
+//	pcm16_8k — 本轮用户音频（PCM16 LE 8kHz）
+//	history  — 之前轮次（可为空）
+//
+// 回调:
+//
+//	onAudio  — 每解出一块 PCM16 LE 8kHz 音频就回调，调用方应立即入播放队列
+//	onText   — 文本增量（可选，为空则只累积）
+//
+// 返回: 完整文本 + action（音频已通过回调流式送出）
+func (p *CPMOllamaProvider) ChatAudioStream(
+	ctx context.Context,
+	pcm16_8k []byte,
+	history []DialogTurn,
+	onAudio func(pcm16_8k []byte),
+	onText func(delta string),
+) (*LLMReply, error) {
 	if len(pcm16_8k) == 0 {
-		return &LLMReply{Action: "say", Text: ""}, nil
+		return &LLMReply{Action: "say"}, nil
 	}
 
-	// --- Step 1: 8k PCM16 int16 → 16k float32 ---
-	f32Samples := PCM16Int16LEToFloat32(pcm16_8k)
-	f32_16k := Upsample8kTo16kFloat32(f32Samples)
+	msgs := p.buildMessages(history, pcm16_8k)
+	reply, audioBytes, textBytes, err := p.streamOnce(ctx, msgs, onAudio, onText)
 
-	// float32 raw bytes
-	f32Bytes := make([]byte, len(f32_16k)*4)
-	for i, v := range f32_16k {
-		binary.LittleEndian.PutUint32(f32Bytes[i*4:], math.Float32bits(v))
+	// 历史里带音频时，部分 Ollama 版本可能拒绝历史音频消息。
+	// 只有在「一块音频、一个字都没收到」的情况下才降级重试，避免重复播放。
+	if err != nil && (audioBytes > 0 || textBytes > 0) {
+		return nil, err // 已经产生过输出，不能重试，否则用户会听到两遍
 	}
+	if err != nil && historyHasAudio(history) {
+		fmt.Printf("[CPM] ⚠ 带历史音频请求失败(%v)，去掉历史音频重试\n", err)
+		stripped := p.buildMessages(stripHistoryAudio(history), pcm16_8k)
+		reply, _, _, err = p.streamOnce(ctx, stripped, onAudio, onText)
+	}
+	return reply, err
+}
 
-	// --- Step 2: 构造 Ollama 请求 ---
-	audioDataB64 := base64.StdEncoding.EncodeToString(f32Bytes)
-
+// streamOnce — 发一次流式请求，返回 reply、已送出的音频字节数、已收到的文本字节数
+func (p *CPMOllamaProvider) streamOnce(
+	ctx context.Context,
+	msgs []map[string]interface{},
+	onAudio func(pcm16_8k []byte),
+	onText func(delta string),
+) (*LLMReply, int, int, error) {
 	reqBody := map[string]interface{}{
-		"model":  p.Model,
-		"stream": false,
-		"messages": []map[string]interface{}{
-			{
-				"role":    "system",
-				"content": p.SystemPrompt,
-			},
-			{
-				"role": "user",
-				"content": []map[string]interface{}{
-					{
-						"type": "audio",
-						"audio": map[string]interface{}{
-							"data":        audioDataB64,
-							"sample_rate": 16000,
-						},
-					},
-				},
-			},
-		},
+		"model":    p.Model,
+		"stream":   true,
+		"messages": msgs,
 	}
-
 	jsonBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("marshal req: %w", err)
+		return nil, 0, 0, fmt.Errorf("marshal req: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", p.Endpoint+"/api/chat",
-		bytes.NewReader(jsonBytes))
+	endpoint := strings.TrimRight(p.Endpoint, "/") + "/api/chat"
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(jsonBytes))
 	if err != nil {
-		return nil, fmt.Errorf("new request: %w", err)
+		return nil, 0, 0, fmt.Errorf("new request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	fmt.Printf("[CPM] → POST %s/api/chat model=%s audio=%d bytes (16k float32 %d ms)\n",
-		p.Endpoint, p.Model, len(f32Bytes), len(f32_16k)/16000*1000)
+	fmt.Printf("[CPM] → POST %s model=%s messages=%d\n", endpoint, p.Model, len(msgs))
 
 	t0 := time.Now()
-	resp, err := p.Client.Do(req)
+	client := p.Client
+	if client == nil {
+		client = &http.Client{Timeout: 120 * time.Second}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("ollama do: %w", err)
+		return nil, 0, 0, fmt.Errorf("ollama do: %w", err)
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	elapsed := time.Since(t0)
-
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("ollama %s (%v): %s", resp.Status, elapsed,
-			string(body[:minInt(len(body), 500)]))
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, 0, 0, fmt.Errorf("ollama %s: %s", resp.Status,
+			strings.TrimSpace(string(raw)))
 	}
 
-	// --- Step 3: 解析返回 ---
-	var raw map[string]interface{}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("unmarshal: %w (body=%s)", err, string(body[:minInt(len(body), 300)]))
-	}
+	var (
+		textBuf    strings.Builder
+		audioBytes int
+	)
 
-	// 优先取 message.content，兼容 response 字段
-	text := ""
-	audioB64 := ""
-	audioSR := 0
-
-	if msg, ok := raw["message"].(map[string]interface{}); ok {
-		if c, ok := msg["content"].(string); ok {
-			text = c
-		}
-		if aud, ok := msg["audio"].(map[string]interface{}); ok {
-			if d, ok := aud["data"].(string); ok {
-				audioB64 = d
-			}
-			if sr, ok := aud["sample_rate"].(float64); ok {
-				audioSR = int(sr)
-			}
-		}
-	}
-	if text == "" {
-		if r, ok := raw["response"].(string); ok {
-			text = r
-		}
-	}
-
-	text = strings.TrimSpace(text)
-	fmt.Printf("[CPM] ← text=%q audio=%s elapsed=%v\n", text,
-		func() string {
-			if audioB64 != "" {
-				return fmt.Sprintf("yes (sr=%d, %d b64 chars)", audioSR, len(audioB64))
-			}
-			return "no"
-		}(), elapsed)
-
-	// --- Step 4: keyword 匹配 → action ---
-	reply := &LLMReply{Text: text}
-	for _, kw := range p.TransferKw {
-		if strings.Contains(text, kw) {
-			reply.Action = "transfer"
-			reply.TransferDest = p.TransferDest
-			break
-		}
-	}
-	if reply.Action == "" {
-		for _, kw := range p.HangupKw {
-			if strings.Contains(text, kw) {
-				reply.Action = "hangup"
-				break
-			}
-		}
-	}
-	if reply.Action == "" {
-		reply.Action = "say"
-	}
-
-	// --- Step 5: 解析音频输出 ---
-	if audioB64 != "" {
-		audioBytes, err := base64.StdEncoding.DecodeString(audioB64)
-		if err != nil {
-			fmt.Printf("[CPM] ⚠ audio base64 decode failed: %v\n", err)
-		} else {
-			if audioSR == 0 {
-				audioSR = 16000
-			}
-
-			// 判断格式：如果是 .wav header 开头
-			if len(audioBytes) > 12 && string(audioBytes[0:4]) == "RIFF" {
-				fmt.Printf("[CPM] ★ audio is WAV, extracting PCM data...\n")
-				// WAV data chunk 在 44 bytes header 之后（简单处理）
-				if len(audioBytes) > 44 {
-					audioBytes = audioBytes[44:]
+	rd := bufio.NewReaderSize(resp.Body, 64*1024)
+	for {
+		line, rerr := rd.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var chunk struct {
+					Message struct {
+						Content string `json:"content"`
+						Audio   *struct {
+							Data       string `json:"data"`
+							SampleRate int    `json:"sample_rate"`
+						} `json:"audio"`
+					} `json:"message"`
+					Done  bool   `json:"done"`
+					Error string `json:"error"`
 				}
-				// 假设 WAV 是 PCM16 int16（常见）
-				// MiniCPM-o 也可能给 float32 — 这里按 sample_rate 决定
-				if audioSR == 16000 {
-					// 如果是 WAV PCM16 int16，每个样本 2 字节
-					nSamples := len(audioBytes) / 2
-					f32Arr := make([]float32, nSamples)
-					for i := 0; i < nSamples; i++ {
-						s := int16(binary.LittleEndian.Uint16(audioBytes[i*2:]))
-						f32Arr[i] = float32(s) / 32768.0
+				if jerr := json.Unmarshal(trimmed, &chunk); jerr == nil {
+					if chunk.Error != "" {
+						return nil, audioBytes, textBuf.Len(), fmt.Errorf("ollama error: %s", chunk.Error)
 					}
-					f32_8k := Downsample16kTo8kFloat32(f32Arr)
-					reply.AudioPCM16 = Float32ToPCM16Int16LE(f32_8k)
-				}
-			} else {
-				// 直接 raw float32
-				nF32 := len(audioBytes) / 4
-				f32Arr := make([]float32, nF32)
-				for i := 0; i < nF32; i++ {
-					bits := binary.LittleEndian.Uint32(audioBytes[i*4:])
-					f32Arr[i] = math.Float32frombits(bits)
-				}
-
-				var f32_8k []float32
-				if audioSR == 16000 {
-					f32_8k = Downsample16kTo8kFloat32(f32Arr)
-				} else if audioSR == 8000 {
-					f32_8k = f32Arr
-				} else {
-					ratio := float64(8000) / float64(audioSR)
-					n8k := int(float64(len(f32Arr)) * ratio)
-					f32_8k = make([]float32, n8k)
-					for i := 0; i < n8k; i++ {
-						src := int(float64(i) / ratio)
-						if src < len(f32Arr) {
-							f32_8k[i] = f32Arr[src]
+					if chunk.Message.Content != "" {
+						textBuf.WriteString(chunk.Message.Content)
+						if onText != nil {
+							onText(chunk.Message.Content)
 						}
 					}
+					if a := chunk.Message.Audio; a != nil && a.Data != "" {
+						sr := a.SampleRate
+						if sr <= 0 {
+							sr = 16000
+						}
+						if pcm := decodeModelAudio(a.Data, sr); len(pcm) > 0 {
+							audioBytes += len(pcm)
+							if onAudio != nil {
+								onAudio(pcm)
+							}
+						}
+					}
+					if chunk.Done {
+						break
+					}
 				}
-				reply.AudioPCM16 = Float32ToPCM16Int16LE(f32_8k)
 			}
-
-			if len(reply.AudioPCM16) > 0 {
-				fmt.Printf("[CPM] ★ TTS → PCM16 8kHz %d bytes (%d ms)\n",
-					len(reply.AudioPCM16), len(reply.AudioPCM16)/320*20)
-			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, audioBytes, textBuf.Len(), fmt.Errorf("read stream: %w", rerr)
 		}
 	}
 
-	return reply, nil
+	text := strings.TrimSpace(textBuf.String())
+	reply := &LLMReply{Text: text, Action: p.decideAction(text)}
+	if reply.Action == "transfer" {
+		reply.TransferDest = p.TransferDest
+	}
+	fmt.Printf("[CPM] ← text=%q action=%s streamed_audio=%d bytes elapsed=%v\n",
+		reply.Text, reply.Action, audioBytes, time.Since(t0))
+	return reply, audioBytes, len(text), nil
+}
+
+// buildMessages — system + 历史轮 + 本轮音频
+func (p *CPMOllamaProvider) buildMessages(history []DialogTurn, pcm16_8k []byte) []map[string]interface{} {
+	msgs := make([]map[string]interface{}, 0, len(history)+2)
+	if p.SystemPrompt != "" {
+		msgs = append(msgs, map[string]interface{}{
+			"role":    "system",
+			"content": p.SystemPrompt,
+		})
+	}
+	for _, h := range history {
+		switch h.Role {
+		case "user":
+			if len(h.Audio) == 0 {
+				continue
+			}
+			msgs = append(msgs, map[string]interface{}{
+				"role":    "user",
+				"content": []map[string]interface{}{audioPart(h.Audio)},
+			})
+		case "assistant":
+			if h.Text == "" {
+				continue
+			}
+			msgs = append(msgs, map[string]interface{}{
+				"role":    "assistant",
+				"content": h.Text,
+			})
+		}
+	}
+	if len(pcm16_8k) > 0 {
+		msgs = append(msgs, map[string]interface{}{
+			"role":    "user",
+			"content": []map[string]interface{}{audioPart(pcm16_8k)},
+		})
+	}
+	return msgs
+}
+
+// decideAction — 关键词决策（转人工 / 挂断 / 普通回复）
+func (p *CPMOllamaProvider) decideAction(text string) string {
+	if text == "" {
+		return "say"
+	}
+	for _, kw := range p.TransferKw {
+		if strings.Contains(text, kw) {
+			return "transfer"
+		}
+	}
+	for _, kw := range p.HangupKw {
+		if strings.Contains(text, kw) {
+			return "hangup"
+		}
+	}
+	return "say"
+}
+
+// ========== 音频格式工具 ==========
+
+// audioPart — 构造 Ollama content 里的音频片段（16kHz float32 raw + base64）
+func audioPart(pcm16_8k []byte) map[string]interface{} {
+	return map[string]interface{}{
+		"type": "audio",
+		"audio": map[string]interface{}{
+			"data":        base64.StdEncoding.EncodeToString(pcm16ToFloat32Bytes(pcm16_8k)),
+			"sample_rate": 16000,
+		},
+	}
+}
+
+// pcm16ToFloat32Bytes — 8kHz PCM16 LE → 16kHz float32 raw bytes
+func pcm16ToFloat32Bytes(pcm16_8k []byte) []byte {
+	f32 := PCM16Int16LEToFloat32(pcm16_8k)
+	f32 = Upsample8kTo16kFloat32(f32)
+	out := make([]byte, len(f32)*4)
+	for i, v := range f32 {
+		binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(v))
+	}
+	return out
+}
+
+// decodeModelAudio — 模型返回的一块音频（base64）→ PCM16 LE 8kHz
+// 兼容两种封装：raw float32（常见）、RIFF/WAV（部分版本）
+func decodeModelAudio(b64 string, sr int) []byte {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	if sr <= 0 {
+		sr = 16000
+	}
+
+	// WAV 封装：剥 44 字节 RIFF 头，里面是 PCM16
+	if len(raw) > 12 && string(raw[0:4]) == "RIFF" {
+		if len(raw) <= 44 {
+			return nil
+		}
+		pcm := raw[44:]
+		if sr == 8000 {
+			return pcm
+		}
+		f := make([]float32, len(pcm)/2)
+		for i := range f {
+			s := int16(binary.LittleEndian.Uint16(pcm[i*2:]))
+			f[i] = float32(s) / 32768.0
+		}
+		return Float32ToPCM16Int16LE(resampleFloat32(f, sr, 8000))
+	}
+
+	// raw float32
+	n := len(raw) / 4
+	if n == 0 {
+		return nil
+	}
+	f := make([]float32, n)
+	for i := 0; i < n; i++ {
+		f[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
+	}
+	if sr == 8000 {
+		return Float32ToPCM16Int16LE(f)
+	}
+	return Float32ToPCM16Int16LE(resampleFloat32(f, sr, 8000))
+}
+
+// ========== 历史辅助 ==========
+
+func historyHasAudio(history []DialogTurn) bool {
+	for _, h := range history {
+		if h.Role == "user" && len(h.Audio) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func stripHistoryAudio(history []DialogTurn) []DialogTurn {
+	out := make([]DialogTurn, 0, len(history))
+	for _, h := range history {
+		if h.Role == "user" {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 // ========== 工具 ==========

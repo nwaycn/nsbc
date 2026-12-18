@@ -42,31 +42,31 @@ type ChatTurn struct {
 
 // SessionContext — 给 boundary/boundary + intent/skill 用的核心结构
 type SessionContext struct {
-	SessionID      string
-	TenantID       string
-	CallID         string
-	ScenarioID     string
-	Direction      string // inbound|outbound
-	Destination    string
-	LineGroup      string
+	SessionID   string
+	TenantID    string
+	CallID      string
+	ScenarioID  string
+	Direction   string // inbound|outbound
+	Destination string
+	LineGroup   string
 
 	// 对话
-	CurrentSkill   string
-	Confidence     float64
-	Transcript     string   // 当前轮用户说的话
-	ChatHistory    []ChatTurn
+	CurrentSkill string
+	Confidence   float64
+	Transcript   string // 当前轮用户说的话
+	ChatHistory  []ChatTurn
 
 	// RAG
-	RAGUsed        bool
-	ChunkCount     int
+	RAGUsed    bool
+	ChunkCount int
 
 	// FSM
-	State          string
-	StartTime      time.Time
-	EndTime        time.Time
-	IntentLevel    string
-	Badcase        bool
-	TransferDest   string
+	State        string
+	StartTime    time.Time
+	EndTime      time.Time
+	IntentLevel  string
+	Badcase      bool
+	TransferDest string
 }
 
 // Provider 依赖（由 daemon.SseGateway 组装注入）
@@ -83,27 +83,27 @@ type SessionContext struct {
 //   - VadCheck=nil → passthrough 模式（Provider 自带 VAD，Go 端全量累积）
 type SessionDeps struct {
 	// --- 核心 Provider 接口（必需） ---
-	ASRRecognize     func(ctx context.Context, audio []byte) (string, error)
-	LLMChat          func(ctx context.Context, systemPrompt, userText string, history []ChatTurn) (string, bool, error)
-	TTSSynthesize    func(ctx context.Context, text string) ([]byte, error)
-	TransferRequest  func(ctx context.Context, callID, dest string) error
+	ASRRecognize    func(ctx context.Context, audio []byte) (string, error)
+	LLMChat         func(ctx context.Context, systemPrompt, userText string, history []ChatTurn) (string, bool, error)
+	TTSSynthesize   func(ctx context.Context, text string) ([]byte, error)
+	TransferRequest func(ctx context.Context, callID, dest string) error
 
 	// --- C 侧 VAD 检测（可选，nil 则 passthrough 模式） ---
 	// 返回: (aLegSpeech bool, aLegRMS int, bLegSpeech bool, bLegRMS int, err error)
-	VadCheck         func(ctx context.Context) (bool, int, bool, int, error)
-	BargeInEnabled   bool
-	BargeInRMS       int
+	VadCheck       func(ctx context.Context) (bool, int, bool, int, error)
+	BargeInEnabled bool
+	BargeInRMS     int
 
 	// --- Skill 路由（可选，nil 时跳过） ---
-	SkillRouter      *intent.SkillRouter
+	SkillRouter *intent.SkillRouter
 	// SkillSystemPrompt 根据 skill_id + scenario_id 返回 SystemPrompt
 	// 若 SkillRouter=nil 或没匹配到 skill，会 fallback 到 DefaultSystemPrompt
-	SkillSystemPrompt func(skillID, scenarioID string) string
+	SkillSystemPrompt   func(skillID, scenarioID string) string
 	DefaultSystemPrompt string // 兜底 prompt（默认值: "你是 AI 客服助手..."）
 
 	// --- 边界检查（可选，nil 时跳过） ---
-	BoundaryChecker  *boundary.BoundaryChecker
-	SafetyConfig     boundary.SafetyConfig // 当前 session 用的安全配置（从 tenant config 转来）
+	BoundaryChecker *boundary.BoundaryChecker
+	SafetyConfig    boundary.SafetyConfig // 当前 session 用的安全配置（从 tenant config 转来）
 
 	// --- Badcase 收集器（可选，nil 时跳过） ---
 	// BoundaryResult 被拦截时 async 写 boundary_events 表
@@ -126,9 +126,9 @@ type SessionDeps struct {
 	OnSessionFinish func(ctx context.Context, sess *SessionContext, terminationReason string)
 
 	// --- 事件回调（可选） ---
-	OnBoundaryEvent  func(ctx *SessionContext, eventType, action, safeText string)
-	OnIntentChange   func(ctx *SessionContext, newSkill string, confidence float64)
-	OnSessionEnd     func(ctx *SessionContext)
+	OnBoundaryEvent func(ctx *SessionContext, eventType, action, safeText string)
+	OnIntentChange  func(ctx *SessionContext, newSkill string, confidence float64)
+	OnSessionEnd    func(ctx *SessionContext)
 }
 
 // BoundaryEventRecord — RunTurn 拦截后 async 写 DB 的最小载荷
@@ -149,31 +149,46 @@ type BoundaryEventRecord struct {
 // =============================================================================
 
 type Session struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
 
-	Sess     *SessionContext
-	deps     SessionDeps
+	Sess *SessionContext
+	deps SessionDeps
 
 	// 输入/输出通道（和 SSE Gateway 对接）
 	InAudio  chan []byte   // nsbc WebSocket 下来的用户音频
 	OutAudio chan []byte   // TTS 合成后给 nsbc 播放
-	End      chan struct{} // CALL_END 信号
+	End      chan struct{} // CALL_END 信号（close 语义：关闭后所有接收方立即返回）
+	endOnce  sync.Once
 
 	// --- VAD + Sentence Buffering 状态 ---
 	sentenceActive       bool      // 当前正在积累一句
 	sentenceBuf          []byte    // PCM16_LE 8kHz 累积
 	sentenceSilenceStart time.Time // 静音开始时间（用于 grace period）
-	ttsPlaying           bool      // TTS 正在播放中（barge-in 门控）
-	ttsMu                sync.Mutex // 保护 ttsPlaying
+
+	// --- TTS 播放状态（跨 goroutine：Session 主循环 ↔ daemon 播放器）---
+	// ttsPlaying: speak() 置 true，daemon 播放器播完/被打断后 MarkPlaybackDone 置 false
+	// bargeIn:    VAD ticker 检测到用户抢话时置 true，daemon 播放器每帧 ConsumeBargeIn 消费
+	ttsPlaying   atomic.Bool
+	bargeIn      atomic.Bool
+	lastTTSBytes atomic.Int64
 
 	// --- DB 事件 seq 计数器（per-session，原子递增）---
 	seq atomic.Int64
 }
 
+// greetingText — 开场白（固定文本，可跨通话预合成缓存，避免每通电话阻塞等 TTS）
+const greetingText = "你好，我是智能客服，请问有什么能帮您？"
+
+// greetingCache — 开场白 TTS 音频缓存（text → PCM16_LE 8kHz）
+var greetingCache sync.Map
+
 // vadGracePeriod 静音后多少 ms 真正切句 flush（简易版 400ms）
 const vadGracePeriod = 400 * time.Millisecond
+
+// maxHistoryTurns 送给 LLM 的最大历史轮数（user+assistant = 1 轮）
+const maxHistoryTurns = 10
 
 // vadBufMaxBytes 单句 PCM16_LE 8kHz 上限（~5s 音频 × 16000 bytes/s = 80KB，留安全裕度）
 const vadBufMaxBytes = 80_000
@@ -185,7 +200,7 @@ func NewSession(ctx context.Context, sess *SessionContext, deps SessionDeps) *Se
 		cancel:   cancel,
 		Sess:     sess,
 		deps:     deps,
-		InAudio:  make(chan []byte, 16),
+		InAudio:  make(chan []byte, 64), // 20ms/帧，64 帧 ≈ 1.28s 缓冲（ASR/LLM 阻塞期间不丢帧）
 		OutAudio: make(chan []byte, 4),
 		End:      make(chan struct{}),
 	}
@@ -209,6 +224,7 @@ func NewSession(ctx context.Context, sess *SessionContext, deps SessionDeps) *Se
 // Close — 主动关闭 Session（cancel context + 设 State=Ended）。
 // 可在 Run() 外部调用（比如 SSE CALL_END 到达时）。幂等。
 func (s *Session) Close() {
+	s.SignalEnd()
 	s.cancel()
 	s.mu.Lock()
 	if s.Sess.EndTime.IsZero() {
@@ -216,6 +232,12 @@ func (s *Session) Close() {
 	}
 	s.Sess.State = StateEnded
 	s.mu.Unlock()
+}
+
+// SignalEnd — 通知"通话结束"。close 语义而不是 channel send：
+// 播放器 / Run / runCall 多个接收方都能同时看到，不会有谁抢走信号。
+func (s *Session) SignalEnd() {
+	s.endOnce.Do(func() { close(s.End) })
 }
 
 // Run — 主循环（每个 Session 一个 goroutine）
@@ -349,17 +371,19 @@ func (s *Session) onVadTick() {
 		return
 	}
 	nowSpeech := aSpeech || bSpeech
+	playing := s.ttsPlaying.Load()
 
-	// --- Barge-in ---
-	if s.deps.BargeInEnabled {
-		s.ttsMu.Lock()
-		playing := s.ttsPlaying
-		s.ttsMu.Unlock()
-		if playing && aSpeech && aRMS >= s.deps.BargeInRMS {
-			slog.Info("barge-in detected", "call", s.Sess.CallID, "rms", aRMS)
-			// speak() 在每帧 TTS 播放时会检查 bargeIn，我们这里只标记
-			// 下次 speak 循环会看到 ttsPlaying=false 并且提前 return
-		}
+	// --- Barge-in：TTS 播放期间用户抢话（A 腿 RMS 超过阈值）→ 请求打断 ---
+	if playing && s.deps.BargeInEnabled && aSpeech && aRMS >= s.deps.BargeInRMS {
+		s.bargeIn.Store(true)
+		slog.Info("barge-in detected", "call", s.Sess.CallID, "rms", aRMS, "threshold", s.deps.BargeInRMS)
+	}
+
+	// --- 播放期间的自激抑制：本端 TTS 回采进麦克风时 RMS 通常低于 barge-in 阈值。
+	//     播放期间只承认"越过阈值"的 A 腿语音，其余（含 B 腿回采）一律当静音，
+	//     否则 AI 会被自己的回声反复触发新一轮对话 ---
+	if playing && !(s.deps.BargeInEnabled && aSpeech && aRMS >= s.deps.BargeInRMS) {
+		nowSpeech = false
 	}
 
 	// --- Grace period 切句 ---
@@ -440,10 +464,11 @@ func (s *Session) flushAndRecognize(reason string) {
 // Step 3  LLMChat(systemPrompt, userText, history)
 // Step 4  BoundaryChecker.Check(sessCtx, LLMReply{Text, Confidence}, safetyCfg)
 // Step 5  根据 BoundaryResult.Action 分支:
-//            "continue" / "" → speak(reply)
-//            "transfer"      → Transfer(Dest)
-//            "reject"        → speak(SafeText)   (或 hangup — 由外层决定)
-//            "fallback"      → speak(SafeText)
+//
+//	"continue" / "" → speak(reply)
+//	"transfer"      → Transfer(Dest)
+//	"reject"        → speak(SafeText)   (或 hangup — 由外层决定)
+//	"fallback"      → speak(SafeText)
 func (s *Session) RunTurn(userText string) error {
 	if s.deps.LLMChat == nil {
 		return fmt.Errorf("LLMChat not configured")
@@ -452,10 +477,12 @@ func (s *Session) RunTurn(userText string) error {
 	// --- Step 1: Skill 路由 ---
 	skillID := ""
 	confidence := 0.0
+	routeMethod := ""
 	if s.deps.SkillRouter != nil {
 		r := s.deps.SkillRouter.Route(s.ctx, userText)
 		skillID = r.SkillID
 		confidence = r.Confidence
+		routeMethod = r.Method
 		slog.Debug("skill routed", "call", s.Sess.CallID, "skill", skillID, "confidence", confidence, "method", r.Method)
 
 		s.mu.Lock()
@@ -486,6 +513,12 @@ func (s *Session) RunTurn(userText string) error {
 	copy(history, s.Sess.ChatHistory)
 	s.mu.Unlock()
 
+	// 上下文窗口保护 — 只带最近 N 轮（user+assistant 各一条算一轮），
+	// 避免长通话把 prompt 撑爆导致 LLM 变慢/超上下文。
+	if maxMsgs := maxHistoryTurns * 2; len(history) > maxMsgs {
+		history = history[len(history)-maxMsgs:]
+	}
+
 	// history 格式适配: session.ChatTurn → boundary.ChatTurn（同名但独立定义，字段一致可直接转）
 	bdHistory := make([]boundary.ChatTurn, len(history))
 	for i, h := range history {
@@ -500,10 +533,10 @@ func (s *Session) RunTurn(userText string) error {
 
 	// DB: llm_done
 	s.fireEvent("llm_done", "SYS", map[string]any{
-		"skill":       skillID,
-		"confidence":  confidence,
-		"rag_used":    ragUsed,
-		"reply_len":   len(reply),
+		"skill":      skillID,
+		"confidence": confidence,
+		"rag_used":   ragUsed,
+		"reply_len":  len(reply),
 	})
 
 	// --- Step 4: Boundary Check ---
@@ -523,9 +556,19 @@ func (s *Session) RunTurn(userText string) error {
 	if s.deps.SkillRouter != nil {
 		bdSess.SkillIDs, bdSess.SkillTriggerWords = s.deps.SkillRouter.SkillsSummary()
 	}
+
+	// 置信度门控只看"真实路由到某个 skill"的那一轮：
+	// Route 的 fallback（没命中任何 trigger_word，退到第一个 skill 的 0.3）并不代表
+	// AI 回复不可信 —— 此时走的是 DefaultSystemPrompt 的通用回答，若仍按 0.6 门槛拦，
+	// 每句都会被换成"抱歉我没能理解您"，语音客服直接废掉。所以 fallback/none 传 1.0。
+	boundaryConfidence := confidence
+	if routeMethod == "fallback" || routeMethod == "none" || skillID == "" {
+		boundaryConfidence = 1.0
+	}
+
 	bdReply := &boundary.LLMReply{
 		Text:       reply,
-		Confidence: confidence,
+		Confidence: boundaryConfidence,
 		UsedRAG:    ragUsed,
 	}
 
@@ -646,8 +689,7 @@ func (s *Session) executeBoundaryAction(bd boundary.BoundaryResult, originalRepl
 
 // playGreeting — 播欢迎语
 func (s *Session) playGreeting() error {
-	greeting := "你好，我是智能客服，请问有什么能帮您？"
-	return s.speak(greeting)
+	return s.speak(greetingText)
 }
 
 // listenAndRecognize — Listening 态：等音频 → ASR
@@ -680,6 +722,10 @@ func (s *Session) listenAndRecognize() (string, error) {
 }
 
 // speak — Thinking → Speaking → TTS
+//
+// 只负责合成 + 把整段 PCM 塞进 OutAudio；真正的实时节奏播放由 daemon 播放器负责
+// （ws 单帧 ≤2048B，必须切片 + 40ms 节奏推给 C 侧），播放结束后 daemon 调
+// MarkPlaybackDone 复位 ttsPlaying。
 func (s *Session) speak(text string) error {
 	s.mu.Lock()
 	s.Sess.State = StateSpeaking
@@ -693,22 +739,72 @@ func (s *Session) speak(text string) error {
 	if s.deps.TTSSynthesize == nil {
 		return nil
 	}
+
+	// 开场白命中缓存 → 零等待（本地 ASR/TTS 合成一次 1~2s，短通话会被拖死）
+	if text == greetingText {
+		if v, ok := greetingCache.Load(greetingText); ok {
+			if pcm, _ := v.([]byte); len(pcm) > 0 {
+				return s.playPCM(pcm)
+			}
+		}
+	}
+
 	audio, err := s.deps.TTSSynthesize(s.ctx, text)
 	if err != nil {
 		return fmt.Errorf("tts: %w", err)
 	}
-	// 塞到 OutAudio，SSE Gateway 从这里拿
-	select {
-	case s.OutAudio <- audio:
-	case <-s.ctx.Done():
+	if text == greetingText && len(audio) > 0 {
+		greetingCache.Store(greetingText, audio)
+	}
+	return s.playPCM(audio)
+}
+
+// playPCM — 把一整段 PCM16_LE 8kHz 交给 daemon 播放器，并进入"播放中"态
+func (s *Session) playPCM(audio []byte) error {
+	if len(audio) == 0 {
+		return nil
 	}
 
-	// DB: tts_done
-	s.fireEvent("tts_done", "B", map[string]any{
-		"audio_bytes": len(audio),
-	})
-	return nil
+	s.lastTTSBytes.Store(int64(len(audio)))
+	s.bargeIn.Store(false)
+	s.ttsPlaying.Store(true)
+
+	// 兜底看门狗：daemon 播放器异常（ws 卡死/goroutine 丢失）时也必须复位，
+	// 否则 ttsPlaying 永远为 true，VAD 抑制逻辑会让会话变"聋"。
+	// 8kHz PCM16 = 16000 B/s → 时长 ms = len/16；留 2 倍 + 3s 余量。
+	expected := time.Duration(len(audio)/16) * time.Millisecond
+	time.AfterFunc(expected*2+3*time.Second, func() { s.MarkPlaybackDone(false) })
+
+	select {
+	case s.OutAudio <- audio:
+		return nil
+	case <-s.ctx.Done():
+		s.MarkPlaybackDone(true)
+		return nil
+	}
 }
+
+// MarkPlaybackDone — daemon 播放器播完（或被打断）后调用，复位播放态并落 tts_done 事件。
+// 幂等：只有从 true→false 的那一次生效。
+func (s *Session) MarkPlaybackDone(aborted bool) {
+	if !s.ttsPlaying.CompareAndSwap(true, false) {
+		return
+	}
+	s.bargeIn.Store(false)
+	s.fireEvent("tts_done", "B", map[string]any{
+		"audio_bytes": s.lastTTSBytes.Load(),
+		"aborted":     aborted,
+	})
+	if aborted {
+		slog.Info("tts playback aborted (barge-in/pipeline stop)", "call", s.Sess.CallID)
+	}
+}
+
+// PlaybackActive — 当前是否有 TTS 音频在播放
+func (s *Session) PlaybackActive() bool { return s.ttsPlaying.Load() }
+
+// ConsumeBargeIn — daemon 播放器每帧调用：消费一次"用户抢话"请求
+func (s *Session) ConsumeBargeIn() bool { return s.bargeIn.Swap(false) }
 
 // Transfer — 触发转接人工
 func (s *Session) Transfer(dest string) error {

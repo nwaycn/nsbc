@@ -83,6 +83,7 @@ func main() {
 	llmAPIKey := flag.String("llm-api-key", "", "LLM API key (openai 需要, ollama 空)")
 	ttsDriver := flag.String("tts", "mock", "TTS driver: mock|nway|elevenlabs")
 	ttsAddr := flag.String("tts-addr", "localhost:9999", "TTS TCP/HTTP addr")
+	bargeInRMS := flag.Int("barge-in-rms", 800, "barge-in VAD RMS 阈值（PCM16 幅度，800 ≈ 清晰人声）")
 	flag.Parse()
 
 	// =========================================================================
@@ -107,17 +108,20 @@ func main() {
 
 	// defaults — 只有 flag 仍等于这些值（或空）才会被 yaml 覆盖
 	defaults := map[string]string{
-		"pg-dsn":       "postgresql://localhost:5432/nsbc_agent?sslmode=disable",
-		"jwt-secret":   "",
-		"config-dir":   "./config/tenants",
-		"http-listen":  ":8080",
-		"nsbc-api-base":"https://127.0.0.1:443",
-		"nsbc-api-token":"",
-		"asr":          "mock",
-		"asr-addr":     "localhost:8888",
-		"llm":          "mock",
-		"tts":          "mock",
-		"tts-addr":     "localhost:9999",
+		"pg-dsn":         "postgresql://localhost:5432/nsbc_agent?sslmode=disable",
+		"jwt-secret":     "",
+		"config-dir":     "./config/tenants",
+		"http-listen":    ":8080",
+		"nsbc-api-base":  "https://127.0.0.1:443",
+		"nsbc-api-token": "",
+		"asr":            "mock",
+		"asr-addr":       "localhost:8888",
+		"llm":            "mock",
+		"llm-addr":       "http://localhost:11434/api/chat",
+		"llm-model":      "llama3.1:8b",
+		"llm-api-key":    "",
+		"tts":            "mock",
+		"tts-addr":       "localhost:9999",
 	}
 
 	if cfgFile != "" {
@@ -134,17 +138,20 @@ func main() {
 				target   *string
 			}
 			overrides := []override{
-				{"pg.dsn",                       "pg-dsn",        pgDSN},
-				{"jwt.secret",                   "jwt-secret",    jwtSecret},
-				{"tenant.config_dir",            "config-dir",    configDir},
-				{"http.listen",                  "http-listen",   httpListen},
-				{"nsbc.api_base",                "nsbc-api-base", nsbcAPIBase},
-				{"nsbc.api_token",               "nsbc-api-token",nsbcAPIToken},
-				{"providers.asr.driver",         "asr",           asrDriver},
-				{"providers.asr.addr",           "asr-addr",      asrAddr},
-				{"providers.llm.driver",         "llm",           llmDriver},
-				{"providers.tts.driver",         "tts",           ttsDriver},
-				{"providers.tts.addr",           "tts-addr",      ttsAddr},
+				{"pg.dsn", "pg-dsn", pgDSN},
+				{"jwt.secret", "jwt-secret", jwtSecret},
+				{"tenant.config_dir", "config-dir", configDir},
+				{"http.listen", "http-listen", httpListen},
+				{"nsbc.api_base", "nsbc-api-base", nsbcAPIBase},
+				{"nsbc.api_token", "nsbc-api-token", nsbcAPIToken},
+				{"providers.asr.driver", "asr", asrDriver},
+				{"providers.asr.addr", "asr-addr", asrAddr},
+				{"providers.llm.driver", "llm", llmDriver},
+				{"providers.llm.addr", "llm-addr", llmAddr},
+				{"providers.llm.model", "llm-model", llmModel},
+				{"providers.llm.api_key", "llm-api-key", llmAPIKey},
+				{"providers.tts.driver", "tts", ttsDriver},
+				{"providers.tts.addr", "tts-addr", ttsAddr},
 			}
 			for _, o := range overrides {
 				yval := v.GetString(o.yamlPath)
@@ -233,13 +240,14 @@ func main() {
 			Name: "ollama-llm", Type: provider.ProviderLLM, Driver: "ollama",
 			Address: *llmAddr, Priority: 1, Enabled: true,
 		}, ollama)
-	case "openai":
-		// 预留 — 暂不实现，fallback 到 mock
-		slog.Warn("LLM", "driver", "openai not yet implemented, using mock")
+	case "openai", "openai_chat", "deepseek":
+		// OpenAI 兼容网关（DeepSeek / one-api / vLLM / LM Studio ...）
+		slog.Info("LLM", "driver", "openai-compat", "endpoint", *llmAddr, "model", *llmModel)
+		oc := provider.NewOpenAICompatLLM(*llmAddr, *llmModel, *llmAPIKey)
 		pool2.Register(provider.ProviderConfig{
 			Name: "openai-llm", Type: provider.ProviderLLM, Driver: "openai",
 			Address: *llmAddr, Priority: 1, Enabled: true,
-		}, &mockLLM{})
+		}, oc)
 	default:
 		slog.Info("LLM", "driver", "mock")
 		pool2.Register(provider.ProviderConfig{
@@ -373,10 +381,10 @@ func main() {
 				pgStatus = pgErr.Error()
 			}
 			return map[string]any{
-				"postgres":     pgStatus,
-				"sessions":     sessMgr.ActiveCount(),
-				"providers":    pool2.HealthCheck(ctx),
-				"tenants":      tm.ListTenantIDs(),
+				"postgres":  pgStatus,
+				"sessions":  sessMgr.ActiveCount(),
+				"providers": pool2.HealthCheck(ctx),
+				"tenants":   tm.ListTenantIDs(),
 			}
 		},
 	}
@@ -419,11 +427,11 @@ func main() {
 		// --- 构建 tenant → 依赖组的映射表 ---
 		// 每个 tenant 有自己的 skills / scenarios / safety config
 		type tenantDeps struct {
-			skills          map[string]tenant.SkillConfig          // skill_id → SkillConfig
-			skillList       []intent.SkillDef                       // 扁平化给 SkillRouter
-			scenarios       map[string]tenant.ScenarioConfig        // scenario_id → ScenarioConfig
+			skills          map[string]tenant.SkillConfig    // skill_id → SkillConfig
+			skillList       []intent.SkillDef                // 扁平化给 SkillRouter
+			scenarios       map[string]tenant.ScenarioConfig // scenario_id → ScenarioConfig
 			boundaryChecker *boundary.BoundaryChecker
-			safetyCfg       boundary.SafetyConfig                  // 默认（tenant 级）
+			safetyCfg       boundary.SafetyConfig // 默认（tenant 级）
 		}
 		tdMap := make(map[string]*tenantDeps)
 		for _, tid := range tm.ListTenantIDs() {
@@ -495,7 +503,7 @@ func main() {
 					return aSpeech, vad.ARms, bSpeech, vad.BRms, nil
 				},
 				BargeInEnabled: true,
-				BargeInRMS:     24, // 简易版默认值
+				BargeInRMS:     *bargeInRMS,
 
 				ASRRecognize: func(ctx context.Context, audio []byte) (string, error) {
 					asr, err := pool2.GetASR(ctx)
@@ -527,7 +535,9 @@ func main() {
 				TransferRequest: func(ctx context.Context, callID, dest string) error {
 					return apiClient.Transfer(callID, dest)
 				},
-				DefaultSystemPrompt: "你是本业务场景的 AI 客服助手。回答简洁专业，不编造信息。",
+				DefaultSystemPrompt: "你是电话里的智能客服。说话必须口语化、短句，一次回复不超过 60 字；" +
+					"不要使用列表、编号、markdown、表情符号；不要编造信息，不确定时引导客户转人工；" +
+					"每次回复尽量以一个问题结尾，推动对话继续。",
 
 				// --- Skill 路由 ---
 				SkillRouter: intent.NewSkillRouter(td.skillList, nil), // LLM 分类暂时 nil
@@ -603,15 +613,15 @@ func main() {
 						lineGrpPtr = &lg
 					}
 					_ = sessionRepo.UpsertSession(ctx, &pg.AgentSession{
-						SessionID:  sess.SessionID,
-						TenantID:   sess.TenantID,
-						CallID:     sess.CallID,
-						ScenarioID: scenarioPtr,
-						Direction:  sess.Direction,
+						SessionID:   sess.SessionID,
+						TenantID:    sess.TenantID,
+						CallID:      sess.CallID,
+						ScenarioID:  scenarioPtr,
+						Direction:   sess.Direction,
 						Destination: destPtr,
-						LineGroup:  lineGrpPtr,
-						Status:     "listening",
-						StartAt:    sess.StartTime,
+						LineGroup:   lineGrpPtr,
+						Status:      "listening",
+						StartAt:     sess.StartTime,
 					})
 				},
 				OnSessionFinish: func(ctx context.Context, sess *session.SessionContext, terminationReason string) {
@@ -637,6 +647,7 @@ func main() {
 			BaseURL:          *nsbcAPIBase,
 			APIToken:         *nsbcAPIToken,
 			BuildSessionDeps: buildSessionDeps,
+			SessionMgr:       sessMgr,
 
 			// RouteTenant — 按主叫/被叫号正则匹配租户（遍历 tenant.CarrierRoutes）
 			// 匹配优先级: 主叫号 > 被叫号 > fallback "default-tenant"
@@ -758,15 +769,14 @@ func env(key, def string) string {
 	return def
 }
 
-
 // =============================================================================
 // Mock Providers — 开发/测试用
 // =============================================================================
 
 type mockASR struct{}
 
-func (m *mockASR) Name() string             { return "mock-asr" }
-func (m *mockASR) Type() provider.ProviderType { return provider.ProviderASR }
+func (m *mockASR) Name() string                    { return "mock-asr" }
+func (m *mockASR) Type() provider.ProviderType     { return provider.ProviderASR }
 func (m *mockASR) Ready(ctx context.Context) error { return nil }
 func (m *mockASR) Recognize(ctx context.Context, audio []byte) (string, error) {
 	if len(audio) == 0 {
@@ -777,8 +787,8 @@ func (m *mockASR) Recognize(ctx context.Context, audio []byte) (string, error) {
 
 type mockLLM struct{}
 
-func (m *mockLLM) Name() string             { return "mock-llm" }
-func (m *mockLLM) Type() provider.ProviderType { return provider.ProviderLLM }
+func (m *mockLLM) Name() string                    { return "mock-llm" }
+func (m *mockLLM) Type() provider.ProviderType     { return provider.ProviderLLM }
 func (m *mockLLM) Ready(ctx context.Context) error { return nil }
 func (m *mockLLM) Chat(ctx context.Context, systemPrompt, userText string, history [][]string, temperature float64) (string, error) {
 	return fmt.Sprintf("收到您的问题：%s。这是一个 mock LLM 回复。", userText), nil
@@ -786,8 +796,8 @@ func (m *mockLLM) Chat(ctx context.Context, systemPrompt, userText string, histo
 
 type mockTTS struct{}
 
-func (m *mockTTS) Name() string             { return "mock-tts" }
-func (m *mockTTS) Type() provider.ProviderType { return provider.ProviderTTS }
+func (m *mockTTS) Name() string                    { return "mock-tts" }
+func (m *mockTTS) Type() provider.ProviderType     { return provider.ProviderTTS }
 func (m *mockTTS) Ready(ctx context.Context) error { return nil }
 func (m *mockTTS) Synthesize(ctx context.Context, text string) ([]byte, error) {
 	return []byte(text), nil
@@ -799,17 +809,17 @@ func (m *mockTTS) Synthesize(ctx context.Context, text string) ([]byte, error) {
 
 func convertSafetyConfig(s tenant.SafetyConfig) boundary.SafetyConfig {
 	out := boundary.SafetyConfig{
-		BoundaryMode:               s.BoundaryMode,
-		ConfidenceThreshold:        s.ConfidenceThreshold,
-		LowConfidenceAction:        s.LowConfidenceAction,
-		LowConfidenceDest:          s.LowConfidenceDest,
-		PromiseDetection:           s.PromiseDetection,
-		KnowledgeGate:              s.KnowledgeGate,
-		KnowledgeGateAction:        s.KnowledgeGateAction,
-		KnowledgeGateFallbackReply: s.KnowledgeGateFallback,
-		ProhibitedAction:           s.ProhibitedAction,
-		LLMAuditEnabled:            s.LLMAuditEnabled,
-		SkillBoundaryCheck:         s.SkillBoundaryCheck,
+		BoundaryMode:                 s.BoundaryMode,
+		ConfidenceThreshold:          s.ConfidenceThreshold,
+		LowConfidenceAction:          s.LowConfidenceAction,
+		LowConfidenceDest:            s.LowConfidenceDest,
+		PromiseDetection:             s.PromiseDetection,
+		KnowledgeGate:                s.KnowledgeGate,
+		KnowledgeGateAction:          s.KnowledgeGateAction,
+		KnowledgeGateFallbackReply:   s.KnowledgeGateFallback,
+		ProhibitedAction:             s.ProhibitedAction,
+		LLMAuditEnabled:              s.LLMAuditEnabled,
+		SkillBoundaryCheck:           s.SkillBoundaryCheck,
 		SkillBoundaryLLMCheckEnabled: s.SkillBoundaryLLMCheck,
 	}
 

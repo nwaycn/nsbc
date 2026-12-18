@@ -44,7 +44,7 @@ func NewNWayTTS(addr string) *NWayTTS {
 	return &NWayTTS{addr: addr, timeout: 60 * time.Second}
 }
 
-func (t *NWayTTS) Name() string { return "nway-tts" }
+func (t *NWayTTS) Name() string       { return "nway-tts" }
 func (t *NWayTTS) Type() ProviderType { return ProviderTTS }
 
 func (t *NWayTTS) Ready(ctx context.Context) error {
@@ -144,15 +144,21 @@ done:
 		return nil, nil
 	}
 
-	// 4. 重采样到 8kHz（C 侧 format=1 固定 8kHz）
+	// 4. 重采样到 8kHz（C 侧 ai_send_tx_audio format=1 固定 8kHz PCM16）
+	//    本地 ntts-server 正常返回 8000（HEAD 报文声明）；16k/22.05k/24k/48k 也要兼容，
+	//    否则换模型/换音色后整通电话直接没声音。
+	if sampleRate == 0 {
+		slog.Warn("nway-tts HEAD 缺失，按 8kHz 处理")
+		sampleRate = 8000
+	}
 	if sampleRate != 8000 {
-		switch sampleRate {
-		case 16000:
-			pcm16Samples = downsample16kTo8k(pcm16Samples)
-			slog.Debug("nway-tts downsample", "from", 16000, "to", 8000)
-		default:
-			return nil, fmt.Errorf("unknown sample_rate %d, cannot downsample", sampleRate)
+		if sampleRate < 8000 {
+			return nil, fmt.Errorf("sample_rate %d 低于 8kHz，无法降采样", sampleRate)
 		}
+		before := len(pcm16Samples)
+		pcm16Samples = resamplePCM(pcm16Samples, sampleRate, 8000)
+		slog.Debug("nway-tts resample", "from", sampleRate, "to", 8000,
+			"samples_in", before, "samples_out", len(pcm16Samples))
 	}
 	pcm16Bytes := int16ToPcm16LE(pcm16Samples)
 	slog.Info("nway-tts synthesized", "bytes", len(pcm16Bytes), "samples", len(pcm16Samples), "sr", sampleRate)
