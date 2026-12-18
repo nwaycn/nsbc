@@ -596,45 +596,403 @@ static app_rc_t app_read(app_ctx_t *c, const char *data, void *ud)
     return APP_RC_FAILED;
 }
 
-/* ---- §13 ivr（REQ-PBX-IVR-001 P0）----
+/* ---- §13 ivr（REQ-PBX-IVR-001~006 完整实现）----
  *
- * data = "<menu_name>" —— IVR 菜单名（ivr_menus 表里的 name 字段）。
+ * data = "<menu_name>" 或 "<menu_name>:<entry_node>"（菜单名 = ivr_menus.name）。
  *
- * 执行链路：
- *   1. ivr_profile_find(name, tenant="1") — 从全局 profile 注册表找菜单
- *   2. ivr_session_start(profile, entry_node, call_key, &g_ivr_ops, &sess)
- *      — 创建 session，首节点自动播 prompt 开始收号
- *   3. call->ivr_sess = sess — **关键！** media_bridge relay_recv_one 在收到
- *      telephone-event RTP 时调 ivr_on_dtmf(call->ivr_sess, digit)
- *   4. 返回 APP_RC_HANDOFF_SILENT — 挂起 dialplan app_chain，IVR 状态机
- *      接管后续所有 DTMF 交互；终态动作（TRANSFER/HANGUP）由 ivr_ops
- *      回调触发，回调内部调 b2b_transfer_call / b2b_hangup_call。 */
+ * 完整执行链路：
+ *   1. ivr_profile_find(menu, tenant) — Web DB → sync reload 填的全局 profile 表
+ *   2. ivr_session_start_pending() — 只建会话（此刻 app_chain 在 resolve 同步阶段，
+ *      单腿 relay 还没建，直接放音必然失败）
+ *   3. call->ivr_sess = sess — media_bridge 收到 RFC4733 时喂 DTMF
+ *   4. 返回 HANDOFF_SILENT — 路由继续：rule.target="local:ivr" 命中 b2bua
+ *      local_media 分支；该分支检测到 ivr_sess 后回 183+SDP（不接 200），
+ *      单腿 relay 就绪、A 腿进入 EARLY，IVR 以早期媒体形态运行
+ *   5. glue sweep（timer_wheel 200ms）：
+ *        relay 就绪 + A 腿 EARLY/CONFIRMED → ivr_session_begin 播入口提示音
+ *        提示音播完（pb_status 1→0）→ ivr_on_prompt_end → arm 首位超时
+ *        超时到 → ivr_check_timeout → 执行 timeout_action
+ *   6. 按键：media_bridge → ivr_glue_on_dtmf → 命中终态立即执行：
+ *        transfer → b2b_ivr_transfer 用 A 的 INVITE 事务建 B 腿（分机应答才 200）
+ *        hangup   → b2b_queue_abort(480) 回 480 并销毁
+ *   7. 呼叫结束：b2bua call_destroy → ivr_glue_call_cleanup 释放会话
+ */
 
-/* ivr_ops_t 全局回调：ivr_session_start 需要这个指针。
- * play → pb_start，transfer → b2b_transfer_call（P1 实装）。
- * 注意：ivr_ops_t 没有 hangup 字段——终态 HANGUP 动作由 media_bridge
- * relay_recv_one 消费 ivr_on_dtmf 返回的 ivr_action_t.act 来处理。 */
-static int ivr_ops_play(void *ud, void *call_key,
-                        const char *clip, int loop)
+#define IVR_GLUE_MAX        128
+#define IVR_SWEEP_MS        200
+#define IVR_RELAY_WAIT_MS   8000   /* 媒体 relay 就绪等待上限，超时挂机 */
+
+typedef struct {
+    int         in_use;
+    void       *call_key;          /* b2b_call_t* */
+    ivr_sess_t *sess;
+    uint64_t    relay_deadline;    /* 等 relay 的截止时刻 */
+    int         begun;             /* 已进入口节点（提示音已开始/已 arm） */
+    int         was_playing;       /* 上一 tick 是否在放音（1→0 = 提示音播完） */
+} ivr_glue_t;
+
+static ivr_glue_t      g_ivr_glue[IVR_GLUE_MAX];
+static pthread_mutex_t g_ivr_glue_lock;
+static pthread_once_t  g_ivr_glue_once = PTHREAD_ONCE_INIT;
+static tw_node_t       g_ivr_sweep_node;
+static int             g_ivr_sweep_running;
+
+static void ivr_glue_lock_init(void)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    /* 递归锁：终态动作（转接/挂机）可能同步触发 call_destroy →
+     * ivr_glue_call_cleanup 在同一线程重入。 */
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_ivr_glue_lock, &a);
+    pthread_mutexattr_destroy(&a);
+}
+static void ivr_glue_ensure_lock(void)
+{
+    pthread_once(&g_ivr_glue_once, ivr_glue_lock_init);
+}
+
+/* 从活跃表摘除并返回会话（调用方持锁） */
+static ivr_sess_t *ivr_glue_take_locked(void *call_key)
+{
+    for (int i = 0; i < IVR_GLUE_MAX; ++i) {
+        if (g_ivr_glue[i].in_use && g_ivr_glue[i].call_key == call_key) {
+            ivr_sess_t *s = g_ivr_glue[i].sess;
+            memset(&g_ivr_glue[i], 0, sizeof(g_ivr_glue[i]));
+            return s;
+        }
+    }
+    return NULL;
+}
+
+/* 相对路径提示音解析：/abs 原样；相对名优先 <data_dir>/prompts/，其次 ./prompts/ */
+static void ivr_resolve_clip(const char *clip, char *out, size_t cap)
+{
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    if (!clip || !clip[0]) { if (cap) out[0] = '\0'; return; }
+    if (clip[0] == '/') {
+        snprintf(out, cap, "%s", clip);
+        return;
+    }
+    if (ctx && ctx->data_dir && ctx->data_dir[0]) {
+        snprintf(out, cap, "%s/prompts/%s", ctx->data_dir, clip);
+        if (access(out, R_OK) == 0) return;
+    }
+    snprintf(out, cap, "prompts/%s", clip);
+    if (access(out, R_OK) == 0) return;
+    snprintf(out, cap, "%s", clip);   /* 原样（进程 cwd 相对） */
+}
+
+/* ---- ivr_ops_t 实装：放音 / 转接 / 挂机 ---- */
+static int ivr_ops_play(void *ud, void *call_key, const char *clip, int loop)
 {
     (void)ud;
     if (!clip || !call_key) return NSBC_INVAL;
-    pb_stop_if_playing(call_key);
-    return pb_start(call_key, clip, 0, loop, NULL);
+    char path[512];
+    ivr_resolve_clip(clip, path, sizeof(path));
+    /* 单腿早期媒体：b2b_play_to_a 按 A offer 协商出的 G.711 PT 直接放音
+     * （A 腿此时是 183/EARLY；不能用 pb_start 的默认 PCMU，否则 PCMA-only
+     *  的呼叫会听到静音）。 */
+    int rc = b2b_play_to_a((b2b_call_t *)call_key, path, loop ? 1 : 0);
+    llog(LOG_INFO, "ivr", "play call=%p clip=%s loop=%d rc=%d",
+         call_key, path, loop, rc);
+    return rc;
 }
+
 static int ivr_ops_transfer(void *ud, void *call_key, const char *target)
 {
     (void)ud;
-    llog(LOG_INFO, "ivr", "★ivr_ops_transfer call=%p target=%s (P1 接 b2b_transfer_call)",
-         call_key, target ? target : "");
-    return NSBC_OK;
+    if (!call_key || !target || !target[0]) return NSBC_INVAL;
+    pb_stop_if_playing(call_key);
+    /* 选键转分机：用 A 的 INVITE 事务派生 B 腿（分机应答才 200 OK），
+     * 不走 REFER 语义（单腿 IVR 没有可转移的对端，REFER 会直接挂掉主叫）。 */
+    int rc = b2b_ivr_transfer((b2b_call_t *)call_key, target);
+    llog(LOG_INFO, "ivr", "transfer call=%p target=%s rc=%d", call_key, target, rc);
+    return rc;
 }
+
+static int ivr_ops_hangup(void *ud, void *call_key)
+{
+    (void)ud;
+    if (!call_key) return NSBC_INVAL;
+    pb_stop_if_playing(call_key);
+    /* A 腿仍是 183/EARLY：用 queue_abort 同款收尾（回 480 + 销毁呼叫），
+     * 直接 BYE 会因为没有 dialog 而发不出去。 */
+    int rc = b2b_queue_abort((b2b_call_t *)call_key, 480);
+    llog(LOG_INFO, "ivr", "hangup call=%p rc=%d", call_key, rc);
+    return rc;
+}
+
 static ivr_ops_t g_ivr_ops = {
     .play     = ivr_ops_play,
     .transfer = ivr_ops_transfer,
+    .hangup   = ivr_ops_hangup,
     .http_get = NULL,
     .ud       = NULL,
 };
+
+/* 把会话挂回活跃表（调用方持锁） */
+static int ivr_glue_attach_locked(void *call_key, ivr_sess_t *s,
+                                  int begun, int was_playing)
+{
+    for (int i = 0; i < IVR_GLUE_MAX; ++i) {
+        if (!g_ivr_glue[i].in_use) {
+            g_ivr_glue[i].in_use         = 1;
+            g_ivr_glue[i].call_key       = call_key;
+            g_ivr_glue[i].sess           = s;
+            g_ivr_glue[i].begun          = begun;
+            g_ivr_glue[i].was_playing    = was_playing;
+            g_ivr_glue[i].relay_deadline = nsbc_now_ms() + IVR_RELAY_WAIT_MS;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 终态动作执行 + 会话回收。
+ * PLAY 终态例外：提示音还在放，会话保留到 sweep 检测播完 → 输出 HANGUP。 */
+static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
+                            const ivr_action_t *act)
+{
+    b2b_call_t *c = (b2b_call_t *)call_key;
+    if (!s) return;
+    /* 先摘 call->ivr_sess：转接/挂机动作可能同步销毁呼叫（b2b_queue_abort
+     * → call_destroy），动作返回后再解引用 call 就是 UAF。 */
+    if (c && c->ivr_sess == s) c->ivr_sess = NULL;
+    int rc = ivr_exec_action(s, act);
+    if (rc == NSBC_OK && act->act == IVR_ACT_PLAY) {
+        /* 放音中：挂回活跃表，播完由 ivr_on_prompt_end 输出 HANGUP */
+        pthread_mutex_lock(&g_ivr_glue_lock);
+        if (c && c->ivr_sess != s) c->ivr_sess = s;
+        (void)ivr_glue_attach_locked(call_key, s, /*begun=*/1, /*was_playing=*/1);
+        pthread_mutex_unlock(&g_ivr_glue_lock);
+        return;
+    }
+    if (rc != NSBC_OK) {
+        llog(LOG_WARN, "ivr", "action act=%d arg=%s rc=%d → 挂机兜底",
+             (int)act->act, act->arg, rc);
+        (void)ivr_ops_hangup(NULL, call_key);
+    }
+    ivr_session_end(s);
+}
+
+static void ivr_glue_tick(uint64_t now_ms);
+
+static void ivr_sweep_cb(uint64_t now_ms, void *arg)
+{
+    (void)arg;
+    ivr_glue_tick(now_ms);
+    if (!g_ivr_sweep_running) return;
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    if (ctx && ctx->tw)
+        (void)tw_add(ctx->tw, &g_ivr_sweep_node, now_ms + IVR_SWEEP_MS,
+                     ivr_sweep_cb, NULL);
+}
+
+static void ivr_glue_start_sweep(void)
+{
+    if (g_ivr_sweep_running) return;
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    if (!ctx || !ctx->tw) {
+        llog(LOG_WARN, "ivr", "no timer_wheel — sweep 无法启动（超时收号不可用）");
+        return;
+    }
+    tw_node_init(&g_ivr_sweep_node);
+    int rc = tw_add(ctx->tw, &g_ivr_sweep_node,
+                    nsbc_now_ms() + IVR_SWEEP_MS, ivr_sweep_cb, NULL);
+    if (rc != NSBC_OK) {
+        llog(LOG_WARN, "ivr", "sweep tw_add rc=%d", rc);
+        return;
+    }
+    g_ivr_sweep_running = 1;
+    llog(LOG_INFO, "ivr", "glue sweep started (%dms)", IVR_SWEEP_MS);
+}
+
+static void ivr_glue_register(void *call_key, ivr_sess_t *s)
+{
+    ivr_glue_ensure_lock();
+    pthread_mutex_lock(&g_ivr_glue_lock);
+    for (int i = 0; i < IVR_GLUE_MAX; ++i) {
+        if (!g_ivr_glue[i].in_use) {
+            g_ivr_glue[i].in_use         = 1;
+            g_ivr_glue[i].call_key       = call_key;
+            g_ivr_glue[i].sess           = s;
+            g_ivr_glue[i].begun          = 0;
+            g_ivr_glue[i].was_playing    = 0;
+            g_ivr_glue[i].relay_deadline = nsbc_now_ms() + IVR_RELAY_WAIT_MS;
+            pthread_mutex_unlock(&g_ivr_glue_lock);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_ivr_glue_lock);
+    llog(LOG_WARN, "ivr", "glue table full (%d) call=%p", IVR_GLUE_MAX, call_key);
+}
+
+/* 从活跃表摘除 + 清 call->ivr_sess + 临时引用（调用方持锁）。
+ * 摘表后所有权交给执行方：cleanup 再进来时既找不到表项也找不到 call 指针，
+ * 不会并发释放；临时引用保证执行期间 sessions 存活。 */
+static ivr_sess_t *ivr_glue_detach_locked(void *call_key)
+{
+    ivr_sess_t *s = ivr_glue_take_locked(call_key);
+    if (!s) return NULL;
+    b2b_call_t *c = (b2b_call_t *)call_key;
+    if (c && c->ivr_sess == s) c->ivr_sess = NULL;
+    ivr_session_ref(s);
+    return s;
+}
+
+/* 200ms sweep：relay 就绪启动 → 提示音结束检测 → 收号超时
+ * ★ 状态推进持锁，动作执行在锁外：b2b_ivr_transfer 会 reactor_call 同步等
+ *   reactor 线程，而 call_destroy→ivr_glue_call_cleanup 需要这把锁，
+ *   持锁执行动作会与 reactor 线程互等死锁。 */
+typedef struct {
+    void        *call_key;
+    ivr_sess_t  *sess;
+    ivr_action_t act;
+} ivr_pend_t;
+
+static void ivr_glue_tick(uint64_t now_ms)
+{
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    ivr_pend_t pend[8];
+    int npend = 0;
+
+    ivr_glue_ensure_lock();
+    pthread_mutex_lock(&g_ivr_glue_lock);
+    for (int i = 0; i < IVR_GLUE_MAX && npend < (int)(sizeof(pend)/sizeof(pend[0])); ++i) {
+        if (!g_ivr_glue[i].in_use) continue;
+        void       *ck = g_ivr_glue[i].call_key;
+        ivr_sess_t *s  = g_ivr_glue[i].sess;
+        b2b_call_t *c  = (b2b_call_t *)ck;
+        if (!s || !c) { memset(&g_ivr_glue[i], 0, sizeof(g_ivr_glue[i])); continue; }
+
+        /* 呼叫已结束：call_destroy 会调 ivr_glue_call_cleanup 回收，这里不碰 */
+        leg_state_t la = b2b_leg_state(c, 0);
+        if (la == LEG_TERMINATED || la == LEG_TERMINATING) continue;
+
+        if (!g_ivr_glue[i].begun) {
+            rtp_relay_t *relay = NULL;
+            nsbc_sa_t peer[2] = {{0}};
+            int have_relay = ctx && ctx->bridge &&
+                bridge_lookup_relay((bridge_mgr_t *)ctx->bridge, ck, &relay, peer) == NSBC_OK
+                && relay != NULL;
+            if (have_relay && (la == LEG_EARLY || la == LEG_CONFIRMED)) {
+                /* enter_node → ops.play → pb_start（只碰 pb 引擎，无 SIP 调用） */
+                ivr_session_begin(s);
+                g_ivr_glue[i].begun = 1;
+                g_ivr_glue[i].was_playing = pb_status(ck, NULL, NULL);
+                llog(LOG_INFO, "ivr", "session begin call=%p (relay ready, leg_state=%d)",
+                     ck, (int)la);
+            } else if (now_ms >= g_ivr_glue[i].relay_deadline) {
+                (void)ivr_glue_detach_locked(ck);
+                memset(&pend[npend].act, 0, sizeof(pend[npend].act));
+                pend[npend].act.act = IVR_ACT_HANGUP;
+                pend[npend].call_key = ck;
+                pend[npend].sess = s;
+                ++npend;
+                llog(LOG_WARN, "ivr", "媒体 %dms 未就绪 → 挂机 call=%p",
+                     IVR_RELAY_WAIT_MS, ck);
+            }
+            continue;
+        }
+
+        int playing = pb_status(ck, NULL, NULL);
+        if (playing) { g_ivr_glue[i].was_playing = 1; continue; }
+        if (g_ivr_glue[i].was_playing) {
+            /* 提示音播完（1→0）：arm 首位超时 / PLAY 终态挂机 */
+            g_ivr_glue[i].was_playing = 0;
+            ivr_action_t act;
+            memset(&act, 0, sizeof(act));
+            if (ivr_on_prompt_end(s, &act) == 1) {
+                (void)ivr_glue_detach_locked(ck);
+                pend[npend].call_key = ck;
+                pend[npend].sess = s;
+                pend[npend].act = act;
+                ++npend;
+            }
+            continue;
+        }
+
+        ivr_action_t act;
+        memset(&act, 0, sizeof(act));
+        int trc = ivr_compute_timeout(s, now_ms, &act);
+        if (trc > 0) {
+            (void)ivr_glue_detach_locked(ck);
+            pend[npend].call_key = ck;
+            pend[npend].sess = s;
+            pend[npend].act = act;
+            ++npend;
+            llog(LOG_INFO, "ivr", "timeout → act=%d arg=%s call=%p",
+                 (int)act.act, act.arg, ck);
+        } else if (trc < 0) {
+            (void)ivr_glue_detach_locked(ck);
+            memset(&pend[npend].act, 0, sizeof(pend[npend].act));
+            pend[npend].act.act = IVR_ACT_HANGUP;
+            pend[npend].call_key = ck;
+            pend[npend].sess = s;
+            ++npend;
+            llog(LOG_WARN, "ivr", "timeout state error → 挂机 call=%p", ck);
+        }
+    }
+    pthread_mutex_unlock(&g_ivr_glue_lock);
+
+    /* 锁外执行终态动作（转接/挂机/放音后挂机） */
+    for (int i = 0; i < npend; ++i) {
+        ivr_glue_finish(pend[i].call_key, pend[i].sess, &pend[i].act);
+        ivr_session_end(pend[i].sess);   /* 释放 detach 时的临时引用 */
+    }
+}
+
+/* media_bridge 收到 RFC4733 按键 → 状态机 → 终态动作 */
+int ivr_glue_on_dtmf(void *call_key, char digit)
+{
+    if (!call_key) return NSBC_INVAL;
+    ivr_glue_ensure_lock();
+    pthread_mutex_lock(&g_ivr_glue_lock);
+    b2b_call_t *c = (b2b_call_t *)call_key;
+    ivr_sess_t *s = (ivr_sess_t *)c->ivr_sess;
+    if (!s) {
+        pthread_mutex_unlock(&g_ivr_glue_lock);
+        return NSBC_NOENT;
+    }
+    ivr_action_t act;
+    memset(&act, 0, sizeof(act));
+    int rc = ivr_on_dtmf(s, digit, &act);
+    if (rc == 1) {
+        (void)ivr_glue_detach_locked(call_key);
+        pthread_mutex_unlock(&g_ivr_glue_lock);
+        llog(LOG_INFO, "ivr", "DTMF '%c' → act=%d arg=%s call=%p",
+             digit, (int)act.act, act.arg, call_key);
+        ivr_glue_finish(call_key, s, &act);
+        ivr_session_end(s);   /* 释放 detach 时的临时引用 */
+        return 1;
+    }
+    pthread_mutex_unlock(&g_ivr_glue_lock);
+    if (rc == 0) {
+        llog(LOG_INFO, "ivr", "DTMF '%c' buffered digits='%s' call=%p",
+             digit, ivr_digits(s), call_key);
+    }
+    return rc;
+}
+
+/* b2bua call_destroy：释放会话（防泄漏 / 防悬垂指针） */
+void ivr_glue_call_cleanup(void *call_key)
+{
+    if (!call_key) return;
+    ivr_glue_ensure_lock();
+    pthread_mutex_lock(&g_ivr_glue_lock);
+    ivr_sess_t *s = ivr_glue_take_locked(call_key);
+    b2b_call_t *c = (b2b_call_t *)call_key;
+    if (c && c->ivr_sess) {
+        if (!s) s = (ivr_sess_t *)c->ivr_sess;
+        c->ivr_sess = NULL;
+    }
+    pthread_mutex_unlock(&g_ivr_glue_lock);
+    if (s) {
+        ivr_session_end(s);
+        llog(LOG_INFO, "ivr", "session cleanup call=%p", call_key);
+    }
+}
 
 static app_rc_t app_ivr(app_ctx_t *c, const char *data, void *ud)
 {
@@ -645,6 +1003,16 @@ static app_rc_t app_ivr(app_ctx_t *c, const char *data, void *ud)
         return APP_RC_FAILED;
     }
 
+    /* data = "<menu>" | "<menu>:<entry_node>" */
+    char menu[IVR_NAME_MAX * 2];
+    snprintf(menu, sizeof(menu), "%s", data);
+    char entry[IVR_NAME_MAX] = "";
+    char *colon = strchr(menu, ':');
+    if (colon) {
+        *colon = '\0';
+        snprintf(entry, sizeof(entry), "%s", colon + 1);
+    }
+
     /* 1. 从全局 profile 注册表找菜单（tenant 默认 "1"） */
     const char *tenant = "1";
     if (c->vars) {
@@ -652,31 +1020,35 @@ static app_rc_t app_ivr(app_ctx_t *c, const char *data, void *ud)
         if (chan_var_get(c->vars, c->leg, "tenant_id", tbuf, sizeof(tbuf)) == NSBC_OK && tbuf[0])
             tenant = tbuf;
     }
-    const ivr_profile_t *p = ivr_profile_find(data, tenant);
+    const ivr_profile_t *p = ivr_profile_find(menu, tenant);
     if (!p) {
-        llog(LOG_WARN, "app", "ivr profile not found: name=%s tenant=%s", data, tenant);
+        llog(LOG_WARN, "app", "ivr profile not found: name=%s tenant=%s", menu, tenant);
         return APP_RC_FAILED;
     }
+    if (!entry[0])
+        snprintf(entry, sizeof(entry), "%s", p->entry[0] ? p->entry : "main");
 
-    /* 2. 创建 IVR session —— entry_node 硬编码默认 "main"
-     * （前端 default nodes_json 首节点名 + reload JSON 默认 entry_node="main"）。
-     * P1 可在 data 里加 ":entry" 后缀让调用方指定入口节点。 */
-    static const char *default_entry = "main";
-    ivr_sess_t *sess = NULL;
-    int rc = ivr_session_start(p, default_entry, c->call_key, &g_ivr_ops, &sess);
-    if (rc != NSBC_OK || !sess) {
-        llog(LOG_WARN, "app", "ivr_session_start FAIL rc=%d (entry='%s')", rc, default_entry);
-        return APP_RC_FAILED;
-    }
-
-    /* 3. ★ 关键：存到 call->ivr_sess —— media_bridge relay_recv_one 靠这个喂 DTMF */
+    /* 2. 创建待启动会话（此时 relay 未建立，放音在 sweep 里做） */
     b2b_call_t *call = (b2b_call_t *)c->call_key;
+    if (call->ivr_sess) ivr_glue_call_cleanup(call);   /* 幂等：清旧会话 */
+
+    ivr_sess_t *sess = NULL;
+    int rc = ivr_session_start_pending(p, entry, c->call_key, &g_ivr_ops, &sess);
+    if (rc != NSBC_OK || !sess) {
+        llog(LOG_WARN, "app", "ivr_session_start_pending FAIL rc=%d (entry='%s')",
+             rc, entry);
+        return APP_RC_FAILED;
+    }
+
+    /* 3. ★ 关键：存到 call->ivr_sess —— media_bridge 靠这个喂 DTMF */
     call->ivr_sess = sess;
+    ivr_glue_register(c->call_key, sess);
+    ivr_glue_start_sweep();
 
     llog(LOG_INFO, "ivr", "★IVR START call=%p menu=%s entry=%s tenant=%s",
-         call, data, default_entry, tenant);
+         call, menu, entry, tenant);
 
-    /* 4. 挂起 dialplan app_chain —— IVR 状态机接管，后续 DTMF 走 media_bridge */
+    /* 4. 挂起 dialplan app_chain —— IVR 状态机接管后续 DTMF/超时/转接 */
     return APP_RC_HANDOFF_SILENT;
 }
 

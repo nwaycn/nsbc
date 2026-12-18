@@ -230,7 +230,6 @@ int ivr_reload_json(const char *name, const char *tenant,
                     const char *nodes_json, const char *entry_node)
 {
     if (!name || !nodes_json) return NSBC_INVAL;
-    (void)entry_node;   /* 入口节点由 ivr_session_start 调用方传入，不存 profile */
     pthread_rwlock_wrlock(&g_ivr_lock);
     int slot = -1;
     for (int i = 0; i < g_ivr_nprofiles; ++i) {
@@ -249,6 +248,8 @@ int ivr_reload_json(const char *name, const char *tenant,
     }
     memset(&g_ivr_profiles[slot], 0, sizeof(ivr_profile_t));
     snprintf(g_ivr_profiles[slot].name, sizeof(g_ivr_profiles[slot].name), "%s", name);
+    snprintf(g_ivr_profiles[slot].entry, sizeof(g_ivr_profiles[slot].entry), "%s",
+             (entry_node && entry_node[0]) ? entry_node : "main");
     if (tenant && tenant[0])
         snprintf(g_ivr_profiles[slot].tenant, sizeof(g_ivr_profiles[slot].tenant), "%s", tenant);
 
@@ -333,12 +334,17 @@ struct ivr_sess {
     void               *call_key;
     ivr_ops_t           ops;
     const ivr_node_t   *cur;
+    const ivr_node_t   *entry;         /* 入口节点（延迟启动时 begin 用） */
     char                buf[IVR_DIGITS_MAX];
     int                 blen;
     int                 retries;
     int                 finished;
-    uint64_t            deadline_ms;   /* 超时定时器（当前简化：由 media bridge 喂 ivr_on_timeout） */
+    uint64_t            deadline_ms;   /* 收号超时；0=尚未开始计时（等放音结束） */
     int                 phase;         /* 0=首位等待, 1=位间等待 */
+    int                 begun;         /* 1=已进入入口节点（延迟启动已完成） */
+    int                 await_prompt_end; /* 1=正在放提示音，放完才 arm 首位超时 */
+    int                 after_play_hangup;/* 1=本次放音结束后挂机（PLAY 终态动作） */
+    int                 refs;          /* 引用计数：glue 执行动作期间防并发回收 */
 };
 
 static const ivr_node_t *node_find(const ivr_profile_t *p, const char *name)
@@ -356,13 +362,59 @@ static void enter_node(ivr_sess_t *s, const ivr_node_t *n)
     s->cur = n;
     s->buf[0] = '\0';
     s->blen = 0;
-    s->phase = 0; /* 首位等待 */
+    s->phase = 0;             /* 首位等待 */
+    s->deadline_ms = 0;
+    s->await_prompt_end = 0;
+    s->after_play_hangup = 0;
     if (s->ops.play != NULL && n->prompt[0] != '\0') {
-        (void)s->ops.play(s->ops.ud, s->call_key, n->prompt, 0);
-    } else {
-        /* 无 prompt — 直接 arm 收号超时（首位阶段） */
-        s->deadline_ms = nsbc_now_ms() + (uint64_t)n->initial_timeout_s * 1000u;
+        int rc = s->ops.play(s->ops.ud, s->call_key, n->prompt, 0);
+        if (rc == NSBC_OK) {
+            /* 放音异步：等 ivr_on_prompt_end 再 arm 首位超时 */
+            s->await_prompt_end = 1;
+            return;
+        }
+        /* 放音失败（文件缺失/媒体未就绪）不能卡死呼叫——直接进入收号计时 */
+        llog(LOG_WARN, "ivr", "play '%s' rc=%d → 跳过提示音直接收号",
+             n->prompt, rc);
     }
+    /* 无 prompt / 放音失败 — 直接 arm 收号超时（首位阶段） */
+    s->deadline_ms = nsbc_now_ms() + (uint64_t)n->initial_timeout_s * 1000u;
+}
+
+/* 建会话 + 私有 profile 快照（不进入节点；begin/start 再放音） */
+static ivr_sess_t *session_create(const ivr_profile_t *p, const char *entry,
+                                  void *call_key, const ivr_ops_t *ops,
+                                  int *rc_out)
+{
+    *rc_out = NSBC_OK;
+    /* 会话持有 profile 的私有快照：reload 会 memset 表内 profile，
+     * 直接挂裸指针会让进行中的 IVR 读到清零结构。持读锁拷贝，避免撕裂。 */
+    ivr_profile_t *snap = (ivr_profile_t *)malloc(sizeof(*snap));
+    if (!snap) { *rc_out = NSBC_NOMEM; return NULL; }
+    pthread_rwlock_rdlock(&g_ivr_lock);
+    *snap = *p;
+    pthread_rwlock_unlock(&g_ivr_lock);
+
+    const ivr_node_t *n = node_find(snap, entry);
+    if (!n) {
+        llog(LOG_WARN, "ivr", "entry node '%s' not found in profile '%s'",
+             entry, snap->name);
+        free(snap);
+        *rc_out = NSBC_NOENT;
+        return NULL;
+    }
+    ivr_sess_t *s = (ivr_sess_t *)calloc(1, sizeof(*s));
+    if (!s) {
+        free(snap);
+        *rc_out = NSBC_NOMEM;
+        return NULL;
+    }
+    s->p = snap;
+    s->call_key = call_key;
+    s->ops = *ops;
+    s->entry = n;
+    s->refs = 1;
+    return s;
 }
 
 int ivr_session_start(const ivr_profile_t *p, const char *entry,
@@ -371,36 +423,52 @@ int ivr_session_start(const ivr_profile_t *p, const char *entry,
 {
     if (!p || !entry || !call_key || !ops || !out)
         return NSBC_INVAL;
-    /* 会话持有 profile 的私有快照：reload 会 memset 表内 profile，
-     * 直接挂裸指针会让进行中的 IVR 读到清零结构。持读锁拷贝，避免撕裂。 */
-    ivr_profile_t *snap = (ivr_profile_t *)malloc(sizeof(*snap));
-    if (!snap) return NSBC_NOMEM;
-    pthread_rwlock_rdlock(&g_ivr_lock);
-    *snap = *p;
-    pthread_rwlock_unlock(&g_ivr_lock);
-
-    const ivr_node_t *n = node_find(snap, entry);
-    if (!n) {
-        llog(LOG_WARN, "ivr", "entry node '%s' not found in profile '%s'", entry, snap->name);
-        free(snap);
-        return NSBC_NOENT;
-    }
-    ivr_sess_t *s = (ivr_sess_t *)calloc(1, sizeof(*s));
-    if (!s) {
-        free(snap);
-        return NSBC_NOMEM;
-    }
-    s->p = snap;
-    s->call_key = call_key;
-    s->ops = *ops;
+    int rc = NSBC_OK;
+    ivr_sess_t *s = session_create(p, entry, call_key, ops, &rc);
+    if (!s) return rc;
+    s->begun = 1;
+    enter_node(s, s->entry);
     *out = s;
-    enter_node(s, n);
     return NSBC_OK;
+}
+
+/* 延迟启动：媒体 relay 尚未建立时（dialplan app_chain 同步阶段）先建会话，
+ * 由调用方在 relay 就绪后调 ivr_session_begin 播放入口提示音。 */
+int ivr_session_start_pending(const ivr_profile_t *p, const char *entry,
+                              void *call_key, const ivr_ops_t *ops,
+                              ivr_sess_t **out)
+{
+    if (!p || !entry || !call_key || !ops || !out)
+        return NSBC_INVAL;
+    int rc = NSBC_OK;
+    ivr_sess_t *s = session_create(p, entry, call_key, ops, &rc);
+    if (!s) return rc;
+    *out = s;
+    return NSBC_OK;
+}
+
+int ivr_session_begin(ivr_sess_t *s)
+{
+    if (!s || !s->entry) return NSBC_INVAL;
+    if (s->begun) return NSBC_OK;
+    s->begun = 1;
+    s->retries = 0;
+    enter_node(s, s->entry);
+    return NSBC_OK;
+}
+
+/* 会话引用计数：glue 执行终态动作（转接可能同步销毁呼叫并触发 cleanup）
+ * 期间必须保证会话不被并发回收，否则动作返回后 free 的是已释放内存。 */
+void ivr_session_ref(ivr_sess_t *s)
+{
+    if (!s) return;
+    __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
 }
 
 void ivr_session_end(ivr_sess_t *s)
 {
     if (!s) return;
+    if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
     free((void *)s->p);   /* ivr_session_start 的私有快照 */
     s->p = NULL;
     free(s);
@@ -452,6 +520,7 @@ int ivr_on_dtmf(ivr_sess_t *s, char digit, ivr_action_t *out_act)
             /* 跳节点 — 不终态，继续收号（新节点自己 enter → play prompt → arm 超时） */
             const ivr_node_t *next = node_find(s->p, exact->action.arg);
             if (next) {
+                s->retries = 0;   /* 子菜单各节点独立重试预算 */
                 enter_node(s, next);
                 return 0;
             } else {
@@ -513,12 +582,81 @@ int ivr_on_timeout(ivr_sess_t *s, ivr_action_t *out_act)
     return 1;
 }
 
-void ivr_on_prompt_end(ivr_sess_t *s)
+/* 放音结束回调：node 提示音播完 → 开始首位超时；
+ * PLAY 终态动作播完 → 输出 HANGUP（返回 1）。
+ * 已在放音期间按键（barge-in，blen>0）时不重置超时，保留位间计时。 */
+int ivr_on_prompt_end(ivr_sess_t *s, ivr_action_t *out_act)
 {
-    if (!s || !s->cur) return;
-    /* prompt 播完 → arm 收号超时（首位阶段） */
-    s->phase = 0;
-    s->deadline_ms = nsbc_now_ms() + (uint64_t)s->cur->initial_timeout_s * 1000u;
+    if (!s || !s->cur) return 0;
+    s->await_prompt_end = 0;
+    if (s->after_play_hangup) {
+        s->after_play_hangup = 0;
+        s->finished = 1;
+        if (out_act) {
+            memset(out_act, 0, sizeof(*out_act));
+            out_act->act = IVR_ACT_HANGUP;
+        }
+        return 1;
+    }
+    if (s->blen == 0) {
+        s->phase = 0;
+        s->deadline_ms = nsbc_now_ms() + (uint64_t)s->cur->initial_timeout_s * 1000u;
+    } else {
+        /* 放音期间已按键（barge-in）：提示音播完后重新开始位间计时，
+         * 避免长提示音把位间超时"耗尽"导致误判超时。 */
+        s->deadline_ms = nsbc_now_ms() + (uint64_t)s->cur->interdigit_timeout_s * 1000u;
+    }
+    return 0;
+}
+
+/* 执行终态动作（转接/挂机/放音后挂机/留言降级/HTTP 查询降级）。
+ * 返回 NSBC_OK 表示动作已下达，调用方应回收会话。 */
+int ivr_exec_action(ivr_sess_t *s, const ivr_action_t *act)
+{
+    if (!s || !act) return NSBC_INVAL;
+    switch (act->act) {
+    case IVR_ACT_TRANSFER:
+        if (!s->ops.transfer) return NSBC_NOTSUP;
+        return s->ops.transfer(s->ops.ud, s->call_key, act->arg);
+
+    case IVR_ACT_HANGUP:
+        if (!s->ops.hangup) return NSBC_NOTSUP;
+        return s->ops.hangup(s->ops.ud, s->call_key);
+
+    case IVR_ACT_PLAY:
+        if (!s->ops.play || act->arg[0] == '\0') return NSBC_INVAL;
+        if (s->ops.play(s->ops.ud, s->call_key, act->arg, 0) != NSBC_OK)
+            return s->ops.hangup ? s->ops.hangup(s->ops.ud, s->call_key)
+                                 : NSBC_NOTSUP;
+        /* 播完再挂机：放音结束由 glue 的 pb_status 轮询触发 ivr_on_prompt_end */
+        s->await_prompt_end = 1;
+        s->after_play_hangup = 1;
+        return NSBC_OK;
+
+    case IVR_ACT_VOICEMAIL:
+        /* 无语音信箱模块：有目标号时降级为转接，否则挂机 */
+        if (act->arg[0] && s->ops.transfer)
+            return s->ops.transfer(s->ops.ud, s->call_key, act->arg);
+        return s->ops.hangup ? s->ops.hangup(s->ops.ud, s->call_key)
+                             : NSBC_NOTSUP;
+
+    case IVR_ACT_HTTP_QUERY: {
+        char target[IVR_TARGET_MAX] = "";
+        if (s->ops.http_get && s->ops.transfer) {
+            int rc = s->ops.http_get(s->ops.ud,
+                                     act->url[0] ? act->url : act->arg,
+                                     ivr_digits(s), target, sizeof(target));
+            if (rc == NSBC_OK && target[0])
+                return s->ops.transfer(s->ops.ud, s->call_key, target);
+        }
+        return s->ops.hangup ? s->ops.hangup(s->ops.ud, s->call_key)
+                             : NSBC_NOTSUP;
+    }
+
+    case IVR_ACT_MENU:
+    default:
+        return NSBC_OK;
+    }
 }
 
 const char *ivr_digits(const ivr_sess_t *s)
@@ -526,24 +664,27 @@ const char *ivr_digits(const ivr_sess_t *s)
     return s ? s->buf : NULL;
 }
 
-/* ------- 时间轮 hook：检查是否到 deadline ------- */
-/* 注：实际 timer_wheel 集成需 media bridge 侧 hook 喂入，
- * 这里只暴露查询接口，供核心 tick 扫描： */
+/* ------- 时间轮 hook：检查是否到收号 deadline -------
+ * ivr_compute_timeout：只计算动作，不执行（glue 在锁外执行，避免与 reactor 死锁）
+ * 返回 1=终态动作已写入 out_act，0=继续等待/重试中，<0=状态异常。 */
+int ivr_compute_timeout(ivr_sess_t *s, uint64_t now_ms, ivr_action_t *out_act)
+{
+    if (!s || !s->cur) return 0;
+    if (s->finished) return 0;
+    if (s->await_prompt_end || s->deadline_ms == 0) return 0;
+    if (now_ms < s->deadline_ms) return 0;
+    if (!out_act) return NSBC_INVAL;
+    memset(out_act, 0, sizeof(*out_act));
+    return ivr_on_timeout(s, out_act);
+}
+
+/* 旧接口：计算 + 立即执行（保持兼容，glue 不用） */
 int ivr_check_timeout(ivr_sess_t *s, uint64_t now_ms)
 {
-    if (!s || !s->cur || s->finished) return 0;
-    if (now_ms >= s->deadline_ms) {
-        ivr_action_t act;
-        int rc = ivr_on_timeout(s, &act);
-        if (rc == 1) {
-            /* 需要外部执行 act：ops.transfer / 直接 hangup */
-            if (act.act == IVR_ACT_TRANSFER && s->ops.transfer)
-                (void)s->ops.transfer(s->ops.ud, s->call_key, act.arg);
-            /* HANGUP 由 call_destroy 在外部触发 */
-        }
-        return 1;
-    }
-    return 0;
+    ivr_action_t act;
+    int rc = ivr_compute_timeout(s, now_ms, &act);
+    if (rc != 1) return rc < 0 ? -1 : 0;
+    return ivr_exec_action(s, &act) == NSBC_OK ? 1 : -1;
 }
 
 /* ------- Web sync 推送入口：完整 IVR 菜单数组 -------

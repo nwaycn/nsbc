@@ -25,6 +25,7 @@
 #include "srtp_session.h"   /* ★ HA P3-3: nsbc_srtp_session_create / get_material */
 #include "media_codec.h"    /* codec_registry_find_name — codec 名称 → PT/CR 映射 */
 #include "playback_engine.h"  /* ringback app：LEG_CONFIRMED 接通点自动停放音 */
+#include "ivr.h"              /* IVR 会话随 call_destroy 回收（ivr_glue_call_cleanup） */
 #include "queue.h"            /* 3.3：队列等待派发失败 → cq_requeue 退回等待 */
 #include "metric_reg.h"
 #include "nsbc_id.h"
@@ -865,6 +866,9 @@ static void call_destroy(b2b_call_t *c)
      * bridge_release_call 释放 relay fd 后 pb timer 还在跑 → ENOTSOCK 刷屏
      * 放在 dead=1 之后、任何 bridge 操作之前，保证 timer 先停再放 fd */
     pb_stop_if_playing(c);
+    /* IVR 会话回收：IVR 菜单会话持有 profile 堆快照，必须随呼叫释放
+     * （否则每通 IVR 泄漏一份快照 + 活跃表残留悬垂 call_key）。 */
+    ivr_glue_call_cleanup(c);
     /* SIP Profile active_calls 对称递减（handle_new_invite 归属时 +1 配对）。
      * ★ 注意：不能在这里置 c->prof=NULL —— 后面 g_end_hooks / on_end / b2b_emit_cdr(END)
      * 都要读 c->prof->name 发事件。真正的 NULL 赋值在 mem_obj_release 之前。 */
@@ -7415,6 +7419,24 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
             memcpy(a->answer, ans, (size_t)n);
             a->answer[(size_t)n] = '\0';
             a->answer_len = (size_t)n;
+        }
+        /* ★ IVR 单腿早期媒体（target=local:ivr + app_chain [{"app":"ivr"}]）：
+         * 先回 183+SDP 建立 RTP 通道，由 IVR glue 放提示音/收号；
+         * 选键转分机时用同一 INVITE 事务（b2b_ivr_transfer）建 B 腿，
+         * 分机应答才回 200 OK，媒体无缝接通。
+         * 若这里直接 200，A 腿已 confirmed → inv_txn 终结，无法再派生 B 腿，
+         * IVR 的"转分机"就只能挂断主叫（旧行为）。 */
+        if (c->ivr_sess) {
+            respond_a(c, 183, ans, (size_t)n);
+            c->a_final = 183;
+            c->media_done = 1;
+            a->state = LEG_EARLY;
+            c->early_183_ms = nsbc_now_ms();
+            llog(LOG_INFO, "b2b",
+                 "local_media/ivr: 183+SDP callid=%s sdp=%dB → IVR 接管(早期媒体)",
+                 a->callid, n);
+            call_unlock(c);
+            return;
         }
         respond_a(c, 200, ans, (size_t)n);
         c->a_final = 200;

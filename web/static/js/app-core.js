@@ -902,6 +902,7 @@ const AppChainEditor = {
       post_playback:       'Play after answer (phase marker)',
       record:              '录音：下拉选 start/stop + 格式（mp4 含视频合成）',
       transfer:            'Transfer current call (REFER or 302)',
+      ivr:                 'Start IVR menu session (data = menu_name[:entry_node], 需配合 target=local:ivr)',
       set:                 'Set channel variable var=value',
       conference:          'Join conference <room>@<profile>',
       play_and_get_digits: 'Play prompt and collect DTMF',
@@ -918,7 +919,7 @@ const AppChainEditor = {
      * ★ 精简：bridge 已废弃，不在可选列表中。路由 = rule.target 字段。 */
     const appGroups = computed(() => [
       { label: t('— Early Media / Answer Phase —'), apps: ['pre_answer', 'ringback', 'playback', 'post_playback', 'sleep', 'answer', 'endless_playback', 'read', 'play_and_get_digits'] },
-      { label: t('— Routing / Transfer Phase —'),   apps: ['transfer', 'att_xfer', 'conference', 'park'] },
+      { label: t('— Routing / Transfer Phase —'),   apps: ['ivr', 'transfer', 'att_xfer', 'conference', 'park'] },
       { label: t('— Variables / Control —'),        apps: ['set', 'uuid_break', 'gentones'] },
       { label: t('— Media / Recording —'),          apps: ['record'] },
     ].map(g => ({
@@ -930,7 +931,7 @@ const AppChainEditor = {
     const chain = ref([]);
 
     function appHint(name)  { return APP_DESCS[name] || ''; }
-    function needsData(name){ return ['playback','ringback','post_playback','endless_playback','sleep','transfer','conference','set','gentones','play_and_get_digits','read'].includes(name); }
+    function needsData(name){ return ['playback','ringback','post_playback','endless_playback','sleep','transfer','conference','set','gentones','play_and_get_digits','read','ivr'].includes(name); }
     function isSoundApp(name){ return ['playback','ringback','post_playback','endless_playback','play_and_get_digits'].includes(name); }
     function dataPlaceholder(name) {
       const H = {
@@ -946,6 +947,7 @@ const AppChainEditor = {
         record:               'start format=mp4 (or stop / start format=mp3|opus|wav)',
         play_and_get_digits:  'prompt.wav 3 5000',
         read:                 '5 10000',
+        ivr:                  'main_menu 或 main_menu:main（菜单名:入口节点）',
       };
       return H[name] || '(no data)';
     }

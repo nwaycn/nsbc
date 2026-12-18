@@ -1541,14 +1541,14 @@ packet_ready:
                         if (b2b_call_is_alive(r->node->call)) {
                             b2b_call_t *call = (b2b_call_t *)r->node->call;
                             if (call->ivr_sess) {
-                                ivr_action_t act;
-                                int rc = ivr_on_dtmf(call->ivr_sess, ev.digit, &act);
+                                /* 统一走 IVR glue：状态机 + 终态动作（转接/挂机）+ 会话回收 */
+                                int rc = ivr_glue_on_dtmf(call, ev.digit);
                                 static __thread int di_cnt = 0;
                                 ++di_cnt;
                                 if (di_cnt < 20 || di_cnt % 500 == 0)
                                     llog(LOG_INFO, "dtmf",
-                                         "DTMF rx side=%d digit='%c' act=%d ivr_rc=%d call=%p",
-                                         side, ev.digit, (int)act.act, rc, call);
+                                         "DTMF rx side=%d digit='%c' ivr_rc=%d call=%p",
+                                         side, ev.digit, rc, call);
                             }
                         }
                     }
@@ -3567,6 +3567,19 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
             rtp_relay_set_peer_b(e->relay, &sink);
     }
     rtp_relay_arm(m, e->relay);
+
+    /* 单腿本地媒体（IVR/AI 等无 B leg）没有 bridge_confirm 流程，
+     * 必须在这里单独完成 RFC4733 收号初始化，否则 relay_recv_one 里
+     * dtmf_pt[0]==0 → DTMF 分支永不命中 → IVR 收不到按键。 */
+    e->dtmf_pt[0] = find_dtmf_pt(offer, offer_len);
+    if (e->dtmf_pt[0]) {
+        dtmf_rx_t *rx = NULL;
+        if (dtmf_rx_create((int)e->dtmf_pt[0], &rx) == NSBC_OK)
+            e->dtmf_rx[0] = rx;
+        llog(LOG_INFO, "media",
+             "local_start DTMF call=%p dtmf_pt[0]=%u rx=%s",
+             call_key, (unsigned)e->dtmf_pt[0], rx ? "ok" : "fail");
+    }
 
     int n = bridge_rewrite_sdp(offer, offer_len, out, outsz,
                                e->external_rtp_ip[0] ? e->external_rtp_ip

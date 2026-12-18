@@ -914,6 +914,14 @@ int b2b_queue_dispatch(b2b_call_t *call, const nsbc_sa_t *dst,
                        const char *ruri, const char *to);
 int b2b_queue_abort(b2b_call_t *call, int status);
 
+/* ---- IVR 单腿早期媒体（target=local:ivr，A 腿 183+EARLY）----
+ * b2b_play_to_a     : 按 A offer 协商出的可编码 PT 向 A 腿放提示音（可跨线程调用）
+ * b2b_ivr_transfer  : IVR 选键转分机 —— 内部 reactor_call + callid 重查，
+ *                     用 A 的 INVITE 事务建 B 腿；分机应答后正常 200 OK 接通。
+ *                     可从时间轮/媒体线程调用（非 reactor 线程）。 */
+int b2b_play_to_a(b2b_call_t *call, const char *wav, int loop);
+int b2b_ivr_transfer(b2b_call_t *call, const char *dest);
+
 /* ---- Call-Destroy 多槽 Hook（REQ-MEDIA-SEC-004 扩展）----
  *
  * 多个模块（recording / ai_dialog / event_handlers / ...）都需要在 call_destroy

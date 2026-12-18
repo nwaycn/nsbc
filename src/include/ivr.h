@@ -59,6 +59,7 @@ typedef struct {
 
 typedef struct {
     char      name[IVR_NAME_MAX];
+    char      entry[IVR_NAME_MAX];    /* 入口节点名（DB entry_node；缺省 "main"） */
     char      tenant[32];
     ivr_node_t nodes[IVR_NODE_MAX];
     int        n_nodes;
@@ -68,6 +69,7 @@ typedef struct {
 typedef struct {
     int  (*play)(void *ud, void *call_key, const char *clip, int loop);
     int  (*transfer)(void *ud, void *call_key, const char *target);
+    int  (*hangup)(void *ud, void *call_key);      /* 挂机（终态动作/转接失败兜底） */
     int  (*http_get)(void *ud, const char *url, const char *digits,
                      char *target_out, size_t cap); /* 可空，P1 */
     void *ud;
@@ -78,14 +80,22 @@ typedef struct ivr_sess ivr_sess_t;
 int  ivr_session_start(const ivr_profile_t *p, const char *entry,
                        void *call_key, const ivr_ops_t *ops,
                        ivr_sess_t **out);
-void ivr_session_end(ivr_sess_t *s);
+/* 延迟启动：媒体 relay 未就绪时先建会话，就绪后调 ivr_session_begin 播首节点 */
+int  ivr_session_start_pending(const ivr_profile_t *p, const char *entry,
+                               void *call_key, const ivr_ops_t *ops,
+                               ivr_sess_t **out);
+int  ivr_session_begin(ivr_sess_t *s);
+void ivr_session_ref(ivr_sess_t *s);   /* +1 引用（glue 执行动作期间保活） */
+void ivr_session_end(ivr_sess_t *s);   /* -1 引用，归零时释放 */
 
 /* 收键：返回 1=产生终态动作（转出/挂机），0=仍在菜单，<0=错误/挂断 */
 int  ivr_on_dtmf(ivr_sess_t *s, char digit, ivr_action_t *out_act);
 /* 超时（时间轮）：按收号阶段判首位/位间超时与重试，输出动作 */
 int  ivr_on_timeout(ivr_sess_t *s, ivr_action_t *out_act);
-/* 放音结束回调（节点提示播完后开始收号计时） */
-void ivr_on_prompt_end(ivr_sess_t *s);
+/* 放音结束回调：arm 首位超时；PLAY 终态返回 1 + out_act=HANGUP */
+int  ivr_on_prompt_end(ivr_sess_t *s, ivr_action_t *out_act);
+/* 执行终态动作（transfer/hangup/play/hangup、voicemail 与 http 降级） */
+int  ivr_exec_action(ivr_sess_t *s, const ivr_action_t *act);
 
 /* 当前缓冲按键串（调试/HTTP 查询参数） */
 const char *ivr_digits(const ivr_sess_t *s);
@@ -118,8 +128,23 @@ int ivr_menus_reload_json(const char *json, char *err, size_t errsz);
 int ivr_reload_json(const char *name, const char *tenant,
                     const char *nodes_json, const char *entry_node);
 
-/* 时间轮 hook：检查 sess 是否到 deadline，到了自动走 timeout 逻辑 */
+/* 纯计算超时动作（不执行）：1=有终态动作待执行，0=继续等待，<0=错误 */
+int  ivr_compute_timeout(ivr_sess_t *s, uint64_t now_ms, ivr_action_t *out_act);
+/* 计算 + 立即执行（旧接口，单测/内部使用） */
 int ivr_check_timeout(ivr_sess_t *s, uint64_t now_ms);
+
+/* ============================================================================
+ * 运行时粘合层（实现：src/mod/dialplans/app_registry.c，apps/dialplan 均为
+ * HARD_STATIC 模块，与 media_bridge / b2bua 同二进制）
+ *
+ *   ivr_glue_on_dtmf        media_bridge 收到 RFC4733 按键时调用：
+ *                           分发状态机 → 终态动作（转接/挂机）立即执行 → 回收会话
+ *   ivr_glue_call_cleanup   b2bua call_destroy 调用：释放会话（防泄漏/悬垂）
+ * 内部 200ms sweep（timer_wheel）负责：等 relay 就绪 → 播首节点提示音 →
+ * 检测提示音播完 → 首位/位间超时 → 执行动作。
+ * ==========================================================================*/
+int  ivr_glue_on_dtmf(void *call_key, char digit);
+void ivr_glue_call_cleanup(void *call_key);
 
 #ifdef __cplusplus
 }
