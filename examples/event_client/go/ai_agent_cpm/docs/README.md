@@ -38,10 +38,15 @@
 ## 30 秒快速路径
 
 ```bash
+# 0) 编译（Go agent + Rust 桥一起出）
+cd examples/event_client/go/ai_agent_cpm
+make                # = make all：先 go build，再 cargo build --release
+make models-check   # 可选：核对 MiniCPM/Models 下 9 个 GGUF
+
 # 1) 驱动 + GPU 可见
 nvidia-smi
 
-# 2) Ollama
+# 2) Ollama（或改用 Rust 桥，见下）
 curl -fsSL https://ollama.com/install.sh | sh
 
 # 3) 模型（二选一：在线拉取 / 本地 GGUF 封装，见 debian12-deploy.md）
@@ -51,10 +56,23 @@ ollama pull openbmb/minicpm-o4.5
 ollama run openbmb/minicpm-o4.5 "你好，请用一句话介绍你自己"
 
 # 5) 启动 Agent
-cd examples/event_client/go/ai_agent_cpm
-go run main.go --api-base https://127.0.0.1:443 --api-token <ext_key_admin> \
+go run . --api-base https://127.0.0.1:443 --api-token <ext_key_admin> \
     --ollama-model openbmb/minicpm-o4.5 --transfer-dest 1001
 ```
+
+> `go run .` 而不是 `go run main.go`：本包有 5 个 .go 文件，只编 main.go 会报未定义符号。
+>
+> 运行参数默认从本目录 `config.ini` 读（`-config` 可改路径），优先级：命令行参数 > config.ini > 内置默认值。
+> 桥侧配置在 `MiniCPM/config.ini`（模型目录、引擎地址、ngl/nctx、监听端口、是否托管引擎）。
+>
+> 走 Rust 桥（llama.cpp-omni，Ollama 不支持的音频模块）时换成：
+>
+> ```bash
+> make run-bridge     # 终端 1：minicpm-omni-bridge serve → 127.0.0.1:11435
+> ./ai_agent_cpm --api-base https://127.0.0.1:443 --api-token <ext_key_admin> \
+>     --bridge-endpoint http://127.0.0.1:11435 --transfer-dest 1001
+> ```
+
 
 ## 与 ai_agent（三组件版）的关系
 

@@ -46,6 +46,16 @@ type LLMProvider interface {
 	ChatAudio(ctx context.Context, pcm16_8k []byte) (*LLMReply, error)
 }
 
+// voiceLLM — 一轮语音问答的统一入口，两种实现：
+//
+//	CPMOllamaProvider : 直连 Ollama /api/chat（历史在 Go 侧重放）
+//	CPMBridgeProvider : 走 MiniCPM/rust 的 /v1/turn（历史在引擎 session 内）
+type voiceLLM interface {
+	ChatAudioStream(ctx context.Context, callID string, pcm16_8k []byte, history []DialogTurn,
+		onAudio func(pcm16_8k []byte), onText func(delta string)) (*LLMReply, error)
+	Describe() string
+}
+
 // ========== PCM16 ↔ float32 ↔ 重采样 ==========
 
 // PCM16Int16LEToFloat32 — int16 LE 字节 → float32 [-1.0, 1.0]
@@ -129,7 +139,7 @@ func resampleFloat32(in []float32, srcRate, dstRate int) []float32 {
 			out[i] = in[last]
 			continue
 		}
-		frac := pos - float64(i0)
+		frac := float32(pos - float64(i0))
 		out[i] = in[i0]*(1-frac) + in[i0+1]*frac
 	}
 	return out
@@ -175,7 +185,7 @@ func NewCPMOllamaProvider(endpoint, model, systemPrompt, transferDest string,
 // ChatAudio — 非流式封装：跑完整个流，把音频拼起来返回（单通调试/兼容旧调用）
 func (p *CPMOllamaProvider) ChatAudio(ctx context.Context, pcm16_8k []byte) (*LLMReply, error) {
 	var audio []byte
-	reply, err := p.ChatAudioStream(ctx, pcm16_8k, nil, func(pcm []byte) {
+	reply, err := p.ChatAudioStream(ctx, "", pcm16_8k, nil, func(pcm []byte) {
 		audio = append(audio, pcm...)
 	}, nil)
 	if reply != nil {
@@ -199,11 +209,13 @@ func (p *CPMOllamaProvider) ChatAudio(ctx context.Context, pcm16_8k []byte) (*LL
 // 返回: 完整文本 + action（音频已通过回调流式送出）
 func (p *CPMOllamaProvider) ChatAudioStream(
 	ctx context.Context,
+	callID string,
 	pcm16_8k []byte,
 	history []DialogTurn,
 	onAudio func(pcm16_8k []byte),
 	onText func(delta string),
 ) (*LLMReply, error) {
+	_ = callID // Ollama 无 session 概念，上下文完全由 history 重放
 	if len(pcm16_8k) == 0 {
 		return &LLMReply{Action: "say"}, nil
 	}
@@ -375,20 +387,149 @@ func (p *CPMOllamaProvider) buildMessages(history []DialogTurn, pcm16_8k []byte)
 
 // decideAction — 关键词决策（转人工 / 挂断 / 普通回复）
 func (p *CPMOllamaProvider) decideAction(text string) string {
+	return decideActionByKeywords(text, p.TransferKw, p.HangupKw)
+}
+
+// decideActionByKeywords — 两种 provider 共用的关键词决策
+func decideActionByKeywords(text string, transferKw, hangupKw []string) string {
 	if text == "" {
 		return "say"
 	}
-	for _, kw := range p.TransferKw {
+	for _, kw := range transferKw {
 		if strings.Contains(text, kw) {
 			return "transfer"
 		}
 	}
-	for _, kw := range p.HangupKw {
+	for _, kw := range hangupKw {
 		if strings.Contains(text, kw) {
 			return "hangup"
 		}
 	}
 	return "say"
+}
+
+// ========== MiniCPM-o Rust 桥（llama.cpp-omni） ==========
+
+// CPMBridgeProvider — 通过 MiniCPM/rust 的 minicpm-omni-bridge 做一轮语音问答。
+//
+// 为什么需要：Ollama 官方不认 MiniCPM-o 的 audio/projector/token2wav 模块，
+// 真正能跑的只有 llama.cpp-omni；Rust 桥把 8k PCM16 ↔ 16k/24k 换算和 SSE 收流都收口了。
+//
+// 与 CPMOllamaProvider 的差异：
+//   - 多轮上下文在引擎 session 内（用 call_id 区分），这里不再重放 history
+//   - /v1/turn 一次返回整段回复音频，不是增量流，所以 onAudio 只回调一次
+type CPMBridgeProvider struct {
+	Endpoint     string
+	TransferDest string
+	TransferKw   []string
+	HangupKw     []string
+	Client       *http.Client
+}
+
+func NewCPMBridgeProvider(endpoint, transferDest string, transferKw, hangupKw []string) *CPMBridgeProvider {
+	if endpoint == "" {
+		endpoint = "http://127.0.0.1:11435"
+	}
+	return &CPMBridgeProvider{
+		Endpoint:     endpoint,
+		TransferDest: transferDest,
+		TransferKw:   transferKw,
+		HangupKw:     hangupKw,
+		Client:       &http.Client{Timeout: 180 * time.Second},
+	}
+}
+
+func (p *CPMBridgeProvider) Describe() string {
+	return fmt.Sprintf("bridge endpoint=%s（llama.cpp-omni /v1/turn）", p.Endpoint)
+}
+
+// Describe — 日志用的一行描述
+func (p *CPMOllamaProvider) Describe() string {
+	return fmt.Sprintf("Ollama endpoint=%s model=%s", p.Endpoint, p.Model)
+}
+
+// ChatAudioStream — 一轮：8k PCM16 → 桥 → 文本 + 8k PCM16
+func (p *CPMBridgeProvider) ChatAudioStream(
+	ctx context.Context,
+	callID string,
+	pcm16_8k []byte,
+	history []DialogTurn,
+	onAudio func(pcm16_8k []byte),
+	onText func(delta string),
+) (*LLMReply, error) {
+	if len(pcm16_8k) == 0 {
+		return &LLMReply{Action: "say"}, nil
+	}
+	_ = history // 引擎 session 已持有上下文
+
+	body, err := json.Marshal(map[string]string{
+		"call_id":   callID,
+		"pcm16_b64": base64.StdEncoding.EncodeToString(pcm16_8k),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal bridge req: %w", err)
+	}
+
+	endpoint := strings.TrimRight(p.Endpoint, "/") + "/v1/turn"
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("new bridge request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	fmt.Printf("[bridge] → POST %s call=%s in=%d bytes\n", endpoint, callID, len(pcm16_8k))
+	t0 := time.Now()
+
+	client := p.Client
+	if client == nil {
+		client = &http.Client{Timeout: 180 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("bridge do: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("bridge %s: %s", resp.Status, truncate(string(raw), 200))
+	}
+
+	var out struct {
+		Text     string `json:"text"`
+		PCM16B64 string `json:"pcm16_b64"`
+		Error    string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("bridge 回包不是合法 JSON: %w", err)
+	}
+	if out.Error != "" {
+		return nil, fmt.Errorf("bridge error: %s", out.Error)
+	}
+
+	text := strings.TrimSpace(out.Text)
+	reply := &LLMReply{Text: text, Action: decideActionByKeywords(text, p.TransferKw, p.HangupKw)}
+	if reply.Action == "transfer" {
+		reply.TransferDest = p.TransferDest
+	}
+	if onText != nil && text != "" {
+		onText(text)
+	}
+
+	var audioLen int
+	if out.PCM16B64 != "" {
+		pcm, derr := base64.StdEncoding.DecodeString(out.PCM16B64)
+		if derr == nil && len(pcm) > 0 {
+			reply.AudioPCM16 = pcm
+			audioLen = len(pcm)
+			if onAudio != nil {
+				onAudio(pcm)
+			}
+		}
+	}
+	fmt.Printf("[bridge] ← text=%q action=%s audio=%d bytes elapsed=%v\n",
+		reply.Text, reply.Action, audioLen, time.Since(t0))
+	return reply, nil
 }
 
 // ========== 音频格式工具 ==========
@@ -426,21 +567,9 @@ func decodeModelAudio(b64 string, sr int) []byte {
 		sr = 16000
 	}
 
-	// WAV 封装：剥 44 字节 RIFF 头，里面是 PCM16
-	if len(raw) > 12 && string(raw[0:4]) == "RIFF" {
-		if len(raw) <= 44 {
-			return nil
-		}
-		pcm := raw[44:]
-		if sr == 8000 {
-			return pcm
-		}
-		f := make([]float32, len(pcm)/2)
-		for i := range f {
-			s := int16(binary.LittleEndian.Uint16(pcm[i*2:]))
-			f[i] = float32(s) / 32768.0
-		}
-		return Float32ToPCM16Int16LE(resampleFloat32(f, sr, 8000))
+	// WAV 封装：按 RIFF 头里的真实 format / bits 解码（PCM16 与 IEEE float32 都支持）
+	if len(raw) > 12 && string(raw[0:4]) == "RIFF" && string(raw[8:12]) == "WAVE" {
+		return decodeWAVToPCM8k(raw)
 	}
 
 	// raw float32
@@ -456,6 +585,74 @@ func decodeModelAudio(b64 string, sr int) []byte {
 		return Float32ToPCM16Int16LE(f)
 	}
 	return Float32ToPCM16Int16LE(resampleFloat32(f, sr, 8000))
+}
+
+// decodeWAVToPCM8k — WAV → PCM16 LE 8kHz。
+// 采样率、声道数、位深全部取自文件头，不再假设「44 字节头 + PCM16」：
+// 部分版本的 TTS 返回 32-bit float WAV，按 int16 解会变成白噪声。
+func decodeWAVToPCM8k(wav []byte) []byte {
+	fmtTag, channels, rate, bits, dataOff, dataLen := parseWAV(wav)
+	if dataLen <= 0 || dataOff+dataLen > len(wav) {
+		return nil
+	}
+	data := wav[dataOff : dataOff+dataLen]
+
+	var f []float32
+	switch {
+	case fmtTag == 3 && bits == 32: // WAVE_FORMAT_IEEE_FLOAT
+		n := len(data) / 4
+		f = make([]float32, n)
+		for i := 0; i < n; i++ {
+			f[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+		}
+	case fmtTag == 1 && bits == 16: // WAVE_FORMAT_PCM
+		n := len(data) / 2
+		f = make([]float32, n)
+		for i := 0; i < n; i++ {
+			f[i] = float32(int16(binary.LittleEndian.Uint16(data[i*2:]))) / 32768.0
+		}
+	default:
+		return nil
+	}
+	if channels > 1 {
+		mono := make([]float32, 0, len(f)/channels)
+		for i := 0; i+channels <= len(f); i += channels {
+			mono = append(mono, f[i])
+		}
+		f = mono
+	}
+	if rate <= 0 {
+		rate = 8000
+	}
+	return Float32ToPCM16Int16LE(resampleFloat32(f, rate, 8000))
+}
+
+// parseWAV — 遍历 RIFF 子块，返回 fmt 字段与 data 区间；解析失败时 dataLen 为 0
+func parseWAV(wav []byte) (fmtTag, channels, rate, bits, dataOff, dataLen int) {
+	for off := 12; off+8 <= len(wav); {
+		id := string(wav[off : off+4])
+		size := int(binary.LittleEndian.Uint32(wav[off+4:]))
+		body := off + 8
+		if size < 0 || body+size > len(wav) {
+			size = len(wav) - body
+		}
+		switch id {
+		case "fmt ":
+			if size >= 16 {
+				fmtTag = int(binary.LittleEndian.Uint16(wav[body:]))
+				channels = int(binary.LittleEndian.Uint16(wav[body+2:]))
+				rate = int(binary.LittleEndian.Uint32(wav[body+4:]))
+				bits = int(binary.LittleEndian.Uint16(wav[body+14:]))
+			}
+		case "data":
+			dataOff, dataLen = body, size
+		}
+		if size == 0 {
+			break
+		}
+		off = body + size + (size & 1)
+	}
+	return
 }
 
 // ========== 历史辅助 ==========

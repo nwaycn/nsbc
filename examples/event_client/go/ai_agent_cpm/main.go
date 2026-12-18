@@ -1,23 +1,26 @@
 /* main.go — MiniCPM-o 4.5 一体化语音 Agent（daemon 模式）
  *
  * ★ 与 ai_agent 目录隔离：本版本跳过 NWAY ASR + MockLLM + NWAYTTS 三步合成，
- *   直接用 MiniCPM-o 4.5 (Ollama) 做音频输入 → 文字理解 + 音频输出 一体化
+ *   直接用 MiniCPM-o 4.5 做音频输入 → 文字理解 + 音频输出 一体化
  *
- * 架构：
+ * 架构（两条链路，用 --bridge-endpoint 二选一）：
  *   sentenceBuf (PCM16 LE 8kHz)
  *     → upsample 16k float32
- *     → Ollama /api/chat (stream=true, audio content + 历史轮次)
+ *     → Ollama /api/chat  ｜  MiniCPM/rust 桥 POST /v1/turn
  *     → MiniCPM-o: Whisper-medium ASR → Qwen3-8B LLM → CosyVoice2 TTS
  *     → 16k float32 → downsample 8k PCM16 → audioPlayer（边到边播）
  *     → 模型不给音频时，NWAY TTS 兜底（--tts-addr）
  *
  * 依赖：
- *   Ollama 同机运行 + 模型（在线 pull 或本地 GGUF 封装，见 docs/debian12-deploy.md）
+ *   默认：Ollama 同机运行 + 模型（在线 pull 或本地 GGUF 封装，见 docs/debian12-deploy.md）
+ *   桥模式：llama.cpp-omni + MiniCPM/Models（见 MiniCPM/Docs/rust-wrapper.md）
  *   RTX 2060 6GB 需分层 offload，单轮约 2-3s；纯 CPU 3-5s
  *
  * 用法：
  *   go run . --api-base https://127.0.0.1:8080 --api-token <ext_key> \
  *       --ollama-endpoint http://127.0.0.1:11434 --ollama-model openbmb/minicpm-o4.5
+ *   go run . --api-base https://127.0.0.1:8080 --api-token <ext_key> \
+ *       --bridge-endpoint http://127.0.0.1:11435
  */
 package main
 
@@ -481,6 +484,13 @@ func (t *wsTransport) close() {
 // MiniCPM-o Provider 工厂
 // =============================================================================
 
+// transferKeywords / hangupKeywords — 两种 provider 共用的关键词表
+var (
+	transferKeywords = []string{"转人工", "人工", "客服", "人工服务", "找人工", "转客服",
+		"agent", "human", "operator", "representative", "帮我转"}
+	hangupKeywords = []string{"挂断", "再见", "拜拜", "hangup", "bye"}
+)
+
 func buildCPM(endpoint, model, transferDest string) *CPMOllamaProvider {
 	return NewCPMOllamaProvider(
 		endpoint, model,
@@ -489,9 +499,8 @@ func buildCPM(endpoint, model, transferDest string) *CPMOllamaProvider {
 			"如果用户说'转人工'或'帮我转接'，请回复'好的，正在为您转接人工客服'。"+
 			"如果用户说'再见'或'挂断'，请礼貌告别。",
 		transferDest,
-		[]string{"转人工", "人工", "客服", "人工服务", "找人工", "转客服",
-			"agent", "human", "operator", "representative", "帮我转"},
-		[]string{"挂断", "再见", "拜拜", "hangup", "bye"},
+		transferKeywords,
+		hangupKeywords,
 	)
 }
 
@@ -593,7 +602,7 @@ func (t *callTracker) activeCount() int {
 func handleCall(
 	cs *callSession,
 	cfg *agentConfig,
-	cpm *CPMOllamaProvider,
+	cpm voiceLLM,
 	tts *nwayTTS,
 ) {
 	callID := cs.callID
@@ -601,7 +610,7 @@ func handleCall(
 	fmt.Printf("[ai_agent_cpm] ★ 接管通话 call=%s  %s → %s\n", callID, cs.orig, cs.to)
 	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d  vad_mode=%s\n",
 		cfg.Transport, cfg.BargeIn, cfg.ChunkBytes, cfg.VADMode)
-	fmt.Printf("  Ollama endpoint=%s model=%s\n", cpm.Endpoint, cpm.Model)
+	fmt.Printf("  %s\n", cpm.Describe())
 	if tts != nil {
 		fmt.Printf("  TTS 兜底=%s（模型不给音频时启用）\n", tts.Addr)
 	} else {
@@ -714,7 +723,7 @@ func handleCall(
 
 	const (
 		vadGraceMs     = 400   // SILENCE 后 400ms 才真正 flush
-		asrBufMaxBytes = 40000 // 5000ms PCMU @ 8kHz safety limit
+		asrBufMaxBytes = 80000 // 5000ms PCM16 @ 8kHz safety limit（16000 B/s）
 	)
 
 	var (
@@ -768,7 +777,7 @@ func handleCall(
 		defer cancel()
 
 		streamedAudio := 0
-		reply, err := cpm.ChatAudioStream(ctx, audioBytes, history,
+		reply, err := cpm.ChatAudioStream(ctx, callID, audioBytes, history,
 			func(pcm []byte) {
 				streamedAudio += len(pcm)
 				player.enqueue(audioCh, pcm)
@@ -954,10 +963,12 @@ func handleCall(
 // =============================================================================
 
 func main() {
+	configPath := flag.String("config", "config.ini", "配置文件路径（INI；命令行参数优先级更高）")
+
 	apiBase := flag.String("api-base", "https://nsbc-web.local:443", "nsbc-web 基址")
 	apiToken := flag.String("api-token", "", "Admin scope ext_key")
 	callID := flag.String("call-id", "", "单通模式：手动指定 call_id（不启 daemon）")
-	sseURL := flag.String("sse-url", "", "SSE stream URL（默认 {api_base}/api/v1/calls/stream）")
+	sseURL := flag.String("sse-url", "", "SSE stream URL（默认 {api_base}/ext/v1/events/stream）")
 	transferDest := flag.String("transfer-dest", "1001", "transfer 默认目标")
 	bargeInEnabled := flag.Bool("vad-barge-in", true, "启用 barge-in")
 	bargeInRMS := flag.Int("barge-in-rms", 800, "barge-in VAD RMS 阈值")
@@ -979,11 +990,30 @@ func main() {
 	// ★ TTS 兜底（模型不返回原生音频时用）
 	ttsAddr := flag.String("tts-addr", "", "NWAY TTS 兜底地址（如 127.0.0.1:8090，空=不启用）")
 
+	// ★ Rust 桥（MiniCPM/rust/minicpm-omni-bridge）：非空则优先走 llama.cpp-omni，绕开 Ollama
+	bridgeEndpoint := flag.String("bridge-endpoint", "",
+		"MiniCPM-o Rust 桥地址（如 http://127.0.0.1:11435；空=直连 Ollama）")
+
+	// ★ 配置：config.ini 的值先写回 flag 默认值，命令行显式参数仍优先
+	ini := loadINI(preScanConfigPath(*configPath))
+	applyINIToFlags(ini)
+
 	flag.Parse()
+
+	if ini.loaded {
+		fmt.Printf("[config] %s（%d 项，命令行参数优先）\n", ini.path, ini.count())
+	} else {
+		fmt.Printf("[config] %s 不存在，使用内置默认值\n", ini.path)
+	}
+
+	// [provider] mode = bridge 时，即使没写 bridge_endpoint 也走桥
+	if strings.EqualFold(ini.get("provider", "mode"), "bridge") && *bridgeEndpoint == "" {
+		*bridgeEndpoint = "http://127.0.0.1:11435"
+	}
 
 	if *apiToken == "" {
 		flag.Usage()
-		fmt.Fprintln(stderr, "\n错误: --api-token 是必需的")
+		fmt.Fprintln(stderr, "\n错误: --api-token 是必需的（命令行或 config.ini 的 [api] token）")
 		os.Exit(1)
 	}
 
@@ -1007,7 +1037,11 @@ func main() {
 	}
 
 	// --- MiniCPM-o Provider（一体化：ASR+LLM+TTS）---
-	cpm := buildCPM(*ollamaEndpoint, *ollamaModel, *transferDest)
+	// 默认直连 Ollama；给了 --bridge-endpoint 就走 Rust 桥（llama.cpp-omni）
+	var cpm voiceLLM = buildCPM(*ollamaEndpoint, *ollamaModel, *transferDest)
+	if *bridgeEndpoint != "" {
+		cpm = NewCPMBridgeProvider(*bridgeEndpoint, *transferDest, transferKeywords, hangupKeywords)
+	}
 	tts := newNwayTTS(*ttsAddr)
 
 	// ============================================================
@@ -1017,7 +1051,7 @@ func main() {
 		fmt.Printf("\n%s\n", strings.Repeat("=", 70))
 		fmt.Printf("[ai_agent_cpm] 单通模式 call=%s transfer_dest=%s\n", *callID, *transferDest)
 		fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, *bargeInEnabled, *chunkBytes)
-		fmt.Printf("  Ollama endpoint=%s model=%s\n", cpm.Endpoint, cpm.Model)
+		fmt.Printf("  %s\n", cpm.Describe())
 		fmt.Printf("  history=%d 轮（音频 %d 轮 × %ds）  tts_fallback=%s\n",
 			*historyTurns, *historyAudioTurns, *historyAudioSec, *ttsAddr)
 		fmt.Printf("%s\n\n", strings.Repeat("=", 70))
@@ -1034,7 +1068,7 @@ func main() {
 	fmt.Printf("[ai_agent_cpm] ★ DAEMON 模式 — 常驻监听\n")
 	fmt.Printf("  api_base=%s\n", *apiBase)
 	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, *bargeInEnabled, *chunkBytes)
-	fmt.Printf("  Ollama endpoint=%s model=%s\n", cpm.Endpoint, cpm.Model)
+	fmt.Printf("  %s\n", cpm.Describe())
 	fmt.Printf("  history=%d 轮（音频 %d 轮 × %ds）  tts_fallback=%s\n",
 		*historyTurns, *historyAudioTurns, *historyAudioSec, *ttsAddr)
 	fmt.Printf("  等待新来电 ... (Ctrl+C 退出)\n")

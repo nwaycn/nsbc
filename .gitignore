@@ -89,6 +89,13 @@ dist/
 !examples/event_client/go/ai_agent_cpm/**
 examples/event_client/go/ai_agent_cpm/ai_agent_cpm.exe
 examples/event_client/go/ai_agent_cpm/ai_agent_cpm
+# MiniCPM/Makefile 把 Rust 桥复制到这里，属于构建产物
+examples/event_client/go/ai_agent_cpm/MiniCPM/minicpm-omni-bridge
+examples/event_client/go/ai_agent_cpm/MiniCPM/minicpm-omni-bridge.exe
+# 模型权重体积 7 GB+，只保留在本地，不入库
+examples/event_client/go/ai_agent_cpm/MiniCPM/Models/
+# 例外目录内的 Rust 构建产物仍需忽略（否则 cargo target/ 会被 staged）
+examples/event_client/go/ai_agent_cpm/**/target/
 
 # 本地运行的临时产物/中间文件（打包、构建日志、脚本等）
 .local/
