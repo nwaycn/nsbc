@@ -74,6 +74,9 @@ static ivr_act_t parse_act(const char *s)
 {
     if (!s) return IVR_ACT_HANGUP;
     if (strcmp(s, "submenu") == 0 || strcmp(s, "goto") == 0)    return IVR_ACT_SUBMENU;
+    /* "collect" = 语义化子菜单：跳到收号节点（type=collect）。
+     * 运行期与 submenu 完全一致，只是 UI 上明确表达“请输入分机号”。 */
+    if (strcmp(s, "collect") == 0)                             return IVR_ACT_SUBMENU;
     if (strcmp(s, "transfer") == 0 || strcmp(s, "ext") == 0)   return IVR_ACT_TRANSFER;
     if (strcmp(s, "play") == 0 || strcmp(s, "playback") == 0)  return IVR_ACT_PLAY;
     if (strcmp(s, "voicemail") == 0 || strcmp(s, "vm") == 0)   return IVR_ACT_VOICEMAIL;

@@ -119,6 +119,8 @@
               <i class="fa-solid fa-keyboard text-amber-500"></i>
               <span class="text-xs font-semibold text-slate-600">收号设置</span>
               <span class="text-[11px] text-slate-400">用户输入分机号 / 工号后转接</span>
+              <div class="flex-1"></div>
+              <span class="text-[10px] text-slate-400">可在上级菜单“按键应答 → 收号转接”进入本节点</span>
             </div>
             <div class="p-3 grid grid-cols-2 gap-3">
               <label class="block">
@@ -145,7 +147,8 @@
                 目标预览：用户输入 <b class="font-mono">1234</b> → 转接
                 <b class="font-mono text-blue-600">{{ (cur.collect_prefix || '') + '1234' }}</b><br>
                 满 <b>{{ cur.collect_max_digits }}</b> 位立即转接；按结束键或停顿（{{ cur.interdigit_timeout_s }}s）也会结束；
-                不足 <b>{{ cur.collect_min_digits }}</b> 位按“无效输入”重试。
+                不足 <b>{{ cur.collect_min_digits }}</b> 位按“无效输入”重试。<br>
+                <span class="text-emerald-600">收号结束后由核心自动发起转接（REFER / 服务端转接），无需再配按键。</span>
               </div>
             </div>
           </div>
@@ -173,14 +176,29 @@
                     <el-select v-model="ch.act" size="small" style="width:112px" @change="onActChange(ch)">
                       <el-option v-for="a in ACTS" :key="a.value" :value="a.value" :label="a.label"></el-option>
                     </el-select>
-                    <el-select v-if="ch.act === 'submenu'" v-model="ch.arg" size="small" filterable allow-create
-                               default-first-option placeholder="目标节点" class="flex-1 min-w-0">
-                      <el-option v-for="n in nodes" :key="n._id" :value="n.name" :label="nodeLabel(n)"></el-option>
-                    </el-select>
-                    <el-select v-else-if="ch.act === 'play'" v-model="ch.arg" size="small" filterable allow-create
-                               default-first-option placeholder="音频文件" class="flex-1 min-w-0">
-                      <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
-                    </el-select>
+                    <template v-if="ch.act === 'submenu'">
+                      <el-select v-model="ch.arg" size="small" filterable allow-create
+                                 default-first-option placeholder="目标节点" class="flex-1 min-w-0">
+                        <el-option v-for="n in nodes" :key="n._id" :value="n.name" :label="nodeLabel(n)"></el-option>
+                      </el-select>
+                    </template>
+                    <template v-else-if="ch.act === 'collect'">
+                      <el-select v-model="ch.arg" size="small"
+                                 placeholder="收号节点（请输入分机号）" class="flex-1 min-w-0">
+                        <el-option v-for="n in collectNodes" :key="n._id" :value="n.name"
+                                   :label="n.name || '(未命名)'"></el-option>
+                      </el-select>
+                      <el-button v-if="ch.arg" link type="primary" size="small"
+                                 @click.stop="selectNodeByName(ch.arg)">配置</el-button>
+                      <el-button v-else link type="primary" size="small"
+                                 @click.stop="onActChange(ch)">创建收号节点</el-button>
+                    </template>
+                    <template v-else-if="ch.act === 'play'">
+                      <el-select v-model="ch.arg" size="small" filterable allow-create
+                                 default-first-option placeholder="音频文件" class="flex-1 min-w-0">
+                        <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                      </el-select>
+                    </template>
                     <el-input v-else-if="ch.act === 'hangup'" size="small" disabled placeholder="挂断，无需参数" class="flex-1 min-w-0"></el-input>
                     <el-input v-else v-model="ch.arg" size="small" class="flex-1 min-w-0"
                               :placeholder="argHint(ch.act)"></el-input>
@@ -263,6 +281,7 @@ const emit = defineEmits(['update:modelValue', 'update:entryNode']);
 const DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '#'];
 const ACTS = [
   { value: 'submenu',    label: '子菜单' },
+  { value: 'collect',    label: '收号转接（输入分机号）' },
   { value: 'transfer',   label: '转分机' },
   { value: 'play',       label: '放音' },
   { value: 'hangup',     label: '挂断' },
@@ -445,6 +464,51 @@ const curDepth = computed(() => {
   return r ? r.depth : 0;
 });
 
+/* 按键应答里“收号转接”可选的目标：所有 type=collect 的节点 */
+const collectNodes = computed(() => nodes.value.filter(n => n.kind === 1));
+
+function selectNodeByName(name) {
+  const n = nodes.value.find(x => x.name === name);
+  if (!n) return;
+  selectedId.value = n._id;
+  // 展开所有上级，保证目标节点在树上可见
+  const s = new Set(collapsed.value);
+  let p = n.parent, guard = 0;
+  while (p && guard++ < 64) {
+    s.delete(p);
+    const pn = nodes.value.find(x => x.name === p);
+    p = pn ? pn.parent : '';
+  }
+  collapsed.value = s;
+}
+
+/* 按键选“收号转接”时自动生成一个收号节点（挂在当前节点下），
+ * 复用已存在的节点可避免重复创建。参数可在节点详情里继续改。 */
+function ensureCollectNode() {
+  const host = cur.value && cur.value.kind !== 1 ? cur.value : null;
+  const taken = new Set(nodes.value.map(n => n.name));
+  const base = (host && host.name ? host.name : 'menu') + '_ext';
+  let name = base, i = 1;
+  while (taken.has(name)) name = `${base}${++i}`;
+  const n = normalizeNode({
+    name,
+    type: 'collect',
+    parent: host ? host.name : '',
+    prompt: '',                 /* 留空 → 界面提示上传“请输入分机号”提示音 */
+    collect_min_digits: 2,
+    collect_max_digits: 4,
+    collect_terminator: '#',
+    collect_prefix: '',
+  });
+  nodes.value.push(n);
+  if (host) {
+    const s = new Set(collapsed.value);
+    s.delete(host.name);
+    collapsed.value = s;
+  }
+  return name;
+}
+
 function isCollapsed(n) { return collapsed.value.has(n.name); }
 function toggle(n) {
   const s = new Set(collapsed.value);
@@ -555,11 +619,20 @@ function onActChange(o) {
   if (o.act === 'hangup') o.arg = '';
   else if ((o.act === 'play') && o.arg && !o.arg.includes('.wav')) o.arg = '';
   else if (o.act === 'submenu' && o.arg && !nodes.value.some(n => n.name === o.arg)) o.arg = '';
+  else if ((o.act === 'transfer' || o.act === 'voicemail') &&
+           o.arg && nodes.value.some(n => n.name === o.arg))
+    o.arg = '';   /* 从子菜单/收号切回来时，别把节点名当成分机号 */
+  else if (o.act === 'collect') {
+    /* 选“收号转接”后必须指向一个 collect 节点：没有就自动建一个 */
+    const ok = nodes.value.some(n => n.name === o.arg && n.kind === 1);
+    if (!ok) o.arg = ensureCollectNode();
+  }
 }
 
 function argHint(act) {
   if (act === 'transfer') return '分机/队列，如 1000';
   if (act === 'submenu') return '目标节点名';
+  if (act === 'collect') return '收号节点名（请输入分机号）';
   if (act === 'play') return '音频文件，如 ivr/invalid.wav';
   if (act === 'http_query') return 'URL';
   if (act === 'voicemail') return '信箱号';
@@ -589,6 +662,11 @@ const warnings = computed(() => {
     n.choices.forEach(c => {
       if (c.act === 'submenu' && c.arg && !names.includes(c.arg))
         out.push(`节点 ${label} 按键 ${c.key} 指向不存在的子菜单 "${c.arg}"`);
+      if (c.act === 'collect') {
+        const t = nodes.value.find(x => x.name === c.arg);
+        if (!c.arg || !t) out.push(`节点 ${label} 按键 ${c.key} 未指定收号节点`);
+        else if (t.kind !== 1) out.push(`节点 ${label} 按键 ${c.key} 指向的 "${c.arg}" 不是收号节点`);
+      }
       if (c.act === 'transfer' && !c.arg)
         out.push(`节点 ${label} 按键 ${c.key} 未填转接目标`);
     });

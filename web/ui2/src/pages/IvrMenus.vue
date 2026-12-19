@@ -463,7 +463,7 @@ const flowOverview = computed(() => {
     if (!Array.isArray(a)) return [];
     return a.map(n => ({
       from: n.name || '(未命名)',
-      tos: (n.choices || []).filter(c => c.act === 'submenu' && c.arg).map(c => c.arg),
+      tos: (n.choices || []).filter(c => (c.act === 'submenu' || c.act === 'collect') && c.arg).map(c => c.arg),
     }));
   } catch (e) { return []; }
 });
