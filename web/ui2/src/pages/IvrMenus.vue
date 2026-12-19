@@ -138,6 +138,17 @@
         <el-form-item label="菜单名（拨号规则 app_chain 里引用，保存后不可改）" required>
           <el-input v-model="createForm.name" placeholder="例如 main_menu" class="font-mono"></el-input>
         </el-form-item>
+        <el-form-item label="增加 IVR 示例（可选模板）">
+          <el-select v-model="createForm.template" style="width:100%" @change="onTemplateChange">
+            <el-option v-for="t in TEMPLATES" :key="t.id" :value="t.id" :label="t.label"></el-option>
+          </el-select>
+          <div class="text-[11px] text-slate-400 mt-1 leading-4">
+            {{ createTemplate.desc }}
+            <span v-if="createTemplate.nodes.length > 1" class="text-slate-500">
+              （{{ createTemplate.nodes.length }} 节点）
+            </span>
+          </div>
+        </el-form-item>
         <el-form-item label="租户">
           <el-select v-model="createForm.tenant_id" style="width:100%" filterable>
             <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
@@ -148,8 +159,8 @@
           <el-input v-model="createForm.description" type="textarea" :rows="2" placeholder="可选"></el-input>
         </el-form-item>
         <div class="text-xs text-slate-400 leading-5">
-          创建后自动进入节点编排：默认一个 main 根节点（按 0 转前台 1000），语音在右上角「语音库」里按本菜单上传
-          （<code class="bg-slate-100 px-1 rounded">prompts/ivr/&lt;菜单名&gt;/</code>）。<br>
+          选择示例会自动生成一套可直接跑通的多级菜单（语音路径可创建后在「语音库」里替换）；
+          选“空白菜单”则只有一个 main 根节点（按 0 转前台 1000）。<br>
           支持多级菜单：节点上点 <i class="fa-solid fa-plus"></i> 逐层挂子菜单；需要“请输入分机号”时把节点类型改成<b>收号转接</b>。
         </div>
       </el-form>
@@ -245,18 +256,116 @@ import API from '@/api/client.js';
 import IvrMenuDesigner from '@/components/editors/IvrMenuDesigner.vue';
 
 const API_PATH = '/ivr-menus';
-const DEFAULT_NODES = JSON.stringify([{
-  name: 'main',
-  type: 'menu',
-  parent: '',
-  prompt: '',
-  initial_timeout_s: 5,
-  interdigit_timeout_s: 3,
-  max_retries: 3,
-  choices: [{ key: '0', act: 'transfer', arg: '1000' }],
-  timeout_action: { act: 'play', arg: 'ivr/timeout.wav' },
-  invalid_action: { act: 'play', arg: 'ivr/invalid.wav' },
-}]);
+
+/* ---- 新建 IVR 示例模板 ----
+ * 节点模型与设计器一致：type=menu/collect，parent 只用于树状展示，
+ * 运行期靠 choices(act=submenu,arg=节点名) 跳转；语音路径可创建后替换。 */
+function menuNode(name, parent, prompt, choices) {
+  return {
+    name,
+    type: 'menu',
+    parent: parent || '',
+    prompt: prompt || '',
+    initial_timeout_s: 5,
+    interdigit_timeout_s: 3,
+    max_retries: 3,
+    choices: choices || [],
+    timeout_action: { act: 'play', arg: 'ivr/timeout.wav' },
+    invalid_action: { act: 'play', arg: 'ivr/invalid.wav' },
+  };
+}
+function collectNode(name, parent, prompt, min, max, term, prefix) {
+  return {
+    name,
+    type: 'collect',
+    parent: parent || '',
+    prompt: prompt || '',
+    initial_timeout_s: 8,
+    interdigit_timeout_s: 4,
+    max_retries: 3,
+    collect_min_digits: min,
+    collect_max_digits: max,
+    collect_terminator: term,
+    collect_prefix: prefix || '',
+    choices: [],
+    timeout_action: { act: 'play', arg: 'ivr/timeout.wav' },
+    invalid_action: { act: 'play', arg: 'ivr/invalid.wav' },
+  };
+}
+const ch = (k, act, arg) => ({ key: k, act, arg });
+
+const TEMPLATES = [
+  {
+    id: 'blank',
+    label: '空白菜单（单节点）',
+    suggestName: '',
+    entry: 'main',
+    desc: '一个 main 根节点，按 0 转前台 1000，从零开始编排。',
+    nodes: [menuNode('main', '', '', [ch('0', 'transfer', '1000')])],
+  },
+  {
+    id: 'operator_l5',
+    label: '五级运营商示例（语言 → 业务 → 内容 → 收号）',
+    suggestName: 'ivr_demo_5level',
+    entry: 'main',
+    desc: 'main(语言) → cn/en(业务) → biz_personal(业务内容) → content_bill(明细) → ext_input(收号转接)，共 8 节点，含 * 返回上级；除 welcome.wav 外需在「语音库」上传示例语音。',
+    nodes: [
+      menuNode('main', '', 'ivr/welcome.wav', [
+        ch('1', 'submenu', 'cn'),
+        ch('2', 'submenu', 'en'),
+        ch('0', 'transfer', '1000'),
+      ]),
+      menuNode('cn', 'main', 'ivr/lang_cn.wav', [
+        ch('1', 'submenu', 'biz_personal'),
+        ch('2', 'submenu', 'biz_enterprise'),
+        ch('0', 'transfer', '1000'),
+        ch('*', 'submenu', 'main'),
+      ]),
+      menuNode('en', 'main', 'ivr/lang_en.wav', [
+        ch('1', 'submenu', 'biz_personal'),
+        ch('0', 'transfer', '1000'),
+        ch('*', 'submenu', 'main'),
+      ]),
+      menuNode('biz_personal', 'cn', 'ivr/biz_personal.wav', [
+        ch('1', 'submenu', 'content_bill'),
+        ch('2', 'submenu', 'content_plan'),
+        ch('0', 'transfer', '1000'),
+        ch('*', 'submenu', 'cn'),
+      ]),
+      menuNode('biz_enterprise', 'cn', 'ivr/biz_enterprise.wav', [
+        ch('1', 'transfer', '1002'),
+        ch('0', 'transfer', '1000'),
+        ch('*', 'submenu', 'cn'),
+      ]),
+      menuNode('content_bill', 'biz_personal', 'ivr/content_bill.wav', [
+        ch('1', 'submenu', 'ext_input'),
+        ch('2', 'transfer', '1001'),
+        ch('0', 'transfer', '1000'),
+        ch('*', 'submenu', 'biz_personal'),
+      ]),
+      menuNode('content_plan', 'biz_personal', 'ivr/content_plan.wav', [
+        ch('1', 'transfer', '1003'),
+        ch('0', 'transfer', '1000'),
+        ch('*', 'submenu', 'biz_personal'),
+      ]),
+      collectNode('ext_input', 'content_bill', 'ivr/ask_ext.wav', 2, 4, '#', ''),
+    ],
+  },
+  {
+    id: 'ext_input',
+    label: '总机 + 分机号输入',
+    suggestName: 'ivr_ext_input',
+    entry: 'main',
+    desc: '按 1 输入 2~4 位分机号（# 结束，满位自动转接），按 0 转前台 1000。',
+    nodes: [
+      menuNode('main', '', 'ivr/welcome.wav', [
+        ch('1', 'submenu', 'ext_input'),
+        ch('0', 'transfer', '1000'),
+      ]),
+      collectNode('ext_input', 'main', 'ivr/ask_ext.wav', 2, 4, '#', ''),
+    ],
+  },
+];
 
 const items = ref([]);
 const loading = ref(false);
@@ -267,8 +376,22 @@ const draft = ref(null);          // 当前编辑的菜单（含 id）
 const snapshot = ref('');         // 保存基线（脏检查）
 const tenantOptions = ref([]);
 const scopeTenant = ref(API.tenantId());
-const createForm = ref({ name: '', tenant_id: API.tenantId(), description: '' });
+const createForm = ref({ name: '', tenant_id: API.tenantId(), description: '', template: 'blank' });
 const search = ref('');
+
+const createTemplate = computed(() =>
+  TEMPLATES.find(t => t.id === createForm.value.template) || TEMPLATES[0]);
+
+// 切换示例：仅在该字段为空/仍是模板文案时才自动填充，避免覆盖用户输入
+function onTemplateChange(id) {
+  const t = TEMPLATES.find(x => x.id === id) || TEMPLATES[0];
+  if (!(createForm.value.name || '').trim() && t.suggestName)
+    createForm.value.name = t.suggestName;
+  const desc = (createForm.value.description || '').trim();
+  const isTplDesc = TEMPLATES.some(x => x.desc === desc);
+  if (!desc || isTplDesc)
+    createForm.value.description = t.desc;
+}
 
 /* ===== 语音库（按当前 IVR 菜单隔离：prompts/ivr/<menu>/） ===== */
 const menuPrompts = ref([]);
@@ -406,28 +529,31 @@ function select(row) {
 }
 
 function openCreate() {
-  createForm.value = { name: '', tenant_id: scopeTenant.value, description: '' };
+  createForm.value = { name: '', tenant_id: scopeTenant.value, description: '', template: 'blank' };
   showCreate.value = true;
 }
 
 async function doCreate() {
   const name = (createForm.value.name || '').trim();
   if (!name) { ElMessage.error('请填写菜单名'); return; }
+  const tpl = createTemplate.value;
   creating.value = true;
   try {
     const row = await API.post(API_PATH, {
       tenant_id: createForm.value.tenant_id,
       name,
       enabled: true,
-      entry_node: 'main',
-      nodes_json: DEFAULT_NODES,
+      entry_node: tpl.entry || 'main',
+      nodes_json: JSON.stringify(tpl.nodes),
       description: createForm.value.description || '',
     });
     showCreate.value = false;
     await load();
     const fresh = items.value.find(x => x.id === row.id);
     if (fresh) select(fresh);
-    ElMessage.success('已创建，开始编排节点');
+    ElMessage.success(tpl.id === 'blank'
+      ? '已创建，开始编排节点'
+      : `已按「${tpl.label}」创建，可直接改语音与节点`);
   } catch (e) {
     ElMessage.error('创建失败：' + (e.message || e));
   } finally { creating.value = false; }
