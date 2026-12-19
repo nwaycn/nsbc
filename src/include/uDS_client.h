@@ -83,6 +83,10 @@ int uds_send_session(const char *json);
 int uds_send_vad(const char *json);
 int uds_flush_now(void);
 
+/* 链路就绪查询：收到 nsbc-web HELLO_ACK 后返回 1，断链后回 0。
+ * 用于冷启动一次性指令（如注册表启动清空）判断是否该重发。 */
+int uds_client_link_up(void);
+
 /* ---- 同步命令请求（Web DB 实时查询，S2）----
  * 发 FT_CMD_REQ + ticket，阻塞等待匹配 ticket 的 FT_CMD_RSP。
  *   cmd_json:  {"cmd":"ext.ha1","user":"1001","realm":"nsbc.local"}

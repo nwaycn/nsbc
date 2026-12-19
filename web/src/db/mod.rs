@@ -71,6 +71,16 @@ use dialect::{
 };
 use schema::run_migrations;
 
+/// 当前 UTC 时间 → ISO 8601 文本，格式与 `dialect::ms_to_iso` 完全一致
+/// （"YYYY-MM-DDTHH:MM:SS.mmmZ"），用于和 registrations.expires_at 做同格式比较。
+fn iso_now_ms() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    ms_to_iso(ms).unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
+}
+
 /// Web sidecar persistence pool; None means NSBC_DB_DSN was not configured
 /// (CDR/audit degrade to 503).
 #[derive(Clone)]
@@ -678,17 +688,15 @@ impl Db {
         let limit = limit.clamp(1, 500);
         let offset = offset.max(0);
 
-        // expires_at is TEXT (ISO 8601) on all 3 backends; current-time literal
-        // must match backend's NOW()-as-text function.
-        let now_sql = match backend {
-            "sqlite"   => "datetime('now')",
-            "postgres" => "NOW()::text",
-            _          => "CAST(CURRENT_TIMESTAMP AS CHAR)", // mysql
-        };
-
-        let mut clauses: Vec<String> = vec![format!("expires_at > {now_sql}")];
-        let mut binds: Vec<String> = Vec::new();
-        let mut idx: u32 = 0;
+        // expires_at 是 TEXT ISO 8601（ms_to_iso 写入："2026-12-19T03:04:05.123Z"）。
+        // ★ 不能用数据库 now() 文本比较：sqlite 的 datetime('now') 产出
+        //   "2026-12-19 10:00:00"，与写入格式在分隔符上不同（'T' vs ' '），
+        //   导致「到期日与今天同一天」的行无条件判为活跃 → 过期/重启残留行
+        //   继续显示在线，直到跨日（最长约 24h）。统一用同格式 ISO 参数比较。
+        let now_iso = iso_now_ms();
+        let mut clauses: Vec<String> = vec!["expires_at > $1".to_string()];
+        let mut binds: Vec<String> = vec![now_iso];
+        let mut idx: u32 = 1;
 
         if let Some(kw) = keyword {
             // 复用同一 ${idx} 在 MySQL(?)/PG 占位符展开后数量不一致，每个字段独立占位
@@ -727,17 +735,45 @@ impl Db {
     pub async fn count_registrations(&self) -> Result<i64, sqlx::Error> {
         let Some(pool) = self.pool() else { return Ok(0); };
         let backend = self.backend();
-        let now_sql = match backend {
-            "sqlite"   => "datetime('now')",
-            "postgres" => "NOW()::text",
-            _          => "CAST(CURRENT_TIMESTAMP AS CHAR)",
-        };
-        let sql = fix_ph(
-            &format!("SELECT COUNT(*) FROM registrations WHERE expires_at > {now_sql}"),
-            backend,
-        );
-        sqlx::query_scalar::<_, i64>(&sql).fetch_one(pool).await
+        // 同 list_registrations：必须用写入侧同格式的 ISO 文本比较，
+        // 不能用 now()（'T' vs ' ' 会把同日过期的行算成在线）。
+        let sql = fix_ph("SELECT COUNT(*) FROM registrations WHERE expires_at > $1", backend);
+        sqlx::query_scalar::<_, i64>(&sql)
+            .bind(iso_now_ms())
+            .fetch_one(pool)
+            .await
             .map_err(|e| e.into())
+    }
+
+    /// 回收历史注册快照：`expires_at` 已过期超过 `grace_secs` 的行直接删除。
+    ///
+    /// ★ 为什么需要：DB 行的正常删除路径只有 loc_sweep → reg_push(expires=0)，
+    ///   即“内存里还有这条 binding 才能删”。nsbcd 重启后 loc_db 为空，
+    ///   重启前写入的行永远等不到 DELETE，只能靠本兜底定期回收。
+    ///   过期行何时删都安全，与 HA 角色无关（幂等）。
+    pub async fn purge_expired_registrations(&self, grace_secs: i64) -> Result<u64, sqlx::Error> {
+        let Some(pool) = self.pool() else { return Ok(0); };
+        let cutoff_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+            .saturating_sub((grace_secs.max(0) as u64) * 1000);
+        let Some(cutoff) = ms_to_iso(cutoff_ms) else { return Ok(0); };
+        let sql = fix_ph("DELETE FROM registrations WHERE expires_at < $1", self.backend());
+        let r = sqlx::query(&sql).bind(cutoff).execute(pool).await?;
+        Ok(r.rows_affected())
+    }
+
+    /// C 侧 ACTIVE 启动兜底：删除 `before_iso` 之前写入的注册快照。
+    ///
+    /// 语义：nsbcd 以 ACTIVE 启动且 loc_db 为空时，DB 里 updated_at 早于本次
+    /// 启动时间的行必然是已死进程留下的幽灵，需一次清空。用 `updated_at`
+    /// 边界而不是无条件 DELETE，保证「清空指令到达前刚重注册的行」不被误删。
+    pub async fn delete_registrations_before(&self, before_iso: &str) -> Result<u64, sqlx::Error> {
+        let Some(pool) = self.pool() else { return Ok(0); };
+        let sql = fix_ph("DELETE FROM registrations WHERE updated_at < $1", self.backend());
+        let r = sqlx::query(&sql).bind(before_iso).execute(pool).await?;
+        Ok(r.rows_affected())
     }
 
     /// runtime.write: append a call state change trajectory row (runtime_state table, INSERT only).

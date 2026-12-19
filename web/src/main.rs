@@ -574,6 +574,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // registrations 过期行兜底回收：C 侧 loc_sweep 只能删「内存里还存在」的绑定，
+    // nsbcd 重启后 loc_db 为空，重启前写入的行永远等不到 DELETE → 定期回收，
+    // 避免幽灵行永久堆积（过期行任何时刻删除都安全，与 HA 角色无关）。
+    if db.is_available() {
+        let db_purge = db.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(60));
+            tick.tick().await; // 跳过立即触发，等系统稳定
+            loop {
+                tick.tick().await;
+                match db_purge.purge_expired_registrations(120).await {
+                    Ok(n) if n > 0 => {
+                        tracing::debug!(rows = n, "expired registration rows purged");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "purge expired registrations failed"),
+                }
+            }
+        });
+    }
+
     let recording_root = std::path::PathBuf::from(&cfg.recording.path);
     // Ensure recording_root dir exists — nsbcd may not have created it yet when nsbc-web starts first.
     if !recording_root.exists() {

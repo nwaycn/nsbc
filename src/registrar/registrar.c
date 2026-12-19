@@ -84,6 +84,13 @@ struct reg_core {
      * 中间态不存在，双 CAS 竞态完全消除。 */
     _Atomic(token_state_t) state;
     uint64_t n_total, n_rej, n_thr;
+
+    /* ---- 冷启动 DB 注册表清空（幽灵在线兜底） ----
+     * boot 时刻（wall clock epoch ms）= 删除边界：updated_at 早于它的行
+     * 必然来自上一个已死进程；本进程启动后写入的行都晚于它，不受影响。
+     * db_clear_done: 0=待判断；1=已处理（已推送或无需推送）。 */
+    uint64_t db_clear_boot_ms;
+    int      db_clear_done;
 };
 
 static int tb_take(tbucket_t *b, uint32_t key, int cps, uint64_t now)
@@ -527,12 +534,97 @@ static int reg_repl_apply(void *ud, const repl_rec_t *rec)
     return NSBC_OK;
 }
 
+/* ---- 冷启动 DB 注册表清空（幽灵在线兜底） ----
+ *
+ * 背景：内存 loc_db 不落盘，DB registrations 行的正常删除路径只有
+ *   loc_sweep → reg_push(expires=0)。nsbcd 重启后 loc_db 为空，
+ *   重启前写入的行再也等不到 DELETE，而 UI 又按 expires_at 显示在线
+ *   → 幽灵在线。这里在「本机 ACTIVE 且 loc_db 为空」时推一次全量清空。
+ *
+ * HA 安全约束（关键）：
+ *   - 只有 ACTIVE 才发（STANDBY 绝不写库，避免把主机在线数据删掉）；
+ *   - 只有 loc_db 为空才发：切主场景 loc_db 已由 REPL_FULL/REPL_REG 重建，
+ *     DB 本来就一致，发了反而把在线用户显示成离线 → 直接标记已处理、不清；
+ *   - 删除边界用本进程 boot 时刻（updated_at < boot），启动后新注册/刷新的行
+ *     不会误删，清空指令与 REGISTER 的竞态天然消除。
+ * 时序：冷启动时 UDS 到 nsbc-web 的链路可能还没 HELLO_ACK，push 会被静默丢，
+ *   因此由 signaling 在启动后按 3s 周期快速重试（最多 40 次），
+ *   另外 60s sweep 也会兜底调用一次（HA 备机 promote 后仍有机会补发）。 */
+
+static uint64_t boot_epoch_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+/* epoch ms → "YYYY-MM-DDTHH:MM:SS.mmmZ"
+ * 必须与 Rust 侧 db::dialect::ms_to_iso 完全同格式 —— registrations.updated_at
+ * 是 TEXT，按字符串字典序比较，格式差异（'T' vs ' '）会让比较结果失真。 */
+static void iso_utc_ms(uint64_t ms, char *out, size_t cap)
+{
+    time_t secs = (time_t)(ms / 1000);
+    unsigned msec = (unsigned)(ms % 1000);
+    struct tm tm;
+    if (!gmtime_r(&secs, &tm)) {
+        snprintf(out, cap, "1970-01-01T00:00:00.000Z");
+        return;
+    }
+    snprintf(out, cap, "%04d-%02d-%02dT%02d:%02d:%02d.%03uZ",
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+             tm.tm_hour, tm.tm_min, tm.tm_sec, msec);
+}
+
+int reg_db_clear_tick(reg_core_t *r)
+{
+    if (!r) return 1;
+    if (r->db_clear_done) return 1;
+    /* STANDBY 绝不写库（与 reg_push 同一 role 门控） */
+    if (ha_role() != HA_ROLE_ACTIVE)
+        return 0;
+    /* loc_db 非空 = 本机已有权威状态（正常切主/FULL 已重建）→ 不需要清 */
+    if (loc_db_count(r->cfg.db) != 0) {
+        r->db_clear_done = 1;
+        llog(LOG_DEBUG, "reg", "boot clear skipped: loc_db non-empty");
+        return 1;
+    }
+    /* nsbc-web 链路未就绪 → push 会被静默丢，等下一次 tick */
+    if (!uds_client_link_up())
+        return 0;
+
+    r->db_clear_done = 1;
+    if (r->db_clear_boot_ms == 0)
+        return 1;
+
+    char before[40];
+    iso_utc_ms(r->db_clear_boot_ms, before, sizeof(before));
+
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return 1;
+    cJSON_AddStringToObject(o, "clear_before", before);
+    char *json = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (!json) return 1;
+    (void)uds_push("register_clear", json);
+    free(json);
+    llog(LOG_NOTICE, "reg",
+         "boot clear pushed: remove registrations updated_at < %s "
+         "(role=ACTIVE, loc_db empty)", before);
+    return 1;
+}
+
 int reg_core_create(const reg_cfg_t *cfg, reg_core_t **out)
 {
     reg_core_t *r = calloc(1, sizeof(*r));
     if (!r)
         return NSBC_NOMEM;
     r->cfg = *cfg;
+    /* 冷启动清空边界：本进程启动墙钟时间（见 reg_db_clear_tick） */
+    if (r->db_clear_boot_ms == 0) {
+        uint64_t bt = boot_epoch_ms();
+        if (bt > 0) r->db_clear_boot_ms = bt;
+    }
     if (r->cfg.min_expires <= 0)
         r->cfg.min_expires = 60;
     if (r->cfg.max_expires <= 0)

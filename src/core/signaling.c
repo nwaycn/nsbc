@@ -87,6 +87,8 @@ typedef struct sig_runtime {
     char *digest_secret;
     dp_ctx_t dp_ctx; /* Dialplan 规则集（热加载） */
     tw_node_t sweep_node;
+    tw_node_t boot_clear_node; /* 冷启动 DB 注册表清空：快速重试直到 UDS 链路就绪 */
+    int boot_clear_tries;
     tw_node_t cc_tick_node;   /* Phase 2：1s ACD/座席状态机 tick */
     char local_host[128]; /* 监听/SDP 广告地址 */
     char realm[128];
@@ -1952,7 +1954,47 @@ static void sweep_cb(uint64_t now_ms, void *arg)
     if (removed > 0)
         llog(LOG_DEBUG, "sig", "loc sweep removed %d expired bindings (Rust DELETE pushed)",
              removed);
+    /* 冷启动 DB 注册表清空：本机 ACTIVE、loc_db 为空、UDS 链路就绪时推一次，
+     * 清掉上一个进程遗留的幽灵在线行（STANDBY 自动跳过，切主 loc_db 非空也不清） */
+    (void)reg_db_clear_tick(s->reg);
     sweep_arm(s);
+}
+
+/* ---- 冷启动 DB 注册表清空：启动后 3s 起每 3s 快速重试，直到 UDS 链路就绪 ----
+ * push 是 fire-and-forget，nsbc-web 还没 HELLO_ACK 时发出去会被静默丢，
+ * 所以不能只在 init 里发一次。超过重试上限后交给 60s sweep 继续兜底
+ * （此时 db_clear_done 仍为 0，promote 成 ACTIVE 后仍有机会补发）。 */
+#define BOOT_CLEAR_FIRST_MS   3000
+#define BOOT_CLEAR_RETRY_MS   3000
+#define BOOT_CLEAR_MAX_TRIES  40
+
+static void boot_clear_cb(uint64_t now_ms, void *arg)
+{
+    sig_runtime_t *s = (sig_runtime_t *)arg;
+    if (!s || !s->reg)
+        return;
+    if (reg_db_clear_tick(s->reg))
+        return;   /* 已推送 / 无需推送（loc_db 非空） */
+    if (++s->boot_clear_tries >= BOOT_CLEAR_MAX_TRIES) {
+        llog(LOG_DEBUG, "sig",
+             "boot clear: stop fast retry after %d tries (role!=ACTIVE or UDS link down); "
+             "fallback to 60s sweep", s->boot_clear_tries);
+        return;
+    }
+    tw_node_init(&s->boot_clear_node);
+    int rc = tw_add(s->ctx->tw, &s->boot_clear_node, now_ms + BOOT_CLEAR_RETRY_MS,
+                    boot_clear_cb, s);
+    if (rc != NSBC_OK)
+        llog(LOG_WARN, "sig", "boot clear re-arm failed rc=%d", rc);
+}
+
+static void boot_clear_arm(sig_runtime_t *s)
+{
+    tw_node_init(&s->boot_clear_node);
+    int rc = tw_add(s->ctx->tw, &s->boot_clear_node,
+                    nsbc_now_ms() + BOOT_CLEAR_FIRST_MS, boot_clear_cb, s);
+    if (rc != NSBC_OK)
+        llog(LOG_WARN, "sig", "boot clear arm failed rc=%d", rc);
 }
 
 /* Phase 0: outreg_on_register_response_via_b2b 已搬到 outreg.c，
@@ -2617,6 +2659,7 @@ static int sig_start(struct nsbc_ctx *ctx)
     }
 
     sweep_arm(s);
+    boot_clear_arm(s);
     cc_tick_arm(s);
     llog(LOG_NOTICE, "sig",
          "signaling up udp=%s:%ld tcp=%ld tls=%d realm=%s media=%s",
@@ -2665,6 +2708,7 @@ static void sig_stop(struct nsbc_ctx *ctx)
     if (!s)
         return;
     tw_del(ctx->tw, &s->sweep_node);
+    tw_del(ctx->tw, &s->boot_clear_node);
     tw_del(ctx->tw, &s->cc_tick_node);
 
     /* Phase 0: 先卸载所有 hook（阻止新回调进来），再 destroy b2b/reg/bridge */

@@ -75,6 +75,14 @@ uint64_t reg_throttled(reg_core_t *r);
  * 由 reg_on_register 成功路径 + loc_sweep 过期扫描回调路径调用。 */
 void reg_push(const loc_binding_t *b, long expires_sec);
 
+/* 冷启动 DB 注册表清空 tick（建议启动后 3s 起快速重试，另外挂在 60s sweep 兜底）。
+ * 条件：HA 角色 ACTIVE && loc_db 为空 && UDS 链路就绪 → 推一次
+ * UDS "register_clear"（payload: {"clear_before":"<ISO>"}），Rust 侧删除
+ * registrations.updated_at < clear_before 的行（即上一个进程遗留的幽灵行）。
+ * STANDBY 直接跳过；切主时 loc_db 非空则标记已处理、不清。
+ * 返回值：1=已处理完毕（已推送 / 无需推送）；0=仍待重试（角色不是 ACTIVE 或链路未就绪）。 */
+int reg_db_clear_tick(reg_core_t *r);
+
 #ifdef __cplusplus
 }
 #endif

@@ -833,6 +833,9 @@ async fn dispatch_push<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
     let ok = match kind {
         "cdr" => submit_cdr(&state.db, &body),
         "register" => submit_register(&state.db, &body),
+        /* C 侧 ACTIVE 冷启动：清掉重启前遗留的注册快照（loc_db 为空 = DB 是唯一真相）。
+         * HA 场景由 C 侧 role 守卫保证只有 ACTIVE 才会发。 */
+        "register_clear" => clear_registrations_before(&state.db, &body).await,
         "runtime" => submit_runtime(&state.db, &body),
         "audit" => insert_audit(&state.db, &body).await,
         "session" => {
@@ -1116,6 +1119,26 @@ fn submit_register(db: &crate::db::Db, v: &serde_json::Value) -> Result<(), Stri
         transport,
     );
     Ok(())
+}
+
+/// C 侧 ACTIVE 冷启动兜底：清掉本进程启动前写入的注册快照（幽灵在线行）。
+/// payload: {"clear_before":"2026-12-19T03:04:05.123Z"}
+/// 只删 updated_at < clear_before 的行 —— 启动后新注册/刷新过的行不受影响。
+async fn clear_registrations_before(
+    db: &crate::db::Db,
+    v: &serde_json::Value,
+) -> Result<(), String> {
+    let before = v.get("clear_before").and_then(|x| x.as_str()).unwrap_or("");
+    if before.len() < 19 {
+        return Err("register_clear missing/invalid clear_before".into());
+    }
+    match db.delete_registrations_before(before).await {
+        Ok(n) => {
+            tracing::info!(rows = n, before, "register_clear: boot-time stale rows removed");
+            Ok(())
+        }
+        Err(e) => Err(format!("register_clear db err: {e}")),
+    }
 }
 
 fn submit_runtime(db: &crate::db::Db, v: &serde_json::Value) -> Result<(), String> {

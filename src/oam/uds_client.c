@@ -168,6 +168,11 @@ typedef struct {
     /* 上次收到帧时间戳（ms） —— heartbeat 超时检测用 */
     uint64_t         last_recv_ms;
 
+    /* 链路就绪标志：收到 FT_HELLO_ACK 置 1，连接断开置 0。
+     * 供业务侧判断「现在推 UDS 会不会被静默丢」——冷启动一次性指令
+     * （如注册表启动清空）需要等它变 1 再发。 */
+    _Atomic int      link_up;
+
     /* 总溢出丢弃计数（所有 shard 之和，暴露到 metrics） */
     volatile uint32_t ring_dropped;
 
@@ -316,6 +321,7 @@ static int dgram_send_locked(int fd, const uint8_t *buf, size_t len)
  * 两把锁不互斥时重连可能写到被复用/已关闭的 fd */
 static void mark_broken_locked(void)
 {
+    __atomic_store_n(&g.link_up, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < g.n_shards; i++)
         pthread_mutex_lock(&g.shards[i].send_lock);
     if (g.fd_push >= 0) { close(g.fd_push); g.fd_push = -1; }
@@ -338,6 +344,13 @@ static int uds_reconnect_both(void)
     g.backoff_ms = UDS_RECONNECT_BASE_MS;
     g.last_recv_ms = 0;
     return 0;
+}
+
+/* 链路是否就绪（收到 web HELLO_ACK 后为 1）。
+ * 业务侧一次性冷启动指令应在为 1 后再发，否则 push 会被静默丢弃。 */
+int uds_client_link_up(void)
+{
+    return __atomic_load_n(&g.link_up, __ATOMIC_ACQUIRE);
 }
 
 /* CMD 通道发 HELLO（用 cmd_lock 保护 fd_cmd 发送） */
@@ -733,6 +746,7 @@ static void dispatch_frame(const uint8_t *frame, size_t len)
         break;
     }
     case FT_HELLO_ACK:
+        __atomic_store_n(&g.link_up, 1, __ATOMIC_RELEASE);
         llog(LOG_NOTICE, "uds", "web hello_ack received (link up)");
         break;
     case FT_ACK:
