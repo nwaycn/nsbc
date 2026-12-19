@@ -48,6 +48,19 @@ where
 
 const MAX_UPLOAD_BYTES: usize = 8 * 1024 * 1024; /* 8 MB，8k mono wav 约 16KB/s */
 const INDEX_FILE: &str = ".index.json";
+const INDEX_TMP_FILE: &str = ".index.json.tmp";
+
+/// 进程内串行化 `.index.json` 的读-改-写：并发上传/删除同名菜单时，
+/// 两个请求都读到旧索引再各自回写会丢掉一条映射（文件多进程部署时仍需文件锁）。
+static INDEX_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn index_guard() -> std::sync::MutexGuard<'static, ()> {
+    INDEX_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        /* 中毒只影响显示名映射，继续用当前值而不是 panic */
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Serialize)]
 pub struct PromptFile {
@@ -157,16 +170,24 @@ fn index_path(dir: &Path) -> PathBuf {
 }
 
 fn read_index(dir: &Path) -> PromptIndex {
-    std::fs::read(index_path(dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    match std::fs::read(index_path(dir)) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            tracing::warn!(dir = %dir.display(), error = %e,
+                "ivr prompt index parse failed → 按空索引处理（显示名退化为随机存储名）");
+            PromptIndex::default()
+        }),
+        Err(_) => PromptIndex::default(),
+    }
 }
 
+/// 原子写：先写同目录临时文件再 rename 覆盖，进程崩溃/掉电不会留下半截 JSON
+/// （半截 JSON 会让 read_index 回退空索引 → 整份显示名映射丢失）。
 fn write_index(dir: &Path, idx: &PromptIndex) -> std::io::Result<()> {
     let data = serde_json::to_vec_pretty(idx)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    std::fs::write(index_path(dir), data)
+    let tmp = dir.join(INDEX_TMP_FILE);
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, index_path(dir))
 }
 
 /// 随机存储名（16 hex）：避免多级菜单/同名上传互相覆盖
@@ -365,10 +386,13 @@ async fn upload_new<C: CoreApi + Clone + Send + Sync + 'static>(
         .map_err(|e| ApiError::Db(format!("写 {}: {e}", dest.display())))?;
 
     // 索引写失败不致命：文件已落盘，列表会退化为显示随机名
-    let mut idx = read_index(&dir);
-    idx.files.insert(stored.clone(), IndexEntry { display: q.name.clone() });
-    if let Err(e) = write_index(&dir, &idx) {
-        tracing::warn!(dir = %dir.display(), error = %e, "ivr prompt index write failed");
+    {
+        let _g = index_guard();
+        let mut idx = read_index(&dir);
+        idx.files.insert(stored.clone(), IndexEntry { display: q.name.clone() });
+        if let Err(e) = write_index(&dir, &idx) {
+            tracing::warn!(dir = %dir.display(), error = %e, "ivr prompt index write failed");
+        }
     }
 
     let (sr, ch, bits, warnings) = wav_warnings(&dest);
@@ -443,10 +467,13 @@ async fn delete_one<C: CoreApi + Clone + Send + Sync + 'static>(
     }
     std::fs::remove_file(&target)
         .map_err(|e| ApiError::Db(format!("删除 {}: {e}", target.display())))?;
-    let mut idx = read_index(&dir);
-    if idx.files.remove(&name).is_some() {
-        if let Err(e) = write_index(&dir, &idx) {
-            tracing::warn!(dir = %dir.display(), error = %e, "ivr prompt index write failed");
+    {
+        let _g = index_guard();
+        let mut idx = read_index(&dir);
+        if idx.files.remove(&name).is_some() {
+            if let Err(e) = write_index(&dir, &idx) {
+                tracing::warn!(dir = %dir.display(), error = %e, "ivr prompt index write failed");
+            }
         }
     }
     tracing::info!(path = %target.display(), "ivr prompt deleted");

@@ -1394,7 +1394,9 @@ static void ivr_glue_start_sweep(void)
     llog(LOG_INFO, "ivr", "glue sweep started (%dms)", IVR_SWEEP_MS);
 }
 
-static void ivr_glue_register(void *call_key, ivr_sess_t *s)
+/* 返回 1=已入活跃表；0=表满（调用方必须拒绝本次 IVR，否则 sweep 不接管 →
+ * 既不播提示音也不触发超时，主叫只会听到静音直到自己挂断）。 */
+static int ivr_glue_register(void *call_key, ivr_sess_t *s)
 {
     ivr_glue_ensure_lock();
     pthread_mutex_lock(&g_ivr_glue_lock);
@@ -1407,11 +1409,12 @@ static void ivr_glue_register(void *call_key, ivr_sess_t *s)
             g_ivr_glue[i].was_playing    = 0;
             g_ivr_glue[i].relay_deadline = nsbc_now_ms() + IVR_RELAY_WAIT_MS;
             pthread_mutex_unlock(&g_ivr_glue_lock);
-            return;
+            return 1;
         }
     }
     pthread_mutex_unlock(&g_ivr_glue_lock);
     llog(LOG_WARN, "ivr", "glue table full (%d) call=%p", IVR_GLUE_MAX, call_key);
+    return 0;
 }
 
 /* 从活跃表摘除 + 清 call->ivr_sess + 临时引用（调用方持锁）。
@@ -1631,7 +1634,14 @@ static app_rc_t app_ivr(app_ctx_t *c, const char *data, void *ud)
 
     /* 3. ★ 关键：存到 call->ivr_sess —— media_bridge 靠这个喂 DTMF */
     call->ivr_sess = sess;
-    ivr_glue_register(c->call_key, sess);
+    if (!ivr_glue_register(c->call_key, sess)) {
+        /* 活跃表满：sweep 不会接管这条会话（无放音/无超时/永不挂机），
+         * 与其让主叫听静音挂着，不如直接拒绝本条 IVR 流程（上层回错误应答）。 */
+        call->ivr_sess = NULL;
+        ivr_session_end(sess);
+        llog(LOG_WARN, "ivr", "glue table full → reject menu=%s call=%p", menu, call);
+        return APP_RC_FAILED;
+    }
     ivr_glue_start_sweep();
 
     llog(LOG_INFO, "ivr", "★IVR START call=%p menu=%s entry=%s tenant=%s",
