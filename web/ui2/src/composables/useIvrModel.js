@@ -191,19 +191,48 @@ export function buildTree(list) {
     }
   }
 
-  const childrenOf = new Map();
   const parentOf = new Map();
-  const roots = [];
+  const derived = new Set();   // 来自 inbound 兜底的父级（环冲突时优先断开这一条）
   for (const n of named) {
     let p = n.parent;
-    if (!p || p === n.name || !byName.has(p)) p = inbound.get(n.name) || '';
-    if (p && p !== n.name && byName.has(p)) {
+    if (!p || p === n.name || !byName.has(p)) {
+      p = inbound.get(n.name) || '';
+      if (p) derived.add(n.name);
+    }
+    if (p && p !== n.name && byName.has(p)) parentOf.set(n.name, p);
+    else parentOf.set(n.name, '');
+  }
+
+  /* 断环：派生父级会和显式父级互相咬住。
+     典型：入口 main 的 parent 为空，子菜单 sales 的“* 返回上级”指回 main
+     ⇒ inbound(main)=sales ⇒ parentOf: main→sales→main。
+     不断开的话 nodePath 会沿环跑满 guard 次数，面包屑出现 main sales main sales… 的重复串。 */
+  for (const start of parentOf.keys()) {
+    const chain = [];
+    const seen = new Set();
+    let cur = start;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      chain.push(cur);
+      cur = parentOf.get(cur) || '';
+    }
+    if (!cur) continue;                                    // 走到根，无环
+    const ring = chain.slice(chain.indexOf(cur));          // 环上的节点（顺序即父级方向）
+    const victim = ring.find(x => derived.has(x)) || ring[ring.length - 1];
+    parentOf.set(victim, '');
+    derived.delete(victim);
+  }
+
+  const childrenOf = new Map();
+  const roots = [];
+  for (const n of named) {
+    const p = parentOf.get(n.name) || '';
+    if (p && byName.has(p)) {
       if (!childrenOf.has(p)) childrenOf.set(p, []);
       childrenOf.get(p).push(n);
-      parentOf.set(n.name, p);
     } else {
-      roots.push(n);
       parentOf.set(n.name, '');
+      roots.push(n);
     }
   }
   return { byName, childrenOf, parentOf, roots };
@@ -275,9 +304,10 @@ export function reachableFrom(list, entryName) {
 export function nodePath(list, name) {
   const { byName, parentOf } = buildTree(list);
   const out = [];
+  const seen = new Set();   // buildTree 已断环，这里再兜一层：数据异常时也不能重复上溯
   let cur = byName.get(name);
-  let guard = 0;
-  while (cur && guard++ < 64) {
+  while (cur && !seen.has(cur.name)) {
+    seen.add(cur.name);
     out.unshift(cur.name);
     const p = parentOf.get(cur.name) || '';
     cur = p ? byName.get(p) : null;
