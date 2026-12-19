@@ -170,7 +170,7 @@ $ruleBody = @{
     action_json = "{}"
     app_chain = $appChain
     enabled = $true
-    description = "IVR 入口：$RuleNumber → $MenuName（target=local:ivr：183 早期媒体放提示音，选键转分机时才接 B 腿/200 OK）"
+    description = "IVR 入口：$RuleNumber → $MenuName（target=local:ivr：200 OK 接通后放提示音收号，选键发 REFER 转分机）"
 }
 $rules = Invoke-Api -Method GET -Path "/dialplan-rules?keyword=$RuleNumber" -Token $token
 $r = @($rules.items) | Where-Object { $_.name -eq $ruleBody.name } | Select-Object -First 1

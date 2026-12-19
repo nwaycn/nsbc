@@ -55,16 +55,33 @@ int dtmf_rx_on_rfc4733(dtmf_rx_t *r, const rtp_dtmf_t *d, dtmf_event_t *out)
           : '\0';
     if (digit == '\0' || !dtmf_digit_valid(digit, 1))
         return NSBC_PROTO;
-    /* TODO(P0)：同号 duration 单调去重重传；换号未 end 丢弃/记异常；
-     * end=1 且 duration≥40ms 出完整事件。粗骨架仅回填。 */
     memset(out, 0, sizeof(*out));
     out->digit = digit;
     out->volume = d->volume;
     out->duration_ms = d->duration;
     out->end = d->end;
     out->src = DTMF_SRC_RFC4733;
-    (void)r;
-    return d->end ? 1 : 0;
+
+    /* RFC 4733 收端去重：按键期间(duration 递增, end=0)不出事件；
+     * 结束包(end=1)只出一次 —— 对端会重传 3 个 end 包(duration 不变)，
+     * 若每次都上送，IVR 会把一次按键当成多次（例如子菜单跳转后
+     * 立即又在子菜单里触发同一按键的转接）。 */
+    if (digit != r->cur) {
+        r->cur = digit;
+        r->cur_dur = 0;
+        r->armed = 0;
+    }
+    if (d->duration > r->cur_dur)
+        r->cur_dur = d->duration;
+    if (!d->end) {
+        r->armed = 0;
+        return 0;
+    }
+    if (r->armed && d->duration <= r->last.duration_ms)
+        return 0;   /* 同一按键的 end 重传 */
+    r->armed = 1;
+    r->last = *out;
+    return 1;
 }
 
 int dtmf_rx_on_pcm(dtmf_rx_t *r, const int16_t *pcm, size_t samples, int rate, dtmf_event_t *out)

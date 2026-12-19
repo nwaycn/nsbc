@@ -98,7 +98,6 @@ export default {
   "Follow system": "跟随系统",
   "Light mode": "亮色模式",
   "Dark mode": "深色模式",
-  "Legacy UI": "旧版 UI",
   "Default": "默认",
   "Delete": "删除",
   "Destination / call-url": "被叫号 / call-url",

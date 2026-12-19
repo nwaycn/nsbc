@@ -175,6 +175,7 @@ fn api_router<C: CoreApi + Clone + 'static>(st: Arc<AppState<C>>) -> Router {
         .merge(routes::time_groups::router())
         .merge(routes::queues::router())
         .merge(routes::ivr_menus::router())
+        .merge(routes::ivr_prompts::router())
         .merge(routes::config::router())
         .merge(routes::calls::router())
         .merge(routes::registrations::router())

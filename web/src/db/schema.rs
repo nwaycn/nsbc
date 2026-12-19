@@ -2977,5 +2977,85 @@ sqlx::query(acct_ddl).execute(pool).await?;
         tracing::info!("📞 dialplan_rules: seeded default AI entry (9999 → local:ai, app_chain=[ai], prio=0)");
     }
 
+    // ================ 默认 IVR（分机拨 3000）种子 ================
+    // 首次启动（ivr_menus 为空）自动创建 main_menu + 拨号规则 ^3000$ → local:ivr。
+    // 语音文件：nsbcd 工作目录 prompts/ivr/*.wav（仓库自带 prompts/ivr/，由
+    // scripts/gen_ivr_prompts.ps1 生成），节点 prompt 用相对路径 ivr/xxx.wav，
+    // C 侧解析顺序 <data_dir>/prompts/ivr/xxx.wav → <cwd>/prompts/ivr/xxx.wav。
+    // 分机号取自默认分机段 1000-1019：0=前台 1000，销售 1001/1002，
+    // 技术支持 1003/1004，总机 1008。
+    let ivr_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ivr_menus")
+        .fetch_one(pool).await.unwrap_or((0,));
+    if ivr_count.0 == 0 {
+        let nodes_json = concat!(
+            r#"[{"name":"main","prompt":"ivr/welcome.wav","initial_timeout_s":5,"interdigit_timeout_s":3,"max_retries":3,"#,
+            r#""choices":[{"key":"1","act":"submenu","arg":"sales"},{"key":"2","act":"submenu","arg":"support"},"#,
+            r#"{"key":"3","act":"submenu","arg":"operator"},{"key":"0","act":"transfer","arg":"1000"},"#,
+            r#"{"key":"9","act":"play","arg":"ivr/goodbye.wav"},{"key":"*","act":"submenu","arg":"main"}],"#,
+            r#""timeout_action":{"act":"play","arg":"ivr/timeout.wav"},"invalid_action":{"act":"play","arg":"ivr/invalid.wav"}},"#,
+            r#"{"name":"sales","prompt":"ivr/menu_sales.wav","initial_timeout_s":5,"interdigit_timeout_s":3,"max_retries":3,"#,
+            r#""choices":[{"key":"1","act":"transfer","arg":"1001"},{"key":"2","act":"transfer","arg":"1002"},"#,
+            r#"{"key":"0","act":"submenu","arg":"main"}],"#,
+            r#""timeout_action":{"act":"play","arg":"ivr/timeout.wav"},"invalid_action":{"act":"play","arg":"ivr/invalid.wav"}},"#,
+            r#"{"name":"support","prompt":"ivr/menu_support.wav","initial_timeout_s":5,"interdigit_timeout_s":3,"max_retries":3,"#,
+            r#""choices":[{"key":"1","act":"transfer","arg":"1003"},{"key":"2","act":"transfer","arg":"1004"},"#,
+            r#"{"key":"0","act":"submenu","arg":"main"}],"#,
+            r#""timeout_action":{"act":"play","arg":"ivr/timeout.wav"},"invalid_action":{"act":"play","arg":"ivr/invalid.wav"}},"#,
+            r#"{"name":"operator","prompt":"ivr/menu_operator.wav","initial_timeout_s":5,"interdigit_timeout_s":3,"max_retries":3,"#,
+            r#""choices":[{"key":"1","act":"transfer","arg":"1008"},{"key":"2","act":"transfer","arg":"1000"},"#,
+            r#"{"key":"0","act":"submenu","arg":"main"}],"#,
+            r#""timeout_action":{"act":"play","arg":"ivr/timeout.wav"},"invalid_action":{"act":"play","arg":"ivr/invalid.wav"}}]"#,
+        );
+        let seed_ivr = match backend {
+            "postgres" =>
+                "INSERT INTO ivr_menus (tenant_id, name, enabled, entry_node, nodes_json, \
+                 timeout_sec, max_attempts, description) \
+                 VALUES (1, $1, 1, $2, $3, 5, 3, $4) \
+                 ON CONFLICT (tenant_id, name) DO NOTHING",
+            "mysql" =>
+                "INSERT IGNORE INTO ivr_menus (tenant_id, name, enabled, entry_node, nodes_json, \
+                 timeout_sec, max_attempts, description) \
+                 VALUES (1, ?, 1, ?, ?, 5, 3, ?)",
+            _ =>
+                "INSERT OR IGNORE INTO ivr_menus (tenant_id, name, enabled, entry_node, nodes_json, \
+                 timeout_sec, max_attempts, description) \
+                 VALUES (1, $1, 1, $2, $3, 5, 3, $4)",
+        };
+        let _ = sqlx::query(seed_ivr)
+            .bind("main_menu").bind("main").bind(nodes_json)
+            .bind("默认 IVR 主菜单 — 分机拨 3000 进入（首次启动自动创建，语音在 prompts/ivr/）")
+            .execute(pool).await;
+        tracing::info!("☎️ ivr_menus: seeded default menu 'main_menu' (entry=main, 4 nodes, prompts=prompts/ivr/)");
+    }
+
+    // 拨号规则种子：^3000$ → local:ivr（app_chain 指定菜单名）
+    // ★ prio=0：比通用分机规则 ^\d{4}$(prio=10) 先命中，否则 3000 会被当成普通分机。
+    let ivr_dp_count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM dialplan_rules WHERE match_expr='^3000$' AND target='local:ivr'"
+    ).fetch_one(pool).await.unwrap_or((0,));
+    if ivr_dp_count.0 == 0 {
+        let seed_ivr_dp = match backend {
+            "postgres" =>
+                "INSERT INTO dialplan_rules
+                    (tenant_id, name, profile_name, match_expr, caller_match, prio, strip, target,
+                     action_json, app_chain, enabled, description)
+                 VALUES
+                    (1, '默认 IVR 入口 3000', 'internal', '^3000$', '', 0, 0, 'local:ivr',
+                     '{}', '[{\"app\":\"ivr\",\"data\":\"main_menu\"}]', 1,
+                     '首次启动自动创建 — 分机拨 3000 进入 IVR（依赖 ivr_menus.main_menu 与 prompts/ivr/ 语音文件）')
+                 ON CONFLICT (tenant_id, name) DO NOTHING",
+            _ =>
+                "INSERT OR IGNORE INTO dialplan_rules
+                    (tenant_id, name, profile_name, match_expr, caller_match, prio, strip, target,
+                     action_json, app_chain, enabled, description)
+                 VALUES
+                    (1, '默认 IVR 入口 3000', 'internal', '^3000$', '', 0, 0, 'local:ivr',
+                     '{}', '[{\"app\":\"ivr\",\"data\":\"main_menu\"}]', 1,
+                     '首次启动自动创建 — 分机拨 3000 进入 IVR（依赖 ivr_menus.main_menu 与 prompts/ivr/ 语音文件）')",
+        };
+        let _ = sqlx::query(seed_ivr_dp).execute(pool).await;
+        tracing::info!("☎️ dialplan_rules: seeded default IVR entry (3000 → local:ivr, app_chain=[ivr:main_menu], prio=0)");
+    }
+
     Ok(())
 }

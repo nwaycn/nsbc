@@ -14,7 +14,6 @@
 #include "media_bridge.h"
 #include "playback_engine.h"
 #include "queue.h"
-#include "reactor.h"
 #include "recording.h"
 #include "sip_profile.h"
 #include "ws_listener.h"
@@ -999,16 +998,16 @@ int b2b_queue_abort(b2b_call_t *call, int status)
 }
 
 /* ==================================================================
- * IVR 单腿早期媒体（target=local:ivr）：A 腿 183+EARLY，
- * 提示音按 A offer 协商 PT 播放；选键转分机用 A 的 INVITE 事务建 B 腿，
- * 分机应答时走正常 200 OK 流程，早期媒体无缝转成通话。
+ * IVR（target=local:ivr，A 腿 200 OK 应答后）：
+ *   b2b_play_to_a —— 按 A 腿协商出的 G.711 PT 放提示音
+ *   转分机由 b2b_refer_to_ua 发 REFER 给主叫话机完成（见 b2b_xfer.c）
  * ==================================================================*/
 
 /* 向 A 腿放提示音（不改变腿状态；只碰 pb 引擎，可从时间轮/媒体线程调用） */
 int b2b_play_to_a(b2b_call_t *call, const char *wav, int loop)
 {
     if (!call || !wav || !wav[0]) return NSBC_INVAL;
-    /* PT 选择与 early_media 完全一致：A offer 顺序第一个可编码 G.711 */
+    /* PT 选择与 early_media 一致：优先 A offer，其次 200 OK 的 answer SDP */
     int pt = b2b__em_pick_play_pt(call->leg[0].offer);
     if (pt < 0 && call->leg[0].answer_len > 0)
         pt = b2b__em_pick_play_pt(call->leg[0].answer);
@@ -1018,68 +1017,6 @@ int b2b_play_to_a(b2b_call_t *call, const char *wav, int loop)
                          pt, 0 /* stop_on_answer */, NULL);
     llog(LOG_INFO, "b2b", "play_to_a call=%p pt=%d loop=%d rc=%d wav=%s",
          (void *)call, pt, loop, rc, wav);
-    return rc;
-}
-
-typedef struct {
-    char callid[DLG_CALLID_MAX];
-    char dest[256];
-} ivr_xfer_arg_t;
-
-/* SIP 线程内执行：callid 重查（跨线程期间呼叫可能已销毁）+ resolve + 建 B 腿 */
-static int ivr_xfer_task(void *arg)
-{
-    ivr_xfer_arg_t *a = (ivr_xfer_arg_t *)arg;
-    nsbc_ctx_t *ctx = nsbc_get_ctx();
-    nsbc_sa_t bd;
-    char ruri[B2B_HDR_MAX] = "";
-    char to[B2B_HDR_MAX] = "";
-    b2b_call_t *c;
-
-    if (!ctx || !ctx->b2b) { free(a); return NSBC_NOTSUP; }
-    B2B_CALL_GUARD(_cg, (b2b_core_t *)ctx->b2b, a->callid, strlen(a->callid));
-    c = _cg.c;
-    if (!c) { free(a); return NSBC_NOENT; }
-
-    memset(&bd, 0, sizeof(bd));
-    int rc = b2b_resolve_dst((b2b_core_t *)ctx->b2b, a->dest, strlen(a->dest),
-                             &bd, ruri, sizeof(ruri), to, sizeof(to), NULL);
-    if (rc != NSBC_OK) {
-        llog(LOG_WARN, "b2b", "ivr_transfer: resolve '%s' rc=%d", a->dest, rc);
-        free(a);
-        return rc;
-    }
-    sip_txn_t *t = NULL;
-    call_lock(c);
-    if (!c->dead) t = c->leg[0].inv_txn;
-    call_unlock(c);
-    if (!t) {
-        llog(LOG_WARN, "b2b", "ivr_transfer: no A inv_txn call=%p dest=%s",
-             (void *)c, a->dest);
-        free(a);
-        return NSBC_NOENT;
-    }
-    llog(LOG_NOTICE, "b2b", "ivr_transfer call=%p dest=%s ruri=%s → B leg",
-         (void *)c, a->dest, ruri);
-    b2b__start_b_leg(c, t, bd, ruri, to);
-    free(a);
-    return NSBC_OK;
-}
-
-/* IVR 选键转分机：可从时间轮/媒体线程调用（内部投递到 reactor 执行） */
-int b2b_ivr_transfer(b2b_call_t *call, const char *dest)
-{
-    if (!call || !dest || !dest[0] || strlen(dest) > 255) return NSBC_INVAL;
-    nsbc_ctx_t *ctx = nsbc_get_ctx();
-    if (!ctx || !ctx->b2b) return NSBC_NOTSUP;
-    ivr_xfer_arg_t *a = (ivr_xfer_arg_t *)calloc(1, sizeof(*a));
-    if (!a) return NSBC_NOMEM;
-    snprintf(a->callid, sizeof(a->callid), "%s", call->leg[0].callid);
-    snprintf(a->dest, sizeof(a->dest), "%s", dest);
-    if (!ctx->re) return ivr_xfer_task(a);   /* 无 reactor（单测）：就地执行 */
-    int rc = reactor_call(ctx->re, ivr_xfer_task, a);
-    if (rc == NSBC_AGAIN || rc == NSBC_NOSPC || rc == NSBC_SHUTDOWN)
-        free(a);   /* 任务未执行：回收参数（其他 rc 表示任务已执行并自行释放） */
     return rc;
 }
 

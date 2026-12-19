@@ -139,9 +139,9 @@ elif command -v docker >/dev/null 2>&1; then
     run_docker_build
 else
     msg=$(cat <<'EOF'
-⚠️  跳过构建新版控制台 UI2（web/static/ui2）：本机既未安装 Node >= 18，也未安装 Docker。
-   不影响核心 nsbcd、边车 nsbc-web 与旧版控制台（/）正常运行。
-   如需启用新版控制台（/ui2/），任选其一即可：
+⚠️  跳过构建控制台 UI2（web/static/ui2）：本机既未安装 Node >= 18，也未安装 Docker。
+   不影响核心 nsbcd 与边车 nsbc-web 的 API，但控制台页面（/ 及 /ui2/）将无法打开。
+   如需启用控制台，任选其一即可：
      1) 安装 Docker 后执行：make build-webui
      2) 安装 Node 20+（如 apt/dnf/nvm）后执行：make build-webui
      3) 或直接使用 Docker / .deb / .rpm / 离线 Tarball（已内置编译好的 UI2）

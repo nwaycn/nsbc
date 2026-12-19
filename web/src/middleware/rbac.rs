@@ -62,6 +62,7 @@ fn required_level(method: &Method, path: &str) -> Role {
     // unaffected by method difference.
     let get_nested_readonly = method == Method::GET
         && (item.starts_with("recordings/")
+            || item.starts_with("ivr-prompts/")
             || ["calls/", "config/"].into_iter().any(|p| {
                 item.strip_prefix(p)
                     .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
@@ -95,6 +96,7 @@ fn required_level(method: &Method, path: &str) -> Role {
                     | "rates"
                     | "queues"
                     | "ivr-menus"
+                    | "ivr-prompts"
                     | "sip-profiles"
                     | "dialplan-rules"
                     | "sounds"

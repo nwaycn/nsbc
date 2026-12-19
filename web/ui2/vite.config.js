@@ -3,7 +3,7 @@ import vue from '@vitejs/plugin-vue';
 import { fileURLToPath, URL } from 'node:url';
 
 // 构建产物直接落到 web/static/ui2/ —— Rust 侧 static_files.rs 运行时从磁盘读，
-// 因此新 UI 与旧 UI（web/static/index.html）可以并存，靠 ?ui=v2 参数切换。
+// 旧版静态控制台已下线，根路径 / 会 302 跳到 /ui2/。
 export default defineConfig({
   plugins: [vue()],
   base: '/ui2/',

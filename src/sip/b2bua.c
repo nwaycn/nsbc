@@ -914,6 +914,7 @@ static void call_destroy(b2b_call_t *c)
             dlg_close(co->cfg.dlg, c->leg[i].dlg);
     }
     leg_txn_detach(&c->refer_txn);
+    b2b_refer_fallback_cancel(c);
     leg_txn_detach(&c->cancel_wait_inv);
     leg_txn_detach(&c->prack_txn);
     /* RFC 3515 转接临时 C 腿：未 adopt 前仍需清理，避免 dlg/txn 泄漏。 */
@@ -2086,6 +2087,9 @@ static void finish_with_a_response(b2b_call_t *c, int status,
                                    const char *body, size_t bodylen);
 static void send_cancel_req(b2b_call_t *c, int leg);
 static void send_bye_leg(b2b_call_t *c, int leg);
+/* IVR 服务端转接（REFER 被拒兜底）：REFER 响应回调里按 callid 重查后补 B 腿 */
+static int b2b_transfer_attach_bid(b2b_core_t *co, const char *callid,
+                                   const char *dest);
 static int build_dlg_req(b2b_core_t *co, b2b_leg_t *l,
                          sip_method_t method, long cseq, const char *ruri,
                          const char *to_with_tag, const char *branch,
@@ -2231,6 +2235,16 @@ static void respond_a(b2b_call_t *c, int status, const char *body,
 {
     b2b_core_t *co = c->core;
     b2b_leg_t *a = &c->leg[0];
+    /* A 腿已 200 确认（IVR 服务端转接补 B 腿期间，B 的 1xx/2xx 也会走到这里）：
+     * 除 A 自己发起、仍需应答的 IST（re-INVITE/UPDATE）外，一律不再向 A 发响应。
+     * 否则会在已完成的 INVITE 事务上重发 200/1xx，重新 arm Timer G/H → 32s 必挂。 */
+    if (c->a_final >= 200 &&
+        !(a->srv_txn && txn_kind(a->srv_txn) == TXN_IST)) {
+        llog(LOG_DEBUG, "b2b",
+             "respond_a skip: A 已确认(a_final=%d) st=%d cid=%s",
+             c->a_final, status, a->callid);
+        return;
+    }
     /* ★ Timer H 误挂断修复（层1）：srv_txn 是 re-INVITE/MESSAGE/INFO 的
      * 延迟响应槽，正常情况下处理完即为 NULL；但它也可能残留一条已
      * CONFIRMED 的旧 IST（Timer G/H 已停、无法再被 ACK 确认）。若无条件
@@ -3586,6 +3600,56 @@ static int uac_invite_follow_redirect(b2b_call_t *c, int lg,
 }
 
 /* ------------------------------------------------------------------ */
+/* REFER 回退看门狗：话机不回终响应 / 回 2xx 却不执行时，自动服务端转接   */
+/* ------------------------------------------------------------------ */
+static void refer_fallback_expire_cb(uint64_t cb_now, void *arg)
+{
+    b2b_call_t *c = (b2b_call_t *)arg;
+    (void)cb_now;
+    if (!c || c->magic != B2B_CALL_MAGIC) return;
+    b2b_core_t *co = c->core;
+    if (!co) return;
+
+    char dest[sizeof(c->ivr_xfer_dest)];
+    char cid[DLG_CALLID_MAX];
+    call_lock(c);
+    c->refer_fallback_armed = 0;
+    if (c->dead || !c->ivr_xfer_dest[0] ||
+        c->leg[0].state != LEG_CONFIRMED || c->leg[1].state != LEG_IDLE) {
+        call_unlock(c);
+        return;
+    }
+    snprintf(dest, sizeof(dest), "%s", c->ivr_xfer_dest);
+    snprintf(cid, sizeof(cid), "%s", c->leg[0].callid);
+    call_unlock(c);
+
+    llog(LOG_NOTICE, "b2b",
+         "REFER 看门狗超时（话机未完成转接）→ 服务端转接 dest=%s cid=%s",
+         dest, cid);
+    (void)b2b_transfer_attach_bid(co, cid, dest);
+}
+
+void b2b_refer_fallback_arm(b2b_call_t *c, int delay_ms)
+{
+    if (!c || !c->core || !c->core->cfg.tw) return;
+    tw_del(c->core->cfg.tw, &c->refer_fallback_node);
+    uint64_t dl = now_ms() + (uint64_t)(delay_ms > 0 ? delay_ms : 1);
+    if (tw_add(c->core->cfg.tw, &c->refer_fallback_node, dl,
+               refer_fallback_expire_cb, c) == NSBC_OK) {
+        c->refer_fallback_armed = 1;
+        llog(LOG_INFO, "b2b", "REFER 看门狗 armed %dms cid=%s",
+             delay_ms, c->leg[0].callid);
+    }
+}
+
+void b2b_refer_fallback_cancel(b2b_call_t *c)
+{
+    if (!c || !c->core || !c->core->cfg.tw) return;
+    tw_del(c->core->cfg.tw, &c->refer_fallback_node);
+    c->refer_fallback_armed = 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* 客户端事务事件（B 腿 / 转发请求的响应）                               */
 /* ------------------------------------------------------------------ */
 static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
@@ -3674,6 +3738,43 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         }
         leg_txn_store(&c->prack_txn, NULL);
         call_unlock(c);
+        return;
+    }
+
+    /* ===== IVR REFER（b2b_refer_to_ua）客户端事务响应 =====
+     *   2xx → 话机自行完成转接（后续会 BYE 原 dialog），无需处理；
+     *   3xx/4xx/5xx（典型 405/501 不支持 REFER）→ 回退服务端转接：
+     *     给已 200 应答的 A 腿补 B 腿（originate 分机）+ 媒体桥接。 */
+    if (t == c->refer_txn && ev != TXN_EV_TERMINATED) {
+        llog(LOG_INFO, "b2b", "REFER txn ev=%d st=%d cid=%s",
+             (int)ev, m ? m->status : 0, c->leg[0].callid);
+    }
+    if (t == c->refer_txn && (ev == TXN_EV_FINAL || ev == TXN_EV_TIMEOUT)) {
+        int st = (ev == TXN_EV_TIMEOUT) ? 408 : (m ? m->status : 0);
+        char xdest[sizeof(c->ivr_xfer_dest)];
+        char cid[DLG_CALLID_MAX];
+        snprintf(xdest, sizeof(xdest), "%s", c->ivr_xfer_dest);
+        snprintf(cid, sizeof(cid), "%s", c->leg[0].callid);
+        leg_txn_store(&c->refer_txn, NULL);
+        b2b_refer_fallback_cancel(c);
+        /* 2xx 只代表话机“收下了” REFER，不代表真的发起了新呼叫：
+         * 再挂一个宽限看门狗，到点仍未 BYE/转接就由服务端补 B 腿。 */
+        if (st < 300) b2b_refer_fallback_arm(c, B2B_REFER_ACCEPT_GRACE_MS);
+        call_unlock(c);
+        if (st >= 300) {
+            if (xdest[0]) {
+                llog(LOG_NOTICE, "b2b",
+                     "REFER rejected (%d) → 服务端转接 dest=%s cid=%s",
+                     st, xdest, cid);
+                (void)b2b_transfer_attach_bid(co, cid, xdest);
+            } else {
+                llog(LOG_WARN, "b2b", "REFER rejected (%d) 且无转接目标 cid=%s",
+                     st, cid);
+            }
+        } else {
+            llog(LOG_INFO, "b2b", "REFER accepted (%d) — 等待话机完成转接 cid=%s",
+                 st, cid);
+        }
         return;
     }
 
@@ -4554,9 +4655,17 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 if (!reinv) {
                     /* 向 A 透传 2xx，等 A 腿 ACK 后确认 */
                     c->queue_wait = 0;   /* 3.3：已接起，后续 B 腿异常不再退回排队 */
-                    respond_a(c, st, c->leg[1].answer,
-                              c->leg[1].answer_len);
-                    c->a_final = st;
+                    if (c->a_final != 200) {
+                        respond_a(c, st, c->leg[1].answer,
+                                  c->leg[1].answer_len);
+                        c->a_final = st;
+                    } else {
+                        /* IVR 服务端转接补的 B 腿：A 腿早已 200 确认，不能再发 200
+                         * （此时没有待应答的 INVITE 事务）；媒体已由 maybe_start_media 桥接。 */
+                        llog(LOG_NOTICE, "b2b",
+                             "B 2xx on answered A (IVR attach_b): 仅桥接媒体 cid=%s",
+                             c->leg[0].callid);
+                    }
                     /* ★ OAM：B 腿 2xx 接听 → events 主题可见 */
                     obs_event(6, "SIP_ANSWER",
                         "call_id=%s status=%d",
@@ -5383,7 +5492,13 @@ static void finish_with_a_response(b2b_call_t *c, int status,
                                    const char *body, size_t bodylen)
 {
     b2b_leg_t *a = &c->leg[0];
-    if (a->callid[0] && !c->a_final) {
+    if (a->callid[0] && c->a_final == 200 && !c->dead) {
+        /* A 腿已 200 确认（IVR 服务端转接补的 B 腿失败/被拒）：
+         * 无法再回 4xx，只能 BYE 收尾，否则主叫停在静音里挂不断。 */
+        llog(LOG_WARN, "b2b", "B leg failed (%d) after A answered → BYE A cid=%s",
+             status, a->callid);
+        send_bye_leg(c, 0);
+    } else if (a->callid[0] && !c->a_final) {
         respond_a(c, status, body, bodylen);
         c->a_final = status;
     }
@@ -7420,24 +7535,8 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
             a->answer[(size_t)n] = '\0';
             a->answer_len = (size_t)n;
         }
-        /* ★ IVR 单腿早期媒体（target=local:ivr + app_chain [{"app":"ivr"}]）：
-         * 先回 183+SDP 建立 RTP 通道，由 IVR glue 放提示音/收号；
-         * 选键转分机时用同一 INVITE 事务（b2b_ivr_transfer）建 B 腿，
-         * 分机应答才回 200 OK，媒体无缝接通。
-         * 若这里直接 200，A 腿已 confirmed → inv_txn 终结，无法再派生 B 腿，
-         * IVR 的"转分机"就只能挂断主叫（旧行为）。 */
-        if (c->ivr_sess) {
-            respond_a(c, 183, ans, (size_t)n);
-            c->a_final = 183;
-            c->media_done = 1;
-            a->state = LEG_EARLY;
-            c->early_183_ms = nsbc_now_ms();
-            llog(LOG_INFO, "b2b",
-                 "local_media/ivr: 183+SDP callid=%s sdp=%dB → IVR 接管(早期媒体)",
-                 a->callid, n);
-            call_unlock(c);
-            return;
-        }
+        /* IVR 按 200 OK 应答后的正常通话处理（提示音/收号都在 answer 之后），
+         * 转分机由 IVR glue 发 REFER 给主叫话机完成（RFC3515），这里不做特殊分支。 */
         respond_a(c, 200, ans, (size_t)n);
         c->a_final = 200;
         c->media_done = 1;
@@ -9970,6 +10069,76 @@ int b2b__send_preanswer_183(b2b_call_t *c)
 void b2b__send_cancel_req(b2b_call_t *c, int leg)
 {
     send_cancel_req(c, leg);
+}
+
+/* ==================================================================
+ * IVR 服务端转接（REFER 被话机拒绝时的兜底）：
+ * 给"已 200 OK 应答、无 B 腿"的呼叫补 B 腿（originate 到分机），
+ * B 腿应答后由 bridge 完成 A↔B 媒体桥接；A 腿不再收到任何 INVITE 响应。
+ * 调用方：REFER 4xx/5xx 响应回调（reactor 线程）；也可由 dialplan 直接调用。
+ * 内部按 callid 重查，调用方无需持有 call 引用。
+ * ==================================================================*/
+static int b2b_transfer_attach_bid(b2b_core_t *co, const char *callid,
+                                   const char *dest)
+{
+    if (!co || !callid || !callid[0] || !dest || !dest[0] ||
+        strlen(dest) > 255)
+        return NSBC_INVAL;
+
+    nsbc_sa_t bd;
+    b2b_resolve_meta_t meta;
+    char ruri[B2B_HDR_MAX] = "";
+    char to[B2B_HDR_MAX] = "";
+    /* resolve_cb 需要完整 SIP URI：IVR 转接目标是纯分机号（如 1001），
+     * 这里补本地域；已经是 sip:/sips: URI 的原样保留。 */
+    char target[B2B_HDR_MAX];
+    if (!strncasecmp(dest, "sip:", 4) || !strncasecmp(dest, "sips:", 5)) {
+        snprintf(target, sizeof(target), "%s", dest);
+    } else {
+        const char *host = (co->cfg.local_host && co->cfg.local_host[0])
+                           ? co->cfg.local_host : "localhost";
+        snprintf(target, sizeof(target), "sip:%s@%s", dest, host);
+    }
+    memset(&bd, 0, sizeof(bd));
+    memset(&meta, 0, sizeof(meta));
+    int rc = b2b_resolve_dst(co, target, strlen(target), &bd, ruri, sizeof(ruri),
+                             to, sizeof(to), &meta);
+    if (rc != NSBC_OK) {
+        llog(LOG_WARN, "b2b", "attach_b: resolve '%s' (%s) rc=%d cid=%s",
+             dest, target, rc, callid);
+        return rc;
+    }
+
+    /* 用 callid 重查：REFER 响应回调发生在锁外，期间呼叫可能已被销毁 */
+    B2B_CALL_GUARD(_cg, co, callid, strlen(callid));
+    b2b_call_t *c = _cg.c;
+    if (!c) return NSBC_NOENT;
+    pthread_mutex_lock(&c->lock);
+    if (c->dead || c->leg[0].state != LEG_CONFIRMED ||
+        c->leg[1].state != LEG_IDLE) {
+        int s0 = (int)c->leg[0].state, s1 = (int)c->leg[1].state;
+        pthread_mutex_unlock(&c->lock);
+        llog(LOG_WARN, "b2b", "attach_b: state not ready cid=%s leg0=%d leg1=%d",
+             callid, s0, s1);
+        return NSBC_NOENT;
+    }
+    snprintf(c->ivr_xfer_dest, sizeof(c->ivr_xfer_dest), "%s", dest);
+    pthread_mutex_unlock(&c->lock);
+
+    llog(LOG_NOTICE, "b2b", "attach_b: 服务端转接 dest=%s ruri=%s cid=%s",
+         dest, ruri, callid);
+    b2b_start_b_leg(c, NULL, bd, ruri, to);
+    return NSBC_OK;
+}
+
+int b2b_transfer_attach_b(b2b_call_t *call, const char *dest)
+{
+    if (!call) return NSBC_INVAL;
+    b2b_core_t *co = call->core;
+    if (!co) return NSBC_INVAL;
+    char callid[DLG_CALLID_MAX];
+    snprintf(callid, sizeof(callid), "%s", call->leg[0].callid);
+    return b2b_transfer_attach_bid(co, callid, dest);
 }
 
 void b2b__start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,

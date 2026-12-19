@@ -1,14 +1,14 @@
-# NSBC 新版网页界面（WebUI / UI2）— 后端开发者 1 分钟上手
+# NSBC 控制台（UI2）— 后端开发者 1 分钟上手
 
 > **先说结论**：如果你使用 `make dev-docker`、`.deb`、`.rpm` 或离线 Tarball，**UI2 已经自动编好并打包进去了，你完全不需要关心本目录**。
-> 只有在**裸机直接源码编译运行**（或者需要修改页面）时，才需要看下面这几行。
+> 全站只有这一套界面：访问 `/` 会自动 302 到 `/ui2/`。
 
 ---
 
 ## 1. 用 C / Rust 概念一秒看懂「构建式前端」
 
-旧版界面（`web/static/index.html` + `js/*.js`）是改完直接生效的静态文件；
-新版 UI2（`web/ui2/`）就像 C / Rust 代码一样，**源码和编译产物是分开的**：
+旧版静态控制台（`web/static/index.html` + `js/*.js`）已下线，全站只有 UI2 一套界面；
+UI2（`web/ui2/`）就像 C / Rust 代码一样，**源码和编译产物是分开的**：
 
 | 你熟悉的 C / Rust 概念 | UI2 对应路径 / 命令 | 说明 |
 |---|---|---|
@@ -45,7 +45,7 @@ NSBC_API_TARGET=https://127.0.0.1:8443 make dev-webui
 ## 3. 常见问题（FAQ）
 
 - **为什么我刚 `git pull` 并启动 `nsbc-web`，打开 `/ui2/` 提示「UI2 尚未构建」？**
-  因为编译产物 `web/static/ui2/` 在 `.gitignore` 里不入库。在仓库根目录跑一次 `make build-webui` 即可；不编也不影响旧版界面（`/`）和后端全部接口正常运行。
+  因为编译产物 `web/static/ui2/` 在 `.gitignore` 里不入库。在仓库根目录跑一次 `make build-webui` 即可；不编只影响控制台页面，后端全部接口仍正常。根路径 `/` 会自动 302 跳到 `/ui2/`。
 - **为什么我改了 `web/ui2/src/` 里的代码，刷新 `https://<host>/ui2/` 没变化？**
   因为 `nsbc-web` 读取的是编译产物 `web/static/ui2/`，不是源码目录。改完源码后跑一次 `make build-webui`（或开发期直接用 `make dev-webui` 边改边看）。
 - **我的 Linux 服务器不想装 Node.js / pnpm 怎么办？**

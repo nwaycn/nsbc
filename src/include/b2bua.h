@@ -347,8 +347,7 @@ struct b2b_call {
      * consumed by b2b_emit_cdr(END) so the CDR carries the recording path. */
     char rec_path[CDR_REC_MAX];
     void *rec[2];
-    sip_txn_t *refer_txn;
-    /* === RFC 3515 REFER 转接状态 ===
+    sip_txn_t *refer_txn;    /* === RFC 3515 REFER 转接状态 ===
      * 盲转：入站 REFER → 202 + NOTIFY active → 用 xfer 临时事务 INVITE dest(C)
      *       → C 200 → ACK → NOTIFY terminated(success) → BYE UA → adopt。
      * 咨询转：Replaces 命中 consult call → 把其 C 腿 dialog 吸附进 xfer → 同一收尾。
@@ -473,6 +472,13 @@ struct b2b_call {
      * enters IVR menu. media_bridge relay_recv_one uses it to deliver RFC4733
      * DTMF digits via ivr_on_dtmf(). NULL = no IVR active on this call. */
     void *ivr_sess;
+    /* IVR 转分机目标（b2b_refer_to_ua 保存）：REFER 被话机拒绝（405/501/4xx）
+     * 时回退服务端转接 —— 用该目标补 B 腿并桥接媒体。空串=无待转接目标。 */
+    char ivr_xfer_dest[256];
+    /* REFER 回退看门狗：发出 REFER 后若话机不回终响应（或回 2xx 却迟迟不执行），
+     * 到点自动补 B 腿服务端转接。节点在 call_destroy / 收到终响应时撤销。 */
+    tw_node_t refer_fallback_node;
+    uint8_t refer_fallback_armed;
     /* REQ-SEC-006：dialplan 规则命中标记（signaling.c dp_execute 返回值透传）。
      * 0=NSBC_ERR 没命中任何规则 → 扫号/未知来源 → CDR 里 is_malicious=1
      * 1=NSBC_OK 命中规则 → 合法业务。PERM_DENIED 走 silent drop 不 emit CDR。 */
@@ -914,13 +920,21 @@ int b2b_queue_dispatch(b2b_call_t *call, const nsbc_sa_t *dst,
                        const char *ruri, const char *to);
 int b2b_queue_abort(b2b_call_t *call, int status);
 
-/* ---- IVR 单腿早期媒体（target=local:ivr，A 腿 183+EARLY）----
- * b2b_play_to_a     : 按 A offer 协商出的可编码 PT 向 A 腿放提示音（可跨线程调用）
- * b2b_ivr_transfer  : IVR 选键转分机 —— 内部 reactor_call + callid 重查，
- *                     用 A 的 INVITE 事务建 B 腿；分机应答后正常 200 OK 接通。
- *                     可从时间轮/媒体线程调用（非 reactor 线程）。 */
+/* ---- IVR（target=local:ivr：A 腿 200 OK 应答后运行）----
+ * b2b_play_to_a    : 按 A 腿协商出的 G.711 PT 放提示音（可跨线程调用）
+ * b2b_refer_to_ua  : 向主叫 UA 发 REFER（Refer-To=分机），由话机完成盲转；
+ *                    用于已应答、无 B 腿的 IVR 会话。 */
 int b2b_play_to_a(b2b_call_t *call, const char *wav, int loop);
-int b2b_ivr_transfer(b2b_call_t *call, const char *dest);
+int b2b_refer_to_ua(b2b_call_t *call, int leg, const char *dest);
+/* 服务端转接：给已 200 应答的单腿 IVR 呼叫补 B 腿（originate 到 dest），
+ * 由 bridge 完成 A↔B 媒体桥接；REFER 被拒（405/501）时的兜底路径。 */
+int b2b_transfer_attach_b(b2b_call_t *call, const char *dest);
+
+/* REFER 回退看门狗延时：无终响应等 2.5s，2xx 但话机没动等 6s */
+#define B2B_REFER_FALLBACK_MS       2500
+#define B2B_REFER_ACCEPT_GRACE_MS   6000
+void b2b_refer_fallback_arm(b2b_call_t *call, int delay_ms);
+void b2b_refer_fallback_cancel(b2b_call_t *call);
 
 /* ---- Call-Destroy 多槽 Hook（REQ-MEDIA-SEC-004 扩展）----
  *

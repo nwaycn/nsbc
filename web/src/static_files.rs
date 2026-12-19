@@ -1,8 +1,10 @@
 ﻿//! Static assets read from disk at runtime (replaces compile-time rust-embed embedding).
 //!
-//! [Temporary solution] User requested to temporarily remove compile-time embed, switch to runtime disk reading from `static/`
-//! directory. During development, HTML/JS changes take effect by refreshing the browser without recompile.
-//! When embed is needed again later, revert this file to the rust-embed version (git history preserved).
+//! Only the built UI2 bundle (`static/ui2/`), its shared FontAwesome assets
+//! (`static/vendor/fontawesome.css`, `static/webfonts/`) and the standalone
+//! WebRTC demo page (`webrtc.html` + `js/nsbc-phone.js`, `js/jssip-*.js`) are
+//! served now — the legacy vanilla-JS console was removed so there is a
+//! single console UI to maintain.
 //!
 //! At deploy time, place a `static/` subdirectory next to the nsbc-web binary.
 
@@ -18,17 +20,15 @@ const STATIC_DIR: &str = "static";
 
 /// Static file route (fallback handler).
 /// Must be placed after nested routes, otherwise it would swallow /api/v1.
-///
-/// Note: no SPA fallback (Vue Router history mode needs extra handling).
-/// Currently only serves standalone pages like webrtc.html, does not affect REST API.
 pub fn router() -> Router {
     Router::new().fallback(get(static_handler))
 }
 
 async fn static_handler(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
+    // 旧版静态控制台已下线：根路径直接进 UI2（Vite base="/ui2/"）
     if path.is_empty() {
-        return serve("index.html").await;
+        return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/ui2/")]).into_response();
     }
     // Prevent directory traversal: strip all ../
     let clean = path.replace("..", "");
@@ -73,12 +73,11 @@ fn ui2_not_built_response() -> Response {
 </head>
 <body>
   <div class="card">
-    <h1>新版控制台（UI2）尚未构建 / UI2 Not Built Yet</h1>
+    <h1>控制台（UI2）尚未构建 / UI2 Not Built Yet</h1>
     <p>UI2 是构建式前端（源码在 <code>web/ui2/</code>，编译产物 <code>web/static/ui2/</code> 不入 Git 仓库）。</p>
     <p>请在仓库根目录执行以下命令完成编译（<strong>无需安装 Node，有 Docker 也会自动编好</strong>）：</p>
     <pre>make build-webui</pre>
     <p>如果使用 <code>make dev-docker</code>、<code>.deb</code>、<code>.rpm</code> 或离线 Tarball，UI2 已自动内置，无需手动编译。</p>
-    <a class="btn" href="/">先访问旧版控制台 / Open Legacy UI</a>
     <p class="muted">详细说明见仓库 <code>web/ui2/README.md</code></p>
   </div>
 </body>

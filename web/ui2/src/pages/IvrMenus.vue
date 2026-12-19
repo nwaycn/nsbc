@@ -1,39 +1,602 @@
 <template>
-  <CrudTable
-    :entity="entity"
-    path="/ivr-menus"
-    :columns="columns"
-    :form-schema="formSchema"
-  />
+  <div class="space-y-4">
+    <!-- 页头 -->
+    <div class="ui-page-head">
+      <span class="ui-page-icon"><i class="fa-solid fa-circle-question"></i></span>
+      <h2 class="ui-page-title">IVR 语音菜单</h2>
+      <div class="flex items-center gap-2">
+        <el-select v-model="scopeTenant" size="small" style="width:220px" filterable @change="onScopeChange">
+          <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
+                     :label="'T' + tn.id + ' — ' + tn.tenant_name + (tn.enabled ? '' : ' (停用)')"></el-option>
+        </el-select>
+        <el-button size="small" @click="reloadCore">
+          <el-icon><Refresh /></el-icon>应用到核心
+        </el-button>
+        <el-button type="primary" size="small" @click="openCreate">
+          <el-icon><Plus /></el-icon>新建 IVR
+        </el-button>
+      </div>
+    </div>
+
+    <div class="flex gap-3 items-start">
+      <!-- 左：IVR 列表 -->
+      <div class="w-64 shrink-0 border border-slate-200 rounded-lg bg-white overflow-hidden">
+        <div class="px-2 py-2 border-b">
+          <el-input v-model="search" size="small" clearable placeholder="搜索菜单名 / 入口节点"></el-input>
+        </div>
+        <div class="px-3 py-2 bg-slate-50 border-b flex items-center justify-between">
+          <span class="text-xs font-semibold text-slate-600">菜单列表</span>
+          <span class="text-[11px] text-slate-400">{{ filteredItems.length }} / {{ items.length }}</span>
+        </div>
+        <div v-if="loading" class="p-4 text-center text-xs text-slate-400">加载中…</div>
+        <div v-else-if="!filteredItems.length" class="p-4 text-center text-xs text-slate-400 leading-5">
+          <template v-if="items.length">没有匹配的菜单</template>
+          <template v-else>还没有 IVR 菜单<br>点右上角“新建 IVR”开始</template>
+        </div>
+        <div v-else class="divide-y divide-slate-100 max-h-[70vh] overflow-auto">
+          <div v-for="row in filteredItems" :key="row.id"
+               class="px-3 py-2 cursor-pointer hover:bg-blue-50/60 transition-colors"
+               :class="draft && draft.id === row.id ? 'bg-blue-50 border-l-2 border-blue-500' : ''"
+               @click="select(row)">
+            <div class="flex items-center gap-1">
+              <span class="text-sm font-medium text-slate-700 truncate flex-1">{{ row.name }}</span>
+              <el-tag v-if="!row.enabled" size="small" type="info" effect="plain">停用</el-tag>
+            </div>
+            <div class="text-[11px] text-slate-400 truncate">
+              入口 {{ row.entry_node || 'main' }} · {{ nodeCount(row) }} 节点 · T{{ row.tenant_id }}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右：设计器 -->
+      <div class="flex-1 min-w-0">
+        <div v-if="!draft" class="border border-dashed border-slate-300 rounded-lg p-10 text-center text-sm text-slate-400 leading-6">
+          <i class="fa-solid fa-diagram-project text-3xl text-slate-300 mb-2"></i><br>
+          选择左侧菜单开始编排，或新建一个 IVR。<br>
+          <span class="text-xs">节点与按键都支持拖拽排序；星标决定入口节点。</span>
+        </div>
+        <div v-else class="space-y-3">
+          <!-- 菜单元信息 -->
+          <div class="border border-slate-200 rounded-lg bg-white px-3 py-2">
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="flex items-center gap-2 min-w-[180px]">
+                <i class="fa-solid fa-circle-question text-blue-600"></i>
+                <span class="text-sm font-semibold text-slate-700">{{ draft.name }}</span>
+                <el-tag size="small" effect="plain">{{ draftStats.nodes }} 节点</el-tag>
+                <el-tag size="small" effect="plain" type="info">{{ draftStats.keys }} 按键</el-tag>
+                <el-tag v-if="dirty" size="small" type="warning" effect="plain">未保存</el-tag>
+              </div>
+              <label class="flex items-center gap-1 text-xs text-slate-500">
+                入口节点
+                <el-select v-model="draft.entry_node" size="small" style="width:130px">
+                  <el-option v-for="n in draftNodeNames" :key="n" :value="n" :label="n"></el-option>
+                </el-select>
+              </label>
+              <label class="flex items-center gap-1 text-xs text-slate-500">
+                启用
+                <el-switch v-model="draft.enabled" size="small"></el-switch>
+              </label>
+              <div class="flex-1"></div>
+              <el-button size="small" @click="openPromptDrawer">
+                <el-icon><Files /></el-icon>语音库<span class="ml-1 text-slate-400">{{ menuPrompts.length }}</span>
+              </el-button>
+              <el-button size="small" @click="copyJson">复制 JSON</el-button>
+              <el-popconfirm title="删除这个 IVR 菜单？" @confirm="remove(draft)">
+                <template #reference>
+                  <el-button size="small" type="danger" plain>删除</el-button>
+                </template>
+              </el-popconfirm>
+              <el-button size="small" type="primary" :loading="saving" :disabled="!dirty" @click="save">
+                保存
+              </el-button>
+            </div>
+            <div class="mt-2 flex items-center gap-2">
+              <span class="text-xs text-slate-500 shrink-0">备注</span>
+              <el-input v-model="draft.description" size="small" placeholder="用途说明（可选）"></el-input>
+            </div>
+          </div>
+
+          <!-- 节点编排 -->
+          <div class="border border-slate-200 rounded-lg bg-white p-3">
+            <IvrMenuDesigner v-model="draft.nodes_json"
+                             v-model:entryNode="draft.entry_node"
+                             :prompts="promptOptions" />
+          </div>
+
+          <!-- 结构概览：节点 → 子菜单跳转 -->
+          <div class="border border-slate-200 rounded-lg bg-white px-3 py-2">
+            <div class="text-xs font-semibold text-slate-600 mb-1">
+              <i class="fa-solid fa-diagram-project mr-1 text-indigo-500"></i>结构概览
+              <span class="font-normal text-slate-400">（节点 → 子菜单跳转，快速确认没有断链）</span>
+            </div>
+            <div class="flex flex-wrap gap-2 text-[11px]">
+              <span v-for="f in flowOverview" :key="f.from"
+                    class="px-2 py-1 border rounded"
+                    :class="draft.entry_node === f.from ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-slate-50'">
+                <b class="font-mono">{{ f.from }}</b>
+                <span class="text-slate-400 mx-1">→</span>
+                <span v-if="f.tos.length" class="font-mono text-blue-600">{{ f.tos.join(', ') }}</span>
+                <span v-else class="text-slate-300">终结</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="text-[11px] text-slate-400 leading-5">
+            保存后点“应用到核心”立即生效（也可在拨号规则里用 <code class="bg-slate-100 px-1 rounded">local:ivr</code> +
+            <code class="bg-slate-100 px-1 rounded">app_chain=[{"app":"ivr","data":"{{ draft.name }}"}]</code>
+            绑定号码）。转分机即使话机不支持 REFER 也会自动回退为服务端转接。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 新建弹窗 -->
+    <el-dialog v-model="showCreate" title="新建 IVR 菜单" width="520px" destroy-on-close>
+      <el-form tag="div" label-position="top">
+        <el-form-item label="菜单名（拨号规则 app_chain 里引用，保存后不可改）" required>
+          <el-input v-model="createForm.name" placeholder="例如 main_menu" class="font-mono"></el-input>
+        </el-form-item>
+        <el-form-item label="租户">
+          <el-select v-model="createForm.tenant_id" style="width:100%" filterable>
+            <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
+                       :label="'T' + tn.id + ' — ' + tn.tenant_name"></el-option>
+          </el-select>
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="createForm.description" type="textarea" :rows="2" placeholder="可选"></el-input>
+        </el-form-item>
+        <div class="text-xs text-slate-400 leading-5">
+          创建后自动进入节点编排：默认一个 main 节点（按 0 转前台 1000），语音在右上角「语音库」里按本菜单上传
+          （<code class="bg-slate-100 px-1 rounded">prompts/ivr/&lt;菜单名&gt;/</code>）。
+        </div>
+      </el-form>
+      <template #footer>
+        <el-button @click="showCreate = false">取消</el-button>
+        <el-button type="primary" :loading="creating" @click="doCreate">创建并编排</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 语音库抽屉：按当前 IVR 菜单维护 prompts/ivr/<menu>/*.wav -->
+    <el-drawer v-model="promptDrawer" :title="'IVR 语音库 · ' + (draft ? draft.name : '未选择菜单')" size="540px">
+      <div v-if="!draft" class="text-sm text-slate-400 border border-dashed rounded-lg p-8 text-center leading-6">
+        先选择左侧一个 IVR 菜单，<br>再在这里维护它自己的语音文件。
+      </div>
+      <div v-else class="space-y-3">
+        <div class="border border-dashed border-slate-300 rounded-lg p-3 text-center">
+          <input ref="fileInput" type="file" accept=".wav" class="hidden" @change="onUpload">
+          <el-button size="small" type="primary" :loading="uploading" @click="pickUpload">
+            <el-icon><UploadFilled /></el-icon>上传到 {{ draft.name }}
+          </el-button>
+          <div class="text-[11px] text-slate-400 mt-1 leading-4">
+            每次上传都会生成唯一存储名，<b>同名不会互相覆盖</b>；要更新已有音频请用行内「替换」。<br>
+            建议 <b>8000Hz / 单声道 / 16bit</b>（G.711 放音最佳），
+            目录 <code class="bg-slate-100 px-1 rounded">{{ promptDir || ('prompts/ivr/' + draft.name) }}</code>
+          </div>
+        </div>
+
+        <div v-if="promptLoading" class="text-xs text-slate-400 text-center py-4">加载中…</div>
+        <template v-else>
+          <div>
+            <div class="text-xs font-semibold text-slate-600 mb-1">
+              本菜单语音 <span class="font-normal text-slate-400">({{ menuPrompts.length }})</span>
+            </div>
+            <div v-if="!menuPrompts.length" class="text-[11px] text-slate-400 text-center py-4 border border-dashed rounded-lg">
+              还没有上传过语音，点上面“上传到 {{ draft.name }}”
+            </div>
+            <div v-else class="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+              <div v-for="f in menuPrompts" :key="f.name" class="px-3 py-2">
+                <div class="flex items-center gap-2">
+                  <i class="fa-solid fa-music text-blue-500 text-xs"></i>
+                  <span class="text-xs flex-1 truncate" :title="f.clip">{{ f.display_name || f.name }}</span>
+                  <el-tag v-if="usedPrompts.has(f.clip)" size="small" type="success" effect="plain">使用中</el-tag>
+                  <el-tag v-if="!isPreferredWav(f)" size="small" type="warning" effect="plain">非 8k/单声道</el-tag>
+                  <el-button link size="small" @click="pickReplace(f)">替换</el-button>
+                  <el-button link size="small" @click="previewPrompt(f)">试听</el-button>
+                  <el-popconfirm title="删除这个提示音？" @confirm="deletePrompt(f)">
+                    <template #reference><el-button link type="danger" size="small">删除</el-button></template>
+                  </el-popconfirm>
+                </div>
+                <div class="text-[11px] text-slate-400 pl-5">
+                  {{ wavInfo(f) }} · {{ fmtSize(f.size) }} · 引用 <code class="bg-slate-100 px-1 rounded">{{ f.clip }}</code>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="sharedPrompts.length">
+            <div class="text-xs font-semibold text-slate-600 mb-1">
+              共享语音 <span class="font-normal text-slate-400">({{ sharedPrompts.length }} · prompts/ivr 下，只读)</span>
+            </div>
+            <div class="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden bg-slate-50/50">
+              <div v-for="f in sharedPrompts" :key="f.clip" class="px-3 py-2">
+                <div class="flex items-center gap-2">
+                  <i class="fa-solid fa-share-nodes text-slate-400 text-xs"></i>
+                  <span class="text-xs flex-1 truncate" :title="f.clip">{{ f.display_name || f.name }}</span>
+                  <el-tag v-if="usedPrompts.has(f.clip)" size="small" type="success" effect="plain">使用中</el-tag>
+                  <el-tag v-if="!isPreferredWav(f)" size="small" type="warning" effect="plain">非 8k/单声道</el-tag>
+                  <el-button link size="small" @click="previewPrompt(f)">试听</el-button>
+                </div>
+                <div class="text-[11px] text-slate-400 pl-5">
+                  {{ wavInfo(f) }} · {{ fmtSize(f.size) }} · 引用 <code class="bg-slate-100 px-1 rounded">{{ f.clip }}</code>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <div v-if="previewUrl" class="border border-slate-200 rounded-lg p-2">
+          <div class="text-[11px] text-slate-500 mb-1">试听：{{ previewName }}</div>
+          <audio :src="previewUrl" controls class="w-full" style="height:32px"></audio>
+        </div>
+      </div>
+    </el-drawer>
+  </div>
 </template>
 
 <script setup>
-import { computed } from 'vue';
-import CrudTable from '@/components/CrudTable.vue';
-import { t } from '@/stores/i18n.js';
+// IVR 菜单页：列表 + 可视化拖拽编排（vuedraggable），替代原来的 720px 弹窗 JSON 编辑。
+// 数据模型：ivr_menus.nodes_json（节点树数组字符串）+ entry_node（入口节点名）。
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { ElMessage } from 'element-plus';
+import API from '@/api/client.js';
+import IvrMenuDesigner from '@/components/editors/IvrMenuDesigner.vue';
 
-// 旧版：app.component('ivr-menus', crudTable({...}, '/ivr-menus', columns, formSchema))
-const entity = computed(() => ({
-  label: 'IVR 菜单',
-  icon: 'fa-solid fa-circle-question',
-}));
+const API_PATH = '/ivr-menus';
+const DEFAULT_NODES = JSON.stringify([{
+  name: 'main',
+  prompt: '',
+  initial_timeout_s: 5,
+  interdigit_timeout_s: 3,
+  max_retries: 3,
+  choices: [{ key: '0', act: 'transfer', arg: '1000' }],
+  timeout_action: { act: 'play', arg: 'ivr/timeout.wav' },
+  invalid_action: { act: 'play', arg: 'ivr/invalid.wav' },
+}]);
 
-const columns = computed(() => [
-  { key: 'name', label: t('Name'), type: 'text' },
-  { key: 'tenant_id', label: t('Tenant'), type: 'text' },
-  { key: 'entry_node', label: t('Entry Node'), type: 'text' },
-  { key: 'enabled', label: t('Status'), type: 'bool' },
-]);
+const items = ref([]);
+const loading = ref(false);
+const saving = ref(false);
+const creating = ref(false);
+const showCreate = ref(false);
+const draft = ref(null);          // 当前编辑的菜单（含 id）
+const snapshot = ref('');         // 保存基线（脏检查）
+const tenantOptions = ref([]);
+const scopeTenant = ref(API.tenantId());
+const createForm = ref({ name: '', tenant_id: API.tenantId(), description: '' });
+const search = ref('');
 
-const formSchema = computed(() => [
-  // IvrMenuCreate 有 name/tenant_id，IvrMenuUpdate 两个都没有（web/src/db/mod.rs:7296 / 7326），
-  // 两者都 deny_unknown_fields ⇒ 编辑时带着它们必然 422。
-  { key: 'name', label: t('Name'), type: 'text', omitOnUpdate: true },
-  { key: 'tenant_id', label: t('Tenant'), type: 'number', default: 1, omitOnUpdate: true },
-  { key: 'entry_node', label: t('Entry Node'), type: 'text', default: 'main' },
-  { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
-  { key: 'nodes_json', label: t('IVR Menu Tree'), type: 'json', editor: 'ivr-options',
-    default: '[{"name":"main","prompt":"welcome.wav","initial_timeout_s":5,"interdigit_timeout_s":3,"max_retries":3,"choices":[{"key":"1","act":"submenu","arg":"sales"},{"key":"2","act":"transfer","arg":"1000"},{"key":"*","act":"hangup","arg":""}],"timeout_action":{"act":"hangup","arg":""},"invalid_action":{"act":"play","arg":"invalid.wav"}}]' },
-  { key: 'description', label: t('Notes'), type: 'textarea' },
-]);
+/* ===== 语音库（按当前 IVR 菜单隔离：prompts/ivr/<menu>/） ===== */
+const menuPrompts = ref([]);
+const sharedPrompts = ref([]);
+const promptDir = ref('');
+const promptLoading = ref(false);
+const promptDrawer = ref(false);
+const uploading = ref(false);
+const fileInput = ref(null);
+const previewUrl = ref('');
+const previewName = ref('');
+const replaceTarget = ref(null);   // 非空 = 本次选择文件用于替换该提示音
+
+const filteredItems = computed(() => {
+  const q = search.value.trim().toLowerCase();
+  if (!q) return items.value;
+  return items.value.filter(r =>
+    (r.name || '').toLowerCase().includes(q) || (r.entry_node || '').toLowerCase().includes(q));
+});
+
+// 交给设计器的提示音下拉：本菜单语音 + 共享语音
+const promptOptions = computed(() => [...menuPrompts.value, ...sharedPrompts.value].map(f => ({
+  value: f.clip,
+  label: `${f.clip} — ${wavInfo(f)}`,
+})));
+
+function wavInfo(f) {
+  const sr = f.sample_rate
+    ? (f.sample_rate % 1000 ? (f.sample_rate / 1000).toFixed(1) : (f.sample_rate / 1000)) + 'kHz'
+    : '?kHz';
+  const ch = f.channels === 1 ? 'mono' : (f.channels ? f.channels + 'ch' : '?ch');
+  return `${sr} · ${ch} · ${f.bits ? f.bits + 'bit' : '?bit'}`;
+}
+function isPreferredWav(f) {
+  return f.sample_rate === 8000 && f.channels === 1 && (f.bits === 16 || !f.bits);
+}
+function fmtSize(n) {
+  return n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+}
+
+function nodeCount(row) {
+  try {
+    const a = JSON.parse(row.nodes_json || '[]');
+    return Array.isArray(a) ? a.length : 0;
+  } catch (e) { return 0; }
+}
+
+const draftNodeNames = computed(() => {
+  if (!draft.value) return [];
+  try {
+    const a = JSON.parse(draft.value.nodes_json || '[]');
+    return (Array.isArray(a) ? a : []).map(n => n.name).filter(Boolean);
+  } catch (e) { return []; }
+});
+
+const draftStats = computed(() => {
+  if (!draft.value) return { nodes: 0, keys: 0 };
+  try {
+    const a = JSON.parse(draft.value.nodes_json || '[]');
+    if (!Array.isArray(a)) return { nodes: 0, keys: 0 };
+    return { nodes: a.length, keys: a.reduce((s, n) => s + ((n.choices || []).length), 0) };
+  } catch (e) { return { nodes: 0, keys: 0 }; }
+});
+
+// 结构概览：每个节点 → 子菜单跳转目标（快速确认菜单树没断链）
+const flowOverview = computed(() => {
+  try {
+    const a = JSON.parse(draft.value?.nodes_json || '[]');
+    if (!Array.isArray(a)) return [];
+    return a.map(n => ({
+      from: n.name || '(未命名)',
+      tos: (n.choices || []).filter(c => c.act === 'submenu' && c.arg).map(c => c.arg),
+    }));
+  } catch (e) { return []; }
+});
+
+// 当前菜单引用到的提示音（语音库里标“使用中”，避免误删）
+const usedPrompts = computed(() => {
+  const set = new Set();
+  try {
+    const a = JSON.parse(draft.value?.nodes_json || '[]');
+    for (const n of (Array.isArray(a) ? a : [])) {
+      if (n.prompt) set.add(n.prompt);
+      for (const c of (n.choices || [])) if (c.act === 'play' && c.arg) set.add(c.arg);
+      if (n.timeout_action?.act === 'play' && n.timeout_action.arg) set.add(n.timeout_action.arg);
+      if (n.invalid_action?.act === 'play' && n.invalid_action.arg) set.add(n.invalid_action.arg);
+    }
+  } catch (e) { /* 草稿非法时忽略 */ }
+  return set;
+});
+
+function payloadOf(d) {
+  return {
+    enabled: !!d.enabled,
+    entry_node: d.entry_node || 'main',
+    nodes_json: d.nodes_json || '[]',
+    description: d.description || '',
+  };
+}
+const dirty = computed(() => !!draft.value && JSON.stringify(payloadOf(draft.value)) !== snapshot.value);
+
+async function load() {
+  loading.value = true;
+  try {
+    const q = new URLSearchParams({ limit: '500', offset: '0', tenant_id: String(scopeTenant.value) });
+    const r = await API.get(API_PATH + '?' + q.toString());
+    items.value = Array.isArray(r.items) ? r.items : [];
+    if (draft.value && !items.value.some(x => x.id === draft.value.id)) draft.value = null;
+  } catch (e) {
+    items.value = [];
+    ElMessage.error('加载 IVR 列表失败：' + (e.message || e));
+  } finally { loading.value = false; }
+}
+
+async function fetchTenants() {
+  try {
+    const r = await API.get('/tenants');
+    tenantOptions.value = r.items || [];
+  } catch (e) { /* tenants 接口不可用时只显示当前租户 */ }
+}
+
+function select(row) {
+  draft.value = {
+    id: row.id,
+    name: row.name,
+    tenant_id: row.tenant_id,
+    enabled: !!row.enabled,
+    entry_node: row.entry_node || 'main',
+    nodes_json: typeof row.nodes_json === 'string' ? row.nodes_json : JSON.stringify(row.nodes_json || []),
+    description: row.description || '',
+  };
+  snapshot.value = JSON.stringify(payloadOf(draft.value));
+  clearPreview();
+  loadPrompts(draft.value.name);
+}
+
+function openCreate() {
+  createForm.value = { name: '', tenant_id: scopeTenant.value, description: '' };
+  showCreate.value = true;
+}
+
+async function doCreate() {
+  const name = (createForm.value.name || '').trim();
+  if (!name) { ElMessage.error('请填写菜单名'); return; }
+  creating.value = true;
+  try {
+    const row = await API.post(API_PATH, {
+      tenant_id: createForm.value.tenant_id,
+      name,
+      enabled: true,
+      entry_node: 'main',
+      nodes_json: DEFAULT_NODES,
+      description: createForm.value.description || '',
+    });
+    showCreate.value = false;
+    await load();
+    const fresh = items.value.find(x => x.id === row.id);
+    if (fresh) select(fresh);
+    ElMessage.success('已创建，开始编排节点');
+  } catch (e) {
+    ElMessage.error('创建失败：' + (e.message || e));
+  } finally { creating.value = false; }
+}
+
+async function save() {
+  if (!draft.value) return;
+  saving.value = true;
+  try {
+    await API.put(API_PATH + '/' + draft.value.id, payloadOf(draft.value));
+    snapshot.value = JSON.stringify(payloadOf(draft.value));
+    await load();
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e.message || e));
+  } finally { saving.value = false; }
+}
+
+async function remove(d) {
+  try {
+    await API.del(API_PATH + '/' + d.id);
+    draft.value = null;
+    await loadPrompts('');
+    await load();
+    ElMessage.success('已删除');
+  } catch (e) {
+    ElMessage.error('删除失败：' + (e.message || e));
+  }
+}
+
+async function reloadCore() {
+  try {
+    const r = await API.post(API_PATH + '/reload');
+    ElMessage({ message: `已加载到核心：${r.reloaded ?? 0} 个启用菜单`, type: 'success', duration: 3000, showClose: true });
+  } catch (e) {
+    ElMessage({ message: '加载到核心失败：' + (e.message || e), type: 'error', duration: 5000, showClose: true });
+  }
+}
+
+function copyJson() {
+  if (!draft.value) return;
+  navigator.clipboard?.writeText(draft.value.nodes_json || '[]')
+    .then(() => ElMessage.success('节点 JSON 已复制'))
+    .catch(() => ElMessage.warning('复制失败，请手动选择复制'));
+}
+
+async function loadPrompts(menu) {
+  if (!menu) {
+    menuPrompts.value = [];
+    sharedPrompts.value = [];
+    promptDir.value = '';
+    return;
+  }
+  promptLoading.value = true;
+  try {
+    const r = await API.get('/ivr-prompts/' + encodeURIComponent(menu));
+    menuPrompts.value = Array.isArray(r.files) ? r.files : [];
+    sharedPrompts.value = Array.isArray(r.shared) ? r.shared : [];
+    promptDir.value = r.dir || '';
+  } catch (e) {
+    menuPrompts.value = [];
+    sharedPrompts.value = [];
+  } finally { promptLoading.value = false; }
+}
+
+function openPromptDrawer() {
+  if (!draft.value) {
+    ElMessage.warning('先选择或新建一个 IVR 菜单，再维护它的语音');
+    return;
+  }
+  promptDrawer.value = true;
+  loadPrompts(draft.value.name);
+}
+
+function pickUpload() {
+  replaceTarget.value = null;
+  if (fileInput.value) { fileInput.value.value = ''; fileInput.value.click(); }
+}
+
+function pickReplace(f) {
+  replaceTarget.value = f;
+  if (fileInput.value) { fileInput.value.value = ''; fileInput.value.click(); }
+}
+
+async function onUpload(ev) {
+  const input = ev.target;
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file || !draft.value) return;
+  if (!/\.wav$/i.test(file.name)) { ElMessage.error('仅支持 .wav 提示音'); return; }
+  const menu = draft.value.name;
+  const target = replaceTarget.value;
+  replaceTarget.value = null;
+  const url = target
+    ? API.base + '/ivr-prompts/' + encodeURIComponent(menu) + '/' + encodeURIComponent(target.name)
+    : API.base + '/ivr-prompts/' + encodeURIComponent(menu) + '?name=' + encodeURIComponent(file.name);
+  uploading.value = true;
+  try {
+    const res = await fetch(url, {
+      method: target ? 'PUT' : 'POST',
+      headers: Object.assign(API.headers(true), { 'Content-Type': 'application/octet-stream' }),
+      body: file,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) { /* 非 JSON 错误体 */ }
+    if (!res.ok) {
+      throw new Error((data && (data.detail || (data.error && data.error.message))) || res.statusText);
+    }
+    const warns = (data && data.warnings) || [];
+    if (warns.length) {
+      ElMessage({ message: warns.join('；'), type: 'warning', duration: 6000, showClose: true });
+    } else {
+      ElMessage.success(target ? `已替换 ${target.display_name || target.name}` : `已上传 ${file.name}`);
+    }
+    await loadPrompts(menu);
+  } catch (e) {
+    ElMessage.error('上传失败：' + (e.message || e));
+  } finally { uploading.value = false; }
+}
+
+async function deletePrompt(f) {
+  if (!draft.value) return;
+  const menu = draft.value.name;
+  try {
+    await API.del('/ivr-prompts/' + encodeURIComponent(menu) + '/' + encodeURIComponent(f.name));
+    if (previewName.value === f.name) clearPreview();
+    await loadPrompts(menu);
+    ElMessage.success('已删除');
+  } catch (e) {
+    ElMessage.error('删除失败：' + (e.message || e));
+  }
+}
+
+async function previewPrompt(f) {
+  if (!draft.value) return;
+  try {
+    const res = await fetch(
+      API.base + '/ivr-prompts/' + encodeURIComponent(draft.value.name) + '/' + encodeURIComponent(f.name),
+      { headers: API.headers(false) });
+    if (!res.ok) throw new Error(res.statusText);
+    const blob = await res.blob();
+    clearPreview();
+    previewUrl.value = URL.createObjectURL(blob);
+    previewName.value = f.display_name || f.name;
+  } catch (e) {
+    ElMessage.error('试听失败：' + (e.message || e));
+  }
+}
+
+function clearPreview() {
+  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+  previewUrl.value = '';
+  previewName.value = '';
+}
+
+function onScopeChange() {
+  draft.value = null;
+  loadPrompts('');
+  load();
+}
+
+function onGlobalTenantChanged(e) {
+  const id = Number(e.detail) || API.tenantId();
+  if (id !== scopeTenant.value) { scopeTenant.value = id; draft.value = null; loadPrompts(''); load(); }
+}
+
+onMounted(() => {
+  load();
+  fetchTenants();
+  window.addEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
+});
+onBeforeUnmount(() => {
+  clearPreview();
+  window.removeEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
+});
 </script>

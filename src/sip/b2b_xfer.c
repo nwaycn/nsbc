@@ -149,6 +149,72 @@ int b2b__send_refer_notify(b2b_call_t *c, int refer_leg,
     return NSBC_OK;
 }
 
+/* IVR 转分机（RFC3515 盲转）：向主叫 UA 发送 REFER，Refer-To = 分机。
+ * 适用场景：IVR 会话已 200 OK 应答（A 腿 CONFIRMED、无 B 腿），
+ * 由主叫话机自行发起新呼叫完成转接；NSBC 只在原 dialog 内收 BYE。
+ * NOTIFY 订阅不建立（norefersub 语义），事务存 refer_txn 槽（响应只丢弃，不拆话）。 */
+int b2b_refer_to_ua(b2b_call_t *c, int leg, const char *dest)
+{
+    if (!c || !dest || !dest[0] || strlen(dest) > 255) return NSBC_INVAL;
+    if (leg < 0 || leg > 1) leg = 0;
+    b2b_core_t *co = c->core;
+    if (!co) return NSBC_INVAL;
+
+    /* Refer-To：dest 已是 URI 时原样；纯号码补本地域 */
+    char refer_to[DLG_URI_MAX + 32];
+    if (!strncasecmp(dest, "sip:", 4) || !strncasecmp(dest, "sips:", 5)) {
+        snprintf(refer_to, sizeof(refer_to), "<%s>", dest);
+    } else {
+        const char *host = (co->cfg.local_host && co->cfg.local_host[0])
+                           ? co->cfg.local_host : "localhost";
+        snprintf(refer_to, sizeof(refer_to), "<sip:%s@%s>", dest, host);
+    }
+    char extra[DLG_URI_MAX + 96];
+    snprintf(extra, sizeof(extra),
+             "Refer-To: %s\r\nRefer-Sub: false\r\n", refer_to);
+
+    b2b_leg_t *l = &c->leg[leg];
+    pthread_mutex_lock(&c->lock);
+    if (c->dead || !l->dlg || l->state != LEG_CONFIRMED) {
+        int st = (int)l->state;
+        pthread_mutex_unlock(&c->lock);
+        llog(LOG_WARN, "b2b", "refer_to_ua: leg %d 未接通 state=%d cid=%s",
+             leg, st, c->leg[0].callid);
+        return NSBC_NOENT;
+    }
+    long cs = ++l->cseq;
+    /* 记录转接目标：REFER 被话机拒绝（405/501）时回退服务端转接用 */
+    snprintf(c->ivr_xfer_dest, sizeof(c->ivr_xfer_dest), "%s", dest);
+    char to_with_tag[DLG_URI_MAX + DLG_TAG_MAX + 16];
+    snprintf(to_with_tag, sizeof(to_with_tag), "%s;tag=%s",
+             l->to, l->rem_tag[0] ? l->rem_tag : "-");
+    char ruri[DLG_URI_MAX];
+    snprintf(ruri, sizeof(ruri), "%s", l->target[0] ? l->target : l->ruri);
+    char branch[40];
+    b2b__new_branch(branch, sizeof(branch));
+    char out[SIP_MAX_MSG * 2];
+    int n = b2b__build_dlg_req(co, l, SIP_M_REFER, cs, ruri, to_with_tag,
+                               branch, extra, NULL, 0, NULL, out, sizeof(out));
+    sip_txn_t *t = NULL;
+    if (n > 0)
+        t = txn_client_new(co->cfg.txn, TXN_NICT, branch, strlen(branch),
+                           SIP_M_REFER, &l->dst, l->reliable, out, (size_t)n,
+                           b2b__cli_tu, c, nsbc_now_ms());
+    if (n <= 0 || !t) {
+        pthread_mutex_unlock(&c->lock);
+        llog(LOG_WARN, "b2b", "refer_to_ua: build/send failed n=%d cid=%s",
+             n, c->leg[0].callid);
+        return NSBC_ERR;
+    }
+    b2b__leg_txn_store(&c->refer_txn, t);
+    /* 话机可能对 REFER 完全不理（不回 405/202）→ 看门狗兜底：到点补 B 腿 */
+    b2b_refer_fallback_arm(c, B2B_REFER_FALLBACK_MS);
+    pthread_mutex_unlock(&c->lock);
+    llog(LOG_NOTICE, "b2b", "REFER → UA: leg=%d Refer-To=%s cid=%s",
+         leg, refer_to, c->leg[0].callid);
+    return NSBC_OK;
+}
+
 int b2b_transfer_call(b2b_call_t *call, int b_leg, const char *dest,
                       int kind, b2b_call_t *consult_call,
                       const char *replaces_hdr)

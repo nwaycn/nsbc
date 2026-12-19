@@ -15,6 +15,7 @@ pub mod extensions;
 pub mod gateways;
 pub mod ha_groups;
 pub mod ivr_menus;
+pub mod ivr_prompts;
 pub mod metrics;
 pub mod queues;
 pub mod recordings;

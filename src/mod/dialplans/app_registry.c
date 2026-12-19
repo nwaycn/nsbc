@@ -606,15 +606,16 @@ static app_rc_t app_read(app_ctx_t *c, const char *data, void *ud)
  *      单腿 relay 还没建，直接放音必然失败）
  *   3. call->ivr_sess = sess — media_bridge 收到 RFC4733 时喂 DTMF
  *   4. 返回 HANDOFF_SILENT — 路由继续：rule.target="local:ivr" 命中 b2bua
- *      local_media 分支；该分支检测到 ivr_sess 后回 183+SDP（不接 200），
- *      单腿 relay 就绪、A 腿进入 EARLY，IVR 以早期媒体形态运行
+ *      local_media 分支 → A 腿 200 OK 应答 + 建单腿 relay；IVR 在"已接通"后运行
  *   5. glue sweep（timer_wheel 200ms）：
- *        relay 就绪 + A 腿 EARLY/CONFIRMED → ivr_session_begin 播入口提示音
+ *        relay 就绪 + A 腿 CONFIRMED → ivr_session_begin 播入口提示音
  *        提示音播完（pb_status 1→0）→ ivr_on_prompt_end → arm 首位超时
- *        超时到 → ivr_check_timeout → 执行 timeout_action
+ *        超时到 → ivr_compute_timeout → 执行 timeout_action
  *   6. 按键：media_bridge → ivr_glue_on_dtmf → 命中终态立即执行：
- *        transfer → b2b_ivr_transfer 用 A 的 INVITE 事务建 B 腿（分机应答才 200）
- *        hangup   → b2b_queue_abort(480) 回 480 并销毁
+ *        transfer → b2b_refer_to_ua 向主叫发 REFER（RFC3515 盲转分机）；
+ *                   话机回 405/501/4xx 或 REFER 发送失败 → 自动回退
+ *                   服务端转接 b2b_transfer_attach_b（补 B 腿 + 媒体桥接）
+ *        hangup   → b2b_terminate 发 BYE 挂断
  *   7. 呼叫结束：b2bua call_destroy → ivr_glue_call_cleanup 释放会话
  */
 
@@ -690,9 +691,8 @@ static int ivr_ops_play(void *ud, void *call_key, const char *clip, int loop)
     if (!clip || !call_key) return NSBC_INVAL;
     char path[512];
     ivr_resolve_clip(clip, path, sizeof(path));
-    /* 单腿早期媒体：b2b_play_to_a 按 A offer 协商出的 G.711 PT 直接放音
-     * （A 腿此时是 183/EARLY；不能用 pb_start 的默认 PCMU，否则 PCMA-only
-     *  的呼叫会听到静音）。 */
+    /* A 腿已 200 OK 接通：b2b_play_to_a 按协商出的 G.711 PT 直接放音
+     * （不能用 pb_start 的默认 PCMU，PCMA-only 的呼叫会听到静音）。 */
     int rc = b2b_play_to_a((b2b_call_t *)call_key, path, loop ? 1 : 0);
     llog(LOG_INFO, "ivr", "play call=%p clip=%s loop=%d rc=%d",
          call_key, path, loop, rc);
@@ -704,10 +704,20 @@ static int ivr_ops_transfer(void *ud, void *call_key, const char *target)
     (void)ud;
     if (!call_key || !target || !target[0]) return NSBC_INVAL;
     pb_stop_if_playing(call_key);
-    /* 选键转分机：用 A 的 INVITE 事务派生 B 腿（分机应答才 200 OK），
-     * 不走 REFER 语义（单腿 IVR 没有可转移的对端，REFER 会直接挂掉主叫）。 */
-    int rc = b2b_ivr_transfer((b2b_call_t *)call_key, target);
-    llog(LOG_INFO, "ivr", "transfer call=%p target=%s rc=%d", call_key, target, rc);
+    /* IVR 已接通且无 B 腿：向主叫 UA 发 REFER（Refer-To=分机），
+     * 由话机自行发起新呼叫完成盲转；NSBC 只等原 dialog 的 BYE。
+     * 用 b2b_transfer_call 会 BYE 主叫且没有可转移的对端，语义错误。 */
+    int rc = b2b_refer_to_ua((b2b_call_t *)call_key, 0, target);
+    if (rc != NSBC_OK) {
+        /* REFER 连发都发不出去（无 dialog/构造失败）→ 直接服务端转接：
+         * 给已 200 应答的 A 腿补 B 腿，由媒体桥接完成转接。 */
+        int rc2 = b2b_transfer_attach_b((b2b_call_t *)call_key, target);
+        llog(LOG_WARN, "ivr", "REFER send rc=%d → 服务端转接 rc=%d target=%s call=%p",
+             rc, rc2, target, call_key);
+        return rc2;
+    }
+    llog(LOG_INFO, "ivr", "transfer(REFER) call=%p target=%s (405/4xx 时自动回退服务端转接)",
+         call_key, target);
     return rc;
 }
 
@@ -716,9 +726,8 @@ static int ivr_ops_hangup(void *ud, void *call_key)
     (void)ud;
     if (!call_key) return NSBC_INVAL;
     pb_stop_if_playing(call_key);
-    /* A 腿仍是 183/EARLY：用 queue_abort 同款收尾（回 480 + 销毁呼叫），
-     * 直接 BYE 会因为没有 dialog 而发不出去。 */
-    int rc = b2b_queue_abort((b2b_call_t *)call_key, 480);
+    /* 已应答的单腿呼叫：直接 BYE 挂断。 */
+    int rc = b2b_terminate((b2b_call_t *)call_key, 486);
     llog(LOG_INFO, "ivr", "hangup call=%p rc=%d", call_key, rc);
     return rc;
 }
@@ -756,7 +765,7 @@ static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
 {
     b2b_call_t *c = (b2b_call_t *)call_key;
     if (!s) return;
-    /* 先摘 call->ivr_sess：转接/挂机动作可能同步销毁呼叫（b2b_queue_abort
+    /* 先摘 call->ivr_sess：转接/挂机动作可能同步销毁呼叫（b2b_terminate
      * → call_destroy），动作返回后再解引用 call 就是 UAF。 */
     if (c && c->ivr_sess == s) c->ivr_sess = NULL;
     int rc = ivr_exec_action(s, act);
@@ -842,9 +851,9 @@ static ivr_sess_t *ivr_glue_detach_locked(void *call_key)
 }
 
 /* 200ms sweep：relay 就绪启动 → 提示音结束检测 → 收号超时
- * ★ 状态推进持锁，动作执行在锁外：b2b_ivr_transfer 会 reactor_call 同步等
- *   reactor 线程，而 call_destroy→ivr_glue_call_cleanup 需要这把锁，
- *   持锁执行动作会与 reactor 线程互等死锁。 */
+ * ★ 状态推进持锁，动作执行在锁外：b2b_terminate / b2b_refer_to_ua 会取 call 锁，
+ *   而 call_destroy（已持 call 锁）回调 ivr_glue_call_cleanup 要取 glue 锁，
+ *   持 glue 锁执行动作会锁序反转死锁。 */
 typedef struct {
     void        *call_key;
     ivr_sess_t  *sess;
