@@ -6,8 +6,18 @@
         <div class="flex items-center justify-between mb-1">
           <span class="text-xs font-semibold text-slate-600">菜单树 {{ nodes.length }}</span>
           <div class="flex items-center gap-1">
-            <el-button link size="small" @click="toggleAll(true)">折叠</el-button>
-            <el-button link size="small" @click="toggleAll(false)">展开</el-button>
+            <el-button link size="small" title="全部折叠" @click="toggleAll(true)">
+              <i class="fa-solid fa-compress"></i>
+            </el-button>
+            <el-button link size="small" title="全部展开" @click="toggleAll(false)">
+              <i class="fa-solid fa-expand"></i>
+            </el-button>
+            <el-button link size="small" :disabled="history.length < 2" title="撤销 (Ctrl+Z)" @click="undo">
+              <i class="fa-solid fa-rotate-left"></i>
+            </el-button>
+            <el-button link size="small" :disabled="!redoStack.length" title="重做 (Ctrl+Shift+Z)" @click="redo">
+              <i class="fa-solid fa-rotate-right"></i>
+            </el-button>
             <el-button link type="primary" size="small" @click="addChild(null)">+ 一级菜单</el-button>
           </div>
         </div>
@@ -71,7 +81,8 @@
             <div class="p-3 grid grid-cols-2 gap-3">
               <label class="block">
                 <span class="text-xs text-slate-500">节点名（子菜单跳转以此为准）</span>
-                <el-input v-model="cur.name" size="small" placeholder="main / sales / support" class="font-mono"></el-input>
+                <el-input v-model="cur.name" size="small" placeholder="main / sales / support" class="font-mono"
+                          @focus="onNameFocus" @change="onNameChange"></el-input>
               </label>
               <label class="block">
                 <span class="text-xs text-slate-500">上级菜单（树结构，仅影响编排展示）</span>
@@ -358,9 +369,15 @@
       </div>
     </div>
 
-    <!-- 校验提示 -->
-    <div v-if="warnings.length" class="mt-2 text-[11px] text-amber-600 leading-4">
-      <div v-for="(w, i) in warnings" :key="i"><i class="fa-solid fa-circle-exclamation mr-1"></i>{{ w }}</div>
+    <!-- 校验提示（错误阻断保存，点击定位节点） -->
+    <div v-if="issues.length" class="mt-2 text-[11px] leading-4 space-y-0.5">
+      <div v-for="(w, i) in issues" :key="i"
+           class="cursor-pointer hover:underline"
+           :class="w.level === 'error' ? 'text-red-600' : 'text-amber-600'"
+           @click="focusIssue(w)">
+        <i class="fa-solid mr-1"
+           :class="w.level === 'error' ? 'fa-circle-xmark' : 'fa-circle-exclamation'"></i>{{ w.msg }}
+      </div>
     </div>
   </div>
 </template>
@@ -371,7 +388,8 @@
 //   parent      仅用于树状编排展示；运行期仍靠 choices(act=submenu,arg=节点名) 跳转
 //   type        menu=按键菜单（缺省）/ collect=收号转接（“请输入分机号”）
 // 兼容：没有 parent 的旧数据按子菜单引用关系自动推断层级；没有 type 的按按键菜单处理。
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import draggable from 'vuedraggable';
 
 const props = defineProps({
@@ -380,7 +398,7 @@ const props = defineProps({
   /** 语音库（父组件从 /ivr-prompts 拉取）：[{ value:'ivr/x.wav', label:'...' }] */
   prompts:    { type: Array, default: () => [] },
 });
-const emit = defineEmits(['update:modelValue', 'update:entryNode']);
+const emit = defineEmits(['update:modelValue', 'update:entryNode', 'request-save']);
 
 const DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '#'];
 const ACTS = [
@@ -529,6 +547,7 @@ function syncFrom() {
   if (!nodes.value.length) nodes.value = [normalizeNode({ name: 'main' })];
   if (!nodes.value.some(n => n._id === selectedId.value)) selectedId.value = nodes.value[0]._id;
   _syncing = false;
+  resetHistory();   /* 切换菜单 / 外部替换配置：历史从新配置重新开始 */
 }
 
 function syncTo() {
@@ -698,15 +717,96 @@ function duplicateNode() {
   selectedId.value = n._id;
 }
 
-function removeNode() {
+/* ===== 改名级联 =====
+ * 节点名是唯一业务主键（入口 / parent / 子菜单跳转 / 收号失败跳转 / HTTP 后进菜单
+ * 全都按名字引用）。改名时必须同步改所有引用，否则配置静默断链。 */
+const renameFrom = ref('');
+
+function onNameFocus() {
+  renameFrom.value = cur.value ? cur.value.name : '';
+}
+
+function cascadeRename(from, to) {
+  for (const n of nodes.value) {
+    if (n.name === from) n.name = to;
+    if (n.parent === from) n.parent = to;
+    if (n.collect_next_node === from) n.collect_next_node = to;
+    if (n.collect_fail_goto === from) n.collect_fail_goto = to;
+    for (const c of n.choices || []) {
+      if ((c.act === 'submenu' || c.act === 'collect') && c.arg === from) c.arg = to;
+    }
+  }
+  if (props.entryNode === from) emit('update:entryNode', to);
+  if (collapsed.value.has(from)) {
+    const s = new Set(collapsed.value);
+    s.delete(from);
+    s.add(to);
+    collapsed.value = s;
+  }
+}
+
+function onNameChange() {
+  const n = cur.value;
+  if (!n) return;
+  const from = renameFrom.value;
+  const to = (n.name || '').trim();
+  if (!from || from === to) { n.name = to; renameFrom.value = to; return; }
+  if (!to) {
+    n.name = from;
+    renameFrom.value = from;
+    ElMessage.warning('节点名不能为空（其他节点/入口靠名字跳转）');
+    return;
+  }
+  if (nodes.value.some(x => x !== n && x.name === to)) {
+    n.name = from;
+    renameFrom.value = from;
+    ElMessage.warning(`节点名 "${to}" 已存在，已还原`);
+    return;
+  }
+  cascadeRename(from, to);
+  renameFrom.value = to;
+}
+
+/* 删除节点：先列出引用方并确认，再清空所有指向它的引用（子菜单挂到上层）。 */
+async function removeNode() {
   if (!cur.value || nodes.value.length <= 1) return;
   const victim = cur.value;
+  const refs = [];
+  for (const n of nodes.value) {
+    if (n === victim) continue;
+    if (victim.name && n.parent === victim.name) refs.push(`${n.name}（上级菜单）`);
+    for (const c of n.choices || []) {
+      if (victim.name && (c.act === 'submenu' || c.act === 'collect') && c.arg === victim.name)
+        refs.push(`${n.name} 按键 ${c.key}`);
+    }
+    if (victim.name && n.collect_next_node === victim.name) refs.push(`${n.name}（HTTP 后进菜单）`);
+    if (victim.name && n.collect_fail_goto === victim.name) refs.push(`${n.name}（转接失败跳转）`);
+  }
+  if (refs.length) {
+    const sample = refs.slice(0, 8).join('、') + (refs.length > 8 ? ' 等' : '');
+    try {
+      await ElMessageBox.confirm(
+        `节点 "${victim.name}" 被 ${refs.length} 处引用：${sample}。删除后这些引用会被清空。`,
+        '删除节点', { type: 'warning', confirmButtonText: '删除并清理引用', cancelButtonText: '取消' });
+    } catch (e) { return; }
+  }
   const { childrenOf } = buildTree();
   const up = victim.parent || '';
   (childrenOf.get(victim.name) || []).forEach(k => { k.parent = up; });  // 子节点上提一层
+  for (const n of nodes.value) {
+    if (n === victim) continue;
+    if (victim.name && n.parent === victim.name) n.parent = up;
+    for (const c of n.choices || []) {
+      if (victim.name && (c.act === 'submenu' || c.act === 'collect') && c.arg === victim.name)
+        c.arg = '';
+    }
+    if (victim.name && n.collect_next_node === victim.name) n.collect_next_node = '';
+    if (victim.name && n.collect_fail_goto === victim.name) n.collect_fail_goto = '';
+  }
   nodes.value = nodes.value.filter(n => n._id !== victim._id);
   if (props.entryNode === victim.name && nodes.value[0]) emit('update:entryNode', nodes.value[0].name);
   selectedId.value = nodes.value[0]?._id || '';
+  if (refs.length) ElMessage.success(`已删除节点并清理 ${refs.length} 处引用`);
 }
 
 function siblingsOf(n) {
@@ -778,56 +878,156 @@ function argHint(act) {
   return '';
 }
 
-const warnings = computed(() => {
+/* 校验：error 阻断保存，warn 只提示。每条都带节点名，点击可定位。 */
+const issues = computed(() => {
   const out = [];
+  const push = (level, msg, name) => out.push({ level, msg, name: name || '' });
   const names = nodes.value.map(n => n.name).filter(Boolean);
   const dupNames = names.filter((n, i) => names.indexOf(n) !== i);
-  if (dupNames.length) out.push('节点名重复：' + [...new Set(dupNames)].join(', '));
-  if (!names.includes(props.entryNode)) out.push(`入口节点 "${props.entryNode || 'main'}" 不存在，请点节点星标重设`);
+  if (dupNames.length) push('error', '节点名重复：' + [...new Set(dupNames)].join(', '), dupNames[0]);
+  if (nodes.value.some(n => !n.name)) push('error', '存在未命名节点：节点名是入口/跳转的引用键，必须填写');
+  if (!names.includes(props.entryNode))
+    push('error', `入口节点 "${props.entryNode || 'main'}" 不存在，请点节点星标重设`);
 
   nodes.value.forEach(n => {
     const label = n.name || '(未命名)';
     if (n.parent && !names.includes(n.parent))
-      out.push(`节点 ${label} 的上级菜单 "${n.parent}" 不存在，已临时挂到根层`);
+      push('warn', `节点 ${label} 的上级菜单 "${n.parent}" 不存在，已临时挂到根层`, n.name);
+    for (const [t, a] of [['无输入超时', n.timeout_action], ['无效按键', n.invalid_action]]) {
+      if (a && a.act === 'transfer' && !a.arg)
+        push('error', `节点 ${label} 的${t}转接目标为空`, n.name);
+      if (a && a.act === 'submenu' && !names.includes(a.arg || ''))
+        push('error', `节点 ${label} 的${t}跳转节点 "${a.arg || ''}" 不存在`, n.name);
+    }
     if (n.kind === 1) {
       if (Number(n.collect_max_digits) < Number(n.collect_min_digits))
-        out.push(`收号节点 ${label}：最多位数小于最少位数`);
-      if (!n.prompt) out.push(`收号节点 ${label} 未设置提示音（建议“请输入分机号”）`);
+        push('error', `收号节点 ${label}：最多位数小于最少位数`, n.name);
+      if (!n.prompt) push('warn', `收号节点 ${label} 未设置提示音（建议“请输入分机号”）`, n.name);
       if (n.collect_finish !== 0) {
-        if (!n.collect_http_url) out.push(`收号节点 ${label} 未填写 HTTP 地址`);
+        if (!n.collect_http_url) push('error', `收号节点 ${label} 未填写 HTTP 地址`, n.name);
         else if (!/^https?:\/\//i.test(n.collect_http_url))
-          out.push(`收号节点 ${label} 的 HTTP 地址必须以 http:// 或 https:// 开头`);
+          push('error', `收号节点 ${label} 的 HTTP 地址必须以 http:// 或 https:// 开头`, n.name);
       }
       if (n.collect_finish === 3) {
-        if (!n.collect_next_node) out.push(`收号节点 ${label} 选择“HTTP 查询后进入菜单”但未指定目标节点`);
+        if (!n.collect_next_node) push('error', `收号节点 ${label} 选择“HTTP 查询后进入菜单”但未指定目标节点`, n.name);
         else if (!names.includes(n.collect_next_node))
-          out.push(`收号节点 ${label} 的目标节点 "${n.collect_next_node}" 不存在`);
+          push('error', `收号节点 ${label} 的目标节点 "${n.collect_next_node}" 不存在`, n.name);
       }
       if (n.collect_fail_goto && !names.includes(n.collect_fail_goto))
-        out.push(`收号节点 ${label} 的转接失败跳转节点 "${n.collect_fail_goto}" 不存在`);
+        push('error', `收号节点 ${label} 的转接失败跳转节点 "${n.collect_fail_goto}" 不存在`, n.name);
       return;
     }
     const keys = n.choices.map(c => c.key);
     const dup = keys.filter((k, i) => keys.indexOf(k) !== i);
-    if (dup.length) out.push(`节点 ${label} 按键 ${[...new Set(dup)].join('/')} 重复`);
+    if (dup.length) push('error', `节点 ${label} 按键 ${[...new Set(dup)].join('/')} 重复`, n.name);
     n.choices.forEach(c => {
-      if (c.act === 'submenu' && c.arg && !names.includes(c.arg))
-        out.push(`节点 ${label} 按键 ${c.key} 指向不存在的子菜单 "${c.arg}"`);
+      if (c.act === 'submenu') {
+        if (!c.arg) push('error', `节点 ${label} 按键 ${c.key} 未指定子菜单`, n.name);
+        else if (!names.includes(c.arg))
+          push('error', `节点 ${label} 按键 ${c.key} 指向不存在的子菜单 "${c.arg}"`, n.name);
+      }
       if (c.act === 'collect') {
         const t = nodes.value.find(x => x.name === c.arg);
-        if (!c.arg || !t) out.push(`节点 ${label} 按键 ${c.key} 未指定收号节点`);
-        else if (t.kind !== 1) out.push(`节点 ${label} 按键 ${c.key} 指向的 "${c.arg}" 不是收号节点`);
+        if (!c.arg || !t) push('error', `节点 ${label} 按键 ${c.key} 未指定收号节点`, n.name);
+        else if (t.kind !== 1) push('error', `节点 ${label} 按键 ${c.key} 指向的 "${c.arg}" 不是收号节点`, n.name);
       }
       if (c.act === 'transfer' && !c.arg)
-        out.push(`节点 ${label} 按键 ${c.key} 未填转接目标`);
+        push('error', `节点 ${label} 按键 ${c.key} 未填转接目标`, n.name);
     });
   });
 
   const maxDepth = rows.value.reduce((m, r) => Math.max(m, r.depth), 0);
-  if (maxDepth >= 8) out.push(`菜单层级已达 ${maxDepth + 1} 层，建议控制在 5 层以内，避免用户迷路`);
-  if (nodes.value.length > 120) out.push(`节点数 ${nodes.value.length} 接近核心上限 128，超出部分不会加载`);
+  if (maxDepth >= 8) push('warn', `菜单层级已达 ${maxDepth + 1} 层，建议控制在 5 层以内，避免用户迷路`);
+  if (nodes.value.length > 120) push('warn', `节点数 ${nodes.value.length} 接近核心上限 128，超出部分不会加载`);
   return out;
 });
+
+function focusIssue(issue) {
+  if (!issue || !issue.name) return;
+  if (nodes.value.some(n => n.name === issue.name)) selectNodeByName(issue.name);
+}
+
+function validate() {
+  return {
+    errors: issues.value.filter(i => i.level === 'error'),
+    warnings: issues.value.filter(i => i.level === 'warn'),
+  };
+}
+
+/* ===== 撤销 / 重做（JSON 快照，按编辑停顿合并） ===== */
+const history = ref([]);
+const redoStack = ref([]);
+const HISTORY_MAX = 40;
+let histTimer = null;
+
+function snapshot() {
+  return { json: normJson(nodes.value), entry: props.entryNode };
+}
+
+function pushHistory() {
+  const s = snapshot();
+  const top = history.value[history.value.length - 1];
+  if (top && top.json === s.json && top.entry === s.entry) return;
+  history.value.push(s);
+  if (history.value.length > HISTORY_MAX) history.value.shift();
+  redoStack.value = [];
+}
+
+function resetHistory() {
+  clearTimeout(histTimer);
+  history.value = [snapshot()];
+  redoStack.value = [];
+  renameFrom.value = '';
+}
+
+function applySnapshot(s) {
+  clearTimeout(histTimer);
+  nodes.value = JSON.parse(s.json).map(normalizeNode);
+  if (!nodes.value.length) nodes.value = [normalizeNode({ name: 'main' })];
+  if (!nodes.value.some(n => n._id === selectedId.value)) selectedId.value = nodes.value[0]._id;
+  emit('update:entryNode', s.entry || 'main');
+}
+
+function undo() {
+  if (history.value.length < 2) return;
+  redoStack.value.push(history.value.pop());
+  applySnapshot(history.value[history.value.length - 1]);
+}
+
+function redo() {
+  if (!redoStack.value.length) return;
+  const s = redoStack.value.pop();
+  history.value.push(s);
+  applySnapshot(s);
+}
+
+watch([() => normJson(nodes.value), () => props.entryNode], () => {
+  if (_syncing) return;
+  clearTimeout(histTimer);
+  histTimer = setTimeout(pushHistory, 400);
+});
+
+/* 快捷键：Ctrl+Z / Ctrl+Shift+Z / Ctrl+S；输入框内保留原生文本撤销 */
+function onKeydown(e) {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  const t = e.target;
+  const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+  const k = (e.key || '').toLowerCase();
+  if (k === 's') { e.preventDefault(); emit('request-save'); return; }
+  if (k === 'z' && !e.shiftKey) {
+    if (!typing) { e.preventDefault(); undo(); }
+  } else if ((k === 'z' && e.shiftKey) || k === 'y') {
+    if (!typing) { e.preventDefault(); redo(); }
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown));
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown);
+  clearTimeout(histTimer);
+});
+
+defineExpose({ validate, focusIssue, undo, redo });
 
 watch(() => props.modelValue, syncFrom);
 watch(() => props.entryNode, (v) => { if (v && cur.value && v === cur.value.name) selectedId.value = cur.value._id; });

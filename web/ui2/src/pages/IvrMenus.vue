@@ -53,7 +53,7 @@
         <div v-if="!draft" class="border border-dashed border-slate-300 rounded-lg p-10 text-center text-sm text-slate-400 leading-6">
           <i class="fa-solid fa-diagram-project text-3xl text-slate-300 mb-2"></i><br>
           选择左侧菜单开始编排，或新建一个 IVR。<br>
-          <span class="text-xs">节点与按键都支持拖拽排序；星标决定入口节点。</span>
+          <span class="text-xs">按键支持拖拽排序，节点可上下移动；星标决定入口节点。</span>
         </div>
         <div v-else class="space-y-3">
           <!-- 菜单元信息 -->
@@ -98,9 +98,11 @@
 
           <!-- 节点编排 -->
           <div class="border border-slate-200 rounded-lg bg-white p-3">
-            <IvrMenuDesigner v-model="draft.nodes_json"
+            <IvrMenuDesigner ref="designerRef"
+                             v-model="draft.nodes_json"
                              v-model:entryNode="draft.entry_node"
-                             :prompts="promptOptions" />
+                             :prompts="promptOptions"
+                             @request-save="save" />
           </div>
 
           <!-- 结构概览：节点 → 子菜单跳转 -->
@@ -251,7 +253,7 @@
 // IVR 菜单页：列表 + 可视化拖拽编排（vuedraggable），替代原来的 720px 弹窗 JSON 编辑。
 // 数据模型：ivr_menus.nodes_json（节点树数组字符串）+ entry_node（入口节点名）。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import API from '@/api/client.js';
 import IvrMenuDesigner from '@/components/editors/IvrMenuDesigner.vue';
 
@@ -373,6 +375,7 @@ const saving = ref(false);
 const creating = ref(false);
 const showCreate = ref(false);
 const draft = ref(null);          // 当前编辑的菜单（含 id）
+const designerRef = ref(null);    // 设计器：保存前校验 / 定位错误节点
 const snapshot = ref('');         // 保存基线（脏检查）
 const tenantOptions = ref([]);
 const scopeTenant = ref(API.tenantId());
@@ -513,7 +516,22 @@ async function fetchTenants() {
   } catch (e) { /* tenants 接口不可用时只显示当前租户 */ }
 }
 
-function select(row) {
+/* 有未保存修改时，切换菜单 / 租户前确认，避免静默丢失编排。 */
+async function confirmDiscard() {
+  if (!draft.value || !dirty.value) return true;
+  try {
+    await ElMessageBox.confirm(
+      '当前菜单有未保存的修改，继续将丢失这些修改。',
+      '未保存的修改',
+      { type: 'warning', confirmButtonText: '放弃修改', cancelButtonText: '继续编辑' });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function select(row) {
+  if (draft.value && draft.value.id !== row.id && !(await confirmDiscard())) return;
   draft.value = {
     id: row.id,
     name: row.name,
@@ -550,7 +568,7 @@ async function doCreate() {
     showCreate.value = false;
     await load();
     const fresh = items.value.find(x => x.id === row.id);
-    if (fresh) select(fresh);
+    if (fresh) await select(fresh);
     ElMessage.success(tpl.id === 'blank'
       ? '已创建，开始编排节点'
       : `已按「${tpl.label}」创建，可直接改语音与节点`);
@@ -561,11 +579,28 @@ async function doCreate() {
 
 async function save() {
   if (!draft.value) return;
+  /* 保存闸门：error 级别问题（重名/断链/HTTP 缺失等）直接阻断，并定位到出错节点 */
+  const v = designerRef.value?.validate?.();
+  if (v && v.errors.length) {
+    const first = v.errors[0];
+    ElMessage({
+      message: `配置有 ${v.errors.length} 处错误，未保存：${first.msg}`,
+      type: 'error', duration: 6000, showClose: true,
+    });
+    designerRef.value.focusIssue?.(first);
+    return;
+  }
   saving.value = true;
   try {
     await API.put(API_PATH + '/' + draft.value.id, payloadOf(draft.value));
     snapshot.value = JSON.stringify(payloadOf(draft.value));
     await load();
+    if (v && v.warnings.length) {
+      ElMessage({
+        message: `已保存，仍有 ${v.warnings.length} 条建议（页面底部提示可点击定位）`,
+        type: 'warning', duration: 4000, showClose: true,
+      });
+    }
   } catch (e) {
     ElMessage.error('保存失败：' + (e.message || e));
   } finally { saving.value = false; }
@@ -709,24 +744,45 @@ function clearPreview() {
   previewName.value = '';
 }
 
-function onScopeChange() {
+async function onScopeChange() {
+  if (!(await confirmDiscard())) {
+    scopeTenant.value = draft.value ? draft.value.tenant_id : API.tenantId();
+    return;
+  }
   draft.value = null;
   loadPrompts('');
   load();
 }
 
-function onGlobalTenantChanged(e) {
+async function onGlobalTenantChanged(e) {
   const id = Number(e.detail) || API.tenantId();
-  if (id !== scopeTenant.value) { scopeTenant.value = id; draft.value = null; loadPrompts(''); load(); }
+  if (id === scopeTenant.value) return;
+  if (!(await confirmDiscard())) {
+    if (draft.value) scopeTenant.value = draft.value.tenant_id;
+    return;
+  }
+  scopeTenant.value = id;
+  draft.value = null;
+  loadPrompts('');
+  load();
+}
+
+/* 浏览器关闭/刷新时拦一下未保存修改 */
+function onBeforeUnload(e) {
+  if (!dirty.value) return;
+  e.preventDefault();
+  e.returnValue = '';
 }
 
 onMounted(() => {
   load();
   fetchTenants();
   window.addEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
+  window.addEventListener('beforeunload', onBeforeUnload);
 });
 onBeforeUnmount(() => {
   clearPreview();
   window.removeEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
+  window.removeEventListener('beforeunload', onBeforeUnload);
 });
 </script>
