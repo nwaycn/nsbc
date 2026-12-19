@@ -5,13 +5,13 @@
       <span class="ui-page-icon"><i class="fa-solid fa-circle-question"></i></span>
       <h2 class="ui-page-title">IVR 语音菜单</h2>
       <div class="flex items-center gap-2">
+        <el-button size="small" :title="listOpen ? '收起菜单列表' : '展开菜单列表'" @click="listOpen = !listOpen">
+          <i class="fa-solid fa-table-columns"></i>
+        </el-button>
         <el-select v-model="scopeTenant" size="small" style="width:220px" filterable @change="onScopeChange">
           <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
                      :label="'T' + tn.id + ' — ' + tn.tenant_name + (tn.enabled ? '' : ' (停用)')"></el-option>
         </el-select>
-        <el-button size="small" @click="reloadCore">
-          <el-icon><Refresh /></el-icon>应用到核心
-        </el-button>
         <el-button type="primary" size="small" @click="openCreate">
           <el-icon><Plus /></el-icon>新建 IVR
         </el-button>
@@ -19,8 +19,8 @@
     </div>
 
     <div class="flex gap-3 items-start">
-      <!-- 左：IVR 列表 -->
-      <div class="w-64 shrink-0 border border-slate-200 rounded-lg bg-white overflow-hidden">
+      <!-- 左：IVR 列表（可收起，给表单和画布让出宽度） -->
+      <div v-if="listOpen" class="w-64 shrink-0 border border-slate-200 rounded-lg bg-white overflow-hidden">
         <div class="px-2 py-2 border-b">
           <el-input v-model="search" size="small" clearable placeholder="搜索菜单名 / 入口节点"></el-input>
         </div>
@@ -47,6 +47,11 @@
             </div>          </div>
         </div>
       </div>
+      <div v-else class="w-8 shrink-0 border border-slate-200 rounded-lg bg-white py-1 flex flex-col items-center gap-1 cursor-pointer hover:bg-slate-50"
+           title="展开菜单列表" @click="listOpen = true">
+        <i class="fa-solid fa-bars text-[11px] text-slate-500"></i>
+        <span class="text-[10px] text-slate-400" style="writing-mode: vertical-rl">{{ filteredItems.length }} 个菜单</span>
+      </div>
 
       <!-- 右：设计器 -->
       <div class="flex-1 min-w-0">
@@ -56,15 +61,44 @@
           <span class="text-xs">按键支持拖拽排序，节点可上下移动；星标决定入口节点。</span>
         </div>
         <div v-else class="space-y-3">
+          <!-- 固定操作条：路径 + 未保存 + 保存/应用（原来这些只在页面最底部的小字里） -->
+          <div class="sticky top-0 z-20 bg-white/95 backdrop-blur border border-slate-200 rounded-lg px-3 py-1.5 shadow-sm flex items-center gap-2">
+            <i class="fa-solid fa-circle-question text-blue-600"></i>
+            <span class="text-sm font-semibold text-slate-700 truncate max-w-[160px]" :title="draft.name">{{ draft.name }}</span>
+            <span class="text-[11px] text-slate-400 min-w-0 truncate">
+              <template v-if="selPath.length">
+                <template v-for="(p, i) in selPath" :key="p + i">
+                  <i v-if="i" class="fa-solid fa-chevron-right text-[8px] mx-0.5 text-slate-300"></i>
+                  <span class="font-mono" :class="i === selPath.length - 1 ? 'text-slate-600' : ''">{{ p }}</span>
+                </template>
+              </template>
+              <span v-else class="italic">未选择节点</span>
+            </span>
+            <el-tag v-if="dirty" size="small" type="warning" effect="plain">● 未保存</el-tag>
+            <div class="flex-1"></div>
+            <el-popover placement="bottom-end" :width="430" trigger="click">
+              <template #reference>
+                <el-button link size="small" title="保存 / 生效说明"><i class="fa-solid fa-circle-info"></i></el-button>
+              </template>
+              <div class="text-[12px] leading-5 text-slate-600">
+                「保存」只写入控制台数据库；点「保存并应用」才会把已保存的菜单加载到核心。
+                同一份配置在多个号码上复用时，可只应用一次。<br>
+                也可在拨号规则里用 <code class="bg-slate-100 px-1 rounded">local:ivr</code> +
+                <code class="bg-slate-100 px-1 rounded">app_chain=[{"app":"ivr","data":"{{ draft.name }}"}]</code> 绑定号码。<br>
+                转分机即使话机不支持 REFER 也会自动回退服务端转接；节点类型选<b>收号转接</b>即可实现“请输入分机号，按 # 结束”。
+              </div>
+            </el-popover>
+            <el-button size="small" :loading="saving" :disabled="!dirty" @click="save">保存</el-button>
+            <el-button size="small" type="primary" :loading="saving" @click="saveAndApply">保存并应用</el-button>
+          </div>
+
           <!-- 菜单元信息 -->
           <div class="border border-slate-200 rounded-lg bg-white px-3 py-2">
             <div class="flex flex-wrap items-center gap-3">
-              <div class="flex items-center gap-2 min-w-[180px]">
-                <i class="fa-solid fa-circle-question text-blue-600"></i>
-                <span class="text-sm font-semibold text-slate-700">{{ draft.name }}</span>
+              <div class="flex items-center gap-2 min-w-[160px]">
+                <i class="fa-solid fa-sliders text-slate-400"></i>
                 <el-tag size="small" effect="plain">{{ draftStats.nodes }} 节点</el-tag>
                 <el-tag size="small" effect="plain" type="info">{{ draftStats.keys }} 按键</el-tag>
-                <el-tag v-if="dirty" size="small" type="warning" effect="plain">未保存</el-tag>
               </div>
               <label class="flex items-center gap-1 text-xs text-slate-500">
                 入口节点
@@ -88,9 +122,6 @@
                   <el-button size="small" type="danger" plain>删除</el-button>
                 </template>
               </el-popconfirm>
-              <el-button size="small" type="primary" :loading="saving" :disabled="!dirty" @click="save">
-                保存
-              </el-button>
             </div>
             <div class="mt-2 flex items-center gap-2">
               <span class="text-xs text-slate-500 shrink-0">备注</span>
@@ -105,33 +136,9 @@
                              v-model:entryNode="draft.entry_node"
                              :prompts="promptOptions"
                              :preview-clip="previewClipByName"
-                             @request-save="save" />
-          </div>
-
-          <!-- 结构概览：节点 → 子菜单跳转 -->
-          <div class="border border-slate-200 rounded-lg bg-white px-3 py-2">
-            <div class="text-xs font-semibold text-slate-600 mb-1">
-              <i class="fa-solid fa-diagram-project mr-1 text-indigo-500"></i>结构概览
-              <span class="font-normal text-slate-400">（节点 → 子菜单跳转，快速确认没有断链）</span>
-            </div>
-            <div class="flex flex-wrap gap-2 text-[11px]">
-              <span v-for="f in flowOverview" :key="f.from"
-                    class="px-2 py-1 border rounded"
-                    :class="draft.entry_node === f.from ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-slate-50'">
-                <b class="font-mono">{{ f.from }}</b>
-                <span class="text-slate-400 mx-1">→</span>
-                <span v-if="f.tos.length" class="font-mono text-blue-600">{{ f.tos.join(', ') }}</span>
-                <span v-else class="text-slate-300">终结</span>
-              </span>
-            </div>
-          </div>
-
-          <div class="text-[11px] text-slate-400 leading-5">
-            保存后点“应用到核心”立即生效（也可在拨号规则里用 <code class="bg-slate-100 px-1 rounded">local:ivr</code> +
-            <code class="bg-slate-100 px-1 rounded">app_chain=[{"app":"ivr","data":"{{ draft.name }}"}]</code>
-            绑定号码）。转分机即使话机不支持 REFER 也会自动回退为服务端转接。<br>
-            菜单按<b>树状逐层</b>编排：入口节点是根，节点上点 <i class="fa-solid fa-plus"></i> 挂子菜单，层级不限；
-            节点类型选<b>收号转接</b>即可实现“请输入分机号，按 # 结束”。
+                             :upload-prompt="openPromptDrawer"
+                             @request-save="save"
+                             @selection="onSelection" />
           </div>
         </div>
       </div>
@@ -410,6 +417,13 @@ const tenantOptions = ref([]);
 const scopeTenant = ref(API.tenantId());
 const createForm = ref({ name: '', tenant_id: API.tenantId(), description: '', template: 'blank' });
 const search = ref('');
+/* 菜单列表可收起：给中间表单和右侧画布让出宽度（1920 以下屏幕很有用） */
+const listOpen = ref(true);
+/* 设计器回报的选中路径：粘性操作条上的面包屑 */
+const selPath = ref([]);
+function onSelection(info) {
+  selPath.value = (info && info.path) || [];
+}
 
 const createTemplate = computed(() =>
   TEMPLATES.find(t => t.id === createForm.value.template) || TEMPLATES[0]);
@@ -444,10 +458,11 @@ const filteredItems = computed(() => {
     (r.name || '').toLowerCase().includes(q) || (r.entry_node || '').toLowerCase().includes(q));
 });
 
-// 交给设计器的提示音下拉：本菜单语音 + 共享语音
+// 交给设计器的提示音下拉：本菜单语音 + 共享语音（info 给 PromptField 做就地质量提示）
 const promptOptions = computed(() => [...menuPrompts.value, ...sharedPrompts.value].map(f => ({
   value: f.clip,
   label: `${f.clip} — ${wavInfo(f)}`,
+  info: wavInfo(f) + (f.size ? ' · ' + fmtSize(f.size) : '') + (isPreferredWav(f) ? '' : ' · 建议 8kHz/单声道'),
 })));
 
 function wavInfo(f) {
@@ -486,18 +501,6 @@ const draftStats = computed(() => {
     if (!Array.isArray(a)) return { nodes: 0, keys: 0 };
     return { nodes: a.length, keys: a.reduce((s, n) => s + ((n.choices || []).length), 0) };
   } catch (e) { return { nodes: 0, keys: 0 }; }
-});
-
-// 结构概览：每个节点 → 子菜单跳转目标（快速确认菜单树没断链）
-const flowOverview = computed(() => {
-  try {
-    const a = JSON.parse(draft.value?.nodes_json || '[]');
-    if (!Array.isArray(a)) return [];
-    return a.map(n => ({
-      from: n.name || '(未命名)',
-      tos: (n.choices || []).filter(c => (c.act === 'submenu' || c.act === 'collect') && c.arg).map(c => c.arg),
-    }));
-  } catch (e) { return []; }
 });
 
 // 当前菜单引用到的提示音（语音库里标“使用中”，避免误删）
@@ -610,7 +613,7 @@ async function doCreate() {
 }
 
 async function save() {
-  if (!draft.value) return;
+  if (!draft.value) return false;
   /* 保存闸门：error 级别问题（重名/断链/HTTP 缺失等）直接阻断，并定位到出错节点 */
   const v = designerRef.value?.validate?.();
   if (v && v.errors.length) {
@@ -620,7 +623,7 @@ async function save() {
       type: 'error', duration: 6000, showClose: true,
     });
     designerRef.value.focusIssue?.(first);
-    return;
+    return false;
   }
   saving.value = true;
   try {
@@ -629,13 +632,20 @@ async function save() {
     await load();
     if (v && v.warnings.length) {
       ElMessage({
-        message: `已保存，仍有 ${v.warnings.length} 条建议（页面底部提示可点击定位）`,
+        message: `已保存，仍有 ${v.warnings.length} 条建议（菜单树/按键行/画布已就地标记）`,
         type: 'warning', duration: 4000, showClose: true,
       });
     }
+    return true;
   } catch (e) {
     ElMessage.error('保存失败：' + (e.message || e));
+    return false;
   } finally { saving.value = false; }
+}
+
+/* 保存后紧接着加载到核心：把“保存 → 应用”两步收成一个动作 */
+async function saveAndApply() {
+  if (await save()) await reloadCore();
 }
 
 async function remove(d) {
@@ -848,34 +858,49 @@ function clearPreview() {
   previewName.value = '';
 }
 
-/* 设计器内联试听：直接播放，不依赖语音库抽屉里的 <audio> */
+/* 设计器内联试听：直接播放，不依赖语音库抽屉里的 <audio>。
+ * 返回 Promise → PromptField 用它显示“试听中”转圈，播放结束/被打断后复位。 */
 let inlineAudio = null;
+let inlineDone = null;   // 当前播放的 resolve：被新播放打断时也要收尾，避免按钮一直转圈
 function stopInlineAudio() {
-  if (!inlineAudio) return;
-  inlineAudio.pause();
-  URL.revokeObjectURL(inlineAudio.src);
-  inlineAudio = null;
+  if (inlineAudio) {
+    inlineAudio.onended = null;
+    inlineAudio.onerror = null;
+    inlineAudio.pause();
+    try { URL.revokeObjectURL(inlineAudio.src); } catch (e) { /* 忽略 */ }
+    inlineAudio = null;
+  }
+  if (inlineDone) { const done = inlineDone; inlineDone = null; done(); }
 }
-async function previewClipByName(clip) {
-  if (!draft.value || !clip) return;
-  const f = [...menuPrompts.value, ...sharedPrompts.value].find(x => x.clip === clip);
-  if (!f) {
-    ElMessage.warning(`语音库里没有 ${clip}（未上传或路径写错）`);
-    return;
-  }
-  try {
-    const res = await fetch(
-      API.base + '/ivr-prompts/' + encodeURIComponent(draft.value.name) + '/' + encodeURIComponent(f.name),
-      { headers: API.headers(false) });
-    if (!res.ok) throw new Error(res.statusText);
-    const blob = await res.blob();
-    stopInlineAudio();
-    inlineAudio = new Audio(URL.createObjectURL(blob));
-    inlineAudio.onended = stopInlineAudio;
-    await inlineAudio.play();
-  } catch (e) {
-    ElMessage.error('试听失败：' + (e.message || e));
-  }
+
+function previewClipByName(clip) {
+  return new Promise((resolve) => {
+    if (!draft.value || !clip) { resolve(); return; }
+    const f = [...menuPrompts.value, ...sharedPrompts.value].find(x => x.clip === clip);
+    if (!f) {
+      ElMessage.warning(`语音库里没有 ${clip}（未上传或路径写错）`);
+      resolve();
+      return;
+    }
+    fetch(API.base + '/ivr-prompts/' + encodeURIComponent(draft.value.name) + '/' + encodeURIComponent(f.name),
+          { headers: API.headers(false) })
+      .then(res => {
+        if (!res.ok) throw new Error(res.statusText);
+        return res.blob();
+      })
+      .then(blob => {
+        stopInlineAudio();     // 先收尾上一次（会让上一个 Promise resolve）
+        inlineAudio = new Audio(URL.createObjectURL(blob));
+        inlineDone = resolve;
+        inlineAudio.onended = () => stopInlineAudio();
+        inlineAudio.onerror = () => stopInlineAudio();
+        inlineAudio.play().catch(() => stopInlineAudio());
+      })
+      .catch(e => {
+        ElMessage.error('试听失败：' + (e.message || e));
+        resolve();
+      });
+  });
 }
 
 async function onScopeChange() {

@@ -9,6 +9,9 @@
 #   3. 本机 docker（自动起 node:20-bookworm-slim 容器 + 持久化 pnpm 缓存卷）
 #   4. 都没有：--optional 模式下仅警告不中断后端构建；普通模式下给出安装指引并退出 1
 #
+# lockfile：构建前会先在 web/ui2 执行 `corepack pnpm install --lockfile-only`
+#   同步 pnpm-lock.yaml，package.json 增删依赖后不必手工改 lockfile（CI 下用 --no-frozen-lockfile 放行）。
+#
 # 用法：
 #   ./scripts/build/build-webui.sh              # 构建 web/static/ui2
 #   ./scripts/build/build-webui.sh --optional   # 联动模式（缺环境只警告不报错）
@@ -32,7 +35,7 @@ while [ $# -gt 0 ]; do
         --docker)   FORCE_DOCKER=1; shift ;;
         --dev)      MODE="dev"; shift ;;
         -h|--help)
-            sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
@@ -53,6 +56,14 @@ run_local_pnpm() {
     (
         cd "$UI2_DIR"
         export CI=true
+        # package.json 比 lockfile 新（刚增删过依赖）时先刷新 pnpm-lock.yaml，
+        # 等价于在 web/ui2 下执行 corepack pnpm install --lockfile-only；
+        # 否则下一步 --frozen-lockfile 会因两者不一致直接失败。
+        # 显式 --no-frozen-lockfile：CI=true 时 pnpm 默认冻结，会拒绝改写 lockfile。
+        if [ ! -f pnpm-lock.yaml ] || [ package.json -nt pnpm-lock.yaml ]; then
+            echo "==> [webui] 同步 pnpm-lock.yaml"
+            "${cmd[@]}" install --lockfile-only --no-frozen-lockfile
+        fi
         if [ -f pnpm-lock.yaml ]; then
             "${cmd[@]}" install --frozen-lockfile
         else
@@ -84,6 +95,12 @@ run_docker_build() {
             bash -ceu '
                 corepack enable
                 pnpm config set store-dir "$PNPM_STORE_DIR"
+                # package.json 比 lockfile 新时先刷新 lockfile（否则 --frozen-lockfile 会失败），并保持宿主机文件属主
+                if [ ! -f /build/web/ui2/pnpm-lock.yaml ] || [ /build/web/ui2/package.json -nt /build/web/ui2/pnpm-lock.yaml ]; then
+                    owner="$(stat -c "%u:%g" /build/web/ui2)"
+                    pnpm install --lockfile-only --no-frozen-lockfile
+                    chown "$owner" /build/web/ui2/pnpm-lock.yaml 2>/dev/null || true
+                fi
                 pnpm install --frozen-lockfile
                 exec pnpm run dev -- --host 0.0.0.0
             '
@@ -109,6 +126,12 @@ run_docker_build() {
         bash -ceu '
             corepack enable
             pnpm config set store-dir "$PNPM_STORE_DIR"
+            # package.json 比 lockfile 新时先在挂载的 web/ui2 里刷新 pnpm-lock.yaml（否则 --frozen-lockfile 会失败），
+            # 让宿主机上的 lockfile 同步更新；再拷到 /tmp 构建，避免污染宿主机 node_modules
+            if [ ! -f /build/web/ui2/pnpm-lock.yaml ] || [ /build/web/ui2/package.json -nt /build/web/ui2/pnpm-lock.yaml ]; then
+                (cd /build/web/ui2 && pnpm install --lockfile-only --no-frozen-lockfile)
+                chown "$HOST_UID:$HOST_GID" /build/web/ui2/pnpm-lock.yaml 2>/dev/null || true
+            fi
             # 容器内使用独立 node_modules 缓存目录，避免覆盖宿主机跨架构原生二进制（如 macOS vs Linux esbuild）
             mkdir -p /tmp/ui2-build/web
             cp -a /build/web/ui2 /tmp/ui2-build/web/ui2
