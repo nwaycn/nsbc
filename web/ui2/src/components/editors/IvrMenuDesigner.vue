@@ -369,6 +369,49 @@
       </div>
     </div>
 
+    <!-- 流程预览（只读）：按真实跳转关系自动布局，点击节点定位编辑 -->
+    <div class="mt-2 border border-slate-200 rounded-lg bg-white">
+      <div class="px-3 py-2 bg-slate-50 border-b rounded-t-lg flex items-center gap-2">
+        <i class="fa-solid fa-diagram-project text-indigo-500"></i>
+        <span class="text-xs font-semibold text-slate-600">流程预览</span>
+        <span class="text-[11px] text-slate-400">
+          只读 · 实线=按键跳转，点线=HTTP 后进菜单，虚线=转接失败；点击节点定位编辑
+        </span>
+        <div class="flex-1"></div>
+        <el-button link size="small" @click="toggleGraph">{{ showGraph ? '收起' : '展开' }}</el-button>
+      </div>
+      <div v-show="showGraph" class="p-2 overflow-auto" style="max-height:46vh">
+        <div v-if="!graph.nodes.length" class="text-[11px] text-slate-400 text-center py-6">
+          还没有带名字的节点
+        </div>
+        <svg v-else :width="graph.width" :height="graph.height" class="block">
+          <defs>
+            <marker id="ivr-graph-arrow" viewBox="0 0 10 10" refX="9" refY="5"
+                    markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"></path>
+            </marker>
+          </defs>
+          <path v-for="(e, i) in graph.edges" :key="'ge' + i" :d="e.d" fill="none"
+                :stroke="e.color" :stroke-width="1.2" :stroke-dasharray="e.dash"
+                marker-end="url(#ivr-graph-arrow)"></path>
+          <text v-for="(e, i) in graph.edges" :key="'gt' + i" :x="e.lx" :y="e.ly"
+                font-size="10" fill="#64748b" text-anchor="middle">{{ e.label }}</text>
+          <g v-for="n in graph.nodes" :key="n.name" class="ivr-graph-node" @click="selectNodeByName(n.name)">
+            <rect :x="n.x" :y="n.y" :width="NODE_W" :height="NODE_H" rx="8"
+                  :fill="n.name === selectedName ? '#eff6ff' : '#ffffff'"
+                  :stroke="n.orphan ? '#fca5a5' : (n.entry ? '#f59e0b' : (n.name === selectedName ? '#3b82f6' : '#cbd5e1'))"
+                  :stroke-width="n.entry || n.name === selectedName ? 2 : 1"></rect>
+            <text :x="n.x + 10" :y="n.y + 21" font-size="12" font-weight="600" fill="#334155">
+              {{ n.name }}
+            </text>
+            <text :x="n.x + 10" :y="n.y + 39" font-size="10" fill="#94a3b8">
+              {{ n.entry ? '入口 · ' : '' }}{{ n.sub }}{{ n.orphan ? ' · 不可达' : '' }}
+            </text>
+          </g>
+        </svg>
+      </div>
+    </div>
+
     <!-- 校验提示（错误阻断保存，点击定位节点） -->
     <div v-if="issues.length" class="mt-2 text-[11px] leading-4 space-y-0.5">
       <div v-for="(w, i) in issues" :key="i"
@@ -639,6 +682,137 @@ function selectNodeByName(name) {
   }
   collapsed.value = s;
 }
+
+/* ===== 流程预览（只读）=====
+ * 用内联 SVG + 分层布局渲染真实跳转关系：入口 BFS 定层，层内按名字排序。
+ * 不引第三方流程图库，避免增加构建依赖；点击节点直接定位到树编辑。 */
+const showGraph = ref(true);
+
+function toggleGraph() {
+  showGraph.value = !showGraph.value;
+}
+const NODE_W = 176;
+const NODE_H = 54;
+const COL_GAP = 76;
+const ROW_GAP = 22;
+
+const selectedName = computed(() => (cur.value ? cur.value.name : ''));
+
+function finishLabel(f) {
+  if (f === 1) return 'HTTP 后转接';
+  if (f === 2) return 'HTTP 后挂断';
+  if (f === 3) return 'HTTP 后进菜单';
+  return '转接';
+}
+
+const graph = computed(() => {
+  const list = nodes.value.filter(n => n.name);
+  if (!list.length) return { nodes: [], edges: [], width: 10, height: 10 };
+  const byName = new Map(list.map(n => [n.name, n]));
+
+  /* 1. 收集边：按键跳转 / HTTP 后进菜单 / 转接失败跳转 */
+  const raw = [];
+  for (const n of list) {
+    for (const c of n.choices || []) {
+      if ((c.act === 'submenu' || c.act === 'collect') &&
+          byName.has(c.arg) && c.arg !== n.name)
+        raw.push({ from: n.name, to: c.arg, label: c.key, kind: 'key' });
+    }
+    if (n.kind === 1) {
+      if (n.collect_next_node && byName.has(n.collect_next_node) && n.collect_next_node !== n.name)
+        raw.push({ from: n.name, to: n.collect_next_node, label: 'HTTP后', kind: 'http' });
+      if (n.collect_fail_goto && byName.has(n.collect_fail_goto) && n.collect_fail_goto !== n.name)
+        raw.push({ from: n.name, to: n.collect_fail_goto, label: '失败', kind: 'fail' });
+    }
+  }
+  /* 同一对节点的多条按键合并成一条边，标签拼接 */
+  const merged = new Map();
+  for (const e of raw) {
+    const k = `${e.from}>${e.to}>${e.kind}`;
+    if (!merged.has(k)) merged.set(k, { ...e, labels: [String(e.label || '?')] });
+    else merged.get(k).labels.push(String(e.label || '?'));
+  }
+  const edges = [...merged.values()];
+
+  /* 2. 入口 BFS 分层；不可达节点单独放最右列并标红 */
+  const adj = new Map();
+  edges.forEach(e => {
+    if (!adj.has(e.from)) adj.set(e.from, []);
+    adj.get(e.from).push(e.to);
+  });
+  const depth = new Map();
+  if (byName.has(props.entryNode)) {
+    depth.set(props.entryNode, 0);
+    const q = [props.entryNode];
+    while (q.length) {
+      const x = q.shift();
+      for (const t of (adj.get(x) || [])) {
+        if (!depth.has(t)) { depth.set(t, depth.get(x) + 1); q.push(t); }
+      }
+    }
+  }
+  let maxD = 0;
+  depth.forEach(d => { if (d > maxD) maxD = d; });
+
+  const cols = new Map();
+  for (const n of list) {
+    const d = depth.has(n.name) ? depth.get(n.name) : maxD + 1;
+    if (!cols.has(d)) cols.set(d, []);
+    cols.get(d).push(n);
+  }
+
+  const pos = new Map();
+  let maxRows = 1;
+  [...cols.keys()].sort((a, b) => a - b).forEach(d => {
+    const arr = cols.get(d).sort((a, b) => a.name.localeCompare(b.name));
+    if (arr.length > maxRows) maxRows = arr.length;
+    arr.forEach((n, i) => {
+      pos.set(n.name, {
+        x: 14 + d * (NODE_W + COL_GAP),
+        y: 16 + i * (NODE_H + ROW_GAP),
+      });
+    });
+  });
+
+  const gNodes = list.map(n => {
+    const p = pos.get(n.name);
+    const sub = n.kind === 1
+      ? `收号 ${n.collect_min_digits}~${n.collect_max_digits} 位 · ${finishLabel(n.collect_finish)}`
+      : `菜单 · ${(n.choices || []).length} 键`;
+    return {
+      name: n.name, x: p.x, y: p.y, sub,
+      entry: n.name === props.entryNode,
+      orphan: !depth.has(n.name),
+    };
+  });
+
+  const gEdges = edges.map(e => {
+    const a = pos.get(e.from);
+    const b = pos.get(e.to);
+    const sx = a.x + NODE_W, sy = a.y + NODE_H / 2;
+    const tx = b.x, ty = b.y + NODE_H / 2;
+    const backward = tx <= sx;   /* 回跳/同层：曲线下绕，避免和正向线重叠 */
+    const d = backward
+      ? `M${sx},${sy} C${sx + 70},${sy + 46} ${tx - 70},${ty + 46} ${tx},${ty}`
+      : `M${sx},${sy} C${sx + 70},${sy} ${tx - 70},${ty} ${tx},${ty}`;
+    return {
+      d,
+      lx: (sx + tx) / 2,
+      ly: (sy + ty) / 2 - 4,
+      label: e.labels.join(' '),
+      color: e.kind === 'fail' ? '#f59e0b' : e.kind === 'http' ? '#8b5cf6' : '#94a3b8',
+      dash: e.kind === 'fail' ? '4 3' : e.kind === 'http' ? '1 3' : '',
+    };
+  });
+
+  const maxCol = Math.max(...cols.keys());
+  return {
+    nodes: gNodes,
+    edges: gEdges,
+    width: 14 + (maxCol + 1) * (NODE_W + COL_GAP),
+    height: 16 + maxRows * (NODE_H + ROW_GAP),
+  };
+});
 
 /* 按键选“收号转接”时自动生成一个收号节点（挂在当前节点下），
  * 复用已存在的节点可避免重复创建。参数可在节点详情里继续改。 */
@@ -1052,4 +1226,6 @@ syncFrom();
 .drag-handle, .choice-handle { cursor: grab; }
 .drag-handle:active, .choice-handle:active { cursor: grabbing; }
 .ivr-ghost { opacity: .45; background: #dbeafe !important; }
+.ivr-graph-node { cursor: pointer; }
+.ivr-graph-node:hover rect { stroke: #3b82f6; }
 </style>
