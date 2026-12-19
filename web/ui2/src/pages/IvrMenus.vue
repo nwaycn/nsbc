@@ -102,6 +102,7 @@
                              v-model="draft.nodes_json"
                              v-model:entryNode="draft.entry_node"
                              :prompts="promptOptions"
+                             :preview-clip="previewClipByName"
                              @request-save="save" />
           </div>
 
@@ -478,6 +479,9 @@ const usedPrompts = computed(() => {
     const a = JSON.parse(draft.value?.nodes_json || '[]');
     for (const n of (Array.isArray(a) ? a : [])) {
       if (n.prompt) set.add(n.prompt);
+      for (const k of ['collect_prompt', 'collect_http_prompt', 'collect_hangup_prompt', 'collect_fail_prompt']) {
+        if (n[k]) set.add(n[k]);
+      }
       for (const c of (n.choices || [])) if (c.act === 'play' && c.arg) set.add(c.arg);
       if (n.timeout_action?.act === 'play' && n.timeout_action.arg) set.add(n.timeout_action.arg);
       if (n.invalid_action?.act === 'play' && n.invalid_action.arg) set.add(n.invalid_action.arg);
@@ -744,6 +748,36 @@ function clearPreview() {
   previewName.value = '';
 }
 
+/* 设计器内联试听：直接播放，不依赖语音库抽屉里的 <audio> */
+let inlineAudio = null;
+function stopInlineAudio() {
+  if (!inlineAudio) return;
+  inlineAudio.pause();
+  URL.revokeObjectURL(inlineAudio.src);
+  inlineAudio = null;
+}
+async function previewClipByName(clip) {
+  if (!draft.value || !clip) return;
+  const f = [...menuPrompts.value, ...sharedPrompts.value].find(x => x.clip === clip);
+  if (!f) {
+    ElMessage.warning(`语音库里没有 ${clip}（未上传或路径写错）`);
+    return;
+  }
+  try {
+    const res = await fetch(
+      API.base + '/ivr-prompts/' + encodeURIComponent(draft.value.name) + '/' + encodeURIComponent(f.name),
+      { headers: API.headers(false) });
+    if (!res.ok) throw new Error(res.statusText);
+    const blob = await res.blob();
+    stopInlineAudio();
+    inlineAudio = new Audio(URL.createObjectURL(blob));
+    inlineAudio.onended = stopInlineAudio;
+    await inlineAudio.play();
+  } catch (e) {
+    ElMessage.error('试听失败：' + (e.message || e));
+  }
+}
+
 async function onScopeChange() {
   if (!(await confirmDiscard())) {
     scopeTenant.value = draft.value ? draft.value.tenant_id : API.tenantId();
@@ -782,6 +816,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   clearPreview();
+  stopInlineAudio();
   window.removeEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
   window.removeEventListener('beforeunload', onBeforeUnload);
 });

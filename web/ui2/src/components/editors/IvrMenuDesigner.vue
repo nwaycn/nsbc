@@ -100,11 +100,16 @@
               </label>
               <label class="block">
                 <span class="text-xs text-slate-500">提示音</span>
-                <el-select v-model="cur.prompt" size="small" filterable allow-create default-first-option
-                           placeholder="选择或输入 prompts/ivr/ 下的文件名" style="width:100%">
-                  <el-option value="" label="（无提示音）"></el-option>
-                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
-                </el-select>
+                <div class="flex items-center gap-1">
+                  <el-select v-model="cur.prompt" size="small" filterable allow-create default-first-option
+                             placeholder="选择或输入 prompts/ivr/ 下的文件名" class="flex-1 min-w-0">
+                    <el-option value="" label="（无提示音）"></el-option>
+                    <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                  </el-select>
+                  <i class="fa-solid fa-play text-[11px] cursor-pointer"
+                     :class="cur.prompt ? 'text-blue-500 hover:text-blue-700' : 'text-slate-300'"
+                     title="试听" @click="tryPreview(cur.prompt)"></i>
+                </div>
               </label>
               <label class="block">
                 <span class="text-xs text-slate-500">首次等待（秒）</span>
@@ -165,29 +170,44 @@
               </label>
               <label v-if="cur.collect_finish === 2" class="block">
                 <span class="text-xs text-slate-500">挂断前放音（可空）</span>
-                <el-select v-model="cur.collect_hangup_prompt" size="small" filterable allow-create
-                           default-first-option placeholder="如 ivr/bye.wav" style="width:100%">
-                  <el-option value="" label="（不放音）"></el-option>
-                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
-                </el-select>
+                <div class="flex items-center gap-1">
+                  <el-select v-model="cur.collect_hangup_prompt" size="small" filterable allow-create
+                             default-first-option placeholder="如 ivr/bye.wav" class="flex-1 min-w-0">
+                    <el-option value="" label="（不放音）"></el-option>
+                    <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                  </el-select>
+                  <i class="fa-solid fa-play text-[11px] cursor-pointer"
+                     :class="cur.collect_hangup_prompt ? 'text-blue-500 hover:text-blue-700' : 'text-slate-300'"
+                     title="试听" @click="tryPreview(cur.collect_hangup_prompt)"></i>
+                </div>
               </label>
               <label v-else-if="cur.collect_finish === 1 || cur.collect_finish === 3" class="block">
                 <span class="text-xs text-slate-500">
                   {{ cur.collect_finish === 1 ? 'HTTP 查询前放音（随后转接，可空）' : 'HTTP 查询前放音（随后进入菜单，可空）' }}
                 </span>
-                <el-select v-model="cur.collect_http_prompt" size="small" filterable allow-create
-                           default-first-option placeholder="如 ivr/looking_up.wav" style="width:100%">
-                  <el-option value="" label="（不放音）"></el-option>
-                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
-                </el-select>
+                <div class="flex items-center gap-1">
+                  <el-select v-model="cur.collect_http_prompt" size="small" filterable allow-create
+                             default-first-option placeholder="如 ivr/looking_up.wav" class="flex-1 min-w-0">
+                    <el-option value="" label="（不放音）"></el-option>
+                    <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                  </el-select>
+                  <i class="fa-solid fa-play text-[11px] cursor-pointer"
+                     :class="cur.collect_http_prompt ? 'text-blue-500 hover:text-blue-700' : 'text-slate-300'"
+                     title="试听" @click="tryPreview(cur.collect_http_prompt)"></i>
+                </div>
               </label>
               <label v-else class="block">
                 <span class="text-xs text-slate-500">转接前放音（可空）</span>
-                <el-select v-model="cur.collect_prompt" size="small" filterable allow-create
-                           default-first-option placeholder="如 ivr/connecting.wav" style="width:100%">
-                  <el-option value="" label="（不放音）"></el-option>
-                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
-                </el-select>
+                <div class="flex items-center gap-1">
+                  <el-select v-model="cur.collect_prompt" size="small" filterable allow-create
+                             default-first-option placeholder="如 ivr/connecting.wav" class="flex-1 min-w-0">
+                    <el-option value="" label="（不放音）"></el-option>
+                    <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                  </el-select>
+                  <i class="fa-solid fa-play text-[11px] cursor-pointer"
+                     :class="cur.collect_prompt ? 'text-blue-500 hover:text-blue-700' : 'text-slate-300'"
+                     title="试听" @click="tryPreview(cur.collect_prompt)"></i>
+                </div>
               </label>
               <label v-if="cur.collect_finish !== 0" class="block col-span-2">
                 <span class="text-xs text-slate-500">
@@ -215,11 +235,16 @@
               </label>
               <label v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="block">
                 <span class="text-xs text-slate-500">转接失败提示音（可空）</span>
-                <el-select v-model="cur.collect_fail_prompt" size="small" filterable allow-create
-                           default-first-option placeholder="如 ivr/transfer_fail.wav" style="width:100%">
-                  <el-option value="" label="（不放音）"></el-option>
-                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
-                </el-select>
+                <div class="flex items-center gap-1">
+                  <el-select v-model="cur.collect_fail_prompt" size="small" filterable allow-create
+                             default-first-option placeholder="如 ivr/transfer_fail.wav" class="flex-1 min-w-0">
+                    <el-option value="" label="（不放音）"></el-option>
+                    <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                  </el-select>
+                  <i class="fa-solid fa-play text-[11px] cursor-pointer"
+                     :class="cur.collect_fail_prompt ? 'text-blue-500 hover:text-blue-700' : 'text-slate-300'"
+                     title="试听" @click="tryPreview(cur.collect_fail_prompt)"></i>
+                </div>
               </label>
               <label v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="block">
                 <span class="text-xs text-slate-500">转接失败后</span>
@@ -274,6 +299,13 @@
               <i class="fa-solid fa-keyboard text-emerald-600"></i>
               <span class="text-xs font-semibold text-slate-600">按键应答（拖拽排序）</span>
               <div class="flex-1"></div>
+              <el-select v-model="keyTpl" size="small" style="width:126px" placeholder="按键模板"
+                         @change="applyKeyTemplate">
+                <el-option value="digits" label="补全 0-9"></el-option>
+                <el-option value="starhash" label="补全 * #（挂断）"></el-option>
+                <el-option value="star_back" label="* 返回上级"></el-option>
+                <el-option value="zero_operator" label="0 转人工（待填）"></el-option>
+              </el-select>
               <el-button link type="primary" size="small" @click="addChoice(cur)">+ 按键</el-button>
             </div>
             <div class="p-3">
@@ -365,6 +397,31 @@
               </div>
             </div>
           </div>
+
+          <!-- 引用关系 -->
+          <div class="border border-slate-200 rounded-lg bg-white">
+            <div class="px-3 py-2 bg-slate-50 border-b rounded-t-lg flex items-center gap-2">
+              <i class="fa-solid fa-link text-slate-500"></i>
+              <span class="text-xs font-semibold text-slate-600">引用关系</span>
+              <span class="text-[11px] text-slate-400">改名会自动同步这些引用；点击目标可跳转</span>
+            </div>
+            <div class="p-3 grid grid-cols-2 gap-3 text-[11px]">
+              <div>
+                <div class="text-slate-500 mb-1">谁跳到我（{{ refsOf.in.length }}）</div>
+                <div v-if="!refsOf.in.length" class="text-slate-300">入口或无人引用</div>
+                <div v-for="(r, i) in refsOf.in" :key="'in' + i" class="text-slate-600 truncate">· {{ r }}</div>
+              </div>
+              <div>
+                <div class="text-slate-500 mb-1">我跳向谁（{{ refsOf.out.length }}）</div>
+                <div v-if="!refsOf.out.length" class="text-slate-300">终态（只放音 / 转接 / 挂断）</div>
+                <div v-for="(r, i) in refsOf.out" :key="'out' + i">
+                  <span class="text-slate-500">{{ r.label }} →</span>
+                  <a class="text-blue-600 font-mono cursor-pointer"
+                     @click="r.target && selectNodeByName(r.target)">{{ r.target || '（未填）' }}</a>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -440,6 +497,8 @@ const props = defineProps({
   entryNode:  { type: String, default: 'main' },
   /** 语音库（父组件从 /ivr-prompts 拉取）：[{ value:'ivr/x.wav', label:'...' }] */
   prompts:    { type: Array, default: () => [] },
+  /** 内联试听：父组件按 clip 拉取音频并播放 */
+  previewClip: { type: Function, default: null },
 });
 const emit = defineEmits(['update:modelValue', 'update:entryNode', 'request-save']);
 
@@ -1051,6 +1110,68 @@ function argHint(act) {
   if (act === 'voicemail') return '信箱号';
   return '';
 }
+
+/* 内联试听：交给父组件取音频（带认证头），设计器不关心存储细节 */
+function tryPreview(clip) {
+  if (!clip) return;
+  if (typeof props.previewClip === 'function') props.previewClip(clip);
+}
+
+/* ===== 按键模板：一键补齐常用按键，减少手工逐行配置 ===== */
+const keyTpl = ref('');
+
+function pushChoice(node, key, act, arg) {
+  const exist = node.choices.find(c => c.key === key);
+  if (exist) { exist.act = act; exist.arg = arg; return; }
+  node.choices.push({ _cid: nid('c'), key, act, arg });
+}
+
+function applyKeyTemplate(kind) {
+  const n = cur.value;
+  keyTpl.value = '';
+  if (!n || n.kind === 1 || !kind) return;
+  if (kind === 'digits') {
+    for (let d = 0; d <= 9; ++d) {
+      if (!n.choices.some(c => c.key === String(d)))
+        n.choices.push({ _cid: nid('c'), key: String(d), act: 'transfer', arg: '' });
+    }
+  } else if (kind === 'starhash') {
+    pushChoice(n, '*', 'hangup', '');
+    pushChoice(n, '#', 'hangup', '');
+  } else if (kind === 'star_back') {
+    if (!n.parent) { ElMessage.warning('当前节点没有上级菜单，无法生成“* 返回上级”'); return; }
+    pushChoice(n, '*', 'submenu', n.parent);
+  } else if (kind === 'zero_operator') {
+    pushChoice(n, '0', 'transfer', '');
+  }
+}
+
+/* 引用关系：谁引用当前节点 / 当前节点指向谁（含 HTTP 后进菜单、失败跳转） */
+const refsOf = computed(() => {
+  const n = cur.value;
+  if (!n || !n.name) return { in: [], out: [] };
+  const inRefs = [];
+  for (const x of nodes.value) {
+    if (x === n) continue;
+    if (x.parent === n.name) inRefs.push(`${x.name}（上级菜单）`);
+    for (const c of x.choices || []) {
+      if ((c.act === 'submenu' || c.act === 'collect') && c.arg === n.name)
+        inRefs.push(`${x.name} 按键 ${c.key}`);
+    }
+    if (x.collect_next_node === n.name) inRefs.push(`${x.name}（HTTP 后进菜单）`);
+    if (x.collect_fail_goto === n.name) inRefs.push(`${x.name}（转接失败跳转）`);
+  }
+  const out = [];
+  for (const c of n.choices || []) {
+    if (c.act === 'submenu' || c.act === 'collect')
+      out.push({ label: `按键 ${c.key}`, target: c.arg });
+  }
+  if (n.kind === 1) {
+    if (n.collect_next_node) out.push({ label: 'HTTP 后进菜单', target: n.collect_next_node });
+    if (n.collect_fail_goto) out.push({ label: '转接失败跳转', target: n.collect_fail_goto });
+  }
+  return { in: inRefs, out };
+});
 
 /* 校验：error 阻断保存，warn 只提示。每条都带节点名，点击可定位。 */
 const issues = computed(() => {
