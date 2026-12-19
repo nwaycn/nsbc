@@ -230,27 +230,26 @@ static void pb_timer_cb(uint64_t now_ms, void *arg)
         }
     }
 
-    /* peer latch refresh（每 tick 都查一次） */
+    /* peer latch refresh：不能只在 peer 为空时刷。
+     * NAT 后对端要等它自己发出第一个 RTP，relay 才能学到真实公网端口；
+     * 在那之前按 SDP 地址发出去的包会被对端 NAT 丢弃（现象：接通后没声音，
+     * 按键后才恢复——因为新的一次 pb_start 重新 lookup 才拿到 latch 地址）。
+     * 这里每 tick 对比 relay 的当前出向地址，latch 一建立就切换。 */
     {
-        int need_refresh = 0;
-        if (pb->side >= 0) {
-            if (pb->peer[pb->side].len == 0) need_refresh = 1;
-        } else {
-            if (pb->peer[0].len == 0 || pb->peer[1].len == 0) need_refresh = 1;
-        }
-        if (need_refresh) {
-            rtp_relay_t *relay2 = NULL;
-            nsbc_sa_t peer2[2] = {{0}};
-            if (bridge_lookup_relay((bridge_mgr_t *)ctx->bridge, pb->call_key, &relay2, peer2) == NSBC_OK && relay2) {
-                int old_len0 = pb->peer[0].len;
-                int old_len1 = pb->peer[1].len;
-                pb->relay = relay2;
-                pb->peer[0] = peer2[0];
-                pb->peer[1] = peer2[1];
-                if (old_len0 == 0 && pb->peer[0].len > 0)
-                    llog(LOG_INFO, "pb", "peer[0] LATCHED call=%p len=%d", pb->call_key, pb->peer[0].len);
-                if (old_len1 == 0 && pb->peer[1].len > 0)
-                    llog(LOG_INFO, "pb", "peer[1] LATCHED call=%p len=%d", pb->call_key, pb->peer[1].len);
+        rtp_relay_t *relay2 = NULL;
+        nsbc_sa_t peer2[2] = {{0}};
+        if (bridge_lookup_relay((bridge_mgr_t *)ctx->bridge, pb->call_key,
+                                &relay2, peer2) == NSBC_OK && relay2) {
+            pb->relay = relay2;
+            for (int sd = 0; sd < 2; ++sd) {
+                if (peer2[sd].len == 0) continue;
+                if (pb->peer[sd].len > 0 && nsbc_sa_eq(&pb->peer[sd], &peer2[sd])) continue;
+                char ob[64] = "-", nb[64] = "-";
+                if (pb->peer[sd].len > 0) nsbc_sa_fmt(&pb->peer[sd], ob, sizeof(ob));
+                nsbc_sa_fmt(&peer2[sd], nb, sizeof(nb));
+                llog(LOG_INFO, "pb", "peer[%d] RELATCH call=%p %s → %s",
+                     sd, pb->call_key, ob, nb);
+                pb->peer[sd] = peer2[sd];
             }
         }
     }
