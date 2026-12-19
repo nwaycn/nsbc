@@ -64,6 +64,13 @@ typedef struct {
     char        collect_terminator;   /* 结束键 '#'/'*'；0 = 无（靠满位/停顿结束） */
     char        collect_prefix[16];   /* 转接目标前缀（可空） */
 
+    /* 收号完成动作：
+     *   0 = 直接转接 prefix+号码（缺省）
+     *   1 = HTTP 查询后转接：响应体非空→转响应体，否则转兜底 prefix+号码
+     *   2 = HTTP 通知后挂断：只发请求，不用响应 */
+    int         collect_finish;
+    char        collect_http_url[IVR_HTTP_URL_MAX]; /* 支持 {digits} 占位，仅 http:// */
+
     ivr_action_t timeout_action;      /* 重试耗尽 */
     ivr_action_t invalid_action;      /* 未命中键（粗骨架同超时处理） */
     ivr_choice_t choices[16];

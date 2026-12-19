@@ -298,6 +298,55 @@ static void test_collect_node(void)
     assert(strcmp(act.arg, "812") == 0);
     ivr_session_end(s);
 
+    /* 5) 收号完成动作 = HTTP 查询后转接：产出 HTTP_QUERY + 兜底号码 */
+    const char *http_nodes =
+        "[{\"name\":\"ext\",\"type\":\"collect\",\"prompt\":\"\","
+         "\"collect_min_digits\":1,\"collect_max_digits\":4,"
+         "\"collect_terminator\":\"#\",\"collect_prefix\":\"8\","
+         "\"collect_finish\":\"http_transfer\","
+         "\"collect_http_url\":\"http://10.0.0.5/lookup?ext={digits}\","
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}}]";
+    assert(ivr_reload_json("collect_http", "default", http_nodes, "ext") == NSBC_OK);
+    const ivr_profile_t *ph = ivr_profile_find("collect_http", "default");
+    assert(ph != NULL && ph->n_nodes == 1);
+    assert(ph->nodes[0].collect_finish == 1);
+    assert(strstr(ph->nodes[0].collect_http_url, "{digits}") != NULL);
+
+    s = NULL;
+    memset(&act, 0, sizeof(act));
+    assert(ivr_session_start(ph, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '9', &act) == 0);
+    assert(ivr_on_dtmf(s, '8', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 1);
+    assert(act.act == IVR_ACT_HTTP_QUERY);
+    assert(strcmp(act.arg, "898") == 0);              /* 兜底号码 */
+    assert(strstr(act.url, "{digits}") != NULL);      /* 占位由 glue 替换 */
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 6) http_notify：纯通知，不保留兜底号码 */
+    const char *notify_nodes =
+        "[{\"name\":\"ext\",\"type\":\"collect\",\"prompt\":\"\","
+         "\"collect_min_digits\":1,\"collect_max_digits\":4,"
+         "\"collect_terminator\":\"#\",\"collect_prefix\":\"\","
+         "\"collect_finish\":\"http_notify\","
+         "\"collect_http_url\":\"http://10.0.0.5/notify?ext={digits}\","
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}}]";
+    assert(ivr_reload_json("collect_notify", "default", notify_nodes, "ext") == NSBC_OK);
+    const ivr_profile_t *pn = ivr_profile_find("collect_notify", "default");
+    assert(pn != NULL && pn->nodes[0].collect_finish == 2);
+
+    memset(&act, 0, sizeof(act));
+    assert(ivr_session_start(pn, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '2', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 1);
+    assert(act.act == IVR_ACT_HTTP_QUERY);
+    assert(act.arg[0] == '\0');                       /* 无兜底 → 查询后挂断 */
+    ivr_session_end(s);
+
     puts("  [PASS] collect 收号节点: 解析/满位/结束键/位数不足/停顿 均正确");
 }
 

@@ -30,6 +30,13 @@
 #include <string.h>
 #include <time.h>
 
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <stdint.h>
+#include <sys/socket.h>
+
 /* ================================================================
  * Part A: app_registry 骨架
  * ================================================================*/
@@ -736,9 +743,314 @@ static ivr_ops_t g_ivr_ops = {
     .play     = ivr_ops_play,
     .transfer = ivr_ops_transfer,
     .hangup   = ivr_ops_hangup,
-    .http_get = NULL,
+    .http_get = NULL,   /* 收号后的 HTTP 走异步 worker，不阻塞 RTP/信令线程 */
     .ud       = NULL,
 };
+
+/* ================================================================
+ * IVR 收号后 HTTP 查询（异步）
+ *
+ * 为什么必须异步：ivr_glue_on_dtmf 由 media_bridge 的收包路径同步调用，
+ * 阻塞式 HTTP（哪怕 1.5s）会卡住整条 RTP/信令线程，影响所有呼叫。
+ * 这里用固定槽 + 单个 detached worker：
+ *   submit（RTP 线程，仅拷贝参数）→ worker 阻塞做 HTTP → sweep（200ms）
+ *   用 Call-ID 重新 b2b_find_callid 取引用后执行转接/挂断。
+ * 只支持 http://（内网查询场景），无 libcurl 依赖。
+ * ================================================================ */
+#define IVR_HTTP_JOBS        8
+#define IVR_HTTP_TIMEOUT_MS  1500
+#define IVR_HTTP_URL_BUF     384   /* 展开 {digits} 后的 URL 缓冲（节点里限 192） */
+
+typedef struct {
+    int  in_use;
+    int  busy;                        /* worker 已领取 */
+    int  done;
+    char cid[DLG_CALLID_MAX];         /* 呼叫 Call-ID（sweep 侧安全取引用） */
+    char fallback[IVR_TARGET_MAX];    /* 响应为空/失败时的兜底号码；空=挂断 */
+    char url[IVR_HTTP_URL_BUF];
+    char target[IVR_TARGET_MAX];      /* HTTP 响应体（目标号码） */
+} ivr_http_job_t;
+
+static ivr_http_job_t  g_ivr_http_jobs[IVR_HTTP_JOBS];
+static pthread_mutex_t g_ivr_http_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_ivr_http_cv  = PTHREAD_COND_INITIALIZER;
+static int             g_ivr_http_started;
+
+/* 极简 HTTP/1.0 GET：http://host[:port]/path。返回 NSBC_OK 且 body 非空=成功。
+ * 用 HTTP/1.0 请求可让服务端不启用 chunked，直接取到裸 body。 */
+static int ivr_http_get_raw(const char *url, int timeout_ms,
+                            char *body, size_t cap)
+{
+    if (!url || !body || cap == 0) return NSBC_INVAL;
+    body[0] = '\0';
+    if (strncmp(url, "http://", 7) != 0) return NSBC_NOTSUP;  /* 不支持 TLS */
+
+    const char *p     = url + 7;
+    const char *slash = strchr(p, '/');
+    char hostport[256];
+    size_t hp = slash ? (size_t)(slash - p) : strlen(p);
+    if (hp == 0 || hp >= sizeof(hostport)) return NSBC_INVAL;
+    memcpy(hostport, p, hp);
+    hostport[hp] = '\0';
+    const char *path = slash ? slash : "/";
+
+    char host[256];
+    int  port = 80;
+    char *colon = NULL;
+    if (hostport[0] == '[') {
+        char *rb = strchr(hostport, ']');       /* IPv6 字面量 */
+        if (rb && rb[1] == ':') colon = rb + 1;
+    } else {
+        colon = strrchr(hostport, ':');
+    }
+    if (colon) {
+        *colon = '\0';
+        port = atoi(colon + 1);
+        if (port <= 0 || port > 65535) port = 80;
+        snprintf(host, sizeof(host), "%s", hostport);
+        *colon = ':';                  /* 还原，Host 头要带端口 */
+    } else {
+        snprintf(host, sizeof(host), "%s", hostport);
+    }
+
+    char portstr[8];
+    snprintf(portstr, sizeof(portstr), "%d", port);
+
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, portstr, &hints, &res) != 0 || !res)
+        return NSBC_ERR;
+
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) break;
+        if (errno == EINPROGRESS) {
+            struct pollfd pf = { .fd = fd, .events = POLLOUT };
+            if (poll(&pf, 1, timeout_ms) == 1) {
+                int err = 0;
+                socklen_t el = sizeof(err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0
+                    && err == 0)
+                    break;
+            }
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) return NSBC_ERR;
+
+    char req[896];
+    int  rl = snprintf(req, sizeof(req),
+                       "GET %s HTTP/1.0\r\nHost: %s\r\n"
+                       "User-Agent: nsbc-ivr\r\nAccept: text/plain\r\n"
+                       "Connection: close\r\n\r\n",
+                       path, hostport);
+    if (rl <= 0 || rl >= (int)sizeof(req)) { close(fd); return NSBC_INVAL; }
+    if (send(fd, req, (size_t)rl, MSG_NOSIGNAL) != (ssize_t)rl) {
+        close(fd);
+        return NSBC_ERR;
+    }
+
+    char   raw[2048];
+    size_t rlen = 0;
+    uint64_t deadline = nsbc_now_ms() + (uint64_t)timeout_ms;
+    while (rlen < sizeof(raw) - 1) {
+        int64_t left = (int64_t)(deadline - nsbc_now_ms());
+        if (left <= 0) break;
+        struct pollfd pf = { .fd = fd, .events = POLLIN };
+        if (poll(&pf, 1, (int)left) <= 0) break;
+        ssize_t n = recv(fd, raw + rlen, sizeof(raw) - 1 - rlen, 0);
+        if (n <= 0) break;
+        rlen += (size_t)n;
+    }
+    close(fd);
+    raw[rlen] = '\0';
+
+    char *sp   = strchr(raw, ' ');
+    int   code = sp ? atoi(sp + 1) : 0;
+    char *hend = strstr(raw, "\r\n\r\n");
+    llog(LOG_INFO, "ivr", "http_get %s → status=%d len=%zu", url, code, rlen);
+    if (code < 200 || code >= 300 || !hend) return NSBC_ERR;
+
+    char *bp = hend + 4;
+    while (*bp == ' ' || *bp == '\t' || *bp == '\r' || *bp == '\n') ++bp;
+    size_t bl = strlen(bp);
+    while (bl && (bp[bl - 1] == '\r' || bp[bl - 1] == '\n' ||
+                  bp[bl - 1] == ' '  || bp[bl - 1] == '\t'))
+        bp[--bl] = '\0';
+    if (bl == 0) return NSBC_OK;             /* 纯通知：无 body 也成功 */
+    snprintf(body, cap, "%s", bp);
+    return NSBC_OK;
+}
+
+static void *ivr_http_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ivr_http_job_t *j = NULL;
+        pthread_mutex_lock(&g_ivr_http_mtx);
+        for (;;) {
+            for (int i = 0; i < IVR_HTTP_JOBS; ++i) {
+                ivr_http_job_t *x = &g_ivr_http_jobs[i];
+                if (x->in_use && !x->busy && !x->done) {
+                    x->busy = 1;
+                    j = x;
+                    break;
+                }
+            }
+            if (j) break;
+            pthread_cond_wait(&g_ivr_http_cv, &g_ivr_http_mtx);
+        }
+        char url[IVR_HTTP_URL_BUF];
+        snprintf(url, sizeof(url), "%s", j->url);
+        pthread_mutex_unlock(&g_ivr_http_mtx);
+
+        char body[IVR_TARGET_MAX] = "";
+        int  rc = ivr_http_get_raw(url, IVR_HTTP_TIMEOUT_MS, body, sizeof(body));
+
+        pthread_mutex_lock(&g_ivr_http_mtx);
+        if (j->in_use) {
+            if (rc == NSBC_OK && body[0])
+                snprintf(j->target, sizeof(j->target), "%s", body);
+            j->done = 1;
+        }
+        pthread_mutex_unlock(&g_ivr_http_mtx);
+    }
+    return NULL;
+}
+
+static void ivr_http_ensure_worker(void)
+{
+    if (__atomic_load_n(&g_ivr_http_started, __ATOMIC_ACQUIRE)) return;
+    static pthread_mutex_t init_mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&init_mtx);
+    if (!g_ivr_http_started) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, ivr_http_worker, NULL) == 0) {
+            pthread_detach(t);
+            __atomic_store_n(&g_ivr_http_started, 1, __ATOMIC_RELEASE);
+            llog(LOG_INFO, "ivr", "http worker started");
+        }
+    }
+    pthread_mutex_unlock(&init_mtx);
+}
+
+/* URL 模板里的 {digits} → 实收号码（号码只有数字，无需转义） */
+static void ivr_http_expand(const char *tpl, const char *digits,
+                            char *out, size_t cap)
+{
+    const char *ph = strstr(tpl ? tpl : "", "{digits}");
+    if (!ph) {
+        snprintf(out, cap, "%s", tpl ? tpl : "");
+        return;
+    }
+    size_t pre = (size_t)(ph - tpl);
+    if (pre >= cap) pre = cap - 1;
+    memcpy(out, tpl, pre);
+    out[pre] = '\0';
+    size_t used = pre;
+    used += (size_t)snprintf(out + used, cap - used, "%s", digits ? digits : "");
+    if (used < cap)
+        snprintf(out + used, cap - used, "%s", ph + strlen("{digits}"));
+}
+
+/* RTP/信令线程调用：只做参数拷贝 + 唤醒 worker，永不阻塞做 HTTP。
+ * 队列满时立即走兜底（转接 fallback 或挂断）。返回 1=已入队。 */
+static int ivr_http_submit(b2b_call_t *c, const ivr_action_t *act,
+                           const char *digits)
+{
+    ivr_http_ensure_worker();
+    const char *cid = NULL;
+    if (c) {
+        if (c->leg[0].callid[0])      cid = c->leg[0].callid;
+        else if (c->leg[1].callid[0]) cid = c->leg[1].callid;
+    }
+
+    ivr_http_job_t *j = NULL;
+    pthread_mutex_lock(&g_ivr_http_mtx);
+    for (int i = 0; i < IVR_HTTP_JOBS; ++i) {
+        if (!g_ivr_http_jobs[i].in_use) { j = &g_ivr_http_jobs[i]; break; }
+    }
+    if (j) {
+        memset(j, 0, sizeof(*j));
+        j->in_use = 1;
+        snprintf(j->cid, sizeof(j->cid), "%s", cid ? cid : "");
+        snprintf(j->fallback, sizeof(j->fallback), "%s", act->arg);
+        ivr_http_expand(act->url, digits, j->url, sizeof(j->url));
+        pthread_cond_signal(&g_ivr_http_cv);
+    }
+    pthread_mutex_unlock(&g_ivr_http_mtx);
+
+    if (j) {
+        llog(LOG_INFO, "ivr", "http submit call=%p cid=%s url=%s fallback=%s",
+             (void *)c, cid ? cid : "-", act->url, act->arg);
+        return 1;
+    }
+    llog(LOG_WARN, "ivr", "http queue full → 立即兜底 call=%p fallback=%s",
+         (void *)c, act->arg);
+    if (act->arg[0]) ivr_ops_transfer(NULL, c, act->arg);
+    else             ivr_ops_hangup(NULL, c);
+    return 0;
+}
+
+/* sweep（timer_wheel，200ms）调用：把已完成的请求落成转接/挂断。
+ * 用 Call-ID 重新取引用，避免 worker 持有裸 call 指针造成 UAF。 */
+static void ivr_http_poll(void)
+{
+    struct { char cid[DLG_CALLID_MAX]; char target[IVR_TARGET_MAX];
+             char fallback[IVR_TARGET_MAX]; } done[IVR_HTTP_JOBS];
+    int n = 0;
+
+    pthread_mutex_lock(&g_ivr_http_mtx);
+    for (int i = 0; i < IVR_HTTP_JOBS; ++i) {
+        ivr_http_job_t *j = &g_ivr_http_jobs[i];
+        if (!j->in_use || !j->done) continue;
+        snprintf(done[n].cid, sizeof(done[n].cid), "%s", j->cid);
+        snprintf(done[n].target, sizeof(done[n].target), "%s", j->target);
+        snprintf(done[n].fallback, sizeof(done[n].fallback), "%s", j->fallback);
+        ++n;
+        memset(j, 0, sizeof(*j));
+    }
+    pthread_mutex_unlock(&g_ivr_http_mtx);
+    if (!n) return;
+
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    b2b_core_t *co  = ctx ? (b2b_core_t *)ctx->b2b : NULL;
+    if (!co) {
+        llog(LOG_WARN, "ivr", "http poll: no b2b core, %d result(s) dropped", n);
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!done[i].cid[0]) continue;
+        b2b_call_t *c = b2b_find_callid(co, done[i].cid, strlen(done[i].cid));
+        if (!c) {
+            llog(LOG_INFO, "ivr", "http result: call gone cid=%s", done[i].cid);
+            continue;
+        }
+        if (b2b_call_is_alive(c)) {
+            if (done[i].target[0]) {
+                llog(LOG_INFO, "ivr", "http result → transfer %s", done[i].target);
+                (void)ivr_ops_transfer(NULL, c, done[i].target);
+            } else if (done[i].fallback[0]) {
+                llog(LOG_INFO, "ivr", "http empty → fallback transfer %s",
+                     done[i].fallback);
+                (void)ivr_ops_transfer(NULL, c, done[i].fallback);
+            } else {
+                llog(LOG_INFO, "ivr", "http notify done → hangup");
+                (void)ivr_ops_hangup(NULL, c);
+            }
+        }
+        b2b_call_put(c);
+    }
+}
 
 /* 把会话挂回活跃表（调用方持锁） */
 static int ivr_glue_attach_locked(void *call_key, ivr_sess_t *s,
@@ -768,6 +1080,15 @@ static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
     /* 先摘 call->ivr_sess：转接/挂机动作可能同步销毁呼叫（b2b_terminate
      * → call_destroy），动作返回后再解引用 call 就是 UAF。 */
     if (c && c->ivr_sess == s) c->ivr_sess = NULL;
+
+    /* 收号后的 HTTP 查询：入队给 worker，sweep 收到结果后再转接/挂断。
+     * 绝不能在这里同步调 HTTP —— 本函数跑在 media_bridge 收包路径上。 */
+    if (act->act == IVR_ACT_HTTP_QUERY) {
+        (void)ivr_http_submit(c, act, ivr_digits(s));
+        ivr_session_end(s);
+        return;
+    }
+
     int rc = ivr_exec_action(s, act);
     if (rc == NSBC_OK && act->act == IVR_ACT_PLAY) {
         /* 放音中：挂回活跃表，播完由 ivr_on_prompt_end 输出 HANGUP */
@@ -865,6 +1186,9 @@ static void ivr_glue_tick(uint64_t now_ms)
     nsbc_ctx_t *ctx = nsbc_get_ctx();
     ivr_pend_t pend[8];
     int npend = 0;
+
+    /* 先收割上一轮异步 HTTP 查询结果（转接/挂断） */
+    ivr_http_poll();
 
     ivr_glue_ensure_lock();
     pthread_mutex_lock(&g_ivr_glue_lock);

@@ -292,6 +292,20 @@ int ivr_reload_json(const char *name, const char *tenant,
             jstr(buf, "collect_prefix", nd->collect_prefix,
                  sizeof(nd->collect_prefix));
 
+            /* 收号完成动作：transfer(缺省) / http_transfer / http_notify */
+            {
+                char fin[16] = "";
+                jstr(buf, "collect_finish", fin, sizeof(fin));
+                if (strcmp(fin, "http") == 0 || strcmp(fin, "http_transfer") == 0)
+                    nd->collect_finish = 1;
+                else if (strcmp(fin, "http_notify") == 0)
+                    nd->collect_finish = 2;
+                else
+                    nd->collect_finish = 0;
+                jstr(buf, "collect_http_url", nd->collect_http_url,
+                     sizeof(nd->collect_http_url));
+            }
+
             if (nd->collect_min_digits < 1)
                 nd->collect_min_digits = 1;
             if (nd->collect_max_digits < nd->collect_min_digits)
@@ -535,13 +549,30 @@ static int match_choice(const ivr_node_t *n, const char *buf, const ivr_choice_t
  * 目标 = collect_prefix + 已收号码（前缀用于加拨出局字冠/业务号段）。 */
 static int collect_emit_transfer(ivr_sess_t *s, ivr_action_t *out_act)
 {
+    const ivr_node_t *n = s->cur;
     memset(out_act, 0, sizeof(*out_act));
-    out_act->act = IVR_ACT_TRANSFER;
     snprintf(out_act->arg, sizeof(out_act->arg), "%s%s",
-             s->cur->collect_prefix, s->buf);
+             n->collect_prefix, s->buf);
+
+    if (n->collect_finish != 0 && n->collect_http_url[0]) {
+        /* 收号完成动作 = HTTP：交给 glue 的异步 worker（{digits} 由 glue 替换），
+         * 不在这里同步请求，避免阻塞 RTP/信令线程。
+         *   http_transfer(1)：arg=兜底号码，响应体为空/失败时转它
+         *   http_notify(2)  ：纯通知，查询后挂断（清空兜底） */
+        out_act->act = IVR_ACT_HTTP_QUERY;
+        snprintf(out_act->url, sizeof(out_act->url), "%s", n->collect_http_url);
+        if (n->collect_finish == 2) out_act->arg[0] = '\0';
+        s->finished = 1;
+        llog(LOG_INFO, "ivr",
+             "collect node=%s digits='%s' → http %s (fallback='%s')",
+             n->name, s->buf, out_act->url, out_act->arg);
+        return 1;
+    }
+
+    out_act->act = IVR_ACT_TRANSFER;
     s->finished = 1;
     llog(LOG_INFO, "ivr", "collect node=%s digits='%s' → transfer '%s'",
-         s->cur->name, s->buf, out_act->arg);
+         n->name, s->buf, out_act->arg);
     return 1;
 }
 
@@ -746,6 +777,9 @@ int ivr_exec_action(ivr_sess_t *s, const ivr_action_t *act)
             if (rc == NSBC_OK && target[0])
                 return s->ops.transfer(s->ops.ud, s->call_key, target);
         }
+        /* 收号 HTTP 的兜底：url 非空且 arg 有值 → 响应不可用时转已收号码 */
+        if (act->url[0] && act->arg[0] && s->ops.transfer)
+            return s->ops.transfer(s->ops.ud, s->call_key, act->arg);
         return s->ops.hangup ? s->ops.hangup(s->ops.ud, s->call_key)
                              : NSBC_NOTSUP;
     }
