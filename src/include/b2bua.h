@@ -925,10 +925,14 @@ int b2b_queue_abort(b2b_call_t *call, int status);
  * b2b_refer_to_ua  : 向主叫 UA 发 REFER（Refer-To=分机），由话机完成盲转；
  *                    用于已应答、无 B 腿的 IVR 会话。 */
 int b2b_play_to_a(b2b_call_t *call, const char *wav, int loop);
+/* IVR 服务端转接（attach_b）后向主叫放内置回铃音：B 腿振铃期间主叫不再静音。
+ * 只在 A 腿已接通且 relay 就绪时有效（PT 按 A 腿 offer/answer 选）。 */
+int b2b_ringback_to_a(b2b_call_t *call);
 int b2b_refer_to_ua(b2b_call_t *call, int leg, const char *dest);
 /* 服务端转接：给已 200 应答的单腿 IVR 呼叫补 B 腿（originate 到 dest），
- * 由 bridge 完成 A↔B 媒体桥接；REFER 被拒（405/501）时的兜底路径。 */
-int b2b_transfer_attach_b(b2b_call_t *call, const char *dest);
+ * 由 bridge 完成 A↔B 媒体桥接；REFER 被拒（405/501）时的兜底路径。
+ * ringback=1 时 B 腿振铃期间向主叫放内置回铃音（B 接通自动停）。 */
+int b2b_transfer_attach_b(b2b_call_t *call, const char *dest, int ringback);
 
 /* REFER 回退看门狗延时：无终响应等 2.5s，2xx 但话机没动等 6s */
 #define B2B_REFER_FALLBACK_MS       2500

@@ -2089,7 +2089,7 @@ static void send_cancel_req(b2b_call_t *c, int leg);
 static void send_bye_leg(b2b_call_t *c, int leg);
 /* IVR 服务端转接（REFER 被拒兜底）：REFER 响应回调里按 callid 重查后补 B 腿 */
 static int b2b_transfer_attach_bid(b2b_core_t *co, const char *callid,
-                                   const char *dest);
+                                   const char *dest, int ringback);
 static int build_dlg_req(b2b_core_t *co, b2b_leg_t *l,
                          sip_method_t method, long cseq, const char *ruri,
                          const char *to_with_tag, const char *branch,
@@ -3626,7 +3626,7 @@ static void refer_fallback_expire_cb(uint64_t cb_now, void *arg)
     llog(LOG_NOTICE, "b2b",
          "REFER 看门狗超时（话机未完成转接）→ 服务端转接 dest=%s cid=%s",
          dest, cid);
-    (void)b2b_transfer_attach_bid(co, cid, dest);
+    (void)b2b_transfer_attach_bid(co, cid, dest, 1);
 }
 
 void b2b_refer_fallback_arm(b2b_call_t *c, int delay_ms)
@@ -3766,7 +3766,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 llog(LOG_NOTICE, "b2b",
                      "REFER rejected (%d) → 服务端转接 dest=%s cid=%s",
                      st, xdest, cid);
-                (void)b2b_transfer_attach_bid(co, cid, xdest);
+                (void)b2b_transfer_attach_bid(co, cid, xdest, 1);
             } else {
                 llog(LOG_WARN, "b2b", "REFER rejected (%d) 且无转接目标 cid=%s",
                      st, cid);
@@ -10079,7 +10079,7 @@ void b2b__send_cancel_req(b2b_call_t *c, int leg)
  * 内部按 callid 重查，调用方无需持有 call 引用。
  * ==================================================================*/
 static int b2b_transfer_attach_bid(b2b_core_t *co, const char *callid,
-                                   const char *dest)
+                                   const char *dest, int ringback)
 {
     if (!co || !callid || !callid[0] || !dest || !dest[0] ||
         strlen(dest) > 255)
@@ -10128,17 +10128,19 @@ static int b2b_transfer_attach_bid(b2b_core_t *co, const char *callid,
     llog(LOG_NOTICE, "b2b", "attach_b: 服务端转接 dest=%s ruri=%s cid=%s",
          dest, ruri, callid);
     b2b_start_b_leg(c, NULL, bd, ruri, to);
+    /* B 腿振铃期间向主叫放内置回铃音（B 接通时自动停），避免转接静音 */
+    if (ringback) (void)b2b_ringback_to_a(c);
     return NSBC_OK;
 }
 
-int b2b_transfer_attach_b(b2b_call_t *call, const char *dest)
+int b2b_transfer_attach_b(b2b_call_t *call, const char *dest, int ringback)
 {
     if (!call) return NSBC_INVAL;
     b2b_core_t *co = call->core;
     if (!co) return NSBC_INVAL;
     char callid[DLG_CALLID_MAX];
     snprintf(callid, sizeof(callid), "%s", call->leg[0].callid);
-    return b2b_transfer_attach_bid(co, callid, dest);
+    return b2b_transfer_attach_bid(co, callid, dest, ringback);
 }
 
 void b2b__start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,

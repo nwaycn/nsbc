@@ -117,11 +117,33 @@ int jstr(const char *json, const char *key, char *dst, size_t cap)
 
 int jint(const char *json, const char *key, int dflt)
 {
-    char buf[16];
-    if (jstr(json, key, buf, sizeof(buf)) == 0) {
-        char *end = NULL;
-        long v = strtol(buf, &end, 10);
-        if (end != buf) return (int)v;
+    if (!json || !key) return dflt;
+    size_t klen = strlen(key);
+    const char *p = json;
+    while ((p = strstr(p, "\"")) != NULL) {
+        if (strncmp(p + 1, key, klen) == 0 && p[klen + 1] == '\"') {
+            const char *colon = strchr(p + klen + 2, ':');
+            if (!colon) return dflt;
+            const char *v = colon + 1;
+            while (*v == ' ' || *v == '\t') ++v;
+            if (*v == '\"') {
+                /* 字符串形式的数字："5" */
+                char tmp[16];
+                int n = 0;
+                ++v;
+                while (*v && *v != '\"' && n < (int)sizeof(tmp) - 1)
+                    tmp[n++] = *v++;
+                tmp[n] = '\0';
+                char *end = NULL;
+                long r = strtol(tmp, &end, 10);
+                return (end != tmp) ? (int)r : dflt;
+            }
+            /* 裸数字：前端 JSON.stringify 写出的 5 / 1 / 0 */
+            char *end = NULL;
+            long r = strtol(v, &end, 10);
+            return (end != v) ? (int)r : dflt;
+        }
+        p++;
     }
     return dflt;
 }
@@ -292,7 +314,7 @@ int ivr_reload_json(const char *name, const char *tenant,
             jstr(buf, "collect_prefix", nd->collect_prefix,
                  sizeof(nd->collect_prefix));
 
-            /* 收号完成动作：transfer(缺省) / http_transfer / http_notify */
+            /* 收号完成动作：transfer(缺省) / http_transfer / http_notify / http_menu */
             {
                 char fin[16] = "";
                 jstr(buf, "collect_finish", fin, sizeof(fin));
@@ -300,11 +322,35 @@ int ivr_reload_json(const char *name, const char *tenant,
                     nd->collect_finish = 1;
                 else if (strcmp(fin, "http_notify") == 0)
                     nd->collect_finish = 2;
+                else if (strcmp(fin, "http_menu") == 0)
+                    nd->collect_finish = 3;
                 else
                     nd->collect_finish = 0;
                 jstr(buf, "collect_http_url", nd->collect_http_url,
                      sizeof(nd->collect_http_url));
                 nd->collect_http_insecure = jint(buf, "collect_http_insecure", 0);
+            }
+
+            /* 收号结束提示音 / 转接失败处理 / HTTP 后进入的菜单节点 */
+            jstr(buf, "collect_prompt", nd->collect_prompt,
+                 sizeof(nd->collect_prompt));
+            jstr(buf, "collect_http_prompt", nd->collect_http_prompt,
+                 sizeof(nd->collect_http_prompt));
+            jstr(buf, "collect_hangup_prompt", nd->collect_hangup_prompt,
+                 sizeof(nd->collect_hangup_prompt));
+            nd->collect_ringback = jint(buf, "collect_ringback", 1);
+            jstr(buf, "collect_fail_prompt", nd->collect_fail_prompt,
+                 sizeof(nd->collect_fail_prompt));
+            jstr(buf, "collect_fail_goto", nd->collect_fail_goto,
+                 sizeof(nd->collect_fail_goto));
+            jstr(buf, "collect_next_node", nd->collect_next_node,
+                 sizeof(nd->collect_next_node));
+            /* finish=3 没配目标节点 → 降级为 HTTP 通知后挂断，避免挂住呼叫 */
+            if (nd->collect_finish == 3 && !nd->collect_next_node[0]) {
+                llog(LOG_WARN, "ivr",
+                     "node '%s': collect_finish=http_menu 缺少 collect_next_node → 降级为 http_notify",
+                     nd->name);
+                nd->collect_finish = 2;
             }
 
             if (nd->collect_min_digits < 1)
@@ -396,6 +442,12 @@ struct ivr_sess {
     int                 begun;         /* 1=已进入入口节点（延迟启动已完成） */
     int                 await_prompt_end; /* 1=正在放提示音，放完才 arm 首位超时 */
     int                 after_play_hangup;/* 1=本次放音结束后挂机（PLAY 终态动作） */
+    /* 放音结束后要做什么（收号完成提示音 / 转接失败提示音播完再继续）：
+     *   0 = 无（常规节点提示音，播完开始收号计时）
+     *   1 = 输出 pend_act 终态动作
+     *   2 = 进入 pend_act.arg 指定的菜单节点 */
+    int                 pend;
+    ivr_action_t        pend_act;
     int                 refs;          /* 引用计数：glue 执行动作期间防并发回收 */
 };
 
@@ -418,6 +470,7 @@ static void enter_node(ivr_sess_t *s, const ivr_node_t *n)
     s->deadline_ms = 0;
     s->await_prompt_end = 0;
     s->after_play_hangup = 0;
+    s->pend = 0;
     if (s->ops.play != NULL && n->prompt[0] != '\0') {
         int rc = s->ops.play(s->ops.ud, s->call_key, n->prompt, 0);
         if (rc == NSBC_OK) {
@@ -548,34 +601,108 @@ static int match_choice(const ivr_node_t *n, const char *buf, const ivr_choice_t
 
 /* ---- 收号节点（collect）：把已收号码转成转接动作 ----
  * 目标 = collect_prefix + 已收号码（前缀用于加拨出局字冠/业务号段）。 */
+
+/* 收号结束提示音：先放 clip，播完由 ivr_on_prompt_end 输出 act（pend=1）
+ * 或进入 node（pend=2）。clip 为空/放音失败 → 立即执行，不卡呼叫。 */
+static int collect_play_then(ivr_sess_t *s, const char *clip,
+                             const ivr_action_t *act, const char *node,
+                             ivr_action_t *out_act)
+{
+    if (clip && clip[0] && s->ops.play) {
+        int rc = s->ops.play(s->ops.ud, s->call_key, clip, 0);
+        if (rc == NSBC_OK) {
+            memset(&s->pend_act, 0, sizeof(s->pend_act));
+            if (node && node[0]) {
+                s->pend = 2;
+                snprintf(s->pend_act.arg, sizeof(s->pend_act.arg), "%s", node);
+            } else {
+                s->pend = 1;
+                s->pend_act = *act;
+            }
+            s->await_prompt_end = 1;
+            s->finished = 1;
+            llog(LOG_INFO, "ivr", "collect prompt '%s' call=%p → pend=%d arg=%s",
+                 clip, s->call_key, s->pend, s->pend_act.arg);
+            return 0;
+        }
+        llog(LOG_WARN, "ivr", "collect prompt '%s' rc=%d → 跳过提示音",
+             clip, rc);
+    }
+    if (node && node[0]) {
+        const ivr_node_t *nx = node_find(s->p, node);
+        if (nx) {
+            s->retries = 0;
+            s->finished = 0;
+            enter_node(s, nx);
+            return 0;
+        }
+        llog(LOG_WARN, "ivr", "collect next node '%s' not found → 挂机", node);
+        memset(out_act, 0, sizeof(*out_act));
+        out_act->act = IVR_ACT_HANGUP;
+        s->finished = 1;
+        return 1;
+    }
+    if (!act) {
+        memset(out_act, 0, sizeof(*out_act));
+        out_act->act = IVR_ACT_HANGUP;
+        s->finished = 1;
+        return 1;
+    }
+    *out_act = *act;
+    s->finished = 1;
+    return 1;
+}
+
 static int collect_emit_transfer(ivr_sess_t *s, ivr_action_t *out_act)
 {
     const ivr_node_t *n = s->cur;
-    memset(out_act, 0, sizeof(*out_act));
-    snprintf(out_act->arg, sizeof(out_act->arg), "%s%s",
-             n->collect_prefix, s->buf);
-
-    if (n->collect_finish != 0 && n->collect_http_url[0]) {
-        /* 收号完成动作 = HTTP：交给 glue 的异步 worker（{digits} 由 glue 替换），
-         * 不在这里同步请求，避免阻塞 RTP/信令线程。
-         *   http_transfer(1)：arg=兜底号码，响应体为空/失败时转它
-         *   http_notify(2)  ：纯通知，查询后挂断（清空兜底） */
-        out_act->act = IVR_ACT_HTTP_QUERY;
-        snprintf(out_act->url, sizeof(out_act->url), "%s", n->collect_http_url);
-        out_act->insecure = n->collect_http_insecure ? 1 : 0;
-        if (n->collect_finish == 2) out_act->arg[0] = '\0';
-        s->finished = 1;
-        llog(LOG_INFO, "ivr",
-             "collect node=%s digits='%s' → http %s (fallback='%s')",
-             n->name, s->buf, out_act->url, out_act->arg);
-        return 1;
+    ivr_action_t act;
+    memset(&act, 0, sizeof(act));
+    act.no_ringback = n->collect_ringback ? 0 : 1;
+    /* 放音选择：三种完成方式各自独立配提示音，缺省回落到 collect_prompt */
+    const char *clip = n->collect_prompt;
+    if (n->collect_finish == 1 || n->collect_finish == 3) {
+        if (n->collect_http_prompt[0]) clip = n->collect_http_prompt;
+    } else if (n->collect_finish == 2) {
+        if (n->collect_hangup_prompt[0]) clip = n->collect_hangup_prompt;
     }
 
-    out_act->act = IVR_ACT_TRANSFER;
-    s->finished = 1;
+    /* 收号完成 = HTTP（查询后转接 / 通知后挂断 / 查询后进菜单）：
+     * 交给 glue 的异步 worker（{digits} 由 glue 替换），不在这里同步请求，
+     * 避免阻塞 RTP/信令线程。 */
+    if (n->collect_finish != 0 && n->collect_http_url[0]) {
+        act.act = IVR_ACT_HTTP_QUERY;
+        snprintf(act.url, sizeof(act.url), "%s", n->collect_http_url);
+        act.insecure = n->collect_http_insecure ? 1 : 0;
+        if (n->collect_finish == 2) {
+            /* 纯通知：查询后挂断，不保留兜底号码 */
+            act.arg[0] = '\0';
+        } else if (n->collect_finish != 3) {
+            /* 查询后转接：响应不可用时转 prefix+号码 */
+            snprintf(act.arg, sizeof(act.arg), "%s%s",
+                     n->collect_prefix, s->buf);
+        }
+        llog(LOG_INFO, "ivr",
+             "collect node=%s digits='%s' → http(%d) %s (fallback='%s' next='%s')",
+             n->name, s->buf, n->collect_finish, act.url, act.arg,
+             n->collect_next_node);
+        return collect_play_then(s, clip, &act, NULL, out_act);
+    }
+
+    /* finish=3 但没配 URL：直接进入目标菜单节点（放音并继续收键） */
+    if (n->collect_finish == 3) {
+        llog(LOG_INFO, "ivr",
+             "collect node=%s digits='%s' → jump node '%s' (no URL)",
+             n->name, s->buf, n->collect_next_node);
+        return collect_play_then(s, clip, NULL,
+                                 n->collect_next_node, out_act);
+    }
+
+    act.act = IVR_ACT_TRANSFER;
+    snprintf(act.arg, sizeof(act.arg), "%s%s", n->collect_prefix, s->buf);
     llog(LOG_INFO, "ivr", "collect node=%s digits='%s' → transfer '%s'",
-         n->name, s->buf, out_act->arg);
-    return 1;
+         n->name, s->buf, act.arg);
+    return collect_play_then(s, clip, &act, NULL, out_act);
 }
 
 /* 收号位数不足/异常：按无效输入处理（重播提示音重试，用完走 invalid_action） */
@@ -728,6 +855,38 @@ int ivr_on_prompt_end(ivr_sess_t *s, ivr_action_t *out_act)
         }
         return 1;
     }
+    /* 收号结束提示音 / 转接失败提示音播完 → 执行准备好的动作或进入节点 */
+    if (s->pend == 1) {
+        s->pend = 0;
+        if (out_act) {
+            *out_act = s->pend_act;
+            llog(LOG_INFO, "ivr", "prompt end → act=%d arg=%s call=%p",
+                 (int)out_act->act, out_act->arg, s->call_key);
+            return 1;
+        }
+        return 0;
+    }
+    if (s->pend == 2) {
+        const ivr_node_t *nx = node_find(s->p, s->pend_act.arg);
+        s->pend = 0;
+        if (nx) {
+            s->retries = 0;
+            s->finished = 0;
+            enter_node(s, nx);
+            llog(LOG_INFO, "ivr", "prompt end → enter node '%s' call=%p",
+                 nx->name, s->call_key);
+            return 0;
+        }
+        llog(LOG_WARN, "ivr", "prompt end: node '%s' not found → 挂机",
+             s->pend_act.arg);
+        s->finished = 1;
+        if (out_act) {
+            memset(out_act, 0, sizeof(*out_act));
+            out_act->act = IVR_ACT_HANGUP;
+            return 1;
+        }
+        return 0;
+    }
     if (s->blen == 0) {
         s->phase = 0;
         s->deadline_ms = nsbc_now_ms() + (uint64_t)s->cur->initial_timeout_s * 1000u;
@@ -747,7 +906,8 @@ int ivr_exec_action(ivr_sess_t *s, const ivr_action_t *act)
     switch (act->act) {
     case IVR_ACT_TRANSFER:
         if (!s->ops.transfer) return NSBC_NOTSUP;
-        return s->ops.transfer(s->ops.ud, s->call_key, act->arg);
+        return s->ops.transfer(s->ops.ud, s->call_key, act->arg,
+                               act->no_ringback ? 0 : 1);
 
     case IVR_ACT_HANGUP:
         if (!s->ops.hangup) return NSBC_NOTSUP;
@@ -766,22 +926,24 @@ int ivr_exec_action(ivr_sess_t *s, const ivr_action_t *act)
     case IVR_ACT_VOICEMAIL:
         /* 无语音信箱模块：有目标号时降级为转接，否则挂机 */
         if (act->arg[0] && s->ops.transfer)
-            return s->ops.transfer(s->ops.ud, s->call_key, act->arg);
+            return s->ops.transfer(s->ops.ud, s->call_key, act->arg,
+                                   act->no_ringback ? 0 : 1);
         return s->ops.hangup ? s->ops.hangup(s->ops.ud, s->call_key)
                              : NSBC_NOTSUP;
 
     case IVR_ACT_HTTP_QUERY: {
         char target[IVR_TARGET_MAX] = "";
+        int rb = act->no_ringback ? 0 : 1;
         if (s->ops.http_get && s->ops.transfer) {
             int rc = s->ops.http_get(s->ops.ud,
                                      act->url[0] ? act->url : act->arg,
                                      ivr_digits(s), target, sizeof(target));
             if (rc == NSBC_OK && target[0])
-                return s->ops.transfer(s->ops.ud, s->call_key, target);
+                return s->ops.transfer(s->ops.ud, s->call_key, target, rb);
         }
         /* 收号 HTTP 的兜底：url 非空且 arg 有值 → 响应不可用时转已收号码 */
         if (act->url[0] && act->arg[0] && s->ops.transfer)
-            return s->ops.transfer(s->ops.ud, s->call_key, act->arg);
+            return s->ops.transfer(s->ops.ud, s->call_key, act->arg, rb);
         return s->ops.hangup ? s->ops.hangup(s->ops.ud, s->call_key)
                              : NSBC_NOTSUP;
     }
@@ -795,6 +957,101 @@ int ivr_exec_action(ivr_sess_t *s, const ivr_action_t *act)
 const char *ivr_digits(const ivr_sess_t *s)
 {
     return s ? s->buf : NULL;
+}
+
+/* HTTP 查询结果回填：glue 的异步 worker 完成请求后在 sweep 里调用。
+ *   finish=3（http_menu）：忽略响应体，进入 collect_next_node 放音并继续收键
+ *   finish=1（http_transfer）：响应体非空 → 转响应体；否则转 prefix+号码
+ *   finish=2（http_notify）：响应体不用，直接挂机 */
+int ivr_on_http_result(ivr_sess_t *s, const char *resp, ivr_action_t *out_act)
+{
+    if (!s || !out_act) return NSBC_INVAL;
+    memset(out_act, 0, sizeof(*out_act));
+    const ivr_node_t *n = s->cur;
+
+    if (n && n->collect_finish == 3) {
+        const ivr_node_t *nx = node_find(s->p, n->collect_next_node);
+        if (nx) {
+            s->retries = 0;
+            s->pend = 0;
+            s->finished = 0;
+            enter_node(s, nx);
+            llog(LOG_INFO, "ivr", "http result → enter node '%s' call=%p",
+                 nx->name, s->call_key);
+            return 0;
+        }
+        llog(LOG_WARN, "ivr", "http result: next node '%s' not found → 挂机",
+             n->collect_next_node);
+        out_act->act = IVR_ACT_HANGUP;
+        s->finished = 1;
+        return 1;
+    }
+
+    /* finish=2（http_notify）：只做通知，响应体一律不用，查询结束即挂机 */
+    if (n && n->collect_finish == 2) {
+        out_act->act = IVR_ACT_HANGUP;
+        s->finished = 1;
+        llog(LOG_INFO, "ivr", "http notify done → hangup call=%p", s->call_key);
+        return 1;
+    }
+
+    const char *target = (resp && resp[0]) ? resp : NULL;
+    char fallback[IVR_TARGET_MAX] = "";
+    if (!target && n && n->collect_finish == 1) {
+        snprintf(fallback, sizeof(fallback), "%s%s",
+                 n->collect_prefix, s->buf);
+        if (fallback[0]) target = fallback;
+    }
+    if (target) {
+        out_act->act = IVR_ACT_TRANSFER;
+        out_act->no_ringback = (n && n->collect_ringback) ? 0 : 1;
+        snprintf(out_act->arg, sizeof(out_act->arg), "%s", target);
+        llog(LOG_INFO, "ivr", "http result → transfer '%s' call=%p",
+             out_act->arg, s->call_key);
+    } else {
+        out_act->act = IVR_ACT_HANGUP;
+        llog(LOG_INFO, "ivr", "http result empty → hangup call=%p", s->call_key);
+    }
+    s->finished = 1;
+    return 1;
+}
+
+/* 转接失败（同步可感知的失败）：按节点配置放失败提示音后挂机，或跳回指定菜单 */
+int ivr_on_transfer_fail(ivr_sess_t *s, ivr_action_t *out_act)
+{
+    if (!s || !out_act) return NSBC_INVAL;
+    memset(out_act, 0, sizeof(*out_act));
+    const ivr_node_t *n = s->cur;
+    const char *clip  = (n && n->kind == IVR_KIND_COLLECT) ? n->collect_fail_prompt : "";
+    const char *go    = (n && n->kind == IVR_KIND_COLLECT) ? n->collect_fail_goto : "";
+
+    /* 失败后回到菜单继续（放失败提示音 → 跳转；或直接跳转） */
+    if (go[0]) {
+        if (!node_find(s->p, go)) {
+            llog(LOG_WARN, "ivr", "transfer fail goto '%s' not found → 挂机", go);
+        } else {
+            return collect_play_then(s, clip, NULL, go, out_act);
+        }
+    }
+    /* 只放失败提示音，播完挂机 */
+    {
+        ivr_action_t hang;
+        memset(&hang, 0, sizeof(hang));
+        hang.act = IVR_ACT_HANGUP;
+        if (clip[0] && s->ops.play && s->ops.play(s->ops.ud, s->call_key, clip, 0) == NSBC_OK) {
+            memset(&s->pend_act, 0, sizeof(s->pend_act));
+            s->pend = 1;
+            s->pend_act = hang;
+            s->await_prompt_end = 1;
+            s->finished = 1;
+            llog(LOG_INFO, "ivr", "transfer fail prompt '%s' → 播完挂机 call=%p",
+                 clip, s->call_key);
+            return 0;
+        }
+    }
+    out_act->act = IVR_ACT_HANGUP;
+    s->finished = 1;
+    return 1;
 }
 
 /* ------- 时间轮 hook：检查是否到收号 deadline -------

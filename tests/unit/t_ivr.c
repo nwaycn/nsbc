@@ -100,7 +100,15 @@ static void test_jint_default(void)
     /* 空字符串 → 返回 defaultValue */
     assert(jint("", "timeout", 99) == 99);
 
-    puts("  [PASS] jint 默认值: 缺失 key → defaultValue");
+    /* 前端 JSON.stringify 写裸数字；旧实现只认字符串 → 全部回落默认值。
+     * 现在两种形式都必须能读到（紧随其后的字符串 key 不能被当成值）。 */
+    assert(jint("{\"a\":5,\"b\":\"x\"}", "a", 0) == 5);
+    assert(jint("{\"a\":0,\"b\":\"x\"}", "a", 9) == 0);
+    assert(jint("{\"a\":\"7\"}", "a", 0) == 7);
+    assert(jint("{\"retries\":3,\"choices\":[]}", "retries", 5) == 3);
+    assert(jint("{\"x\":true}", "x", 4) == 4);
+
+    puts("  [PASS] jint 默认值: 缺失 key → defaultValue；裸数字/字符串数字都能读");
 }
 
 /* ---- 测试 5: reload + lookup ---- */
@@ -206,15 +214,225 @@ static void test_concurrent_reload_read(void)
  * 覆盖：type=collect 字段解析、满位自动转接、结束键、位数不足重试、
  *       停顿（位间超时）转接、以及从上级菜单 submenu 跳到收号节点。 */
 static int  g_xfer_calls;
+static int  g_xfer_ringback = -1;
 static char g_xfer_target[64];
-static int t_transfer(void *ud, void *call_key, const char *target)
+static int t_transfer(void *ud, void *call_key, const char *target, int ringback)
 {
     (void)ud; (void)call_key;
     g_xfer_calls++;
+    g_xfer_ringback = ringback;
     snprintf(g_xfer_target, sizeof(g_xfer_target), "%s", target);
     return NSBC_OK;
 }
 static int t_hangup(void *ud, void *call_key) { (void)ud; (void)call_key; return NSBC_OK; }
+
+/* ---- 测试 9: 收号提示音 / HTTP 结果回填 / 转接失败处理 ----
+ * 覆盖：新字段解析（collect_prompt / collect_http_prompt / collect_hangup_prompt /
+ *       collect_ringback / fail_prompt / fail_goto / next_node）、放音后再转接
+ *       （pend 状态机）、ivr_on_http_result、转接失败放音挂机 / 失败跳回菜单、
+ *       HTTP 查询后进入菜单节点。 */
+static char g_play_clip[128];
+static int t_play(void *ud, void *call_key, const char *clip, int loop)
+{
+    (void)ud; (void)call_key; (void)loop;
+    snprintf(g_play_clip, sizeof(g_play_clip), "%s", clip ? clip : "");
+    return NSBC_OK;
+}
+
+static void test_collect_finish_extras(void)
+{
+    const char *nodes =
+        "[{\"name\":\"root\",\"type\":\"menu\",\"prompt\":\"\","
+         "\"choices\":[{\"key\":\"9\",\"act\":\"submenu\",\"arg\":\"ext\"}],"
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}},"
+         "{\"name\":\"ext\",\"type\":\"collect\",\"prompt\":\"ivr/ask_ext.wav\","
+         "\"collect_min_digits\":1,\"collect_max_digits\":4,"
+         "\"collect_terminator\":\"#\",\"collect_prefix\":\"8\","
+         "\"collect_prompt\":\"ivr/connecting.wav\","
+         "\"collect_fail_prompt\":\"ivr/fail.wav\","
+         "\"collect_fail_goto\":\"root\","
+         "\"collect_ringback\":0,"
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}}]";
+
+    assert(ivr_reload_json("collect_extras", "default", nodes, "root") == NSBC_OK);
+    const ivr_profile_t *p = ivr_profile_find("collect_extras", "default");
+    assert(p != NULL && p->n_nodes == 2);
+    const ivr_node_t *n = &p->nodes[1];
+    assert(strcmp(n->collect_prompt, "ivr/connecting.wav") == 0);
+    assert(strcmp(n->collect_fail_prompt, "ivr/fail.wav") == 0);
+    assert(strcmp(n->collect_fail_goto, "root") == 0);
+    assert(n->collect_ringback == 0);
+    assert(n->collect_next_node[0] == '\0');
+
+    ivr_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.play     = t_play;
+    ops.transfer = t_transfer;
+    ops.hangup   = t_hangup;
+    ivr_action_t act;
+    ivr_sess_t *s = NULL;
+
+    /* 1) 收号完成 → 先放 collect_prompt，播完再输出 TRANSFER */
+    memset(&act, 0, sizeof(act));
+    g_play_clip[0] = '\0';
+    assert(ivr_session_start(p, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    assert(ivr_on_prompt_end(s, &act) == 0);          /* 节点提示音播完 → arm */
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 0);           /* 收号完成：先放音 */
+    assert(strcmp(g_play_clip, "ivr/connecting.wav") == 0);
+    assert(ivr_on_prompt_end(s, &act) == 1);
+    assert(act.act == IVR_ACT_TRANSFER);
+    assert(strcmp(act.arg, "81") == 0);
+    assert(act.no_ringback == 1);                     /* collect_ringback=0 → 不放 */
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 2) 转接失败：放失败提示音 → 播完进 root 菜单（fail_goto 生效） */
+    assert(ivr_on_transfer_fail(NULL, &act) < 0);     /* NULL 防御 */
+    assert(ivr_session_start(p, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    (void)ivr_on_prompt_end(s, &act);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 0);
+    assert(ivr_on_prompt_end(s, &act) == 1);          /* 结束提示音播完 → TRANSFER */
+    g_play_clip[0] = '\0';
+    assert(ivr_on_transfer_fail(s, &act) == 0);       /* 失败提示音已启动 */
+    assert(strcmp(g_play_clip, "ivr/fail.wav") == 0);
+    assert(ivr_on_prompt_end(s, &act) == 0);          /* 播完 → 进入 root 菜单 */
+    assert(ivr_digits(s)[0] == '\0');                 /* 已回到菜单，缓冲清空 */
+    assert(ivr_on_dtmf(s, '9', &act) == 0);           /* root 的 9 → 收号节点 ext */
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 3) HTTP 查询结果回填：响应体 → 转响应体；空 → 转兜底 prefix+号码 */
+    const char *http_nodes =
+        "[{\"name\":\"ext\",\"type\":\"collect\",\"prompt\":\"\","
+         "\"collect_min_digits\":1,\"collect_max_digits\":4,"
+         "\"collect_terminator\":\"#\",\"collect_prefix\":\"8\","
+         "\"collect_finish\":\"http_transfer\","
+         "\"collect_http_url\":\"http://10.0.0.5/lookup?ext={digits}\","
+         "\"collect_http_prompt\":\"ivr/looking_up.wav\","
+         "\"collect_prompt\":\"ivr/connecting.wav\","
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}}]";
+    assert(ivr_reload_json("collect_http_res", "default", http_nodes, "ext") == NSBC_OK);
+    const ivr_profile_t *ph = ivr_profile_find("collect_http_res", "default");
+    assert(ph != NULL);
+    assert(ph->nodes[0].collect_ringback == 1);       /* 缺省：转接放回铃音 */
+    assert(strcmp(ph->nodes[0].collect_http_prompt, "ivr/looking_up.wav") == 0);
+
+    /* HTTP 查询后转接用独立的 collect_http_prompt，而不是转接前的 collect_prompt */
+    memset(&act, 0, sizeof(act));
+    g_play_clip[0] = '\0';
+    assert(ivr_session_start(ph, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '2', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 0);           /* 先放 HTTP 查询前提示音 */
+    assert(strcmp(g_play_clip, "ivr/looking_up.wav") == 0);
+    assert(ivr_on_prompt_end(s, &act) == 1);
+    assert(act.act == IVR_ACT_HTTP_QUERY);
+    assert(ivr_on_http_result(s, "1000", &act) == 1);
+    assert(act.act == IVR_ACT_TRANSFER && strcmp(act.arg, "1000") == 0);
+    assert(act.no_ringback == 0);
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 老配置只有 collect_prompt（没有 collect_http_prompt）→ 回落到它 */
+    const char *compat_nodes =
+        "[{\"name\":\"ext\",\"type\":\"collect\",\"prompt\":\"\","
+         "\"collect_min_digits\":1,\"collect_max_digits\":4,"
+         "\"collect_terminator\":\"#\",\"collect_prefix\":\"8\","
+         "\"collect_finish\":\"http_transfer\","
+         "\"collect_http_url\":\"http://10.0.0.5/lookup?ext={digits}\","
+         "\"collect_prompt\":\"ivr/connecting.wav\","
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}}]";
+    assert(ivr_reload_json("collect_http_compat", "default", compat_nodes, "ext") == NSBC_OK);
+    const ivr_profile_t *pc = ivr_profile_find("collect_http_compat", "default");
+    assert(pc != NULL);
+
+    memset(&act, 0, sizeof(act));
+    g_play_clip[0] = '\0';
+    assert(ivr_session_start(pc, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '2', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 0);
+    assert(strcmp(g_play_clip, "ivr/connecting.wav") == 0);
+    assert(ivr_on_prompt_end(s, &act) == 1);
+    assert(act.act == IVR_ACT_HTTP_QUERY);
+    assert(ivr_on_http_result(s, "", &act) == 1);     /* 空响应 → 兜底 812 */
+    assert(act.act == IVR_ACT_TRANSFER && strcmp(act.arg, "812") == 0);
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 3b) http_notify：先放挂断提示音，响应体即使非空也必须挂断（只做通知） */
+    const char *notify_nodes =
+        "[{\"name\":\"ext\",\"type\":\"collect\",\"prompt\":\"\","
+         "\"collect_min_digits\":1,\"collect_max_digits\":4,"
+         "\"collect_terminator\":\"#\",\"collect_prefix\":\"\","
+         "\"collect_finish\":\"http_notify\","
+         "\"collect_http_url\":\"http://10.0.0.5/notify?ext={digits}\","
+         "\"collect_hangup_prompt\":\"ivr/bye.wav\","
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}}]";
+    assert(ivr_reload_json("collect_notify_res", "default", notify_nodes, "ext") == NSBC_OK);
+    const ivr_profile_t *pn = ivr_profile_find("collect_notify_res", "default");
+    assert(pn != NULL);
+    assert(strcmp(pn->nodes[0].collect_hangup_prompt, "ivr/bye.wav") == 0);
+
+    memset(&act, 0, sizeof(act));
+    g_play_clip[0] = '\0';
+    assert(ivr_session_start(pn, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 0);           /* 先放挂断提示音 */
+    assert(strcmp(g_play_clip, "ivr/bye.wav") == 0);
+    assert(ivr_on_prompt_end(s, &act) == 1);
+    assert(act.act == IVR_ACT_HTTP_QUERY && act.arg[0] == '\0');
+    assert(ivr_on_http_result(s, "OK", &act) == 1);
+    assert(act.act == IVR_ACT_HANGUP);
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 4) HTTP 查询后进入菜单（http_menu）：结果回调返回 0 并进目标节点 */
+    const char *menu_nodes =
+        "[{\"name\":\"ext\",\"type\":\"collect\",\"prompt\":\"\","
+         "\"collect_min_digits\":1,\"collect_max_digits\":4,"
+         "\"collect_terminator\":\"#\",\"collect_prefix\":\"\","
+         "\"collect_finish\":\"http_menu\","
+         "\"collect_http_url\":\"http://10.0.0.5/notify?ext={digits}\","
+         "\"collect_http_prompt\":\"ivr/menu_lookup.wav\","
+         "\"collect_next_node\":\"next\","
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}},"
+         "{\"name\":\"next\",\"type\":\"menu\",\"prompt\":\"ivr/next.wav\","
+         "\"choices\":[{\"key\":\"1\",\"act\":\"transfer\",\"arg\":\"2000\"}],"
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}}]";
+    assert(ivr_reload_json("collect_http_menu", "default", menu_nodes, "ext") == NSBC_OK);
+    const ivr_profile_t *pm = ivr_profile_find("collect_http_menu", "default");
+    assert(pm != NULL && pm->n_nodes == 2);
+    assert(pm->nodes[0].collect_finish == 3);
+    assert(strcmp(pm->nodes[0].collect_next_node, "next") == 0);
+
+    memset(&act, 0, sizeof(act));
+    g_play_clip[0] = '\0';
+    assert(ivr_session_start(pm, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '2', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 0);           /* 先放 HTTP 查询前提示音 */
+    assert(strcmp(g_play_clip, "ivr/menu_lookup.wav") == 0);
+    assert(ivr_on_prompt_end(s, &act) == 1);
+    assert(act.act == IVR_ACT_HTTP_QUERY);
+    assert(ivr_on_http_result(s, "", &act) == 0);      /* 进入 next：放提示音 */
+    assert(strcmp(g_play_clip, "ivr/next.wav") == 0);
+    assert(ivr_on_prompt_end(s, &act) == 0);
+    assert(ivr_on_dtmf(s, '1', &act) == 1);            /* next 的 1 → 转 2000 */
+    assert(act.act == IVR_ACT_TRANSFER && strcmp(act.arg, "2000") == 0);
+    ivr_session_end(s);
+
+    puts("  [PASS] collect 完成动作: 结束提示音/HTTP 回填/失败处理/进菜单 均正确");
+}
 
 static void test_collect_node(void)
 {
@@ -272,6 +490,7 @@ static void test_collect_node(void)
     assert(strcmp(act.arg, "81234") == 0);
     assert(ivr_exec_action(s, &act) == NSBC_OK);
     assert(g_xfer_calls == 1 && strcmp(g_xfer_target, "81234") == 0);
+    assert(g_xfer_ringback == 1);                    /* 缺省：转接放回铃音 */
     ivr_session_end(s);
     s = NULL;
 
@@ -364,6 +583,7 @@ int main(void)
     test_full_reload_clear();
     test_concurrent_reload_read();
     test_collect_node();
+    test_collect_finish_extras();
     puts("ALL ivr tests PASSED\n");
     return 0;
 }

@@ -39,6 +39,7 @@ typedef struct {
     char      arg[IVR_TARGET_MAX];    /* 节点名/目标号/放音文件名 */
     char      url[IVR_HTTP_URL_MAX];  /* HTTP_QUERY 用 */
     int       insecure;               /* HTTPS 跳过证书校验（自签证书场景） */
+    int       no_ringback;            /* TRANSFER：1=不放内置回铃音（缺省 0=放） */
 } ivr_action_t;
 
 typedef struct {
@@ -68,10 +69,34 @@ typedef struct {
     /* 收号完成动作：
      *   0 = 直接转接 prefix+号码（缺省）
      *   1 = HTTP 查询后转接：响应体非空→转响应体，否则转兜底 prefix+号码
-     *   2 = HTTP 通知后挂断：只发请求，不用响应 */
+     *   2 = HTTP 通知后挂断：只发请求，不用响应
+     *   3 = HTTP 查询后进入菜单（collect_next_node）：放音并继续采集按键 */
     int         collect_finish;
     char        collect_http_url[IVR_HTTP_URL_MAX]; /* 支持 {digits} 占位，http:// 或 https:// */
     int         collect_http_insecure;  /* 1 = HTTPS 跳过证书校验（自签证书） */
+
+    /* 收号结束后、执行完成动作之前播放的提示音（可空）：
+     *   finish=0   → collect_prompt（转接前放音：“正在为您转接”）
+     *   finish=1/3 → collect_http_prompt（HTTP 查询前放音；空则回落 collect_prompt）
+     *   finish=2   → collect_hangup_prompt（挂断前放音；空则回落 collect_prompt） */
+    char        collect_prompt[IVR_PROMPT_MAX];
+
+    /* finish=1（HTTP 查询后转接）/ finish=3（HTTP 查询后进菜单）专用查询前放音 */
+    char        collect_http_prompt[IVR_PROMPT_MAX];
+
+    /* finish=2（HTTP 通知后挂断）专用挂断提示音；空 = 回落到 collect_prompt */
+    char        collect_hangup_prompt[IVR_PROMPT_MAX];
+
+    /* 转接时是否给主叫放内置回铃音：1=放（缺省），0=不放 */
+    int         collect_ringback;
+
+    /* 转接失败处理：失败提示音（可空）+ 跳转节点名（空=挂机）。
+     * 只对同步可感知的失败生效（REFER 已发出后的异步拒绝由 b2b 内部回退）。 */
+    char        collect_fail_prompt[IVR_PROMPT_MAX];
+    char        collect_fail_goto[IVR_NAME_MAX];
+
+    /* collect_finish == 3：HTTP 查询完成后进入的菜单节点 */
+    char        collect_next_node[IVR_NAME_MAX];
 
     ivr_action_t timeout_action;      /* 重试耗尽 */
     ivr_action_t invalid_action;      /* 未命中键（粗骨架同超时处理） */
@@ -90,7 +115,8 @@ typedef struct {
 /* 媒体动作回调（core 装配到 player；放音为异步，播完 ivr_on_prompt_end） */
 typedef struct {
     int  (*play)(void *ud, void *call_key, const char *clip, int loop);
-    int  (*transfer)(void *ud, void *call_key, const char *target);
+    /* ringback: 1=服务端转接期间向主叫放内置回铃音，0=不放 */
+    int  (*transfer)(void *ud, void *call_key, const char *target, int ringback);
     int  (*hangup)(void *ud, void *call_key);      /* 挂机（终态动作/转接失败兜底） */
     int  (*http_get)(void *ud, const char *url, const char *digits,
                      char *target_out, size_t cap); /* 可空，P1 */
@@ -118,6 +144,18 @@ int  ivr_on_timeout(ivr_sess_t *s, ivr_action_t *out_act);
 int  ivr_on_prompt_end(ivr_sess_t *s, ivr_action_t *out_act);
 /* 执行终态动作（transfer/hangup/play/hangup、voicemail 与 http 降级） */
 int  ivr_exec_action(ivr_sess_t *s, const ivr_action_t *act);
+
+/* HTTP 查询结果回填（glue sweep 收到异步结果后调用，resp 可为空）：
+ *   返回 1 = out_act 为终态动作（转接/挂断），调用方执行后回收会话；
+ *   返回 0 = 已进入下个菜单节点（提示音已启动），调用方需保留会话继续跑；
+ *   返回 <0 = 参数错误 */
+int  ivr_on_http_result(ivr_sess_t *s, const char *resp, ivr_action_t *out_act);
+
+/* 转接失败回调（glue 执行 TRANSFER 返回错误时调用）：
+ *   返回 1 = out_act 为终态动作（通常 HANGUP）；
+ *   返回 0 = 已放失败提示音 / 已进入失败跳转节点，会话需保留；
+ *   返回 <0 = 参数错误 */
+int  ivr_on_transfer_fail(ivr_sess_t *s, ivr_action_t *out_act);
 
 /* 当前缓冲按键串（调试/HTTP 查询参数） */
 const char *ivr_digits(const ivr_sess_t *s);

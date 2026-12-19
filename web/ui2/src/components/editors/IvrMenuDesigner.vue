@@ -149,6 +149,33 @@
                   <el-option :value="0" label="转接到分机（前缀+号码）"></el-option>
                   <el-option :value="1" label="HTTP 查询后转接"></el-option>
                   <el-option :value="2" label="HTTP 通知后挂断"></el-option>
+                  <el-option :value="3" label="HTTP 查询后进入菜单（放音并收键）"></el-option>
+                </el-select>
+              </label>
+              <label v-if="cur.collect_finish === 2" class="block">
+                <span class="text-xs text-slate-500">挂断前放音（可空）</span>
+                <el-select v-model="cur.collect_hangup_prompt" size="small" filterable allow-create
+                           default-first-option placeholder="如 ivr/bye.wav" style="width:100%">
+                  <el-option value="" label="（不放音）"></el-option>
+                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                </el-select>
+              </label>
+              <label v-else-if="cur.collect_finish === 1 || cur.collect_finish === 3" class="block">
+                <span class="text-xs text-slate-500">
+                  {{ cur.collect_finish === 1 ? 'HTTP 查询前放音（随后转接，可空）' : 'HTTP 查询前放音（随后进入菜单，可空）' }}
+                </span>
+                <el-select v-model="cur.collect_http_prompt" size="small" filterable allow-create
+                           default-first-option placeholder="如 ivr/looking_up.wav" style="width:100%">
+                  <el-option value="" label="（不放音）"></el-option>
+                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                </el-select>
+              </label>
+              <label v-else class="block">
+                <span class="text-xs text-slate-500">转接前放音（可空）</span>
+                <el-select v-model="cur.collect_prompt" size="small" filterable allow-create
+                           default-first-option placeholder="如 ivr/connecting.wav" style="width:100%">
+                  <el-option value="" label="（不放音）"></el-option>
+                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
                 </el-select>
               </label>
               <label v-if="cur.collect_finish !== 0" class="block col-span-2">
@@ -161,6 +188,35 @@
                              class="mt-1">
                   <span class="text-[11px] text-slate-500">忽略证书校验（自签证书 / 内网 HTTPS 才需要）</span>
                 </el-checkbox>
+              </label>
+              <label v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="block col-span-2">
+                <el-checkbox v-model="cur.collect_ringback" :true-label="1" :false-label="0">
+                  <span class="text-[11px] text-slate-500">转接时给主叫放内置回铃音（B 腿接通自动停）</span>
+                </el-checkbox>
+              </label>
+              <label v-if="cur.collect_finish === 3" class="block">
+                <span class="text-xs text-slate-500">查询后进入的节点（放音并继续收键）</span>
+                <el-select v-model="cur.collect_next_node" size="small" filterable style="width:100%">
+                  <el-option value="" label="（未选择，将降级为查询后挂断）"></el-option>
+                  <el-option v-for="n in nodes" :key="n._id" :value="n.name"
+                             :label="nodeLabel(n)" :disabled="n._id === cur._id"></el-option>
+                </el-select>
+              </label>
+              <label v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="block">
+                <span class="text-xs text-slate-500">转接失败提示音（可空）</span>
+                <el-select v-model="cur.collect_fail_prompt" size="small" filterable allow-create
+                           default-first-option placeholder="如 ivr/transfer_fail.wav" style="width:100%">
+                  <el-option value="" label="（不放音）"></el-option>
+                  <el-option v-for="p in promptOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+                </el-select>
+              </label>
+              <label v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="block">
+                <span class="text-xs text-slate-500">转接失败后</span>
+                <el-select v-model="cur.collect_fail_goto" size="small" filterable style="width:100%">
+                  <el-option value="" label="挂断"></el-option>
+                  <el-option v-for="n in nodes" :key="n._id" :value="n.name"
+                             :label="'返回节点 ' + n.name" :disabled="n._id === cur._id"></el-option>
+                </el-select>
               </label>
               <div class="col-span-2 text-[11px] text-slate-500 leading-4 bg-slate-50 border border-slate-100 rounded p-2">
                 满 <b>{{ cur.collect_max_digits }}</b> 位、按结束键或停顿（{{ cur.interdigit_timeout_s }}s）即结束；
@@ -176,10 +232,26 @@
                   <b class="font-mono">{{ (cur.collect_prefix || '') + '1234' }}</b>。
                   <span class="text-amber-600">后端需返回纯文本目标号码。</span>
                 </template>
+                <template v-else-if="cur.collect_finish === 3">
+                  请求 <b class="font-mono text-blue-600">{{ (cur.collect_http_url || '（未填 URL）').replace('{digits}', '1234') }}</b>；
+                  查询完成后进入节点
+                  <b class="font-mono text-blue-600">{{ cur.collect_next_node || '（未选择）' }}</b>
+                  并继续收键（响应体忽略）。
+                </template>
                 <template v-else>
                   请求 <b class="font-mono text-blue-600">{{ (cur.collect_http_url || '（未填 URL）').replace('{digits}', '1234') }}</b>；
                   <span class="text-amber-600">只做通知，请求结束（或超时 1.5s）后挂断。</span>
                 </template><br>
+                <span v-if="previewFinishPrompt" class="text-slate-500">
+                  收号结束后先放 <b class="font-mono">{{ previewFinishPrompt }}</b>，再执行上面的动作。<br>
+                </span>
+                <span v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="text-slate-500">
+                  转接{{ cur.collect_ringback ? '时主叫听内置回铃音' : '不放回铃音' }}。<br>
+                </span>
+                <span v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="text-slate-500">
+                  转接失败（号码无法路由/转接请求失败）：{{ cur.collect_fail_prompt ? '先放 ' + cur.collect_fail_prompt + '，' : '' }}{{ cur.collect_fail_goto ? '返回节点 ' + cur.collect_fail_goto : '挂断' }}；
+                  REFER 被话机拒绝时核心自动回退服务端转接（主叫听内置回铃音）。<br>
+                </span>
                 <span class="text-slate-400">HTTP 请求在后台线程执行（总超时 1.5s）不阻塞语音/信令；https 走系统 CA 校验，自签证书勾选上方忽略。</span>
               </div>
             </div>
@@ -365,9 +437,17 @@ function normalizeNode(n) {
     collect_terminator: typeof n.collect_terminator === 'string' ? n.collect_terminator : '#',
     collect_prefix: n.collect_prefix || '',
     collect_finish: (n.collect_finish === 'http' || n.collect_finish === 'http_transfer') ? 1
-                  : n.collect_finish === 'http_notify' ? 2 : 0,
+                  : n.collect_finish === 'http_notify' ? 2
+                  : n.collect_finish === 'http_menu' ? 3 : 0,
     collect_http_url: n.collect_http_url || '',
     collect_http_insecure: n.collect_http_insecure ? 1 : 0,
+    collect_prompt: n.collect_prompt || '',
+    collect_http_prompt: n.collect_http_prompt || '',
+    collect_hangup_prompt: n.collect_hangup_prompt || '',
+    collect_ringback: Number(n.collect_ringback) === 0 ? 0 : 1,
+    collect_fail_prompt: n.collect_fail_prompt || '',
+    collect_fail_goto: n.collect_fail_goto || '',
+    collect_next_node: n.collect_next_node || '',
     choices: (n.choices || []).map(c => ({
       _cid: nid('c'),
       key: c.key || '1',
@@ -399,9 +479,17 @@ function cleanNode(n) {
     out.collect_terminator = n.collect_terminator || '';
     out.collect_prefix = n.collect_prefix || '';
     out.collect_finish = n.collect_finish === 1 ? 'http_transfer'
-                       : n.collect_finish === 2 ? 'http_notify' : 'transfer';
+                       : n.collect_finish === 2 ? 'http_notify'
+                       : n.collect_finish === 3 ? 'http_menu' : 'transfer';
     out.collect_http_url = n.collect_http_url || '';
     out.collect_http_insecure = n.collect_http_insecure ? 1 : 0;
+    out.collect_prompt = n.collect_prompt || '';
+    out.collect_http_prompt = n.collect_http_prompt || '';
+    out.collect_hangup_prompt = n.collect_hangup_prompt || '';
+    out.collect_ringback = Number(n.collect_ringback) === 0 ? 0 : 1;
+    out.collect_fail_prompt = n.collect_fail_prompt || '';
+    out.collect_fail_goto = n.collect_fail_goto || '';
+    out.collect_next_node = n.collect_next_node || '';
   }
   return out;
 }
@@ -506,6 +594,17 @@ const curDepth = computed(() => {
 
 /* 按键应答里“收号转接”可选的目标：所有 type=collect 的节点 */
 const collectNodes = computed(() => nodes.value.filter(n => n.kind === 1));
+
+/* 收号结束后实际播放的提示音（各完成方式独立配置，空则回落公共提示音） */
+const previewFinishPrompt = computed(() => {
+  const n = cur.value;
+  if (!n) return '';
+  if (n.collect_finish === 2)
+    return n.collect_hangup_prompt || n.collect_prompt || '';
+  if (n.collect_finish === 1 || n.collect_finish === 3)
+    return n.collect_http_prompt || n.collect_prompt || '';
+  return n.collect_prompt || '';
+});
 
 function selectNodeByName(name) {
   const n = nodes.value.find(x => x.name === name);
@@ -699,6 +798,13 @@ const warnings = computed(() => {
         else if (!/^https?:\/\//i.test(n.collect_http_url))
           out.push(`收号节点 ${label} 的 HTTP 地址必须以 http:// 或 https:// 开头`);
       }
+      if (n.collect_finish === 3) {
+        if (!n.collect_next_node) out.push(`收号节点 ${label} 选择“HTTP 查询后进入菜单”但未指定目标节点`);
+        else if (!names.includes(n.collect_next_node))
+          out.push(`收号节点 ${label} 的目标节点 "${n.collect_next_node}" 不存在`);
+      }
+      if (n.collect_fail_goto && !names.includes(n.collect_fail_goto))
+        out.push(`收号节点 ${label} 的转接失败跳转节点 "${n.collect_fail_goto}" 不存在`);
       return;
     }
     const keys = n.choices.map(c => c.key);

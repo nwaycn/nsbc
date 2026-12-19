@@ -711,7 +711,8 @@ static int ivr_ops_play(void *ud, void *call_key, const char *clip, int loop)
     return rc;
 }
 
-static int ivr_ops_transfer(void *ud, void *call_key, const char *target)
+static int ivr_ops_transfer(void *ud, void *call_key, const char *target,
+                            int ringback)
 {
     (void)ud;
     if (!call_key || !target || !target[0]) return NSBC_INVAL;
@@ -722,10 +723,11 @@ static int ivr_ops_transfer(void *ud, void *call_key, const char *target)
     int rc = b2b_refer_to_ua((b2b_call_t *)call_key, 0, target);
     if (rc != NSBC_OK) {
         /* REFER 连发都发不出去（无 dialog/构造失败）→ 直接服务端转接：
-         * 给已 200 应答的 A 腿补 B 腿，由媒体桥接完成转接。 */
-        int rc2 = b2b_transfer_attach_b((b2b_call_t *)call_key, target);
-        llog(LOG_WARN, "ivr", "REFER send rc=%d → 服务端转接 rc=%d target=%s call=%p",
-             rc, rc2, target, call_key);
+         * 给已 200 应答的 A 腿补 B 腿，由媒体桥接完成转接。
+         * ringback=1 时服务端转接期间向主叫放内置回铃音（B 腿接通自动停）。 */
+        int rc2 = b2b_transfer_attach_b((b2b_call_t *)call_key, target, ringback);
+        llog(LOG_WARN, "ivr", "REFER send rc=%d → 服务端转接 rc=%d target=%s ringback=%d call=%p",
+             rc, rc2, target, ringback, call_key);
         return rc2;
     }
     llog(LOG_INFO, "ivr", "transfer(REFER) call=%p target=%s (405/4xx 时自动回退服务端转接)",
@@ -775,6 +777,7 @@ typedef struct {
     char fallback[IVR_TARGET_MAX];    /* 响应为空/失败时的兜底号码；空=挂断 */
     char url[IVR_HTTP_URL_BUF];
     char target[IVR_TARGET_MAX];      /* HTTP 响应体（目标号码） */
+    ivr_sess_t *sess;                 /* 关联 IVR 会话（可选，持 +1 引用） */
 } ivr_http_job_t;
 
 static ivr_http_job_t  g_ivr_http_jobs[IVR_HTTP_JOBS];
@@ -1150,9 +1153,10 @@ static void ivr_http_expand(const char *tpl, const char *digits,
 }
 
 /* RTP/信令线程调用：只做参数拷贝 + 唤醒 worker，永不阻塞做 HTTP。
- * 队列满时立即走兜底（转接 fallback 或挂断）。返回 1=已入队。 */
+ * 队列满时立即走兜底（转接 fallback 或挂断）。返回 1=已入队。
+ * sess 非空时 +1 引用随任务走，结果回填后由 sweep 释放。 */
 static int ivr_http_submit(b2b_call_t *c, const ivr_action_t *act,
-                           const char *digits)
+                           const char *digits, ivr_sess_t *sess)
 {
     ivr_http_ensure_worker();
     const char *cid = NULL;
@@ -1173,6 +1177,8 @@ static int ivr_http_submit(b2b_call_t *c, const ivr_action_t *act,
         snprintf(j->cid, sizeof(j->cid), "%s", cid ? cid : "");
         snprintf(j->fallback, sizeof(j->fallback), "%s", act->arg);
         ivr_http_expand(act->url, digits, j->url, sizeof(j->url));
+        j->sess = sess;
+        if (sess) ivr_session_ref(sess);   /* 任务期间保活 */
         pthread_cond_signal(&g_ivr_http_cv);
     }
     pthread_mutex_unlock(&g_ivr_http_mtx);
@@ -1184,17 +1190,23 @@ static int ivr_http_submit(b2b_call_t *c, const ivr_action_t *act,
     }
     llog(LOG_WARN, "ivr", "http queue full → 立即兜底 call=%p fallback=%s",
          (void *)c, act->arg);
-    if (act->arg[0]) ivr_ops_transfer(NULL, c, act->arg);
+    if (act->arg[0]) ivr_ops_transfer(NULL, c, act->arg,
+                                      act->no_ringback ? 0 : 1);
     else             ivr_ops_hangup(NULL, c);
     return 0;
 }
 
+static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
+                            const ivr_action_t *act);
+static int  ivr_glue_reattach(void *call_key, ivr_sess_t *s);
+
 /* sweep（timer_wheel，200ms）调用：把已完成的请求落成转接/挂断。
- * 用 Call-ID 重新取引用，避免 worker 持有裸 call 指针造成 UAF。 */
+ * 用 Call-ID 重新取引用，避免 worker 持有裸 call 指针造成 UAF。
+ * 任务带 IVR 会话时（收号 HTTP），结果交回状态机决定：转接/挂断/进菜单。 */
 static void ivr_http_poll(void)
 {
     struct { char cid[DLG_CALLID_MAX]; char target[IVR_TARGET_MAX];
-             char fallback[IVR_TARGET_MAX]; } done[IVR_HTTP_JOBS];
+             char fallback[IVR_TARGET_MAX]; ivr_sess_t *sess; } done[IVR_HTTP_JOBS];
     int n = 0;
 
     pthread_mutex_lock(&g_ivr_http_mtx);
@@ -1204,6 +1216,7 @@ static void ivr_http_poll(void)
         snprintf(done[n].cid, sizeof(done[n].cid), "%s", j->cid);
         snprintf(done[n].target, sizeof(done[n].target), "%s", j->target);
         snprintf(done[n].fallback, sizeof(done[n].fallback), "%s", j->fallback);
+        done[n].sess = j->sess;
         ++n;
         memset(j, 0, sizeof(*j));
     }
@@ -1212,31 +1225,48 @@ static void ivr_http_poll(void)
 
     nsbc_ctx_t *ctx = nsbc_get_ctx();
     b2b_core_t *co  = ctx ? (b2b_core_t *)ctx->b2b : NULL;
-    if (!co) {
-        llog(LOG_WARN, "ivr", "http poll: no b2b core, %d result(s) dropped", n);
-        return;
-    }
     for (int i = 0; i < n; ++i) {
-        if (!done[i].cid[0]) continue;
-        b2b_call_t *c = b2b_find_callid(co, done[i].cid, strlen(done[i].cid));
+        ivr_sess_t *s = done[i].sess;
+        b2b_call_t *c = NULL;
+        if (co && done[i].cid[0])
+            c = b2b_find_callid(co, done[i].cid, strlen(done[i].cid));
         if (!c) {
-            llog(LOG_INFO, "ivr", "http result: call gone cid=%s", done[i].cid);
+            if (done[i].cid[0])
+                llog(LOG_INFO, "ivr", "http result: call gone cid=%s", done[i].cid);
+            if (s) ivr_session_end(s);
             continue;
         }
+        int keep = 0;   /* 1 = 会话已交回 glue 活跃表，不要在此释放 */
         if (b2b_call_is_alive(c)) {
-            if (done[i].target[0]) {
+            if (s) {
+                ivr_action_t act;
+                memset(&act, 0, sizeof(act));
+                int r = ivr_on_http_result(s, done[i].target, &act);
+                if (r == 1) {
+                    /* 终态动作：转接失败处理在 ivr_glue_finish 内完成，
+                     * 该函数自持有并消费会话引用。 */
+                    keep = 1;
+                    ivr_glue_finish(c, s, &act);
+                } else if (r == 0) {
+                    keep = ivr_glue_reattach(c, s);   /* 进菜单：继续收键 */
+                } else {
+                    llog(LOG_WARN, "ivr", "http result: state error → 挂机");
+                    (void)ivr_ops_hangup(NULL, c);
+                }
+            } else if (done[i].target[0]) {
                 llog(LOG_INFO, "ivr", "http result → transfer %s", done[i].target);
-                (void)ivr_ops_transfer(NULL, c, done[i].target);
+                (void)ivr_ops_transfer(NULL, c, done[i].target, 1);
             } else if (done[i].fallback[0]) {
                 llog(LOG_INFO, "ivr", "http empty → fallback transfer %s",
                      done[i].fallback);
-                (void)ivr_ops_transfer(NULL, c, done[i].fallback);
+                (void)ivr_ops_transfer(NULL, c, done[i].fallback, 1);
             } else {
                 llog(LOG_INFO, "ivr", "http notify done → hangup");
                 (void)ivr_ops_hangup(NULL, c);
             }
         }
         b2b_call_put(c);
+        if (s && !keep) ivr_session_end(s);   /* 释放任务持有的引用 */
     }
 }
 
@@ -1258,8 +1288,28 @@ static int ivr_glue_attach_locked(void *call_key, ivr_sess_t *s,
     return 0;
 }
 
+/* 把会话重新挂回活跃表（异步 HTTP 查询后进入菜单节点）。
+ * 返回 1=已挂回（调用方负责释放任务的临时引用）；0=表满已挂机并释放会话。 */
+static int ivr_glue_reattach(void *call_key, ivr_sess_t *s)
+{
+    b2b_call_t *c = (b2b_call_t *)call_key;
+    pthread_mutex_lock(&g_ivr_glue_lock);
+    if (c && c->ivr_sess != s) c->ivr_sess = s;
+    int ok = ivr_glue_attach_locked(call_key, s, /*begun=*/1,
+                                    pb_status(call_key, NULL, NULL) ? 1 : 0);
+    pthread_mutex_unlock(&g_ivr_glue_lock);
+    if (!ok) {
+        llog(LOG_WARN, "ivr", "reattach failed (table full) call=%p → 挂机", call_key);
+        (void)ivr_ops_hangup(NULL, call_key);
+        ivr_session_end(s);
+        return 0;
+    }
+    return 1;
+}
+
 /* 终态动作执行 + 会话回收。
- * PLAY 终态例外：提示音还在放，会话保留到 sweep 检测播完 → 输出 HANGUP。 */
+ * PLAY 终态例外：提示音还在放，会话保留到 sweep 检测播完 → 输出 HANGUP。
+ * 转接失败例外：按节点配置放失败提示音 / 跳回菜单，会话保留。 */
 static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
                             const ivr_action_t *act)
 {
@@ -1269,10 +1319,11 @@ static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
      * → call_destroy），动作返回后再解引用 call 就是 UAF。 */
     if (c && c->ivr_sess == s) c->ivr_sess = NULL;
 
-    /* 收号后的 HTTP 查询：入队给 worker，sweep 收到结果后再转接/挂断。
-     * 绝不能在这里同步调 HTTP —— 本函数跑在 media_bridge 收包路径上。 */
+    /* 收号后的 HTTP 查询：入队给 worker，sweep 收到结果后再转接/挂断/进菜单。
+     * 绝不能在这里同步调 HTTP —— 本函数跑在 media_bridge 收包路径上。
+     * submit 成功时任务持有会话 +1 引用，这里释放表引用。 */
     if (act->act == IVR_ACT_HTTP_QUERY) {
-        (void)ivr_http_submit(c, act, ivr_digits(s));
+        (void)ivr_http_submit(c, act, ivr_digits(s), s);
         ivr_session_end(s);
         return;
     }
@@ -1284,6 +1335,23 @@ static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
         if (c && c->ivr_sess != s) c->ivr_sess = s;
         (void)ivr_glue_attach_locked(call_key, s, /*begun=*/1, /*was_playing=*/1);
         pthread_mutex_unlock(&g_ivr_glue_lock);
+        return;
+    }
+    if (rc != NSBC_OK && act->act == IVR_ACT_TRANSFER) {
+        /* 转接失败：放失败提示音后挂机，或跳回指定菜单节点。
+         * 注：REFER 已发出后的异步拒绝由 b2b 内部回退看门狗处理，这里收不到。 */
+        ivr_action_t fail;
+        memset(&fail, 0, sizeof(fail));
+        int fr = ivr_on_transfer_fail(s, &fail);
+        llog(LOG_WARN, "ivr",
+             "transfer '%s' rc=%d → fail ret=%d act=%d arg=%s call=%p",
+             act->arg, rc, fr, (int)fail.act, fail.arg, call_key);
+        if (fr == 0) {
+            if (ivr_glue_reattach(call_key, s)) return;
+            return;   /* 表满：reattach 已挂机并释放会话 */
+        }
+        if (fr == 1) (void)ivr_exec_action(s, &fail);
+        ivr_session_end(s);
         return;
     }
     if (rc != NSBC_OK) {

@@ -1020,6 +1020,22 @@ int b2b_play_to_a(b2b_call_t *call, const char *wav, int loop)
     return rc;
 }
 
+/* IVR 服务端转接（attach_b）后向 A 腿放内置回铃音。
+ * B 腿 LEG_CONFIRMED 时由 pb 引擎（stop_on_answer=1）自动停。
+ * 失败只记日志：回铃音不是转接的必要条件。 */
+int b2b_ringback_to_a(b2b_call_t *call)
+{
+    if (!call) return NSBC_INVAL;
+    int pt = b2b__em_pick_ring_pt(call->leg[0].offer);
+    if (pt < 0 && call->leg[0].answer_len > 0)
+        pt = b2b__em_pick_ring_pt(call->leg[0].answer);
+    if (pt < 0) pt = 0;
+    int rc = pb_start_ringback(call, 0 /* A 腿 */, pt);
+    llog(rc == NSBC_OK ? LOG_INFO : LOG_WARN, "b2b",
+         "ringback_to_a call=%p pt=%d rc=%d", (void *)call, pt, rc);
+    return rc;
+}
+
 /* ==================================================================
  * 以下原语 P1 实装：
  *   uuid_hold ✅ / uuid_transfer / uuid_send_dtmf / uuid_record /
