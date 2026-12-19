@@ -202,6 +202,105 @@ static void test_concurrent_reload_read(void)
     puts("  [PASS] 并发 4 reader + 1 reload: rwlock 读零阻塞，无 crash");
 }
 
+/* ---- 测试 8: 收号节点（collect，多级菜单“请输入分机号”）----
+ * 覆盖：type=collect 字段解析、满位自动转接、结束键、位数不足重试、
+ *       停顿（位间超时）转接、以及从上级菜单 submenu 跳到收号节点。 */
+static int  g_xfer_calls;
+static char g_xfer_target[64];
+static int t_transfer(void *ud, void *call_key, const char *target)
+{
+    (void)ud; (void)call_key;
+    g_xfer_calls++;
+    snprintf(g_xfer_target, sizeof(g_xfer_target), "%s", target);
+    return NSBC_OK;
+}
+static int t_hangup(void *ud, void *call_key) { (void)ud; (void)call_key; return NSBC_OK; }
+
+static void test_collect_node(void)
+{
+    const char *nodes =
+        "[{\"name\":\"root\",\"type\":\"menu\",\"prompt\":\"\","
+         "\"choices\":[{\"key\":\"1\",\"act\":\"submenu\",\"arg\":\"ext\"}],"
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}},"
+         "{\"name\":\"ext\",\"type\":\"collect\",\"parent\":\"root\","
+         "\"prompt\":\"ivr/ask_ext.wav\","
+         "\"collect_min_digits\":2,\"collect_max_digits\":4,"
+         "\"collect_terminator\":\"#\",\"collect_prefix\":\"8\","
+         "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
+         "\"invalid_action\":{\"act\":\"play\",\"arg\":\"ivr/invalid.wav\"}}]";
+
+    assert(ivr_reload_json("collect_menu", "default", nodes, "root") == NSBC_OK);
+    const ivr_profile_t *p = ivr_profile_find("collect_menu", "default");
+    assert(p != NULL && p->n_nodes == 2);
+    const ivr_node_t *n = &p->nodes[1];
+    assert(strcmp(n->name, "ext") == 0);
+    assert(n->kind == IVR_KIND_COLLECT);
+    assert(n->collect_min_digits == 2);
+    assert(n->collect_max_digits == 4);
+    assert(n->collect_terminator == '#');
+    assert(strcmp(n->collect_prefix, "8") == 0);
+
+    ivr_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.transfer = t_transfer;
+    ops.hangup   = t_hangup;
+    ivr_action_t act;
+    ivr_sess_t *s = NULL;
+
+    /* 1) 上级菜单按 1 → 子菜单 ext，再输入 123#（结束键）→ 转 8123 */
+    memset(&act, 0, sizeof(act));
+    assert(ivr_session_start(p, "root", (void *)&g_xfer_calls, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);          /* submenu → ext */
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '2', &act) == 0);
+    assert(ivr_on_dtmf(s, '3', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 1);
+    assert(act.act == IVR_ACT_TRANSFER);
+    assert(strcmp(act.arg, "8123") == 0);
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 2) 满位（4 位）自动转接 */
+    g_xfer_calls = 0; g_xfer_target[0] = '\0';
+    memset(&act, 0, sizeof(act));
+    assert(ivr_session_start(p, "ext", (void *)&g_xfer_target, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '2', &act) == 0);
+    assert(ivr_on_dtmf(s, '3', &act) == 0);
+    assert(ivr_on_dtmf(s, '4', &act) == 1);
+    assert(strcmp(act.arg, "81234") == 0);
+    assert(ivr_exec_action(s, &act) == NSBC_OK);
+    assert(g_xfer_calls == 1 && strcmp(g_xfer_target, "81234") == 0);
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 3) 结束键位数不足 → 无效重试（缓冲清空，不终态） */
+    memset(&act, 0, sizeof(act));
+    assert(ivr_session_start(p, "ext", (void *)&act, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '9', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 0);
+    assert(strcmp(ivr_digits(s), "") == 0);
+    assert(ivr_on_dtmf(s, '7', &act) == 0);
+    assert(ivr_on_dtmf(s, '8', &act) == 0);
+    assert(ivr_on_dtmf(s, '#', &act) == 1);
+    assert(strcmp(act.arg, "878") == 0);
+    ivr_session_end(s);
+    s = NULL;
+
+    /* 4) 位间超时（停顿）且位数已达最小值 → 转接 */
+    memset(&act, 0, sizeof(act));
+    assert(ivr_session_start(p, "ext", (void *)&ops, &ops, &s) == NSBC_OK);
+    assert(ivr_on_dtmf(s, '1', &act) == 0);
+    assert(ivr_on_dtmf(s, '2', &act) == 0);
+    assert(ivr_on_timeout(s, &act) == 1);
+    assert(act.act == IVR_ACT_TRANSFER);
+    assert(strcmp(act.arg, "812") == 0);
+    ivr_session_end(s);
+
+    puts("  [PASS] collect 收号节点: 解析/满位/结束键/位数不足/停顿 均正确");
+}
+
 int main(void)
 {
     puts("=== IVR module unit tests ===");
@@ -212,6 +311,7 @@ int main(void)
     test_reload_and_lookup();
     test_full_reload_clear();
     test_concurrent_reload_read();
+    test_collect_node();
     puts("ALL ivr tests PASSED\n");
     return 0;
 }

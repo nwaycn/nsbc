@@ -45,12 +45,25 @@ typedef struct {
     ivr_action_t action;
 } ivr_choice_t;
 
+/* 节点类型：menu=按键菜单（缺省）；collect=收号转接（“请输入分机号”） */
+#define IVR_KIND_MENU     0
+#define IVR_KIND_COLLECT  1
+
 typedef struct {
     char        name[IVR_NAME_MAX];
     char        prompt[IVR_PROMPT_MAX];
+    int         kind;                 /* IVR_KIND_MENU / IVR_KIND_COLLECT */
     int         initial_timeout_s;    /* 首位超时（缺省 5） */
     int         interdigit_timeout_s; /* 位间超时（缺省 3） */
     int         max_retries;          /* 无输入/未命中重试（缺省 3） */
+
+    /* collect 节点专用：收号完成后转接 prefix + 已收号码
+     * （如 prefix="8"，用户输入 1234 → 转 81234；prefix 为空即原样转接） */
+    int         collect_min_digits;   /* 最小位数（缺省 1） */
+    int         collect_max_digits;   /* 最大位数：满位自动结束（缺省 4） */
+    char        collect_terminator;   /* 结束键 '#'/'*'；0 = 无（靠满位/停顿结束） */
+    char        collect_prefix[16];   /* 转接目标前缀（可空） */
+
     ivr_action_t timeout_action;      /* 重试耗尽 */
     ivr_action_t invalid_action;      /* 未命中键（粗骨架同超时处理） */
     ivr_choice_t choices[16];

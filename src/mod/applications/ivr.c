@@ -18,6 +18,10 @@
 #include <pthread.h>
 #include <stdint.h>
 
+/* reload 单条菜单元素（含转义后的 nodes_json）上限：5 级菜单可达几十 KB，
+ * 超过 512KB 视为异常配置直接跳过，避免一次 reload 吃掉过多内存。 */
+#define IVR_RELOAD_ELEM_MAX (512 * 1024)
+
 /* ------- 全局 Profile 注册表（sync 推送填充）-------
  * 用读写锁分离执行期（ivr_profile_find 每呼叫调用）与 reload（写操作）：
  *   - 呼叫主循环 → pthread_rwlock_rdlock  → 零阻塞读
@@ -259,7 +263,7 @@ int ivr_reload_json(const char *name, const char *tenant,
         size_t elem_len = 0;
         const char *elem = jarray_at(nodes_json, i, &elem_len);
         if (!elem) break;
-        char buf[4096];
+        char buf[8192];
         if (elem_len >= sizeof(buf)) elem_len = sizeof(buf) - 1;
         memcpy(buf, elem, elem_len); buf[elem_len] = '\0';
 
@@ -269,6 +273,29 @@ int ivr_reload_json(const char *name, const char *tenant,
         nd->initial_timeout_s    = jint(buf, "initial_timeout_s", 5);
         nd->interdigit_timeout_s = jint(buf, "interdigit_timeout_s", 3);
         nd->max_retries          = jint(buf, "max_retries", 3);
+
+        /* 节点类型 + 收号参数（collect：如“请输入分机号，按 # 结束”）。
+         * 旧数据没有 type 字段 → 默认 menu，行为完全不变。 */
+        {
+            char type[16] = "";
+            char term[8]   = "";
+            jstr(buf, "type", type, sizeof(type));
+            nd->kind = (strcmp(type, "collect") == 0) ? IVR_KIND_COLLECT
+                                                      : IVR_KIND_MENU;
+            nd->collect_min_digits = jint(buf, "collect_min_digits", 1);
+            nd->collect_max_digits = jint(buf, "collect_max_digits", 4);
+            jstr(buf, "collect_terminator", term, sizeof(term));
+            nd->collect_terminator = term[0];
+            jstr(buf, "collect_prefix", nd->collect_prefix,
+                 sizeof(nd->collect_prefix));
+
+            if (nd->collect_min_digits < 1)
+                nd->collect_min_digits = 1;
+            if (nd->collect_max_digits < nd->collect_min_digits)
+                nd->collect_max_digits = nd->collect_min_digits;
+            if (nd->collect_max_digits > IVR_DIGITS_MAX - 1)
+                nd->collect_max_digits = IVR_DIGITS_MAX - 1;
+        }
 
         /* timeout_action / invalid_action —— 用 jobj_at 提取嵌套对象后再调 jaction，
          * 避免直接从顶层 buf 瞎猜 act/arg 字段。action 是 ivr_action_t 结构体（不是 enum 指针）。 */
@@ -321,6 +348,13 @@ int ivr_reload_json(const char *name, const char *tenant,
         n++;
     }
     g_ivr_profiles[slot].n_nodes = n;
+    if (n >= IVR_NODE_MAX) {
+        size_t extra = 0;
+        if (jarray_at(nodes_json, IVR_NODE_MAX, &extra) != NULL)
+            llog(LOG_WARN, "ivr",
+                 "profile '%s' nodes exceed IVR_NODE_MAX=%d, extra nodes ignored",
+                 name, IVR_NODE_MAX);
+    }
     pthread_rwlock_unlock(&g_ivr_lock);
     llog(LOG_INFO, "ivr", "reload profile name=%s tenant=%s nodes=%d",
          name, tenant ? tenant : "-", n);
@@ -494,10 +528,62 @@ static int match_choice(const ivr_node_t *n, const char *buf, const ivr_choice_t
     return (*out_exact || *out_prefix) ? 0 : -1;
 }
 
+/* ---- 收号节点（collect）：把已收号码转成转接动作 ----
+ * 目标 = collect_prefix + 已收号码（前缀用于加拨出局字冠/业务号段）。 */
+static int collect_emit_transfer(ivr_sess_t *s, ivr_action_t *out_act)
+{
+    memset(out_act, 0, sizeof(*out_act));
+    out_act->act = IVR_ACT_TRANSFER;
+    snprintf(out_act->arg, sizeof(out_act->arg), "%s%s",
+             s->cur->collect_prefix, s->buf);
+    s->finished = 1;
+    llog(LOG_INFO, "ivr", "collect node=%s digits='%s' → transfer '%s'",
+         s->cur->name, s->buf, out_act->arg);
+    return 1;
+}
+
+/* 收号位数不足/异常：按无效输入处理（重播提示音重试，用完走 invalid_action） */
+static int collect_invalid(ivr_sess_t *s, ivr_action_t *out_act)
+{
+    const ivr_node_t *n = s->cur;
+    if (s->retries < n->max_retries) {
+        ++s->retries;
+        s->buf[0] = '\0';
+        s->blen = 0;
+        enter_node(s, n);          /* 重播提示音 + 重新 arm 首位超时 */
+        return 0;
+    }
+    memset(out_act, 0, sizeof(*out_act));
+    *out_act = n->invalid_action;
+    s->finished = 1;
+    return 1;
+}
+
 int ivr_on_dtmf(ivr_sess_t *s, char digit, ivr_action_t *out_act)
 {
     if (!s || !out_act || !s->cur) return NSBC_INVAL;
     if (s->finished) return NSBC_INVAL;
+
+    /* ---- 收号节点：任意数字都计入号码，不做按键匹配 ----
+     * 结束键 → 位数够就转接，不够按无效输入；
+     * 满位（collect_max_digits）→ 立即转接；否则等位间超时/后续按键。 */
+    if (s->cur->kind == IVR_KIND_COLLECT) {
+        if (s->blen >= IVR_DIGITS_MAX - 1)
+            return collect_invalid(s, out_act);
+        if (s->cur->collect_terminator && digit == s->cur->collect_terminator) {
+            if (s->blen >= s->cur->collect_min_digits)
+                return collect_emit_transfer(s, out_act);
+            return collect_invalid(s, out_act);
+        }
+        s->buf[s->blen++] = digit;
+        s->buf[s->blen] = '\0';
+        s->phase = 1;                       /* 位间等待 */
+        if (s->blen >= s->cur->collect_max_digits)
+            return collect_emit_transfer(s, out_act);
+        s->deadline_ms = nsbc_now_ms() +
+                         (uint64_t)s->cur->interdigit_timeout_s * 1000u;
+        return 0;
+    }
 
     /* 累积 digits */
     if (s->blen >= IVR_DIGITS_MAX - 1) {
@@ -563,6 +649,14 @@ int ivr_on_timeout(ivr_sess_t *s, ivr_action_t *out_act)
 {
     if (!s || !out_act || !s->cur) return NSBC_INVAL;
     if (s->finished) return NSBC_INVAL;
+
+    /* 收号节点：停顿即视为输入结束（位数达最小值 → 转接，不足 → 无效重试）；
+     * 一个字都没收（blen=0）时继续走下面通用的重试/兜底路径。 */
+    if (s->cur->kind == IVR_KIND_COLLECT && s->blen > 0) {
+        if (s->blen >= s->cur->collect_min_digits)
+            return collect_emit_transfer(s, out_act);
+        return collect_invalid(s, out_act);
+    }
 
     /* 显式超时键 t 优先 */
     for (int i = 0; i < s->cur->nchoices; ++i) {
@@ -712,18 +806,28 @@ int ivr_menus_reload_json(const char *json, char *err, size_t errsz)
         size_t len = 0;
         const char *elem = jarray_at(json, i, &len);
         if (!elem || len == 0) break;   /* 防御：空数组或越界都终止 */
-        if (len > 8192) len = 8191;
-        char buf[8192];
+        /* 多级菜单的 nodes_json 轻松超过旧 16KB 栈缓冲（5 级树 + 每节点
+         * 多条按键），旧实现会静默截断 → 丢节点/断链。按实际长度堆分配。 */
+        if (len > IVR_RELOAD_ELEM_MAX) {
+            llog(LOG_WARN, "ivr",
+                 "reload_json elem[%d] too large (%lu > %d), skipped",
+                 i, (unsigned long)len, IVR_RELOAD_ELEM_MAX);
+            n_fail++;
+            continue;
+        }
+        char *buf   = (char *)malloc(len + 1);
+        char *nodes = (char *)malloc(len + 1);   /* 反转义后 ≤ 原始长度 */
+        if (!buf || !nodes) {
+            free(buf); free(nodes);
+            n_fail++;
+            break;
+        }
         memcpy(buf, elem, len); buf[len] = '\0';
+        nodes[0] = '\0';
 
         char name[IVR_NAME_MAX] = {0};
         char tenant[32] = {0};
         char entry[IVR_NAME_MAX] = "main";
-        /* P1：nodes_json 单条通常 <16KB（128 节点 × ~128B ≈ 16KB）。
-         * 旧代码在栈上放了 128KB（nodes[65KB] + nj_raw[65KB]），
-         * 高并发 reload 时可能触发线程栈溢出。16KB 留足余量，
-         * 超出部分被 snprintf 自动截断（现有逻辑已处理）。 */
-        char nodes[16384] = {0};
 
         jstr(buf, "name", name, sizeof(name));
         jstr(buf, "entry_node", entry, sizeof(entry));
@@ -733,9 +837,9 @@ int ivr_menus_reload_json(const char *json, char *err, size_t errsz)
 
         /* nodes_json 字段 —— 它本身是个 JSON 字符串。
          * jstr 内置转义引号还原（\" → "），正好直接用。 */
-        if (jstr(buf, "nodes_json", nodes, sizeof(nodes)) != 0) {
+        if (jstr(buf, "nodes_json", nodes, len + 1) != 0) {
             /* 兼容：旧前端可能发 options_json */
-            jstr(buf, "options_json", nodes, sizeof(nodes));
+            jstr(buf, "options_json", nodes, len + 1);
         }
 
         if (!name[0] || !nodes[0]) {
@@ -744,10 +848,12 @@ int ivr_menus_reload_json(const char *json, char *err, size_t errsz)
                  "reload_json elem[%d] SKIP: name='%s' nodes=%s "
                  "raw=%.300s",
                  i, name, nodes[0] ? "(present)" : "(empty)", buf);
+            free(buf); free(nodes);
             n_fail++;
             continue;
         }
         int rc = ivr_reload_json(name, tenant, nodes, entry);
+        free(buf); free(nodes);
         if (rc == NSBC_OK) n_ok++;
         else {
             llog(LOG_WARN, "ivr",

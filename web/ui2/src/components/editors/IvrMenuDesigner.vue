@@ -1,37 +1,51 @@
 <template>
   <div class="ivr-designer">
     <div class="flex gap-3 items-stretch">
-      <!-- ===== 左：节点列表（拖拽排序） ===== -->
-      <div class="w-52 shrink-0">
+      <!-- ===== 左：菜单树（根节点 = 入口节点，逐层挂子菜单） ===== -->
+      <div class="w-64 shrink-0">
         <div class="flex items-center justify-between mb-1">
-          <span class="text-xs font-semibold text-slate-600">节点 {{ nodes.length }}</span>
-          <el-button link type="primary" size="small" @click="addNode">+ 新增</el-button>
+          <span class="text-xs font-semibold text-slate-600">菜单树 {{ nodes.length }}</span>
+          <div class="flex items-center gap-1">
+            <el-button link size="small" @click="toggleAll(true)">折叠</el-button>
+            <el-button link size="small" @click="toggleAll(false)">展开</el-button>
+            <el-button link type="primary" size="small" @click="addChild(null)">+ 一级菜单</el-button>
+          </div>
         </div>
-        <draggable v-model="nodes" item-key="_id" handle=".drag-handle" :animation="150"
-                   ghost-class="ivr-ghost" class="space-y-1 min-h-[48px]">
-          <template #item="{ element: n }">
-            <div class="ivr-node-card" :class="{ 'is-active': n._id === selectedId }" @click="selectedId = n._id">
-              <i class="fa-solid fa-grip-vertical drag-handle text-slate-300" title="拖拽调整顺序"></i>
-              <div class="min-w-0 flex-1">
-                <div class="text-xs font-mono truncate" :class="n.name ? 'text-slate-700' : 'text-slate-300'">
-                  {{ n.name || '(未命名)' }}
-                </div>
-                <div class="text-[11px] text-slate-400 truncate">
-                  {{ shortClip(n.prompt) || '无提示音' }} · {{ n.choices.length }} 键
-                </div>
-              </div>
-              <i class="fa-solid fa-star text-[11px]"
-                 :class="entryNode === n.name ? 'text-amber-400' : 'text-slate-200 hover:text-amber-300'"
-                 :title="entryNode === n.name ? '入口节点' : '设为入口节点'"
-                 @click.stop="makeEntry(n)"></i>
-            </div>
-          </template>
-        </draggable>
-        <div v-if="!nodes.length" class="text-[11px] text-slate-400 border border-dashed rounded p-2 text-center">
-          暂无节点，点“+ 新增”
+        <div class="ivr-tree border border-slate-200 rounded-lg bg-white p-1 max-h-[62vh] overflow-auto">
+          <div v-for="row in rows" :key="row.node._id"
+               class="ivr-tree-row"
+               :class="{ 'is-active': row.node._id === selectedId }"
+               :style="{ paddingLeft: (4 + row.depth * 14) + 'px' }"
+               @click="selectedId = row.node._id">
+            <i v-if="row.hasChildren" class="fa-solid text-[10px] text-slate-400 w-3 cursor-pointer"
+               :class="isCollapsed(row.node) ? 'fa-caret-right' : 'fa-caret-down'"
+               @click.stop="toggle(row.node)"></i>
+            <i v-else class="fa-solid fa-circle text-[4px] text-slate-200 w-3"></i>
+            <span class="text-xs font-mono truncate flex-1"
+                  :class="row.node.name ? 'text-slate-700' : 'text-slate-300'">
+              {{ row.node.name || '(未命名)' }}
+            </span>
+            <el-tag v-if="row.node.kind === 1" size="small" type="warning" effect="plain">收号</el-tag>
+            <span class="text-[10px] text-slate-400 shrink-0">
+              {{ row.node.kind === 1 ? '分机' : row.node.choices.length + ' 键' }}
+            </span>
+            <i class="fa-solid fa-star text-[10px] shrink-0"
+               :class="entryNode === row.node.name ? 'text-amber-400' : 'text-slate-200 hover:text-amber-300'"
+               :title="entryNode === row.node.name ? '入口节点（根）' : '设为入口节点'"
+               @click.stop="makeEntry(row.node)"></i>
+            <span class="ivr-row-actions">
+              <i class="fa-solid fa-plus" title="新增子菜单" @click.stop="addChild(row.node)"></i>
+              <i class="fa-solid fa-arrow-up" title="上移" @click.stop="moveSibling(row.node, -1)"></i>
+              <i class="fa-solid fa-arrow-down" title="下移" @click.stop="moveSibling(row.node, 1)"></i>
+            </span>
+          </div>
+          <div v-if="!rows.length" class="text-[11px] text-slate-400 border border-dashed rounded p-2 text-center">
+            暂无节点，点“+ 一级菜单”
+          </div>
         </div>
         <div class="text-[11px] text-slate-400 mt-2 leading-4">
-          <i class="fa-solid fa-star text-amber-400 mr-1"></i>点击星标把节点设为<b>入口节点</b>（当前：<b>{{ entryNode || 'main' }}</b>）
+          <i class="fa-solid fa-star text-amber-400 mr-1"></i>星标 = <b>入口节点（根）</b>，当前：<b>{{ entryNode || 'main' }}</b><br>
+          在节点上点 <i class="fa-solid fa-plus"></i> 逐层挂接子菜单，层级不限（建议 ≤ 5 层）。
         </div>
       </div>
 
@@ -45,9 +59,12 @@
           <div class="border border-slate-200 rounded-lg bg-white">
             <div class="px-3 py-2 bg-slate-50 border-b flex items-center gap-2 rounded-t-lg">
               <i class="fa-solid fa-branch text-blue-600"></i>
-              <span class="text-xs font-semibold text-slate-600">节点设置</span>
-              <span v-if="entryNode === cur.name" class="text-[11px] bg-amber-100 text-amber-700 px-1.5 rounded">入口</span>
+              <span class="text-xs font-semibold text-slate-600">
+                节点设置 · 第 {{ curDepth + 1 }} 层
+              </span>
+              <span v-if="entryNode === cur.name" class="text-[11px] bg-amber-100 text-amber-700 px-1.5 rounded">根 / 入口</span>
               <div class="flex-1"></div>
+              <el-button link size="small" @click="addChild(cur)">+ 子菜单</el-button>
               <el-button link size="small" @click="duplicateNode">复制</el-button>
               <el-button link type="danger" size="small" :disabled="nodes.length <= 1" @click="removeNode">删除</el-button>
             </div>
@@ -55,6 +72,20 @@
               <label class="block">
                 <span class="text-xs text-slate-500">节点名（子菜单跳转以此为准）</span>
                 <el-input v-model="cur.name" size="small" placeholder="main / sales / support" class="font-mono"></el-input>
+              </label>
+              <label class="block">
+                <span class="text-xs text-slate-500">上级菜单（树结构，仅影响编排展示）</span>
+                <el-select v-model="cur.parent" size="small" style="width:100%"
+                           :disabled="entryNode === cur.name">
+                  <el-option v-for="o in parentOptions" :key="o.value" :value="o.value" :label="o.label"></el-option>
+                </el-select>
+              </label>
+              <label class="block">
+                <span class="text-xs text-slate-500">节点类型</span>
+                <el-select v-model="cur.kind" size="small" style="width:100%">
+                  <el-option :value="0" label="按键菜单（按 1/2/3 选择）"></el-option>
+                  <el-option :value="1" label="收号转接（请输入分机号）"></el-option>
+                </el-select>
               </label>
               <label class="block">
                 <span class="text-xs text-slate-500">提示音</span>
@@ -69,7 +100,7 @@
                 <el-input-number v-model="cur.initial_timeout_s" :min="1" :max="120" :controls="false" size="small" style="width:100%"></el-input-number>
               </label>
               <label class="block">
-                <span class="text-xs text-slate-500">按键间隔（秒）</span>
+                <span class="text-xs text-slate-500">{{ cur.kind === 1 ? '位间等待（秒，停顿即完成输入）' : '按键间隔（秒）' }}</span>
                 <el-input-number v-model="cur.interdigit_timeout_s" :min="1" :max="60" :controls="false" size="small" style="width:100%"></el-input-number>
               </label>
               <label class="block">
@@ -77,13 +108,50 @@
                 <el-input-number v-model="cur.max_retries" :min="1" :max="10" :controls="false" size="small" style="width:100%"></el-input-number>
               </label>
               <div class="text-[11px] text-slate-400 self-end leading-4">
-                提示音相对路径按 <code class="bg-slate-100 px-1 rounded">prompts/</code> 解析：<code class="bg-slate-100 px-1 rounded">ivr/welcome.wav</code> → <code class="bg-slate-100 px-1 rounded">prompts/ivr/welcome.wav</code>
+                提示音相对路径按 <code class="bg-slate-100 px-1 rounded">prompts/</code> 解析：<code class="bg-slate-100 px-1 rounded">ivr/welcome.wav</code> → <code class="bg-slate-100 px-1 rounded">prompts/ivr/</code> 下
               </div>
             </div>
           </div>
 
-          <!-- 按键应答 -->
-          <div class="border border-slate-200 rounded-lg bg-white">
+          <!-- 收号设置（collect 节点） -->
+          <div v-if="cur.kind === 1" class="border border-slate-200 rounded-lg bg-white">
+            <div class="px-3 py-2 bg-slate-50 border-b rounded-t-lg flex items-center gap-2">
+              <i class="fa-solid fa-keyboard text-amber-500"></i>
+              <span class="text-xs font-semibold text-slate-600">收号设置</span>
+              <span class="text-[11px] text-slate-400">用户输入分机号 / 工号后转接</span>
+            </div>
+            <div class="p-3 grid grid-cols-2 gap-3">
+              <label class="block">
+                <span class="text-xs text-slate-500">最少位数</span>
+                <el-input-number v-model="cur.collect_min_digits" :min="1" :max="15" :controls="false" size="small" style="width:100%"></el-input-number>
+              </label>
+              <label class="block">
+                <span class="text-xs text-slate-500">最多位数（满位自动转接）</span>
+                <el-input-number v-model="cur.collect_max_digits" :min="1" :max="15" :controls="false" size="small" style="width:100%"></el-input-number>
+              </label>
+              <label class="block">
+                <span class="text-xs text-slate-500">结束键</span>
+                <el-select v-model="cur.collect_terminator" size="small" style="width:100%">
+                  <el-option value="#" label="#（按 # 结束）"></el-option>
+                  <el-option value="*" label="*（按 * 结束）"></el-option>
+                  <el-option value="" label="无（满位 / 停顿结束）"></el-option>
+                </el-select>
+              </label>
+              <label class="block">
+                <span class="text-xs text-slate-500">转接前缀（可空，如出局字冠 8）</span>
+                <el-input v-model="cur.collect_prefix" size="small" placeholder="例如 8，输入 1234 → 转 81234" class="font-mono"></el-input>
+              </label>
+              <div class="col-span-2 text-[11px] text-slate-500 leading-4 bg-slate-50 border border-slate-100 rounded p-2">
+                目标预览：用户输入 <b class="font-mono">1234</b> → 转接
+                <b class="font-mono text-blue-600">{{ (cur.collect_prefix || '') + '1234' }}</b><br>
+                满 <b>{{ cur.collect_max_digits }}</b> 位立即转接；按结束键或停顿（{{ cur.interdigit_timeout_s }}s）也会结束；
+                不足 <b>{{ cur.collect_min_digits }}</b> 位按“无效输入”重试。
+              </div>
+            </div>
+          </div>
+
+          <!-- 按键应答（menu 节点） -->
+          <div v-else class="border border-slate-200 rounded-lg bg-white">
             <div class="px-3 py-2 bg-slate-50 border-b flex items-center gap-2 rounded-t-lg">
               <i class="fa-solid fa-keyboard text-emerald-600"></i>
               <span class="text-xs font-semibold text-slate-600">按键应答（拖拽排序）</span>
@@ -107,7 +175,7 @@
                     </el-select>
                     <el-select v-if="ch.act === 'submenu'" v-model="ch.arg" size="small" filterable allow-create
                                default-first-option placeholder="目标节点" class="flex-1 min-w-0">
-                      <el-option v-for="n in nodes" :key="n._id" :value="n.name" :label="n.name || '(未命名)'"></el-option>
+                      <el-option v-for="n in nodes" :key="n._id" :value="n.name" :label="nodeLabel(n)"></el-option>
                     </el-select>
                     <el-select v-else-if="ch.act === 'play'" v-model="ch.arg" size="small" filterable allow-create
                                default-first-option placeholder="音频文件" class="flex-1 min-w-0">
@@ -176,8 +244,11 @@
 </template>
 
 <script setup>
-// IVR 节点设计器：vuedraggable 拖拽排序「节点」与「按键」。
-// 只吐出 nodes_json（数组字符串），节点内部的 _id/_cid 仅用于拖拽，序列化时剔除。
+// IVR 菜单树设计器
+// 数据模型：ivr_menus.nodes_json = 节点数组（扁平存储 + 名称跳转）
+//   parent      仅用于树状编排展示；运行期仍靠 choices(act=submenu,arg=节点名) 跳转
+//   type        menu=按键菜单（缺省）/ collect=收号转接（“请输入分机号”）
+// 兼容：没有 parent 的旧数据按子菜单引用关系自动推断层级；没有 type 的按按键菜单处理。
 import { computed, ref, watch } from 'vue';
 import draggable from 'vuedraggable';
 
@@ -222,18 +293,26 @@ let _uid = 0;
 const nid = (p) => p + (++_uid);
 const nodes = ref([]);
 const selectedId = ref('');
+const collapsed = ref(new Set());
 let _syncing = false;
 
 const cur = computed(() => nodes.value.find(n => n._id === selectedId.value) || null);
 
 function normalizeNode(n) {
+  const isCollect = n.type === 'collect';
   return {
     _id: nid('n'),
     name: n.name || '',
+    parent: n.parent || '',
+    kind: isCollect ? 1 : 0,
     prompt: n.prompt || '',
     initial_timeout_s: Number(n.initial_timeout_s) || 5,
     interdigit_timeout_s: Number(n.interdigit_timeout_s) || 3,
     max_retries: Number(n.max_retries) || 3,
+    collect_min_digits: Number(n.collect_min_digits) || 1,
+    collect_max_digits: Number(n.collect_max_digits) || 4,
+    collect_terminator: typeof n.collect_terminator === 'string' ? n.collect_terminator : '#',
+    collect_prefix: n.collect_prefix || '',
     choices: (n.choices || []).map(c => ({
       _cid: nid('c'),
       key: c.key || '1',
@@ -247,8 +326,10 @@ function normalizeNode(n) {
 
 // 拖拽用的 _id/_cid 不能写进 JSON（C 侧解析不认，且会撑大配置）
 function cleanNode(n) {
-  return {
+  const out = {
     name: n.name,
+    type: n.kind === 1 ? 'collect' : 'menu',
+    parent: n.parent || '',
     prompt: n.prompt,
     initial_timeout_s: Number(n.initial_timeout_s) || 5,
     interdigit_timeout_s: Number(n.interdigit_timeout_s) || 3,
@@ -257,6 +338,13 @@ function cleanNode(n) {
     timeout_action: { act: n.timeout_action.act, arg: n.timeout_action.arg },
     invalid_action: { act: n.invalid_action.act, arg: n.invalid_action.arg },
   };
+  if (n.kind === 1) {
+    out.collect_min_digits = Number(n.collect_min_digits) || 1;
+    out.collect_max_digits = Number(n.collect_max_digits) || 1;
+    out.collect_terminator = n.collect_terminator || '';
+    out.collect_prefix = n.collect_prefix || '';
+  }
+  return out;
 }
 
 function parseIn() {
@@ -302,42 +390,158 @@ function syncTo() {
   if (json !== normJson(parseIn())) emit('update:modelValue', json);
 }
 
-function shortClip(p) {
-  if (!p) return '';
-  const s = String(p);
-  return s.split('/').pop();
+/* ===== 树结构 =====
+ * parent 显式优先；旧数据没有 parent 时按「子菜单引用」推断：被谁引用就挂谁下面。
+ * 循环引用 / 找不到上级时挂到根层，渲染用 visited 防死循环。 */
+function buildTree() {
+  const list = nodes.value.filter(n => n.name);
+  const byName = new Map();
+  list.forEach(n => { if (!byName.has(n.name)) byName.set(n.name, n); });
+
+  const inbound = new Map();
+  for (const n of list) {
+    for (const c of n.choices || []) {
+      if (c.act === 'submenu' && c.arg && c.arg !== n.name && !inbound.has(c.arg))
+        inbound.set(c.arg, n.name);
+    }
+  }
+
+  const childrenOf = new Map();
+  const roots = [];
+  for (const n of list) {
+    let p = n.parent;
+    if (!p || p === n.name || !byName.has(p)) p = inbound.get(n.name) || '';
+    if (p && p !== n.name && byName.has(p)) {
+      if (!childrenOf.has(p)) childrenOf.set(p, []);
+      childrenOf.get(p).push(n);
+    } else {
+      roots.push(n);
+    }
+  }
+  return { byName, childrenOf, roots };
+}
+
+const rows = computed(() => {
+  const { childrenOf, roots } = buildTree();
+  const out = [];
+  const visited = new Set();
+  const walk = (n, depth) => {
+    if (!n || visited.has(n._id)) return;
+    visited.add(n._id);
+    const kids = childrenOf.get(n.name) || [];
+    out.push({ node: n, depth, hasChildren: kids.length > 0 });
+    if (!collapsed.value.has(n.name)) kids.forEach(k => walk(k, depth + 1));
+  };
+  const entry = nodes.value.find(n => n.name === props.entryNode);
+  if (entry) walk(entry, 0);
+  roots.forEach(r => walk(r, 0));
+  // 循环引用等导致从入口不可达的节点也展示出来（在根层）
+  nodes.value.forEach(n => { if (!visited.has(n._id)) walk(n, 0); });
+  return out;
+});
+
+const curDepth = computed(() => {
+  const r = rows.value.find(x => x.node._id === selectedId.value);
+  return r ? r.depth : 0;
+});
+
+function isCollapsed(n) { return collapsed.value.has(n.name); }
+function toggle(n) {
+  const s = new Set(collapsed.value);
+  if (s.has(n.name)) s.delete(n.name); else s.add(n.name);
+  collapsed.value = s;
+}
+function toggleAll(v) {
+  collapsed.value = v ? new Set(nodes.value.map(n => n.name).filter(Boolean)) : new Set();
+}
+
+function nodeLabel(n) {
+  const depthTag = n.kind === 1 ? '收号' : '菜单';
+  return `${n.name || '(未命名)'} · ${depthTag}`;
 }
 
 function makeEntry(n) {
   if (!n.name) return;
+  n.parent = '';          // 入口节点即根节点
   emit('update:entryNode', n.name);
 }
 
-function addNode() {
-  let i = nodes.value.length + 1;
+function addChild(parent) {
+  const base = (parent && parent.name) ? parent.name : 'menu';
   const taken = new Set(nodes.value.map(n => n.name));
-  let name = 'node_' + i;
-  while (taken.has(name)) name = 'node_' + (++i);
-  const n = normalizeNode({ name, prompt: 'ivr/welcome.wav' });
+  let i = 1;
+  let name = `${base}_${i}`;
+  while (taken.has(name)) name = `${base}_${++i}`;
+  const n = normalizeNode({ name, parent: parent ? parent.name : '', prompt: '' });
   nodes.value.push(n);
   selectedId.value = n._id;
+  if (parent) {
+    const s = new Set(collapsed.value);
+    s.delete(parent.name);
+    collapsed.value = s;
+  }
 }
 
 function duplicateNode() {
   if (!cur.value) return;
+  const taken = new Set(nodes.value.map(n => n.name));
+  let base = (cur.value.name || 'node') + '_copy';
+  let name = base, i = 1;
+  while (taken.has(name)) name = `${base}${++i}`;
   const n = normalizeNode(cleanNode(cur.value));
-  n.name = (cur.value.name || 'node') + '_copy';
+  n.name = name;
+  n.parent = cur.value.parent || '';
   nodes.value.push(n);
   selectedId.value = n._id;
 }
 
 function removeNode() {
   if (!cur.value || nodes.value.length <= 1) return;
-  const idx = nodes.value.findIndex(n => n._id === cur.value._id);
-  const removed = nodes.value.splice(idx, 1)[0];
-  if (props.entryNode === removed.name && nodes.value[0]) emit('update:entryNode', nodes.value[0].name);
-  selectedId.value = nodes.value[Math.max(0, idx - 1)]._id;
+  const victim = cur.value;
+  const { childrenOf } = buildTree();
+  const up = victim.parent || '';
+  (childrenOf.get(victim.name) || []).forEach(k => { k.parent = up; });  // 子节点上提一层
+  nodes.value = nodes.value.filter(n => n._id !== victim._id);
+  if (props.entryNode === victim.name && nodes.value[0]) emit('update:entryNode', nodes.value[0].name);
+  selectedId.value = nodes.value[0]?._id || '';
 }
+
+function siblingsOf(n) {
+  const { childrenOf, roots } = buildTree();
+  if (roots.includes(n)) return roots;
+  for (const arr of childrenOf.values()) if (arr.includes(n)) return arr;
+  return [n];
+}
+
+function moveSibling(n, dir) {
+  const sib = siblingsOf(n);
+  const i = sib.indexOf(n);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= sib.length) return;
+  const a = nodes.value.indexOf(n);
+  const b = nodes.value.indexOf(sib[j]);
+  if (a < 0 || b < 0) return;
+  const tmp = nodes.value[a];
+  nodes.value[a] = nodes.value[b];
+  nodes.value[b] = tmp;
+}
+
+const parentOptions = computed(() => {
+  const opts = [{ value: '', label: '（根 / 一级菜单）' }];
+  if (!cur.value || !cur.value.name) return opts;
+  const { childrenOf } = buildTree();
+  const banned = new Set([cur.value.name]);
+  const walk = (name) => {
+    for (const c of (childrenOf.get(name) || [])) {
+      if (!banned.has(c.name)) { banned.add(c.name); walk(c.name); }
+    }
+  };
+  walk(cur.value.name);
+  nodes.value.forEach(n => {
+    if (n.name && !banned.has(n.name)) opts.push({ value: n.name, label: n.name });
+  });
+  return opts;
+});
 
 function addChoice(node) {
   if (!node) return;
@@ -368,17 +572,31 @@ const warnings = computed(() => {
   const dupNames = names.filter((n, i) => names.indexOf(n) !== i);
   if (dupNames.length) out.push('节点名重复：' + [...new Set(dupNames)].join(', '));
   if (!names.includes(props.entryNode)) out.push(`入口节点 "${props.entryNode || 'main'}" 不存在，请点节点星标重设`);
+
   nodes.value.forEach(n => {
+    const label = n.name || '(未命名)';
+    if (n.parent && !names.includes(n.parent))
+      out.push(`节点 ${label} 的上级菜单 "${n.parent}" 不存在，已临时挂到根层`);
+    if (n.kind === 1) {
+      if (Number(n.collect_max_digits) < Number(n.collect_min_digits))
+        out.push(`收号节点 ${label}：最多位数小于最少位数`);
+      if (!n.prompt) out.push(`收号节点 ${label} 未设置提示音（建议“请输入分机号”）`);
+      return;
+    }
     const keys = n.choices.map(c => c.key);
     const dup = keys.filter((k, i) => keys.indexOf(k) !== i);
-    if (dup.length) out.push(`节点 ${n.name || '(未命名)'} 按键 ${[...new Set(dup)].join('/')} 重复`);
+    if (dup.length) out.push(`节点 ${label} 按键 ${[...new Set(dup)].join('/')} 重复`);
     n.choices.forEach(c => {
       if (c.act === 'submenu' && c.arg && !names.includes(c.arg))
-        out.push(`节点 ${n.name || '(未命名)'} 按键 ${c.key} 指向不存在的子菜单 "${c.arg}"`);
+        out.push(`节点 ${label} 按键 ${c.key} 指向不存在的子菜单 "${c.arg}"`);
       if (c.act === 'transfer' && !c.arg)
-        out.push(`节点 ${n.name || '(未命名)'} 按键 ${c.key} 未填转接目标`);
+        out.push(`节点 ${label} 按键 ${c.key} 未填转接目标`);
     });
   });
+
+  const maxDepth = rows.value.reduce((m, r) => Math.max(m, r.depth), 0);
+  if (maxDepth >= 8) out.push(`菜单层级已达 ${maxDepth + 1} 层，建议控制在 5 层以内，避免用户迷路`);
+  if (nodes.value.length > 120) out.push(`节点数 ${nodes.value.length} 接近核心上限 128，超出部分不会加载`);
   return out;
 });
 
@@ -389,13 +607,19 @@ syncFrom();
 </script>
 
 <style scoped>
-.ivr-node-card {
-  display: flex; align-items: center; gap: 6px;
-  padding: 5px 8px; border: 1px solid #e2e8f0; border-radius: 6px;
-  background: #fff; cursor: pointer; transition: all .15s;
+.ivr-tree-row {
+  display: flex; align-items: center; gap: 4px;
+  padding: 3px 6px 3px 4px; border-radius: 4px; cursor: pointer;
+  transition: background .12s;
 }
-.ivr-node-card:hover { border-color: #93c5fd; }
-.ivr-node-card.is-active { border-color: #3b82f6; background: #eff6ff; box-shadow: 0 0 0 1px #bfdbfe inset; }
+.ivr-tree-row:hover { background: #f8fafc; }
+.ivr-tree-row.is-active { background: #eff6ff; box-shadow: 0 0 0 1px #bfdbfe inset; }
+.ivr-row-actions {
+  display: none; align-items: center; gap: 5px;
+  color: #94a3b8; font-size: 10px;
+}
+.ivr-row-actions i:hover { color: #2563eb; }
+.ivr-tree-row:hover .ivr-row-actions { display: inline-flex; }
 .drag-handle, .choice-handle { cursor: grab; }
 .drag-handle:active, .choice-handle:active { cursor: grabbing; }
 .ivr-ghost { opacity: .45; background: #dbeafe !important; }

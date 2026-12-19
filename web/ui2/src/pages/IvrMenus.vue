@@ -44,8 +44,7 @@
             </div>
             <div class="text-[11px] text-slate-400 truncate">
               入口 {{ row.entry_node || 'main' }} · {{ nodeCount(row) }} 节点 · T{{ row.tenant_id }}
-            </div>
-          </div>
+            </div>          </div>
         </div>
       </div>
 
@@ -125,7 +124,9 @@
           <div class="text-[11px] text-slate-400 leading-5">
             保存后点“应用到核心”立即生效（也可在拨号规则里用 <code class="bg-slate-100 px-1 rounded">local:ivr</code> +
             <code class="bg-slate-100 px-1 rounded">app_chain=[{"app":"ivr","data":"{{ draft.name }}"}]</code>
-            绑定号码）。转分机即使话机不支持 REFER 也会自动回退为服务端转接。
+            绑定号码）。转分机即使话机不支持 REFER 也会自动回退为服务端转接。<br>
+            菜单按<b>树状逐层</b>编排：入口节点是根，节点上点 <i class="fa-solid fa-plus"></i> 挂子菜单，层级不限；
+            节点类型选<b>收号转接</b>即可实现“请输入分机号，按 # 结束”。
           </div>
         </div>
       </div>
@@ -147,8 +148,9 @@
           <el-input v-model="createForm.description" type="textarea" :rows="2" placeholder="可选"></el-input>
         </el-form-item>
         <div class="text-xs text-slate-400 leading-5">
-          创建后自动进入节点编排：默认一个 main 节点（按 0 转前台 1000），语音在右上角「语音库」里按本菜单上传
-          （<code class="bg-slate-100 px-1 rounded">prompts/ivr/&lt;菜单名&gt;/</code>）。
+          创建后自动进入节点编排：默认一个 main 根节点（按 0 转前台 1000），语音在右上角「语音库」里按本菜单上传
+          （<code class="bg-slate-100 px-1 rounded">prompts/ivr/&lt;菜单名&gt;/</code>）。<br>
+          支持多级菜单：节点上点 <i class="fa-solid fa-plus"></i> 逐层挂子菜单；需要“请输入分机号”时把节点类型改成<b>收号转接</b>。
         </div>
       </el-form>
       <template #footer>
@@ -245,6 +247,8 @@ import IvrMenuDesigner from '@/components/editors/IvrMenuDesigner.vue';
 const API_PATH = '/ivr-menus';
 const DEFAULT_NODES = JSON.stringify([{
   name: 'main',
+  type: 'menu',
+  parent: '',
   prompt: '',
   initial_timeout_s: 5,
   interdigit_timeout_s: 3,
