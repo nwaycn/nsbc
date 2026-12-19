@@ -141,7 +141,7 @@
     <el-dialog v-model="showCreate" title="新建 IVR 菜单" width="520px" destroy-on-close>
       <el-form tag="div" label-position="top">
         <el-form-item label="菜单名（拨号规则 app_chain 里引用，保存后不可改）" required>
-          <el-input v-model="createForm.name" placeholder="例如 main_menu" class="font-mono"></el-input>
+          <el-input v-model="createForm.name" placeholder="例如 main_menu" class="font-mono" maxlength="31"></el-input>
         </el-form-item>
         <el-form-item label="增加 IVR 示例（可选模板）">
           <el-select v-model="createForm.template" style="width:100%" @change="onTemplateChange">

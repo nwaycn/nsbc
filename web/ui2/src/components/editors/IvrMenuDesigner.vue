@@ -108,7 +108,7 @@
               <label class="block">
                 <span class="text-xs text-slate-500">节点名（子菜单跳转以此为准）</span>
                 <el-input v-model="cur.name" size="small" placeholder="main / sales / support" class="font-mono"
-                          @focus="onNameFocus" @change="onNameChange"></el-input>
+                          :maxlength="MAX_NAME_LEN" @focus="onNameFocus" @change="onNameChange"></el-input>
               </label>
               <label class="block">
                 <span class="text-xs text-slate-500">上级菜单（树结构，仅影响编排展示）</span>
@@ -186,7 +186,8 @@
               </label>
               <label class="block">
                 <span class="text-xs text-slate-500">转接前缀（可空，如出局字冠 8）</span>
-                <el-input v-model="cur.collect_prefix" size="small" placeholder="例如 8，输入 1234 → 转 81234" class="font-mono"></el-input>
+                <el-input v-model="cur.collect_prefix" size="small" placeholder="例如 8，输入 1234 → 转 81234" class="font-mono"
+                          :maxlength="MAX_PREFIX_LEN"></el-input>
               </label>
               <label class="block">
                 <span class="text-xs text-slate-500">收号完成后</span>
@@ -243,6 +244,7 @@
                   HTTP 地址（支持 http:// 与 https://，<code class="bg-slate-100 px-1 rounded">{digits}</code> 会替换成用户输入的号码）
                 </span>
                 <el-input v-model="cur.collect_http_url" size="small" class="font-mono"
+                          :maxlength="MAX_URL_LEN"
                           placeholder="https://ivr.example.com:8443/lookup?ext={digits}"></el-input>
                 <el-checkbox v-model="cur.collect_http_insecure" :true-label="1" :false-label="0"
                              class="mt-1">
@@ -539,6 +541,12 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'update:entryNode', 'request-save']);
 
 const DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '#'];
+/* 核心侧字段上限（src/include/ivr.h）：C 的 jstr 按 cap-1 静默截断、不报错，
+ * 超长会在核心里变成另一个名字/路径 → 跳转断链、放音失败。这里提前拦住。 */
+const MAX_NAME_LEN = 31;     /* IVR_NAME_MAX=32 含终止符 */
+const MAX_CLIP_LEN = 127;    /* IVR_PROMPT_MAX=128 */
+const MAX_URL_LEN = 191;     /* IVR_HTTP_URL_MAX=192 */
+const MAX_PREFIX_LEN = 15;   /* collect_prefix[16] */
 const ACTS = [
   { value: 'submenu',    label: '子菜单' },
   { value: 'collect',    label: '收号转接（输入分机号）' },
@@ -1342,6 +1350,23 @@ const issues = computed(() => {
     const label = n.name || '(未命名)';
     if (n.parent && !names.includes(n.parent))
       push('warn', `节点 ${label} 的上级菜单 "${n.parent}" 不存在，已临时挂到根层`, n.name);
+    /* 核心侧字段长度：C 的 jstr 静默截断，超长会导致断链 / 放音失败 */
+    if ((n.name || '').length > MAX_NAME_LEN)
+      push('error', `节点名 "${n.name.slice(0, 12)}…" 超过 ${MAX_NAME_LEN} 字符（核心会截断，跳转将断链）`, n.name);
+    const longClips = [
+      n.prompt, n.collect_prompt, n.collect_http_prompt, n.collect_hangup_prompt, n.collect_fail_prompt,
+      ...(n.choices || []).filter(c => c.act === 'play').map(c => c.arg),
+      n.timeout_action && n.timeout_action.act === 'play' ? n.timeout_action.arg : '',
+      n.invalid_action && n.invalid_action.act === 'play' ? n.invalid_action.arg : '',
+    ].filter(v => v && v.length > MAX_CLIP_LEN);
+    if (longClips.length)
+      push('error', `节点 ${label} 的提示音路径超过 ${MAX_CLIP_LEN} 字符（核心会截断 → 放音失败直接挂机）`, n.name);
+    if (n.kind === 1) {
+      if ((n.collect_http_url || '').length > MAX_URL_LEN)
+        push('error', `收号节点 ${label} 的 HTTP 地址超过 ${MAX_URL_LEN} 字符（核心会截断 → 请求到错误地址）`, n.name);
+      if ((n.collect_prefix || '').length > MAX_PREFIX_LEN)
+        push('error', `收号节点 ${label} 的转接前缀超过 ${MAX_PREFIX_LEN} 字符（核心会截断）`, n.name);
+    }
     if (clipKnown) {
       const missing = new Set();
       const checkClip = (clip) => { if (clip && !clipKnown.has(clip)) missing.add(clip); };
@@ -1352,7 +1377,7 @@ const issues = computed(() => {
       if (n.timeout_action && n.timeout_action.act === 'play') checkClip(n.timeout_action.arg);
       if (n.invalid_action && n.invalid_action.act === 'play') checkClip(n.invalid_action.arg);
       if (missing.size)
-        push('warn', `节点 ${label} 引用的语音不在语音库：${[...missing].join('、')}（未上传或路径写错）`, n.name);
+        push('warn', `节点 ${label} 引用的语音不在语音库：${[...missing].join('、')}（未上传或路径写错；呼入会放音失败直接挂机）`, n.name);
     }
     for (const [t, a] of [['无输入超时', n.timeout_action], ['无效按键', n.invalid_action]]) {
       if (a && a.act === 'transfer' && !a.arg)
