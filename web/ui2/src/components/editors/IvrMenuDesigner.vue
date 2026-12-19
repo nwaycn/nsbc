@@ -153,10 +153,14 @@
               </label>
               <label v-if="cur.collect_finish !== 0" class="block col-span-2">
                 <span class="text-xs text-slate-500">
-                  HTTP 地址（仅支持 http://，<code class="bg-slate-100 px-1 rounded">{digits}</code> 会替换成用户输入的号码）
+                  HTTP 地址（支持 http:// 与 https://，<code class="bg-slate-100 px-1 rounded">{digits}</code> 会替换成用户输入的号码）
                 </span>
                 <el-input v-model="cur.collect_http_url" size="small" class="font-mono"
-                          placeholder="http://10.0.0.5:8080/ivr/lookup?ext={digits}"></el-input>
+                          placeholder="https://ivr.example.com:8443/lookup?ext={digits}"></el-input>
+                <el-checkbox v-model="cur.collect_http_insecure" :true-label="1" :false-label="0"
+                             class="mt-1">
+                  <span class="text-[11px] text-slate-500">忽略证书校验（自签证书 / 内网 HTTPS 才需要）</span>
+                </el-checkbox>
               </label>
               <div class="col-span-2 text-[11px] text-slate-500 leading-4 bg-slate-50 border border-slate-100 rounded p-2">
                 满 <b>{{ cur.collect_max_digits }}</b> 位、按结束键或停顿（{{ cur.interdigit_timeout_s }}s）即结束；
@@ -176,7 +180,7 @@
                   请求 <b class="font-mono text-blue-600">{{ (cur.collect_http_url || '（未填 URL）').replace('{digits}', '1234') }}</b>；
                   <span class="text-amber-600">只做通知，请求结束（或超时 1.5s）后挂断。</span>
                 </template><br>
-                <span class="text-slate-400">HTTP 请求在后台线程执行，不阻塞语音/信令；只支持 http://。</span>
+                <span class="text-slate-400">HTTP 请求在后台线程执行（总超时 1.5s）不阻塞语音/信令；https 走系统 CA 校验，自签证书勾选上方忽略。</span>
               </div>
             </div>
           </div>
@@ -363,6 +367,7 @@ function normalizeNode(n) {
     collect_finish: (n.collect_finish === 'http' || n.collect_finish === 'http_transfer') ? 1
                   : n.collect_finish === 'http_notify' ? 2 : 0,
     collect_http_url: n.collect_http_url || '',
+    collect_http_insecure: n.collect_http_insecure ? 1 : 0,
     choices: (n.choices || []).map(c => ({
       _cid: nid('c'),
       key: c.key || '1',
@@ -396,6 +401,7 @@ function cleanNode(n) {
     out.collect_finish = n.collect_finish === 1 ? 'http_transfer'
                        : n.collect_finish === 2 ? 'http_notify' : 'transfer';
     out.collect_http_url = n.collect_http_url || '';
+    out.collect_http_insecure = n.collect_http_insecure ? 1 : 0;
   }
   return out;
 }
@@ -690,8 +696,8 @@ const warnings = computed(() => {
       if (!n.prompt) out.push(`收号节点 ${label} 未设置提示音（建议“请输入分机号”）`);
       if (n.collect_finish !== 0) {
         if (!n.collect_http_url) out.push(`收号节点 ${label} 未填写 HTTP 地址`);
-        else if (!/^http:\/\//i.test(n.collect_http_url))
-          out.push(`收号节点 ${label} 的 HTTP 地址必须以 http:// 开头（不支持 HTTPS）`);
+        else if (!/^https?:\/\//i.test(n.collect_http_url))
+          out.push(`收号节点 ${label} 的 HTTP 地址必须以 http:// 或 https:// 开头`);
       }
       return;
     }

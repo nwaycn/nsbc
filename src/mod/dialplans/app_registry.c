@@ -37,6 +37,11 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+#ifdef NSBC_WITH_OPENSSL
+#  include "openssl_compat.h"   /* 复用项目 OpenSSL 版本兼容层（1.0.2 ~ 3.5） */
+#  include <openssl/tls1.h>     /* SSL_set_tlsext_host_name（SNI） */
+#endif
+
 /* ================================================================
  * Part A: app_registry 骨架
  * ================================================================*/
@@ -765,6 +770,7 @@ typedef struct {
     int  in_use;
     int  busy;                        /* worker 已领取 */
     int  done;
+    int  insecure;                    /* HTTPS 跳过证书校验 */
     char cid[DLG_CALLID_MAX];         /* 呼叫 Call-ID（sweep 侧安全取引用） */
     char fallback[IVR_TARGET_MAX];    /* 响应为空/失败时的兜底号码；空=挂断 */
     char url[IVR_HTTP_URL_BUF];
@@ -776,16 +782,179 @@ static pthread_mutex_t g_ivr_http_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_ivr_http_cv  = PTHREAD_COND_INITIALIZER;
 static int             g_ivr_http_started;
 
-/* 极简 HTTP/1.0 GET：http://host[:port]/path。返回 NSBC_OK 且 body 非空=成功。
- * 用 HTTP/1.0 请求可让服务端不启用 chunked，直接取到裸 body。 */
-static int ivr_http_get_raw(const char *url, int timeout_ms,
+/* ---- 连接后的读写封装：ssl=NULL 走明文，否则走 OpenSSL ----
+ * 握手/发送/读取共用同一个 deadline（总超时 1.5s）。 */
+static int ivr_io_wait(int fd, short ev, uint64_t deadline)
+{
+    for (;;) {
+        int64_t left = (int64_t)(deadline - nsbc_now_ms());
+        if (left <= 0) return -1;
+        struct pollfd pf = { .fd = fd, .events = ev };
+        int pr = poll(&pf, 1, (int)left);
+        if (pr < 0 && errno == EINTR) continue;
+        return pr > 0 ? 0 : -1;
+    }
+}
+
+static int ivr_io_write(int fd, void *ssl, const char *buf, size_t len,
+                        uint64_t deadline)
+{
+    (void)ssl;
+    size_t off = 0;
+    while (off < len) {
+#ifdef NSBC_WITH_OPENSSL
+        if (ssl) {
+            int r = SSL_write((SSL *)ssl, buf + off, (int)(len - off));
+            if (r > 0) { off += (size_t)r; continue; }
+            int e = SSL_get_error((SSL *)ssl, r);
+            if (e == SSL_ERROR_WANT_READ) {
+                if (ivr_io_wait(fd, POLLIN, deadline) != 0) return -1;
+                continue;
+            }
+            if (e == SSL_ERROR_WANT_WRITE) {
+                if (ivr_io_wait(fd, POLLOUT, deadline) != 0) return -1;
+                continue;
+            }
+            return -1;
+        }
+#endif
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                      errno == EINTR)) {
+            if (ivr_io_wait(fd, POLLOUT, deadline) != 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static ssize_t ivr_io_read(int fd, void *ssl, char *buf, size_t len,
+                           uint64_t deadline)
+{
+    (void)ssl;
+    for (;;) {
+#ifdef NSBC_WITH_OPENSSL
+        if (ssl) {
+            int r = SSL_read((SSL *)ssl, buf, (int)len);
+            if (r > 0) return r;
+            int e = SSL_get_error((SSL *)ssl, r);
+            if (e == SSL_ERROR_ZERO_RETURN) return 0;
+            if (e == SSL_ERROR_SYSCALL && r == 0) return 0; /* 无 close_notify 的 EOF */
+            if (e == SSL_ERROR_WANT_READ) {
+                if (ivr_io_wait(fd, POLLIN, deadline) != 0) return -1;
+                continue;
+            }
+            if (e == SSL_ERROR_WANT_WRITE) {
+                if (ivr_io_wait(fd, POLLOUT, deadline) != 0) return -1;
+                continue;
+            }
+            return -1;
+        }
+#endif
+        ssize_t n = recv(fd, buf, len, 0);
+        if (n >= 0) return n;
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            if (ivr_io_wait(fd, POLLIN, deadline) != 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+}
+
+#ifdef NSBC_WITH_OPENSSL
+/* TLS 客户端 ctx：只有 HTTP worker 一个线程访问，静态缓存无需加锁。
+ * insecure=1 → 不校验证书（内网自签）；否则系统 CA + 主机名校验。 */
+static SSL_CTX *ivr_tls_ctx_get(int insecure)
+{
+    static SSL_CTX *ctx_ok, *ctx_insec;
+    SSL_CTX **slot = insecure ? &ctx_insec : &ctx_ok;
+    if (*slot) return *slot;
+
+    nsbc_openssl_init();
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    SSL_CTX *c = SSL_CTX_new(SSLv23_client_method());
+#else
+    SSL_CTX *c = SSL_CTX_new(TLS_client_method());
+#endif
+    if (!c) {
+        llog(LOG_ERR, "ivr", "https: SSL_CTX_new failed");
+        return NULL;
+    }
+#ifdef TLS1_2_VERSION
+    SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
+#endif
+    if (insecure) {
+        SSL_CTX_set_verify(c, SSL_VERIFY_NONE, NULL);
+    } else {
+        SSL_CTX_set_verify(c, SSL_VERIFY_PEER, NULL);
+        if (SSL_CTX_set_default_verify_paths(c) != 1)
+            llog(LOG_WARN, "ivr", "https: load system CA store failed");
+    }
+    *slot = c;
+    return c;
+}
+
+static void *ivr_tls_handshake(int fd, const char *host, int insecure,
+                               uint64_t deadline)
+{
+    SSL_CTX *ctx = ivr_tls_ctx_get(insecure);
+    if (!ctx) return NULL;
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) return NULL;
+    SSL_set_fd(ssl, fd);
+    SSL_set_tlsext_host_name(ssl, host);              /* SNI */
+    if (!insecure) {
+        X509_VERIFY_PARAM *vp = SSL_get0_param(ssl);
+        X509_VERIFY_PARAM_set_hostflags(vp, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (X509_VERIFY_PARAM_set1_host(vp, host, 0) != 1) {
+            SSL_free(ssl);
+            return NULL;
+        }
+    }
+    for (;;) {
+        int r = SSL_connect(ssl);
+        if (r == 1) {
+            if (!insecure && SSL_get_verify_result(ssl) != X509_V_OK) {
+                llog(LOG_WARN, "ivr", "https: verify failed host=%s", host);
+                SSL_free(ssl);
+                return NULL;
+            }
+            return ssl;
+        }
+        int e = SSL_get_error(ssl, r);
+        if (e == SSL_ERROR_WANT_READ) {
+            if (ivr_io_wait(fd, POLLIN, deadline) != 0) break;
+            continue;
+        }
+        if (e == SSL_ERROR_WANT_WRITE) {
+            if (ivr_io_wait(fd, POLLOUT, deadline) != 0) break;
+            continue;
+        }
+        break;
+    }
+    llog(LOG_WARN, "ivr", "https: handshake failed host=%s", host);
+    SSL_free(ssl);
+    return NULL;
+}
+#endif /* NSBC_WITH_OPENSSL */
+
+/* 极简 HTTP/1.0 GET：http:// 明文 / https:// 走 OpenSSL。
+ * HTTP/1.0 让服务端不启用 chunked，直接取到裸 body；总超时 1.5s。
+ * 返回 NSBC_OK 表示 HTTP 2xx（body 可能为空 → 纯通知）。 */
+static int ivr_http_get_raw(const char *url, int insecure, int timeout_ms,
                             char *body, size_t cap)
 {
+    (void)insecure;
     if (!url || !body || cap == 0) return NSBC_INVAL;
     body[0] = '\0';
-    if (strncmp(url, "http://", 7) != 0) return NSBC_NOTSUP;  /* 不支持 TLS */
 
-    const char *p     = url + 7;
+    int tls = 0;
+    if (strncmp(url, "https://", 8) == 0)      tls = 1;
+    else if (strncmp(url, "http://", 7) != 0)  return NSBC_NOTSUP;
+
+    const char *p     = url + (tls ? 8 : 7);
     const char *slash = strchr(p, '/');
     char hostport[256];
     size_t hp = slash ? (size_t)(slash - p) : strlen(p);
@@ -795,7 +964,7 @@ static int ivr_http_get_raw(const char *url, int timeout_ms,
     const char *path = slash ? slash : "/";
 
     char host[256];
-    int  port = 80;
+    int  port = tls ? 443 : 80;
     char *colon = NULL;
     if (hostport[0] == '[') {
         char *rb = strchr(hostport, ']');       /* IPv6 字面量 */
@@ -806,7 +975,7 @@ static int ivr_http_get_raw(const char *url, int timeout_ms,
     if (colon) {
         *colon = '\0';
         port = atoi(colon + 1);
-        if (port <= 0 || port > 65535) port = 80;
+        if (port <= 0 || port > 65535) port = tls ? 443 : 80;
         snprintf(host, sizeof(host), "%s", hostport);
         *colon = ':';                  /* 还原，Host 头要带端口 */
     } else {
@@ -823,6 +992,7 @@ static int ivr_http_get_raw(const char *url, int timeout_ms,
     if (getaddrinfo(host, portstr, &hints, &res) != 0 || !res)
         return NSBC_ERR;
 
+    uint64_t deadline = nsbc_now_ms() + (uint64_t)timeout_ms;
     int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
@@ -832,8 +1002,7 @@ static int ivr_http_get_raw(const char *url, int timeout_ms,
         int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
         if (rc == 0) break;
         if (errno == EINPROGRESS) {
-            struct pollfd pf = { .fd = fd, .events = POLLOUT };
-            if (poll(&pf, 1, timeout_ms) == 1) {
+            if (ivr_io_wait(fd, POLLOUT, deadline) == 0) {
                 int err = 0;
                 socklen_t el = sizeof(err);
                 if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0
@@ -847,37 +1016,53 @@ static int ivr_http_get_raw(const char *url, int timeout_ms,
     freeaddrinfo(res);
     if (fd < 0) return NSBC_ERR;
 
-    char req[896];
+    void *ssl = NULL;
+    if (tls) {
+#ifdef NSBC_WITH_OPENSSL
+        ssl = ivr_tls_handshake(fd, host, insecure, deadline);
+        if (!ssl) { close(fd); return NSBC_ERR; }
+#else
+        llog(LOG_WARN, "ivr", "https not supported (built without OpenSSL) url=%s", url);
+        close(fd);
+        return NSBC_NOTSUP;
+#endif
+    }
+
+    char req[1024];
     int  rl = snprintf(req, sizeof(req),
                        "GET %s HTTP/1.0\r\nHost: %s\r\n"
                        "User-Agent: nsbc-ivr\r\nAccept: text/plain\r\n"
                        "Connection: close\r\n\r\n",
                        path, hostport);
-    if (rl <= 0 || rl >= (int)sizeof(req)) { close(fd); return NSBC_INVAL; }
-    if (send(fd, req, (size_t)rl, MSG_NOSIGNAL) != (ssize_t)rl) {
+    if (rl <= 0 || rl >= (int)sizeof(req) ||
+        ivr_io_write(fd, ssl, req, (size_t)rl, deadline) != 0) {
+#ifdef NSBC_WITH_OPENSSL
+        if (ssl) SSL_free((SSL *)ssl);
+#endif
         close(fd);
         return NSBC_ERR;
     }
 
     char   raw[2048];
     size_t rlen = 0;
-    uint64_t deadline = nsbc_now_ms() + (uint64_t)timeout_ms;
     while (rlen < sizeof(raw) - 1) {
-        int64_t left = (int64_t)(deadline - nsbc_now_ms());
-        if (left <= 0) break;
-        struct pollfd pf = { .fd = fd, .events = POLLIN };
-        if (poll(&pf, 1, (int)left) <= 0) break;
-        ssize_t n = recv(fd, raw + rlen, sizeof(raw) - 1 - rlen, 0);
+        ssize_t n = ivr_io_read(fd, ssl, raw + rlen,
+                                sizeof(raw) - 1 - rlen, deadline);
         if (n <= 0) break;
         rlen += (size_t)n;
     }
-    close(fd);
     raw[rlen] = '\0';
+
+#ifdef NSBC_WITH_OPENSSL
+    if (ssl) { SSL_shutdown((SSL *)ssl); SSL_free((SSL *)ssl); }
+#endif
+    close(fd);
 
     char *sp   = strchr(raw, ' ');
     int   code = sp ? atoi(sp + 1) : 0;
     char *hend = strstr(raw, "\r\n\r\n");
-    llog(LOG_INFO, "ivr", "http_get %s → status=%d len=%zu", url, code, rlen);
+    llog(LOG_INFO, "ivr", "http%s_get %s → status=%d len=%zu",
+         tls ? "s" : "", url, code, rlen);
     if (code < 200 || code >= 300 || !hend) return NSBC_ERR;
 
     char *bp = hend + 4;
@@ -911,10 +1096,12 @@ static void *ivr_http_worker(void *arg)
         }
         char url[IVR_HTTP_URL_BUF];
         snprintf(url, sizeof(url), "%s", j->url);
+        int insecure = j->insecure;
         pthread_mutex_unlock(&g_ivr_http_mtx);
 
         char body[IVR_TARGET_MAX] = "";
-        int  rc = ivr_http_get_raw(url, IVR_HTTP_TIMEOUT_MS, body, sizeof(body));
+        int  rc = ivr_http_get_raw(url, insecure, IVR_HTTP_TIMEOUT_MS,
+                                   body, sizeof(body));
 
         pthread_mutex_lock(&g_ivr_http_mtx);
         if (j->in_use) {
@@ -982,6 +1169,7 @@ static int ivr_http_submit(b2b_call_t *c, const ivr_action_t *act,
     if (j) {
         memset(j, 0, sizeof(*j));
         j->in_use = 1;
+        j->insecure = act->insecure ? 1 : 0;
         snprintf(j->cid, sizeof(j->cid), "%s", cid ? cid : "");
         snprintf(j->fallback, sizeof(j->fallback), "%s", act->arg);
         ivr_http_expand(act->url, digits, j->url, sizeof(j->url));

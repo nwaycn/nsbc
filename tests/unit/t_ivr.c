@@ -305,12 +305,14 @@ static void test_collect_node(void)
          "\"collect_terminator\":\"#\",\"collect_prefix\":\"8\","
          "\"collect_finish\":\"http_transfer\","
          "\"collect_http_url\":\"http://10.0.0.5/lookup?ext={digits}\","
+         "\"collect_http_insecure\":1,"
          "\"timeout_action\":{\"act\":\"hangup\",\"arg\":\"\"},"
          "\"invalid_action\":{\"act\":\"hangup\",\"arg\":\"\"}}]";
     assert(ivr_reload_json("collect_http", "default", http_nodes, "ext") == NSBC_OK);
     const ivr_profile_t *ph = ivr_profile_find("collect_http", "default");
     assert(ph != NULL && ph->n_nodes == 1);
     assert(ph->nodes[0].collect_finish == 1);
+    assert(ph->nodes[0].collect_http_insecure == 1);
     assert(strstr(ph->nodes[0].collect_http_url, "{digits}") != NULL);
 
     s = NULL;
@@ -322,6 +324,7 @@ static void test_collect_node(void)
     assert(act.act == IVR_ACT_HTTP_QUERY);
     assert(strcmp(act.arg, "898") == 0);              /* 兜底号码 */
     assert(strstr(act.url, "{digits}") != NULL);      /* 占位由 glue 替换 */
+    assert(act.insecure == 1);                        /* https 自签证书标记 */
     ivr_session_end(s);
     s = NULL;
 

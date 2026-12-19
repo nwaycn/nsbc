@@ -304,6 +304,7 @@ int ivr_reload_json(const char *name, const char *tenant,
                     nd->collect_finish = 0;
                 jstr(buf, "collect_http_url", nd->collect_http_url,
                      sizeof(nd->collect_http_url));
+                nd->collect_http_insecure = jint(buf, "collect_http_insecure", 0);
             }
 
             if (nd->collect_min_digits < 1)
@@ -561,6 +562,7 @@ static int collect_emit_transfer(ivr_sess_t *s, ivr_action_t *out_act)
          *   http_notify(2)  ：纯通知，查询后挂断（清空兜底） */
         out_act->act = IVR_ACT_HTTP_QUERY;
         snprintf(out_act->url, sizeof(out_act->url), "%s", n->collect_http_url);
+        out_act->insecure = n->collect_http_insecure ? 1 : 0;
         if (n->collect_finish == 2) out_act->arg[0] = '\0';
         s->finished = 1;
         llog(LOG_INFO, "ivr",
