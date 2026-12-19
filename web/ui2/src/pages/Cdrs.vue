@@ -72,7 +72,7 @@
 
     <!-- 表格 -->
         <div v-else class="table-scroll">
-      <table class="live-table w-full text-sm border-collapse min-w-[1600px]">
+      <table class="live-table table-sticky w-full text-sm border-collapse min-w-[1600px]">
       <thead><tr class="bg-gray-50 border-b">
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Caller') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Callee') }}</th>
@@ -172,6 +172,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { useStorage } from '@vueuse/core';
 import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
 import { fmtIso, isoMs, isCoreOfflineError } from '@/utils/formatters.js';
@@ -181,7 +182,7 @@ const rows = ref([]);
 const total = ref(0);
 const loading = ref(false);
 const error = ref(null);
-const pageSize = ref(20);
+const pageSize = useStorage('nsbc.cdrs.pageSize', 20);
 const currentPage = ref(1);
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 let timer = null;

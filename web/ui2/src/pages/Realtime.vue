@@ -2,28 +2,38 @@
   <div>
     <div class="ui-page-head">
       <span class="ui-page-icon"><i class="fa-solid fa-gauge-high"></i></span><h2 class="ui-page-title">{{ t(' Realtime Overview') }}</h2>
-      <div class="flex items-center gap-2">
+      <div class="ml-auto flex items-center gap-2">
         <el-button type="primary" size="small" @click="showOrigDlg = true">
           <i class="fa-solid fa-phone-plus mr-1"></i> {{ t('Originate test') }}
         </el-button>
-        <span class="text-xs text-gray-500">{{ t('Last updated:') }} {{ lastUpdated }}</span>
+        <span class="text-xs text-gray-500">
+          {{ t('Last updated:') }} {{ lastUpdated }}
+          <span v-if="paused" class="ml-1 text-[var(--warning)]">· 已暂停（页面不可见）</span>
+        </span>
+        <el-button size="small" :loading="loading" @click="load()">{{ t('Refresh') }}</el-button>
       </div>
     </div>
 
-    <div v-if="loading" class="text-gray-400">{{ t('Loading...') }}</div>
+    <div v-if="loading && !calls" class="text-gray-400">{{ t('Loading...') }}</div>
     <div v-else-if="error" class="text-red-500 mb-4">⚠ {{ error }}</div>
-    <div v-else class="grid grid-cols-2 md:grid-cols-4 gap-4">
+    <div v-else class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
       <StatCard icon="fa-solid fa-phone-volume" tint="accent"
-        :label="t('Active calls')"
+        :label="t('Active calls')" hint="当前通话"
         :value="calls && calls.active != null ? calls.active : '-'" />
       <StatCard icon="fa-solid fa-layer-group" tint="success"
-        :label="t('Total calls')"
+        :label="t('Total calls')" hint="本次运行累计"
         :value="calls && calls.total != null ? calls.total : '-'" />
+      <StatCard icon="fa-solid fa-circle-check" tint="success"
+        :label="t('Success rate')" hint="total − failed / total"
+        :value="successRate" />
       <StatCard icon="fa-solid fa-triangle-exclamation" tint="danger"
-        :label="t('Failed')"
+        :label="t('Failed')" hint="失败通话"
         :value="calls && calls.failed != null ? calls.failed : '-'" />
+      <StatCard icon="fa-solid fa-percent" tint="danger"
+        :label="t('Failure rate')" hint="failed / total"
+        :value="failRate" />
       <StatCard icon="fa-solid fa-user-check" tint="muted"
-        :label="t('Registrations')"
+        :label="t('Registrations')" hint="在线 SIP 端点"
         :value="regs && regs.registrations != null ? regs.registrations : '-'" />
     </div>
 
@@ -78,7 +88,8 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
+import { useDocumentVisibility, useIntervalFn } from '@vueuse/core';
 import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
 import { isCoreOfflineError } from '@/utils/formatters.js';
@@ -86,6 +97,15 @@ import StatCard from '@/components/StatCard.vue';
 
 // 旧版：web/static/js/pages-live.js:42 app.component('realtime', {...})
 const calls = ref(null), regs = ref(null), loading = ref(false), error = ref(null), lastUpdated = ref('');
+
+const totalCalls = computed(() => Number(calls.value && calls.value.total) || 0);
+const failedCalls = computed(() => Number(calls.value && calls.value.failed) || 0);
+const successRate = computed(() => (totalCalls.value
+  ? (((totalCalls.value - failedCalls.value) / totalCalls.value) * 100).toFixed(1) + '%'
+  : '-'));
+const failRate = computed(() => (totalCalls.value
+  ? ((failedCalls.value / totalCalls.value) * 100).toFixed(1) + '%'
+  : '-'));
 
 // 外呼测试弹窗状态
 const showOrigDlg = ref(false);
@@ -136,9 +156,17 @@ async function submitOriginate() {
   origLoading.value = false;
 }
 
-let timer = null;
 let refreshTimer = null;  // SSE 去抖 timer（对齐 app-core.js 全局 scheduleRefresh）
 let inflight = false;      // in-flight 互斥：上一个 load 没回来不再发新请求
+
+/* 页面不可见时停表：切走标签页不再每 5s 打后端；回来立即补一轮 */
+const visibility = useDocumentVisibility();
+const paused = computed(() => visibility.value !== 'visible');
+const { pause, resume } = useIntervalFn(() => load(true), 5000, { immediate: false });
+watch(visibility, (v) => {
+  if (v === 'visible') { load(true); resume(); }
+  else pause();
+});
 
 function scheduleRefresh() {
   if (refreshTimer) return;  // 已有计划中，跳过
@@ -166,12 +194,15 @@ async function load(silent) {
   }
 }
 
-onMounted(() => { load(); timer = setInterval(() => load(true), 5000); });
+onMounted(() => {
+  load();
+  if (visibility.value === 'visible') resume();
+  document.addEventListener('nsbc-refresh', scheduleRefresh);
+});
 // 修复：SSE 推送用 300ms 去抖 + silent 模式，避免 session 事件密集时
 // 瞬间同时发 /calls + /registrations 打爆后端。
-onMounted(() => document.addEventListener('nsbc-refresh', scheduleRefresh));
 onBeforeUnmount(() => {
-  clearInterval(timer);
+  pause();
   clearTimeout(refreshTimer);
   document.removeEventListener('nsbc-refresh', scheduleRefresh);
 });

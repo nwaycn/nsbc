@@ -30,7 +30,7 @@
       {{ searchKeyword ? t('No matching registrations') : t('No registrations yet') }}
     </div>
         <div v-else class="table-scroll">
-      <table class="live-table w-full text-sm border-collapse min-w-[1400px]">
+      <table class="live-table table-sticky w-full text-sm border-collapse min-w-[1400px]">
       <thead><tr class="bg-gray-50 border-b">
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Extension') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('AoR') }}</th>
@@ -89,6 +89,7 @@
 
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import { useStorage } from '@vueuse/core';
 import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
 import { fmtDur, renewClass } from '@/utils/formatters.js';
@@ -99,7 +100,7 @@ const loading = ref(false);
 const error = ref(null);
 const searchKeyword = ref('');
 const currentPage = ref(1);
-const pageSize = ref(50);
+const pageSize = useStorage('nsbc.regs.pageSize', 50);
 const loadDebouncing = ref(false);
 let debounceTimer = null;
 let inflight = false;

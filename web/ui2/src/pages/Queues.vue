@@ -5,12 +5,18 @@
     :columns="columns"
     :form-schema="formSchema"
     :async-loaders="asyncLoaders"
-  />
+  >
+    <!-- 拓扑只跟随当前正在编辑的队列，不再平铺在列表页 -->
+    <template #dialog-extra="{ form }">
+      <QueueTopology :rows="[form]" :height="260" />
+    </template>
+  </CrudTable>
 </template>
 
 <script setup>
 import { computed } from 'vue';
 import CrudTable from '@/components/CrudTable.vue';
+import QueueTopology from '@/components/flow/QueueTopology.vue';
 import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
 
@@ -31,25 +37,25 @@ const columns = computed(() => [
 
 const formSchema = computed(() => [
   { key: 'tenant_id', label: t('Tenant'), type: 'async-select',
-    help: t('Owner tenant (list auto-filtered by current tenant)') },
-  { key: 'name', label: t('Name'), type: 'text' },
-  { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
+    help: t('Owner tenant (list auto-filtered by current tenant)'), section: '基础' },
+  { key: 'name', label: t('Name'), type: 'text', section: '基础' },
+  { key: 'enabled', label: t('Enable'), type: 'bool', default: true, section: '基础' },
   { key: 'ring_strategy', label: t('Ringing strategy'), type: 'select', options: [
     { value: 'ringall', label: t('ringall (ring all)') },
     { value: 'leastrecent', label: t('leastrecent (least recently idle)') },
     { value: 'roundrobin', label: t('roundrobin (round robin)') },
     { value: 'fewestcalls', label: t('fewestcalls (fewest calls)') },
-  ], default: 'ringall' },
-  { key: 'max_wait_sec', label: t('Max wait (s)'), type: 'number', default: 600 },
-  { key: 'wrap_time_s', label: t('After-call work (s)'), type: 'number', default: 30 },
+  ], default: 'ringall', section: '排队策略' },
+  { key: 'max_wait_sec', label: t('Max wait (s)'), type: 'number', default: 600, half: true, section: '排队策略' },
+  { key: 'wrap_time_s', label: t('After-call work (s)'), type: 'number', default: 30, half: true, section: '排队策略' },
   { key: 'require_skill', label: t('Required skills'), type: 'text', default: '',
-    help: t('Empty = no skill filter; an agent needs the skill to be offered the call') },
+    help: t('Empty = no skill filter; an agent needs the skill to be offered the call'), section: '排队策略' },
   { key: 'overflow', label: t('Overflow target'), type: 'text', default: '',
-    help: t('Where the call goes after the wait times out, e.g. queue:sales2 / ivr:main / voicemail') },
-  { key: 'moh_sound', label: t('Hold music'), type: 'text', default: 'default' },
+    help: t('Where the call goes after the wait times out, e.g. queue:sales2 / ivr:main / voicemail'), section: '排队策略' },
+  { key: 'moh_sound', label: t('Hold music'), type: 'text', default: 'default', section: '排队策略' },
   { key: 'members_json', label: '队列成员', type: 'json', editor: 'queue-members',
-    default: '[{"extension":"2000","weight":10,"enabled":true}]' },
-  { key: 'description', label: t('Notes'), type: 'textarea' },
+    default: '[{"extension":"2000","weight":10,"enabled":true}]', section: '成员' },
+  { key: 'description', label: t('Notes'), type: 'textarea', section: '其他' },
 ]);
 
 // asyncLoaders：动态下拉数据源

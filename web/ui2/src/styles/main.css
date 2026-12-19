@@ -509,6 +509,33 @@
   [data-theme='dark'] .tint-warning { color: #EFB530; }
   [data-theme='dark'] .tint-success { color: #4FC79B; }
   [data-theme='dark'] .tint-danger  { color: #F87C80; }
+
+  /* ===== 无边框工具条（搜索 + 动作按钮）===== */
+  .ui-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* ===== 表头吸顶：长表滚动时列名不丢 ===== */
+  .table-sticky thead th {
+    position: sticky; top: 0; z-index: 2;
+    background: var(--el-table-header-bg-color);
+  }
+  [data-theme='dark'] .table-sticky thead th { background: var(--surface-2); }
+}
+
+/* ============================================================
+   页面切换过渡（App.vue 的 <Transition name="page">）
+   只做 4px 位移 + 透明度，不打断浏览位置感知。
+   ============================================================ */
+.page-enter-active,
+.page-leave-active { transition: opacity 0.15s ease, transform 0.15s ease; }
+.page-enter-from { opacity: 0; transform: translateY(4px); }
+.page-leave-to { opacity: 0; transform: translateY(-2px); }
+
+/* 键盘可达性：仅对非 Element 控件的原生可交互元素加环，避免和 el-input 的 focus 阴影打架 */
+a:focus-visible,
+button:focus-visible,
+[role='button']:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
 }
 
 /* ============================================================

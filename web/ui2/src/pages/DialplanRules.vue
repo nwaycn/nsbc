@@ -11,6 +11,9 @@
             :label="'T' + t.id + ' — ' + t.tenant_name + (t.enabled ? '' : ' (停用)')">
           </el-option>
         </el-select>
+        <el-button size="small" @click="topoOpen = !topoOpen">
+          <i class="fa-solid fa-diagram-project mr-1"></i>{{ topoOpen ? '收起拓扑' : '路由拓扑' }}
+        </el-button>
         <el-button size="small" @click="reloadRules">
           <el-icon><Refresh /></el-icon>{{ t('Reload to the C side') }}
         </el-button>
@@ -19,6 +22,9 @@
         </el-button>
       </div>
     </div>
+
+    <!-- 路由拓扑：节点 = 命中表达式，目标 = trunk/gateway/queue/ivr；停用规则用红色虚线 -->
+    <DialplanTopology v-if="topoOpen" :items="filteredItems" :profile="activeProfile" />
 
     <!-- Profile Tab 分区（= FreeSWITCH context） -->
     <el-tabs v-model="activeProfile" type="border-card">
@@ -416,10 +422,12 @@
 // CIDR DefaultValue：internal/external 都默认 0.0.0.0/0 放行（安全边界在 auth/profile 层，CIDR 是额外闸门）
 import { ref, computed, reactive, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
 import { ElMessage } from 'element-plus';
+import { useStorage } from '@vueuse/core';
 import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
 import DpActionEditor from '@/components/editors/DpActionEditor.vue';
 import DpAppChainEditor from '@/components/editors/DpAppChainEditor.vue';
+import DialplanTopology from '@/components/flow/DialplanTopology.vue';
 
 const API_PATH = '/dialplan-rules';
 const RFC1918 = '0.0.0.0/0';
@@ -428,6 +436,8 @@ const items = ref([]);
 const page = ref(1);
 const limit = ref(50);
 const activeProfile = ref('internal');
+// 拓扑面板显隐（持久化：刷新后保持用户上次的选择）
+const topoOpen = useStorage('nsbc.dialplan.topo', false);
 const showModal = ref(false);
 const editingId = ref(null);
 const form = ref({});
