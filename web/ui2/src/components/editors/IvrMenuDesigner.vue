@@ -1,5 +1,20 @@
 <template>
   <div class="ivr-designer">
+    <!-- 单默认节点时的三步上手指引 -->
+    <div v-if="showGuide && !guideDismissed"
+         class="mb-2 border border-blue-200 bg-blue-50 rounded-lg px-3 py-2 text-[12px] text-slate-600 leading-5">
+      <div class="flex items-center gap-2 mb-0.5">
+        <i class="fa-solid fa-lightbulb text-amber-500"></i>
+        <b>三步上手</b>
+        <div class="flex-1"></div>
+        <i class="fa-solid fa-xmark cursor-pointer text-slate-400 hover:text-slate-600"
+           title="关闭指引" @click="guideDismissed = true"></i>
+      </div>
+      ① 在右侧给 main 设置<b>提示音</b>（欢迎语，可在页面「语音库」上传）；
+      ② 在「按键应答」里加按键，如 <b>1 → 子菜单</b>、<b>0 → 转分机 1000</b>；
+      ③ 点节点上的 <i class="fa-solid fa-plus"></i> 挂子菜单逐层扩展，完成后<b>保存 → 应用到核心</b>。
+    </div>
+
     <div class="flex gap-3 items-stretch">
       <!-- ===== 左：菜单树（根节点 = 入口节点，逐层挂子菜单） ===== -->
       <div class="w-64 shrink-0">
@@ -21,14 +36,24 @@
             <el-button link type="primary" size="small" @click="addChild(null)">+ 一级菜单</el-button>
           </div>
         </div>
-        <div class="ivr-tree border border-slate-200 rounded-lg bg-white p-1 max-h-[62vh] overflow-auto">
-          <div v-for="row in rows" :key="row.node._id"
+        <div class="mb-1">
+          <el-input v-model="treeQuery" size="small" clearable placeholder="搜索节点名 / 提示音">
+            <template #prefix><i class="fa-solid fa-magnifying-glass text-[11px] text-slate-300"></i></template>
+          </el-input>
+          <div v-if="treeQuery.trim()" class="text-[11px] mt-0.5 px-0.5"
+               :class="searchMatches ? 'text-slate-400' : 'text-amber-600'">
+            {{ searchMatches ? `匹配 ${searchMatches} 个节点，已自动展开上级` : '没有匹配的节点' }}
+          </div>
+        </div>
+        <div ref="treeBox" class="ivr-tree border border-slate-200 rounded-lg bg-white p-1 max-h-[62vh] overflow-auto">
+          <div v-for="row in visibleRows" :key="row.node._id"
                class="ivr-tree-row"
-               :class="{ 'is-active': row.node._id === selectedId }"
+               :data-nid="row.node._id"
+               :class="{ 'is-match': rowMatches(row.node) && row.node._id !== selectedId, 'is-active': row.node._id === selectedId }"
                :style="{ paddingLeft: (4 + row.depth * 14) + 'px' }"
                @click="selectedId = row.node._id">
             <i v-if="row.hasChildren" class="fa-solid text-[10px] text-slate-400 w-3 cursor-pointer"
-               :class="isCollapsed(row.node) ? 'fa-caret-right' : 'fa-caret-down'"
+               :class="(treeQuery.trim() || !isCollapsed(row.node)) ? 'fa-caret-down' : 'fa-caret-right'"
                @click.stop="toggle(row.node)"></i>
             <i v-else class="fa-solid fa-circle text-[4px] text-slate-200 w-3"></i>
             <span class="text-xs font-mono truncate flex-1"
@@ -49,13 +74,14 @@
               <i class="fa-solid fa-arrow-down" title="下移" @click.stop="moveSibling(row.node, 1)"></i>
             </span>
           </div>
-          <div v-if="!rows.length" class="text-[11px] text-slate-400 border border-dashed rounded p-2 text-center">
-            暂无节点，点“+ 一级菜单”
+          <div v-if="!visibleRows.length" class="text-[11px] text-slate-400 border border-dashed rounded p-2 text-center">
+            {{ treeQuery.trim() ? '没有匹配的节点' : '暂无节点，点“+ 一级菜单”' }}
           </div>
         </div>
         <div class="text-[11px] text-slate-400 mt-2 leading-4">
           <i class="fa-solid fa-star text-amber-400 mr-1"></i>星标 = <b>入口节点（根）</b>，当前：<b>{{ entryNode || 'main' }}</b><br>
-          在节点上点 <i class="fa-solid fa-plus"></i> 逐层挂接子菜单，层级不限（建议 ≤ 5 层）。
+          在节点上点 <i class="fa-solid fa-plus"></i> 逐层挂接子菜单，层级不限（建议 ≤ 5 层）。<br>
+          快捷键：Ctrl+Z 撤销 · Ctrl+Shift+Z 重做 · Ctrl+D 复制子树 · Delete 删除节点 · Ctrl+S 保存
         </div>
       </div>
 
@@ -75,7 +101,7 @@
               <span v-if="entryNode === cur.name" class="text-[11px] bg-amber-100 text-amber-700 px-1.5 rounded">根 / 入口</span>
               <div class="flex-1"></div>
               <el-button link size="small" @click="addChild(cur)">+ 子菜单</el-button>
-              <el-button link size="small" @click="duplicateNode">复制</el-button>
+              <el-button link size="small" title="复制当前节点及其子树 (Ctrl+D)" @click="duplicateNode">复制子树</el-button>
               <el-button link type="danger" size="small" :disabled="nodes.length <= 1" @click="removeNode">删除</el-button>
             </div>
             <div class="p-3 grid grid-cols-2 gap-3">
@@ -109,6 +135,9 @@
                   <i class="fa-solid fa-play text-[11px] cursor-pointer"
                      :class="cur.prompt ? 'text-blue-500 hover:text-blue-700' : 'text-slate-300'"
                      title="试听" @click="tryPreview(cur.prompt)"></i>
+                </div>
+                <div v-if="curPromptMissing" class="text-[11px] text-red-500 mt-0.5">
+                  <i class="fa-solid fa-circle-exclamation mr-1"></i>语音库中没有此文件（未上传或路径写错）
                 </div>
               </label>
               <label class="block">
@@ -363,6 +392,13 @@
               <i class="fa-solid fa-triangle-exclamation text-amber-500"></i>
               <span class="text-xs font-semibold text-slate-600">兜底处理</span>
               <span class="text-[11px] text-slate-400">重试次数用尽后执行</span>
+              <div class="flex-1"></div>
+              <el-select v-model="fallbackTpl" size="small" style="width:170px" placeholder="兜底预设（一键设置）"
+                         @change="applyFallbackPreset">
+                <el-option value="hangup" label="重试后挂断"></el-option>
+                <el-option value="operator" label="转人工（待填号码）"></el-option>
+                <el-option value="replay" label="重播提示音后挂断"></el-option>
+              </el-select>
             </div>
             <div class="p-3 grid grid-cols-2 gap-3">
               <div>
@@ -488,7 +524,7 @@
 //   parent      仅用于树状编排展示；运行期仍靠 choices(act=submenu,arg=节点名) 跳转
 //   type        menu=按键菜单（缺省）/ collect=收号转接（“请输入分机号”）
 // 兼容：没有 parent 的旧数据按子菜单引用关系自动推断层级；没有 type 的按按键菜单处理。
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import draggable from 'vuedraggable';
 
@@ -538,6 +574,24 @@ const nodes = ref([]);
 const selectedId = ref('');
 const collapsed = ref(new Set());
 let _syncing = false;
+
+/* ===== 树搜索：按节点名 / 提示音过滤，自动展开匹配节点的上级 ===== */
+const treeQuery = ref('');
+const treeBox = ref(null);
+function rowMatches(n) {
+  const q = treeQuery.value.trim().toLowerCase();
+  if (!q) return false;
+  return (n.name || '').toLowerCase().includes(q) || (n.prompt || '').toLowerCase().includes(q);
+}
+const searchMatches = computed(() => nodes.value.filter(rowMatches).length);
+
+/* 只有一个默认 main 节点时显示三步上手指引 */
+const guideDismissed = ref(false);
+const showGuide = computed(() => {
+  if (nodes.value.length !== 1) return false;
+  const n = nodes.value[0];
+  return n.name === 'main' && !n.prompt && n.choices.length <= 1;
+});
 
 const cur = computed(() => nodes.value.find(n => n._id === selectedId.value) || null);
 
@@ -698,7 +752,8 @@ const rows = computed(() => {
     visited.add(n._id);
     const kids = childrenOf.get(n.name) || [];
     out.push({ node: n, depth, hasChildren: kids.length > 0 });
-    if (!collapsed.value.has(n.name)) kids.forEach(k => walk(k, depth + 1));
+    /* 搜索时忽略折叠：折叠分支里的匹配也要能出现（祖先自动展开） */
+    if (treeQuery.value.trim() || !collapsed.value.has(n.name)) kids.forEach(k => walk(k, depth + 1));
   };
   const entry = nodes.value.find(n => n.name === props.entryNode);
   if (entry) walk(entry, 0);
@@ -706,6 +761,22 @@ const rows = computed(() => {
   // 循环引用等导致从入口不可达的节点也展示出来（在根层）
   nodes.value.forEach(n => { if (!visited.has(n._id)) walk(n, 0); });
   return out;
+});
+
+/* 搜索过滤：rows 是 DFS 顺序，用栈维护祖先链，命中节点连同祖先一起保留 */
+const visibleRows = computed(() => {
+  if (!treeQuery.value.trim()) return rows.value;
+  const keep = new Set();
+  const stack = [];
+  for (const r of rows.value) {
+    while (stack.length && stack[stack.length - 1].depth >= r.depth) stack.pop();
+    if (rowMatches(r.node)) {
+      keep.add(r.node._id);
+      for (const a of stack) keep.add(a.node._id);
+    }
+    stack.push(r);
+  }
+  return rows.value.filter(r => keep.has(r.node._id));
 });
 
 const curDepth = computed(() => {
@@ -725,6 +796,13 @@ const previewFinishPrompt = computed(() => {
   if (n.collect_finish === 1 || n.collect_finish === 3)
     return n.collect_http_prompt || n.collect_prompt || '';
   return n.collect_prompt || '';
+});
+
+/* 当前节点提示音不在语音库（语音库已加载才判断，避免加载前误报） */
+const curPromptMissing = computed(() => {
+  const n = cur.value;
+  if (!n || !n.prompt || !(props.prompts && props.prompts.length)) return false;
+  return !promptOptions.value.some(p => p.value === n.prompt);
 });
 
 function selectNodeByName(name) {
@@ -919,6 +997,7 @@ function makeEntry(n) {
   if (!n.name) return;
   n.parent = '';          // 入口节点即根节点
   emit('update:entryNode', n.name);
+  ElMessage.success(`入口节点已设为 ${n.name}`);
 }
 
 function addChild(parent) {
@@ -937,17 +1016,59 @@ function addChild(parent) {
   }
 }
 
+/* 复制子树：克隆当前节点及全部后代，名字加唯一后缀；
+ * 子树内部引用（parent / 按键跳转 / HTTP 后进菜单 / 失败跳转）重映射到新名字，
+ * 指向子树外的引用保持不变。Ctrl+D 同效。 */
 function duplicateNode() {
-  if (!cur.value) return;
+  const root = cur.value;
+  if (!root) return;
+  const { childrenOf } = buildTree();
+  const subtree = [];
+  const seen = new Set();
+  const walk = (n) => {
+    if (!n || seen.has(n._id)) return;
+    seen.add(n._id);
+    subtree.push(n);
+    (childrenOf.get(n.name) || []).forEach(walk);
+  };
+  walk(root);
+
   const taken = new Set(nodes.value.map(n => n.name));
-  let base = (cur.value.name || 'node') + '_copy';
-  let name = base, i = 1;
-  while (taken.has(name)) name = `${base}${++i}`;
-  const n = normalizeNode(cleanNode(cur.value));
-  n.name = name;
-  n.parent = cur.value.parent || '';
-  nodes.value.push(n);
-  selectedId.value = n._id;
+  const byId = new Map();    // _id → 新名字（含未命名节点）
+  const byName = new Map();  // 旧名字 → 新名字（引用重映射用）
+  for (const n of subtree) {
+    const base = (n.name || 'node') + '_copy';
+    let name = base, i = 1;
+    while (taken.has(name)) name = `${base}${++i}`;
+    taken.add(name);
+    byId.set(n._id, name);
+    if (n.name) byName.set(n.name, name);
+  }
+
+  const clones = subtree.map(n => {
+    const c = normalizeNode(cleanNode(n));
+    c.name = byId.get(n._id);
+    if (n === root) c.parent = root.parent || '';
+    else if (byName.has(c.parent)) c.parent = byName.get(c.parent);
+    for (const ch of c.choices) {
+      if ((ch.act === 'submenu' || ch.act === 'collect') && byName.has(ch.arg))
+        ch.arg = byName.get(ch.arg);
+    }
+    if (byName.has(c.collect_next_node)) c.collect_next_node = byName.get(c.collect_next_node);
+    if (byName.has(c.collect_fail_goto)) c.collect_fail_goto = byName.get(c.collect_fail_goto);
+    for (const a of [c.timeout_action, c.invalid_action]) {
+      if (a.act === 'submenu' && byName.has(a.arg)) a.arg = byName.get(a.arg);
+    }
+    return c;
+  });
+  nodes.value.push(...clones);
+  selectedId.value = clones[0]._id;
+  if (root.parent) {
+    const s = new Set(collapsed.value);
+    s.delete(root.parent);
+    collapsed.value = s;
+  }
+  ElMessage.success(`已复制子树（${clones.length} 个节点，内部跳转已重映射）`);
 }
 
 /* ===== 改名级联 =====
@@ -1001,8 +1122,9 @@ function onNameChange() {
 }
 
 /* 删除节点：先列出引用方并确认，再清空所有指向它的引用（子菜单挂到上层）。 */
+let removing = false;   // 确认弹窗期间防止 Delete 键重复触发
 async function removeNode() {
-  if (!cur.value || nodes.value.length <= 1) return;
+  if (removing || !cur.value || nodes.value.length <= 1) return;
   const victim = cur.value;
   const refs = [];
   for (const n of nodes.value) {
@@ -1017,11 +1139,13 @@ async function removeNode() {
   }
   if (refs.length) {
     const sample = refs.slice(0, 8).join('、') + (refs.length > 8 ? ' 等' : '');
+    removing = true;
     try {
       await ElMessageBox.confirm(
         `节点 "${victim.name}" 被 ${refs.length} 处引用：${sample}。删除后这些引用会被清空。`,
         '删除节点', { type: 'warning', confirmButtonText: '删除并清理引用', cancelButtonText: '取消' });
     } catch (e) { return; }
+    finally { removing = false; }
   }
   const { childrenOf } = buildTree();
   const up = victim.parent || '';
@@ -1146,6 +1270,32 @@ function applyKeyTemplate(kind) {
   }
 }
 
+/* ===== 兜底预设：一键设置"无输入超时 + 无效按键"的兜底动作 =====
+ * 注：不提供"回上级"——运行期 ivr_exec_action 尚不支持 submenu 终态动作；
+ * 常见的"* 返回上级"用按键模板 star_back 覆盖。 */
+const fallbackTpl = ref('');
+
+function applyFallbackPreset(kind) {
+  const n = cur.value;
+  fallbackTpl.value = '';
+  if (!n || !kind) return;
+  let act = null, tip = '已应用兜底预设（无输入超时 + 无效按键）';
+  if (kind === 'hangup') {
+    act = { act: 'hangup', arg: '' };
+  } else if (kind === 'operator') {
+    act = { act: 'transfer', arg: '' };
+    tip = '已设为转人工：请在兜底处理里填写转接号码';
+  } else if (kind === 'replay') {
+    if (!n.prompt) { ElMessage.warning('当前节点未设置提示音，无法重播'); return; }
+    act = { act: 'play', arg: n.prompt };
+    tip = '已设为重播提示音后挂断（重试次数用尽后执行）';
+  }
+  if (!act) return;
+  n.timeout_action = { ...act };
+  n.invalid_action = { ...act };
+  ElMessage.success(tip);
+}
+
 /* 引用关系：谁引用当前节点 / 当前节点指向谁（含 HTTP 后进菜单、失败跳转） */
 const refsOf = computed(() => {
   const n = cur.value;
@@ -1184,10 +1334,26 @@ const issues = computed(() => {
   if (!names.includes(props.entryNode))
     push('error', `入口节点 "${props.entryNode || 'main'}" 不存在，请点节点星标重设`);
 
+  /* 语音库已加载时才检查缺失语音，避免列表未拉取时误报 */
+  const clipKnown = (props.prompts && props.prompts.length)
+    ? new Set(promptOptions.value.map(p => p.value)) : null;
+
   nodes.value.forEach(n => {
     const label = n.name || '(未命名)';
     if (n.parent && !names.includes(n.parent))
       push('warn', `节点 ${label} 的上级菜单 "${n.parent}" 不存在，已临时挂到根层`, n.name);
+    if (clipKnown) {
+      const missing = new Set();
+      const checkClip = (clip) => { if (clip && !clipKnown.has(clip)) missing.add(clip); };
+      checkClip(n.prompt);
+      ['collect_prompt', 'collect_http_prompt', 'collect_hangup_prompt', 'collect_fail_prompt']
+        .forEach(k => checkClip(n[k]));
+      for (const c of n.choices || []) if (c.act === 'play') checkClip(c.arg);
+      if (n.timeout_action && n.timeout_action.act === 'play') checkClip(n.timeout_action.arg);
+      if (n.invalid_action && n.invalid_action.act === 'play') checkClip(n.invalid_action.arg);
+      if (missing.size)
+        push('warn', `节点 ${label} 引用的语音不在语音库：${[...missing].join('、')}（未上传或路径写错）`, n.name);
+    }
     for (const [t, a] of [['无输入超时', n.timeout_action], ['无效按键', n.invalid_action]]) {
       if (a && a.act === 'transfer' && !a.arg)
         push('error', `节点 ${label} 的${t}转接目标为空`, n.name);
@@ -1273,6 +1439,7 @@ function resetHistory() {
   history.value = [snapshot()];
   redoStack.value = [];
   renameFrom.value = '';
+  guideDismissed.value = false;
 }
 
 function applySnapshot(s) {
@@ -1302,18 +1469,23 @@ watch([() => normJson(nodes.value), () => props.entryNode], () => {
   histTimer = setTimeout(pushHistory, 400);
 });
 
-/* 快捷键：Ctrl+Z / Ctrl+Shift+Z / Ctrl+S；输入框内保留原生文本撤销 */
+/* 快捷键：Ctrl+Z / Ctrl+Shift+Z / Ctrl+S / Ctrl+D 复制子树 / Delete 删除节点；
+ * 输入框内保留原生文本撤销，不拦截 Delete */
 function onKeydown(e) {
-  if (!(e.ctrlKey || e.metaKey)) return;
   const t = e.target;
   const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
   const k = (e.key || '').toLowerCase();
-  if (k === 's') { e.preventDefault(); emit('request-save'); return; }
-  if (k === 'z' && !e.shiftKey) {
-    if (!typing) { e.preventDefault(); undo(); }
-  } else if ((k === 'z' && e.shiftKey) || k === 'y') {
-    if (!typing) { e.preventDefault(); redo(); }
+  if (e.ctrlKey || e.metaKey) {
+    if (k === 's') { e.preventDefault(); emit('request-save'); return; }
+    if (k === 'd') { if (!typing) { e.preventDefault(); duplicateNode(); } return; }
+    if (k === 'z' && !e.shiftKey) {
+      if (!typing) { e.preventDefault(); undo(); }
+    } else if ((k === 'z' && e.shiftKey) || k === 'y') {
+      if (!typing) { e.preventDefault(); redo(); }
+    }
+    return;
   }
+  if (k === 'delete' && !typing) { e.preventDefault(); removeNode(); }
 }
 
 onMounted(() => window.addEventListener('keydown', onKeydown));
@@ -1323,6 +1495,15 @@ onBeforeUnmount(() => {
 });
 
 defineExpose({ validate, focusIssue, undo, redo });
+
+/* 选中节点自动滚动入视（只在树容器内滚，block:nearest 不打断页面） */
+watch(selectedId, (id) => {
+  if (!id) return;
+  nextTick(() => {
+    const el = treeBox.value && treeBox.value.querySelector(`[data-nid="${id}"]`);
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  });
+});
 
 watch(() => props.modelValue, syncFrom);
 watch(() => props.entryNode, (v) => { if (v && cur.value && v === cur.value.name) selectedId.value = cur.value._id; });
@@ -1337,6 +1518,7 @@ syncFrom();
   transition: background .12s;
 }
 .ivr-tree-row:hover { background: #f8fafc; }
+.ivr-tree-row.is-match { background: #fefce8; }
 .ivr-tree-row.is-active { background: #eff6ff; box-shadow: 0 0 0 1px #bfdbfe inset; }
 .ivr-row-actions {
   display: none; align-items: center; gap: 5px;

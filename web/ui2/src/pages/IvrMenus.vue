@@ -81,6 +81,8 @@
                 <el-icon><Files /></el-icon>语音库<span class="ml-1 text-slate-400">{{ menuPrompts.length }}</span>
               </el-button>
               <el-button size="small" @click="copyJson">复制 JSON</el-button>
+              <el-button size="small" title="导出节点 JSON 文件" @click="exportJson">导出</el-button>
+              <el-button size="small" title="从 JSON 文件 / 粘贴导入节点" @click="openImport">导入</el-button>
               <el-popconfirm title="删除这个 IVR 菜单？" @confirm="remove(draft)">
                 <template #reference>
                   <el-button size="small" type="danger" plain>删除</el-button>
@@ -170,6 +172,32 @@
       <template #footer>
         <el-button @click="showCreate = false">取消</el-button>
         <el-button type="primary" :loading="creating" @click="doCreate">创建并编排</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 导入节点 JSON：粘贴或选文件，解析校验后确认替换当前草稿 -->
+    <el-dialog v-model="showImport" title="导入节点 JSON" width="640px" destroy-on-close>
+      <div class="space-y-2">
+        <div class="text-xs text-slate-500 leading-5">
+          粘贴节点 JSON（数组，或「导出」生成的含 nodes 数组的文件内容），也可以直接选择 .json 文件。
+          导入会<b>替换当前菜单的全部节点</b>，只改草稿，点「保存」才生效。
+        </div>
+        <el-input v-model="importText" type="textarea" :rows="10"
+                  placeholder='[{"name":"main","prompt":"ivr/welcome.wav","choices":[...]}]'></el-input>
+        <div class="flex items-center gap-2">
+          <input ref="importFileInput" type="file" accept=".json,application/json" class="hidden" @change="onImportFile">
+          <el-button size="small" @click="pickImportFile">选择文件…</el-button>
+          <span v-if="importParsed" class="text-xs"
+                :class="importParsed.error ? 'text-red-600' : 'text-emerald-600'">
+            {{ importParsed.error || `解析成功：${importParsed.nodes.length} 个节点` }}
+          </span>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="showImport = false">取消</el-button>
+        <el-button type="primary" :disabled="!importParsed || !!importParsed.error" @click="doImport">
+          替换当前节点
+        </el-button>
       </template>
     </el-dialog>
 
@@ -636,6 +664,78 @@ function copyJson() {
   navigator.clipboard?.writeText(draft.value.nodes_json || '[]')
     .then(() => ElMessage.success('节点 JSON 已复制'))
     .catch(() => ElMessage.warning('复制失败，请手动选择复制'));
+}
+
+/* ===== 导出 / 导入节点 JSON（跨菜单 / 跨环境搬运用） ===== */
+const showImport = ref(false);
+const importText = ref('');
+const importFileInput = ref(null);
+
+function exportJson() {
+  if (!draft.value) return;
+  let nodes = [];
+  try { nodes = JSON.parse(draft.value.nodes_json || '[]'); } catch (e) { nodes = []; }
+  const payload = { menu: draft.value.name, entry_node: draft.value.entry_node || 'main', nodes };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${draft.value.name}.ivr.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  ElMessage.success('已导出 JSON 文件');
+}
+
+function openImport() {
+  importText.value = '';
+  showImport.value = true;
+}
+
+function pickImportFile() {
+  if (importFileInput.value) { importFileInput.value.value = ''; importFileInput.value.click(); }
+}
+
+async function onImportFile(ev) {
+  const input = ev.target;
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  try {
+    importText.value = await file.text();
+  } catch (e) {
+    ElMessage.error('读取文件失败：' + (e.message || e));
+  }
+}
+
+/* 实时解析校验：数组或导出对象（含 nodes 数组），节点必须是对象 */
+const importParsed = computed(() => {
+  const text = (importText.value || '').trim();
+  if (!text) return null;
+  let data;
+  try { data = JSON.parse(text); } catch (e) { return { error: 'JSON 解析失败：' + e.message }; }
+  const nodes = Array.isArray(data) ? data
+    : (data && typeof data === 'object' && Array.isArray(data.nodes) ? data.nodes : null);
+  if (!nodes) return { error: '需要节点数组，或含 nodes 数组的导出文件对象' };
+  if (!nodes.length) return { error: '节点数组为空' };
+  if (nodes.some(n => !n || typeof n !== 'object' || Array.isArray(n)))
+    return { error: '存在非法节点（每个节点必须是对象）' };
+  const entry = (!Array.isArray(data) && data.entry_node) || '';
+  return { nodes, entry };
+});
+
+async function doImport() {
+  const p = importParsed.value;
+  if (!draft.value || !p || p.error) return;
+  try {
+    await ElMessageBox.confirm(
+      `将用导入的 ${p.nodes.length} 个节点替换当前菜单 "${draft.value.name}" 的全部节点。`,
+      '导入确认', { type: 'warning', confirmButtonText: '替换', cancelButtonText: '取消' });
+  } catch (e) { return; }
+  draft.value.nodes_json = JSON.stringify(p.nodes);
+  if (p.entry && p.nodes.some(n => n.name === p.entry)) draft.value.entry_node = p.entry;
+  showImport.value = false;
+  importText.value = '';
+  ElMessage.success(`已导入 ${p.nodes.length} 个节点，点「保存」生效`);
 }
 
 async function loadPrompts(menu) {
