@@ -10,6 +10,11 @@
 #include "app_ctx.h"
 #include "b2bua.h"
 #include "cdr_event.h"
+#include "conference.h"     /* conference:<room> resolve 分支 */
+/* 会议外呼入会回调（conf_set_dial_fn 注入；实现见文件末尾） */
+static int conf_dial_originate_cb(void *ud, const char *tenant,
+                                  const char *room, const char *uri,
+                                  const char *role, char *err, size_t errsz);
 #include "cfg.h"
 #include "dialplan.h"
 #include "app_registry.h"   /* dp_app_action_t + dp_rule_set_app_chain — fallback 默认规则挂 AI app */
@@ -1086,6 +1091,54 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
                      dres.target, s->realm);
         }
         /* OUT 层 b_key 在 OUT resolve 路径里 rt_select 成功后填 tr->name */
+    }
+    /* ★ 会议：dialplan target="conference:<room>[@<profile>]" 命中 →
+     * 单腿本地媒体（无 B 腿），b2bua 在 bridge_local_start 成功后接入
+     * conf_engine。房间必须在 Web 管理面创建并已下发（conference.reload）。
+     * 锁定/满员在此直接拒绝，避免先 200 OK 再拆线。 */
+    if (dp_ok && !strncmp(dres.target, "conference:", 11)) {
+        char croom[CONF_NAME_MAX], cprof[16], cpin[CONF_PIN_MAX];
+        const conf_room_t *cfg;
+        /* 会议接入依赖 A 腿的 b2b_call_t（local_media + 成员表）。
+         * OAM/API originate 走 call==NULL 的纯解析路径，当前不支持直接外呼
+         * 到会议 target（外呼入会需要 conf_set_dial_fn 专用路径），明确拒绝
+         * 而不是返回一个无法使用的 out_ruri。 */
+        if (!call) {
+            llog(LOG_WARN, "sig",
+                 "resolve: conference target='%s' 需要呼入上下文（originate 暂不支持）",
+                 dres.target);
+            return NSBC_NOTSUP;
+        }
+        if (conf_url_parse(dres.target, croom, sizeof(croom), cprof,
+                           sizeof(cprof), cpin, sizeof(cpin)) != NSBC_OK)
+            return NSBC_PROTO;
+        cfg = conf_room_get_by_name(conf_global(), croom);
+        if (!cfg) {
+            llog(LOG_WARN, "sig",
+                 "resolve: conference room '%s' 未配置（Web 管理面未同步？）",
+                 croom);
+            return NSBC_NOENT;
+        }
+        if (cfg->locked)
+            return NSBC_BUSY;
+        if (call) {
+            call->local_media = 1;
+            snprintf(call->conf_room, sizeof(call->conf_room), "%s", croom);
+            snprintf(call->conf_profile, sizeof(call->conf_profile), "%s",
+                     cprof[0] ? cprof : "default");
+            /* PIN 优先级：app_chain 的 conference data 已给出的 PIN 不被
+             * target 里缺失的 PIN 覆盖（两种入口可混用）。 */
+            if (cpin[0])
+                snprintf(call->conf_pin, sizeof(call->conf_pin), "%s", cpin);
+        }
+        if (out_ruri && outsz)
+            snprintf(out_ruri, outsz, "%s", dres.target);
+        if (out_to && out_to_sz)
+            snprintf(out_to, out_to_sz, "%s", dres.target);
+        llog(LOG_INFO, "sig",
+             "resolve: conference room=%s profile=%s → 单腿本地媒体",
+             croom, cprof[0] ? cprof : "default");
+        return NSBC_OK;
     }
     /* ★ 单腿本地媒体（AI 内循环）：dialplan target="local:..." 命中 →
      * 不查注册、不建 B 腿，A 腿本地接通；b2bua 见 call->local_media 走
@@ -2463,6 +2516,9 @@ static int sig_start(struct nsbc_ctx *ctx)
     }
     ctx->b2b = s->b2b;
 
+    /* 会议外呼入会：`conference <url> dial uri <uri>` 走 originate 单腿接会议 */
+    conf_set_dial_fn(conf_dial_originate_cb, s->b2b);
+
     /* Phase 0: 四组多槽自注册 —— 把旧硬编码桥接线换成模块自注册
      * （旧 bc.media_view/offer_hook/answer_hook/on_register 字段已从 b2b_cfg_t 删掉）*/
     {
@@ -3041,6 +3097,88 @@ bridge_mgr_t *sig_bridge_instance(void)
     if (!ctx || !ctx->sig_rt) return NULL;
     sig_runtime_t *s = (sig_runtime_t *)ctx->sig_rt;
     return s->bridge;
+}
+
+/* ---- 会议外呼入会（异步）----
+ * OAM `conference <room> dial uri <sip-uri> [role=moderator]` 只做参数校验并
+ * 起一个 detach 线程跑 b2b_originate；媒体接入/失败结果由
+ * b2b_originate 的 B2B_APP_CONFERENCE 分支 → CONF_DIAL_RESULT 事件通知，
+ * OAM 线程不会阻塞等待接通（文档 §4.6 要求）。 */
+typedef struct {
+    b2b_core_t *core;
+    char        room[CONF_NAME_MAX];
+    char        uri[256];
+    int         role;
+} conf_dial_job_t;
+
+static void *conf_dial_job(void *arg)
+{
+    conf_dial_job_t *j = (conf_dial_job_t *)arg;
+    b2b_orig_t o;
+    b2b_call_t *call = NULL;
+
+    memset(&o, 0, sizeof(o));
+    o.to_uri = j->uri;
+    o.post_app = B2B_APP_CONFERENCE;
+    o.conf_room = j->room;
+    o.conf_ext = j->uri;
+    o.conf_role = j->role;
+    o.timeout_ms = 30000;
+    if (b2b_originate(j->core, &o, &call) != NSBC_OK) {
+        llog(LOG_WARN, "sig", "conf dial failed room=%s uri=%s",
+             j->room, j->uri);
+    }
+    /* 无论成功/失败都在这里释放并发计数，避免失败路径泄漏 */
+    conf_dial_release(NULL, j->room);
+    free(j);
+    return NULL;
+}
+
+static int conf_dial_originate_cb(void *ud, const char *tenant,
+                                  const char *room, const char *uri,
+                                  const char *role, char *err, size_t errsz)
+{
+    b2b_core_t *core = (b2b_core_t *)ud;
+    conf_dial_job_t *j;
+    pthread_t th;
+    pthread_attr_t at;
+
+    (void)tenant;
+    if (err && errsz)
+        err[0] = '\0';
+    if (!core || !room || !room[0] || !uri || !uri[0]) {
+        if (err && errsz)
+            snprintf(err, errsz, "invalid arguments");
+        return NSBC_INVAL;
+    }
+    /* 安全：只接受 sip:/sips:，避免把会议外呼当成任意协议跳板 */
+    if (strncmp(uri, "sip:", 4) != 0 && strncmp(uri, "sips:", 5) != 0) {
+        if (err && errsz)
+            snprintf(err, errsz, "only sip:/sips: URIs are allowed");
+        return NSBC_INVAL;
+    }
+    j = (conf_dial_job_t *)calloc(1, sizeof(*j));
+    if (!j) {
+        if (err && errsz)
+            snprintf(err, errsz, "out of memory");
+        return NSBC_NOSPC;
+    }
+    j->core = core;
+    snprintf(j->room, sizeof(j->room), "%s", room);
+    snprintf(j->uri, sizeof(j->uri), "%s", uri);
+    j->role = (role && (strcmp(role, "moderator") == 0 ||
+                        strcmp(role, "host") == 0)) ? 1 : 0;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &at, conf_dial_job, j) != 0) {
+        pthread_attr_destroy(&at);
+        free(j);
+        if (err && errsz)
+            snprintf(err, errsz, "cannot start dial thread");
+        return NSBC_ERR;
+    }
+    pthread_attr_destroy(&at);
+    return NSBC_OK;
 }
 
 NSBC_MOD_CAT(signaling, 1, MOD_L_FINAL,

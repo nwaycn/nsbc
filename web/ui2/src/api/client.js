@@ -136,6 +136,11 @@ export const API = {
       if (!res.ok) {
         const code = data && data.error && data.error.code;
         const msg = (data && data.error && data.error.message) || (data && data.detail) || res.statusText;
+        // ★ 把 HTTP 状态码带进异常：调用方据此区分“服务端处于初始化模式（API 未挂载）”
+        //   与“真的业务错误”，避免旧式空 catch 把 404 吞成无限加载。
+        const httpErr = new Error(msg);
+        httpErr.status = res.status;
+        httpErr.code = code;
         if (res.status === 403 && code === 'FORBIDDEN' && String(msg).includes('step-up')) {
           await StepUp.acquire();
           const retryRes = await fetch(this.base + finalPath, {
@@ -152,7 +157,7 @@ export const API = {
           }
           return retryData;
         }
-        throw new Error(msg);
+        throw httpErr;
       }
       return data;
     }

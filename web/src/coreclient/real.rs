@@ -279,6 +279,9 @@ impl CoreApi for RealCore {
     async fn reload_queues(&self, json: &str) -> Result<(), CoreError> {
         self.reload_via_uds("queues", json).await
     }
+    async fn reload_conferences(&self, json: &str) -> Result<(), CoreError> {
+        self.reload_via_uds("conference", json).await
+    }
     async fn reload_sip_profiles(&self, json: &str) -> Result<(), CoreError> {
         self.reload_via_uds("profiles", json).await
     }

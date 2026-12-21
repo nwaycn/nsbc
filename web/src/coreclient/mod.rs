@@ -202,6 +202,12 @@ pub trait CoreApi: Send + Sync {
         json: &str,
     ) -> impl Future<Output = Result<(), CoreError>> + Send;
 
+    /// `conference.reload <json>` — full conference room table replace (REQ-MEET).
+    fn reload_conferences(
+        &self,
+        json: &str,
+    ) -> impl Future<Output = Result<(), CoreError>> + Send;
+
     /// `profiles.reload <json>` — SIP Profile table RCU atomic replace.
     fn reload_sip_profiles(
         &self,

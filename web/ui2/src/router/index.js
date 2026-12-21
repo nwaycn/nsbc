@@ -29,6 +29,7 @@ const routes = [
   { path: '/time-groups', name: 'time-groups', component: () => import('@/pages/TimeGroups.vue') },
   { path: '/queues', name: 'queues', component: () => import('@/pages/Queues.vue') },
   { path: '/queue-agents', name: 'queue-agents', component: () => import('@/pages/QueueAgents.vue') },
+  { path: '/conferences', name: 'conferences', component: () => import('@/pages/Conferences.vue') },
   { path: '/ivr-menus', name: 'ivr-menus', component: () => import('@/pages/IvrMenus.vue') },
   { path: '/ha-groups', name: 'ha-groups', component: () => import('@/pages/HaGroups.vue') },
   { path: '/billing', name: 'billing', component: () => import('@/pages/Billing.vue') },

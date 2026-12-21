@@ -832,7 +832,8 @@ static int dp_json_parse_one(cJSON *obj, dp_rule_t *r, uint32_t rid,
                         const char *a = chain[k].app;
                         if (!strcmp(a, "ringback") || !strcmp(a, "playback") ||
                             !strcmp(a, "endless_playback") ||
-                            !strcmp(a, "post_playback")) {
+                            !strcmp(a, "post_playback") ||
+                            !strcmp(a, "conference")) {
                             if (r->media_mode != 2) {
                                 llog(LOG_INFO, "dp_json",
                                      "  ★ rule id=%u: app '%s' requires media anchor "

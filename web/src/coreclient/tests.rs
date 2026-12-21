@@ -584,6 +584,12 @@ impl CoreApi for MockCore {
             .unwrap_or(Ok("OK\n".into()))
             .and_then(|b| check_rejected(&b))
     }
+    async fn reload_conferences(&self, json: &str) -> Result<(), CoreError> {
+        self.calls.lock().unwrap().push(format!("conference.reload {json}"));
+        self.canned_get("conference.reload")
+            .unwrap_or(Ok("OK\n".into()))
+            .and_then(|b| check_rejected(&b))
+    }
     async fn reload_sip_profiles(&self, json: &str) -> Result<(), CoreError> {
         self.calls.lock().unwrap().push(format!("profiles.reload {json}"));
         self.canned_get("profiles.reload")

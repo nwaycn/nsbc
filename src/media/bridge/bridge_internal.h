@@ -164,6 +164,9 @@ typedef struct cnode {
     int pt_rewrite_active[2];
     /*  单腿本地媒体（AI 内循环）：无 B 腿，bridge_send_raw 一律发回 A 侧 */
     uint8_t local_media;
+    /*  会议腿视频 tap：1=该腿视频 RTP 交给 conf_engine（SFU 转发）。
+     * 只由 conf_engine_attach 打开，热路径只读一个字节。 */
+    uint8_t conf_video;
     /*  2026-10-16 诊断：transcode_seen 从 static __thread 改 per-call，
      * 避免长寿命媒体线程跨呼叫累积导致短通话（~400 包）永远碰不到 %1000 阈值。 */
     int transcode_seen_diag[2];

@@ -14,6 +14,7 @@
 #include "app_ctx.h"
 #include "b2bua.h"
 #include "callctrl.h"     /* REQ-AI-TRANSFER-001：CCF_XFER_BLIND 枚举 */
+#include "conference.h"   /* app conference <room>@<profile>[:pin] */
 #include "dialplan.h"
 #include "dp_sleep.h"
 
@@ -1743,14 +1744,53 @@ static app_rc_t app_set(app_ctx_t *c, const char *data, void *ud)
     return APP_RC_FAILED;
 }
 
-/* ---- 7. conference（P1 接 mixer）---- */
+/* ---- 7. conference（会议入会）----
+ *
+ * data: "<room>[@<profile>][:<pin>]"；为空时用规则 target
+ * （target="conference:<room>" 的简写形态）。
+ *
+ * 本 app 只做"标记"：置 call->conf_room/conf_pin + local_media，真正的
+ * 媒体接入在 b2bua 的 local_media 分支（bridge_local_start 之后）完成。
+ * 原因：app_chain 在 dialplan 匹配阶段同步执行，此时 relay 尚未建立。 */
 static app_rc_t app_conference(app_ctx_t *c, const char *data, void *ud)
 {
+    b2b_call_t *call;
+    const char *d;
+    char room[CONF_NAME_MAX], profile[16], pin[CONF_PIN_MAX];
+    const conf_room_t *cfg;
+
     (void)ud;
-    if (!cv_call_alive(c)) return APP_RC_FAILED;
-    /* data: <room>@<profile> */
-    if (!data || strlen(data) > 128) return APP_RC_FAILED;
-    return APP_RC_FAILED;
+    if (!cv_call_alive(c))
+        return APP_RC_FAILED;
+    call = (b2b_call_t *)c->call_key;
+    if (!call)
+        return APP_RC_FAILED;
+
+    d = (data && data[0]) ? data : c->dp_target;
+    if (!d || !d[0])
+        return APP_RC_FAILED;
+    if (conf_url_parse(d, room, sizeof(room), profile, sizeof(profile),
+                       pin, sizeof(pin)) != NSBC_OK) {
+        llog(LOG_WARN, "app", "conference: bad url '%s'", d);
+        return APP_RC_FAILED;
+    }
+    cfg = conf_room_get_by_name(conf_global(), room);
+    if (!cfg) {
+        llog(LOG_WARN, "app", "conference: room '%s' not configured", room);
+        return APP_RC_FAILED;
+    }
+    if (cfg->locked) {
+        llog(LOG_WARN, "app", "conference: room '%s' locked", room);
+        return APP_RC_FAILED;
+    }
+    snprintf(call->conf_room, sizeof(call->conf_room), "%s", room);
+    snprintf(call->conf_profile, sizeof(call->conf_profile), "%s",
+             profile[0] ? profile : "default");
+    snprintf(call->conf_pin, sizeof(call->conf_pin), "%s", pin);
+    call->local_media = 1;   /* 会议必须单腿本地媒体（无 B 腿） */
+    llog(LOG_INFO, "app", "conference: call=%p room=%s profile=%s",
+         c->call_key, room, profile[0] ? profile : "default");
+    return APP_RC_OK;
 }
 
 /* ---- 8. play_and_get_digits（P1 接 IVR + DigitMap）---- */

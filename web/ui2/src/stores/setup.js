@@ -12,13 +12,36 @@ import { pinia } from './pinia.js';
 export const useSetupStore = defineStore('setup', () => {
   const setupRequired = ref(false);
   const setupChecked = ref(false);
+  // 服务端处于初始化模式，但拒绝了当前来源（公网地址 / 反向代理 / 策略收紧）
+  const setupBlocked = ref(false);
   const setupSqlitePath = ref('');
   const setupVersion = ref('');
+
+  // 服务端重启窗口（setup 完成后的 re-exec / 服务重启）里 fetch 会直接失败，
+  // 单次失败就判定“非初始化模式”会把用户错送到登录页 → 这里重试几次。
+  async function fetchStatus() {
+    for (let i = 0; i < 3; i++) {
+      try {
+        return await fetch('/setup/status', { cache: 'no-store' });
+      } catch (e) {
+        if (i === 2) throw e;
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    }
+  }
 
   // 旧版 loadSetupStatus()：服务端处于初始化模式时清掉本地会话。
   async function loadSetupStatus() {
     try {
-      const res = await fetch('/setup/status', { cache: 'no-store' });
+      const res = await fetchStatus();
+      // 401/403：服务端确实处于初始化模式，但拒绝了当前来源（公网/反代/收紧策略）。
+      // 不能当成正常模式——正常 API 并未挂载，登录页的验证码请求必然 404。
+      if (res.status === 401 || res.status === 403) {
+        setupRequired.value = true;
+        setupBlocked.value = true;
+        return true;
+      }
+      setupBlocked.value = false;
       const data = await res.json().catch(() => null);
       setupRequired.value = !!(data && data.required);
       setupSqlitePath.value = (data && data.sqlite_path) || '';
@@ -71,6 +94,7 @@ export const useSetupStore = defineStore('setup', () => {
   return {
     setupRequired,
     setupChecked,
+    setupBlocked,
     setupSqlitePath,
     setupVersion,
     loadSetupStatus,
@@ -88,6 +112,7 @@ const _refs = storeToRefs(useSetupStore(pinia));
 
 export const setupRequired = _refs.setupRequired;
 export const setupChecked = _refs.setupChecked;
+export const setupBlocked = _refs.setupBlocked;
 export const setupSqlitePath = _refs.setupSqlitePath;
 export const setupVersion = _refs.setupVersion;
 

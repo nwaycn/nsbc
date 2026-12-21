@@ -568,6 +568,122 @@ fn default_600() -> i64 { 600 }
 fn default_30() -> i64 { 30 }
 fn default_moh() -> String { "default".to_string() }
 
+// ---------- conference_rooms CRUD（会议室）----------
+// 字段与 C 侧 conf_room_t / conf_rooms_reload_json 的 JSON key 保持一致（snake_case）。
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+pub struct ConferenceRoom {
+    pub id:                  i64,
+    pub tenant_id:           i64,
+    pub name:                String,
+    pub profile:             String,
+    pub pin:                 String,
+    pub mod_pin:             String,
+    pub max_members:         i64,
+    #[serde(serialize_with = "bool_i64::serialize")]
+    pub announce_join_leave: i64,
+    #[serde(serialize_with = "bool_i64::serialize")]
+    pub record_enabled:      i64,
+    #[serde(serialize_with = "bool_i64::serialize")]
+    pub locked:              i64,
+    #[serde(serialize_with = "bool_i64::serialize")]
+    pub wait_for_moderator:  i64,
+    pub mix_mode:            i64,
+    #[serde(serialize_with = "bool_i64::serialize")]
+    pub video:               i64,
+    pub video_mode:          String,
+    pub audio_codecs:        String,
+    // 会议管理面补充字段（enabled 用 bool_i64 序列化，前端 el-switch 才能直接绑定）
+    #[serde(serialize_with = "bool_i64::serialize")]
+    pub enabled:             i64,
+    pub display_name:        String,
+    pub layout:              String,
+    pub video_codec:         String,
+    pub welcome_sound:       String,
+    pub moh_sound:           String,
+    pub options_json:        String,
+    pub created_at:          String,
+    pub updated_at:          String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConferenceRoomCreate {
+    pub tenant_id:           i64,
+    pub name:                String,
+    #[serde(default = "default_conf_profile")]
+    pub profile:             String,
+    #[serde(default)]
+    pub pin:                 String,
+    #[serde(default)]
+    pub mod_pin:             String,
+    #[serde(default = "default_conf_max_members")]
+    pub max_members:         i64,
+    #[serde(default)]
+    pub announce_join_leave: bool,
+    #[serde(default)]
+    pub record_enabled:      bool,
+    #[serde(default)]
+    pub locked:              bool,
+    #[serde(default)]
+    pub wait_for_moderator:  bool,
+    #[serde(default)]
+    pub mix_mode:            i64,
+    #[serde(default)]
+    pub video:               bool,
+    #[serde(default = "default_conf_video_mode")]
+    pub video_mode:          String,
+    #[serde(default = "default_conf_codecs")]
+    pub audio_codecs:        String,
+    #[serde(default = "default_true")]
+    pub enabled:             bool,
+    #[serde(default)]
+    pub display_name:        String,
+    #[serde(default = "default_conf_layout")]
+    pub layout:              String,
+    #[serde(default = "default_conf_video_codec")]
+    pub video_codec:         String,
+    #[serde(default)]
+    pub welcome_sound:       String,
+    #[serde(default)]
+    pub moh_sound:           String,
+    #[serde(default = "default_empty_json")]
+    pub options_json:        String,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConferenceRoomUpdate {
+    pub tenant_id:           Option<i64>,
+    pub name:                Option<String>,
+    pub profile:             Option<String>,
+    pub pin:                 Option<String>,
+    pub mod_pin:             Option<String>,
+    pub max_members:         Option<i64>,
+    pub announce_join_leave: Option<bool>,
+    pub record_enabled:      Option<bool>,
+    pub locked:              Option<bool>,
+    pub wait_for_moderator:  Option<bool>,
+    pub mix_mode:            Option<i64>,
+    pub video:               Option<bool>,
+    pub video_mode:          Option<String>,
+    pub audio_codecs:        Option<String>,
+    pub enabled:             Option<bool>,
+    pub display_name:        Option<String>,
+    pub layout:              Option<String>,
+    pub video_codec:         Option<String>,
+    pub welcome_sound:       Option<String>,
+    pub moh_sound:           Option<String>,
+    pub options_json:        Option<String>,
+}
+
+fn default_conf_profile() -> String { "default".to_string() }
+fn default_conf_max_members() -> i64 { 32 }
+fn default_conf_video_mode() -> String { "sfu".to_string() }
+fn default_conf_codecs() -> String { "PCMA,PCMU".to_string() }
+fn default_conf_layout() -> String { "grid-2x2".to_string() }
+fn default_conf_video_codec() -> String { "h264".to_string() }
+
 // ---------- ivr_menus CRUD ----------
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
@@ -1748,6 +1864,183 @@ impl Db {
         }).collect())
     }
 
+    // ===== conference_rooms =====
+
+    pub async fn list_conference_rooms(
+        &self, tenant_id: Option<i64>, keyword: Option<&str>, limit: i64, offset: i64,
+    ) -> Result<(Vec<ConferenceRoom>, i64), sqlx::Error> {
+        let Some(pool) = self.pool() else { return Ok((Vec::new(), 0)); };
+        let backend = self.backend();
+        let limit = limit.clamp(1, 500);
+        let offset = offset.max(0);
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+        let mut idx: u32 = 0;
+
+        if let Some(t) = tenant_id {
+            if t > 0 { idx += 1; clauses.push(format!("tenant_id = ${idx}")); binds.push(t.to_string()); }
+        }
+        if let Some(kw) = keyword {
+            let kw = kw.trim();
+            if !kw.is_empty() {
+                idx += 1; clauses.push(format!("name LIKE ${idx}"));
+                binds.push(format!("%{}%", kw));
+            }
+        }
+        let where_sql = if clauses.is_empty() { String::new() } else { "WHERE ".to_string() + &clauses.join(" AND ") };
+
+        let count_sql = fix_ph(&format!("SELECT COUNT(*) FROM conference_rooms {where_sql}"), backend);
+        let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
+        for b in &binds { cq = cq.bind(b.as_str()); }
+        let total = cq.fetch_one(pool).await.unwrap_or(0);
+        let rows_sql = fix_ph(&format!("SELECT * FROM conference_rooms {where_sql} ORDER BY name LIMIT ${} OFFSET ${}",
+            binds.len() + 1, binds.len() + 2), backend);
+        let mut q = sqlx::query_as::<_, ConferenceRoom>(&rows_sql);
+        for b in &binds { q = q.bind(b.as_str()); }
+        q = q.bind(limit).bind(offset);
+        let rows = q.fetch_all(pool).await?;
+        Ok((rows, total))
+    }
+
+    pub async fn get_conference_room(&self, id: i64) -> Result<Option<ConferenceRoom>, sqlx::Error> {
+        let Some(pool) = self.pool() else { return Ok(None); };
+        let backend = self.backend();
+        sqlx::query_as::<_, ConferenceRoom>(&fix_ph("SELECT * FROM conference_rooms WHERE id = $1", backend))
+            .bind(id).fetch_optional(pool).await
+    }
+
+    pub async fn create_conference_room(&self, c: ConferenceRoomCreate) -> Result<ConferenceRoom, sqlx::Error> {
+        let pool = self.pool().ok_or(sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        let backend = self.backend();
+        let is_mysql = backend == "mysql";
+        let raw_sql = "INSERT INTO conference_rooms (tenant_id, name, profile, pin, mod_pin, max_members, announce_join_leave, record_enabled, locked, wait_for_moderator, mix_mode, video, video_mode, audio_codecs, enabled, display_name, layout, video_codec, welcome_sound, moh_sound, options_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING *";
+        if is_mysql {
+            let plain_sql = strip_returning(raw_sql);
+            let sql = fix_ph(&plain_sql, backend);
+            let res = sqlx::query(&sql)
+                .bind(c.tenant_id).bind(&c.name).bind(&c.profile).bind(&c.pin).bind(&c.mod_pin)
+                .bind(c.max_members).bind(c.announce_join_leave as i64).bind(c.record_enabled as i64)
+                .bind(c.locked as i64).bind(c.wait_for_moderator as i64).bind(c.mix_mode)
+                .bind(c.video as i64).bind(&c.video_mode).bind(&c.audio_codecs)
+                .bind(c.enabled as i64).bind(&c.display_name).bind(&c.layout).bind(&c.video_codec)
+                .bind(&c.welcome_sound).bind(&c.moh_sound).bind(&c.options_json)
+                .execute(pool).await?;
+            let id = res.last_insert_id();
+            let pick_sql = fix_ph("SELECT * FROM conference_rooms WHERE id = ?", backend);
+            return sqlx::query_as::<_, ConferenceRoom>(&pick_sql).bind(id).fetch_one(pool).await;
+        }
+        let sql = fix_ph(raw_sql, backend);
+        sqlx::query_as::<_, ConferenceRoom>(&sql)
+        .bind(c.tenant_id).bind(&c.name).bind(&c.profile).bind(&c.pin).bind(&c.mod_pin)
+        .bind(c.max_members).bind(c.announce_join_leave as i64).bind(c.record_enabled as i64)
+        .bind(c.locked as i64).bind(c.wait_for_moderator as i64).bind(c.mix_mode)
+        .bind(c.video as i64).bind(&c.video_mode).bind(&c.audio_codecs)
+        .bind(c.enabled as i64).bind(&c.display_name).bind(&c.layout).bind(&c.video_codec)
+        .bind(&c.welcome_sound).bind(&c.moh_sound).bind(&c.options_json)
+        .fetch_one(pool).await
+    }
+
+    pub async fn update_conference_room(&self, id: i64, u: ConferenceRoomUpdate) -> Result<ConferenceRoom, sqlx::Error> {
+        let pool = self.pool().ok_or(sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        let backend = self.backend();
+        let is_mysql = backend == "mysql";
+        let mut sets: Vec<String> = Vec::new();
+        let mut binds: Vec<String> = Vec::new();
+        let mut idx: u32 = 0;
+
+        macro_rules! set_srq {
+            ($col:expr, $val:expr) => {{
+                if let Some(v) = $val { idx += 1; sets.push(format!("{} = ${idx}", $col)); binds.push(v); }
+            }};
+        }
+        macro_rules! set_iq {
+            ($col:expr, $val:expr) => {{
+                if let Some(v) = $val { idx += 1; sets.push(format!("{} = CAST(${idx} AS INTEGER)", $col)); binds.push(v.to_string()); }
+            }};
+        }
+        macro_rules! set_bq {
+            ($col:expr, $val:expr) => {{
+                if let Some(v) = $val { idx += 1; sets.push(format!("{} = CAST(${idx} AS INTEGER)", $col)); binds.push(if v { "1".into() } else { "0".into() }); }
+            }};
+        }
+
+        // tenant_id / name 是会议 URL 的身份（同 queues：改名等于换房间），创建后不可改
+        set_srq!("profile", u.profile.clone());
+        set_srq!("pin", u.pin.clone());
+        set_srq!("mod_pin", u.mod_pin.clone());
+        set_iq!("max_members", u.max_members);
+        set_bq!("announce_join_leave", u.announce_join_leave);
+        set_bq!("record_enabled", u.record_enabled);
+        set_bq!("locked", u.locked);
+        set_bq!("wait_for_moderator", u.wait_for_moderator);
+        set_iq!("mix_mode", u.mix_mode);
+        set_bq!("video", u.video);
+        set_srq!("video_mode", u.video_mode.clone());
+        set_srq!("audio_codecs", u.audio_codecs.clone());
+        set_bq!("enabled", u.enabled);
+        set_srq!("display_name", u.display_name.clone());
+        set_srq!("layout", u.layout.clone());
+        set_srq!("video_codec", u.video_codec.clone());
+        set_srq!("welcome_sound", u.welcome_sound.clone());
+        set_srq!("moh_sound", u.moh_sound.clone());
+        set_srq!("options_json", u.options_json.clone());
+
+        if sets.is_empty() {
+            return self.get_conference_room(id).await.and_then(|r| r.ok_or_else(|| sqlx::Error::RowNotFound));
+        }
+        let ts = match backend { "sqlite" => "datetime('now')", "postgres" => "CAST(NOW() AS TEXT)", _ => "CAST(CURRENT_TIMESTAMP(3) AS CHAR)" };
+        sets.push(format!("updated_at = {ts}"));
+        let where_idx = idx + 1;
+        let raw = format!("UPDATE conference_rooms SET {} WHERE id = ${where_idx} RETURNING *", sets.join(", "));
+        if is_mysql {
+            let plain_sql = strip_returning(&raw);
+            let sql = fix_ph(&plain_sql, backend);
+            let mut q = sqlx::query(&sql);
+            for b in &binds { q = q.bind(b.as_str()); }
+            q = q.bind(id);
+            q.execute(pool).await?;
+            let pick_sql = fix_ph("SELECT * FROM conference_rooms WHERE id = ?", backend);
+            return sqlx::query_as::<_, ConferenceRoom>(&pick_sql).bind(id).fetch_one(pool).await;
+        }
+        let sql = fix_ph(&raw, backend);
+        let mut q = sqlx::query_as::<_, ConferenceRoom>(&sql);
+        for b in &binds { q = q.bind(b.as_str()); }
+        q = q.bind(id);
+        q.fetch_one(pool).await
+    }
+
+    pub async fn delete_conference_room(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let Some(pool) = self.pool() else { return Ok(false); };
+        let backend = self.backend();
+        let res = sqlx::query(&fix_ph("DELETE FROM conference_rooms WHERE id = $1", backend)).bind(id).execute(pool).await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// List all conference rooms (for C side `conference.reload`), JOINed with tenants
+    /// to get tenant_name — C side conf_rooms_reload_json matches on the realm string.
+    pub async fn list_enabled_conference_rooms(&self) -> Result<Vec<(ConferenceRoom, String)>, sqlx::Error> {
+        let Some(pool) = self.pool() else { return Ok(Vec::new()); };
+        let rows: Vec<ConferenceRoom> = sqlx::query_as::<_, ConferenceRoom>(
+            "SELECT c.* FROM conference_rooms c WHERE c.enabled <> 0 ORDER BY c.name"
+        ).fetch_all(pool).await?;
+        let mut map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        for tid in rows.iter().map(|c| c.tenant_id) {
+            if map.contains_key(&tid) { continue; }
+            let name: Option<String> = sqlx::query_scalar(&fix_ph(
+                "SELECT tenant_name FROM tenants WHERE id = $1",
+                self.backend(),
+            ))
+                .bind(tid).fetch_optional(pool).await.unwrap_or(None);
+            map.insert(tid, name.unwrap_or_else(|| format!("{}", tid)));
+        }
+        Ok(rows.into_iter().map(|c| {
+            let tn = map.get(&c.tenant_id).cloned().unwrap_or_else(|| format!("{}", c.tenant_id));
+            (c, tn)
+        }).collect())
+    }
+
     // ===== ivr_menus =====
 
     pub async fn list_ivr_menus(
@@ -2289,7 +2582,7 @@ impl Db {
     pub async fn tenant_has_refs(&self, id: i64) -> Result<bool, sqlx::Error> {
         let Some(pool) = self.pool() else { return Ok(false); };
         let backend = self.backend();
-        for tbl in ["extensions", "trunks", "dialplan_rules", "rate_plans", "queues", "ivr_menus"] {
+        for tbl in ["extensions", "trunks", "dialplan_rules", "rate_plans", "queues", "conference_rooms", "ivr_menus"] {
             let sql = fix_ph(&format!("SELECT 1 FROM {} WHERE tenant_id = $1 LIMIT 1", tbl), backend);
             if sqlx::query(&sql).bind(id).fetch_optional(pool).await?.is_some() {
                 return Ok(true);

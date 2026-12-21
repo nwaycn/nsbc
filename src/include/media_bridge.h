@@ -181,6 +181,11 @@ int bridge_offer_hook(void *call_key, const char *in, size_t inlen,
  * ud = bridge_mgr_t*。返回 SDP 长度；<0 = 错误（NSBC_NOTSUP/NSBC_NOSPC）。 */
 int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
                        char *out, size_t outsz, void *ud);
+/* 单腿本地媒体：对话内 re-INVITE/UPDATE 后刷新 relay A 侧媒体目标
+ * （hold/resume、客户端重新锚定本地 RTP 端口）。sdp = 对端本次 offer。
+ * 返回 NSBC_OK / NSBC_NOENT（无 relay）/ NSBC_INVAL。 */
+int bridge_local_update(void *call_key, const char *sdp, size_t sdp_len,
+                        void *ud);
 int bridge_answer_hook(void *call_key, const char *in, size_t inlen,
                        char *out, size_t outsz, void *ud);
 /* B 腿作为 offerer（B 发起 re-INVITE）的对称逐腿 SDP 终结：
@@ -334,6 +339,17 @@ nsbc_sa_t rtp_relay_latch_addr(const rtp_relay_t *r, int side);
 int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
                     const void *payload, size_t len, uint8_t pt,
                     uint32_t ssrc, uint16_t *seq, uint32_t *ts, uint32_t ts_inc);
+
+/* 会议视频回送（conf_engine）：整包 RTP 注入（保留 PT/marker/载荷），
+ * 只改写由调用方负责的 SSRC/seq/ts。单腿本地媒体一律发回 A 侧。
+ * 目标腿无视频端口时回退音频 fd；SRTP 腿自动 protect。
+ * 返回 sendto 字节数；<0 表示失败（-ENODEV 未 latch / 无 relay）。 */
+int bridge_send_video(bridge_mgr_t *m, void *call_key, int leg,
+                      const void *rtp_pkt, size_t len);
+
+/* 打开/关闭该腿的会议视频 tap（relay 线程把视频整包交给 conf_engine）。
+ * on=0 时关闭。返回 NSBC_OK / NSBC_NOENT。 */
+int bridge_enable_conf_video(bridge_mgr_t *m, void *call_key, int on);
 
 /* REQ-AI-001：rec_feed_fn 动态 hook（ai_dialog / 未来 transcript 等可选模块注册）。
  * signaling 创建 bridge 时设 mb_cfg_t.rec_feed_fn 主槽（录音用），

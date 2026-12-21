@@ -62,7 +62,8 @@ building blocks. See [API contract](#api-contract) below.
 ```
 python/
 ├── nsbc_client.py        # Library (stdlib only)
-└── event_client.py       # CLI demo
+├── event_client.py       # CLI demo
+└── nsbc_shell.py         # Event-Socket 风格终端（呼叫 + 事件 + 会议管理）
 
 go/
 ├── nsbc_sdk/sdk.go       # Library (stdlib only)
@@ -186,6 +187,43 @@ python3 event_client.py --mode originate --orig-to 1001 --no-video
 python3 event_client.py --mode subscribe --transport sse \
     --sse-url http://nsbc-web:8080/calls/stream --webhook-url ...
 ```
+
+### Python 终端（Event Socket 风格，主动呼叫 + 会议管理）
+
+`python/nsbc_shell.py` 是面向运维的交互终端：一条命令通道 + 一条事件通道，
+能力对齐 FreeSWITCH `fs_cli` / ESL 客户端（`api` + `event plain` 心智模型）。
+
+```bash
+# 交互模式（默认订阅 events,cdr）
+python3 nsbc_shell.py
+
+# 单条命令（脚本/CI）
+python3 nsbc_shell.py -c "call 1001 app=park"
+python3 nsbc_shell.py -c "show conferences"
+python3 nsbc_shell.py -c "conf board list"
+python3 nsbc_shell.py -c "conf board dial uri sip:1003@10.0.0.25"
+python3 nsbc_shell.py -c "kill abc123-def"
+```
+
+| 终端命令 | 底层 OAM 命令 | 说明 |
+|----------|---------------|------|
+| `call <ext> app=park video=on ...` | `originate {vars}user/<ext> &app` | 主动外呼；brace var 由 `build_call_url` 生成 |
+| `call-url <call_url>` | `originate <call_url>` | 完全手写 call_url |
+| `dial <conf> <uri>` | `conference <conf> dial uri <uri>` | 外呼并拉入会议（命令已注册；外呼回调未接线，当前返回 not wired） |
+| `conf <conf> <verb> ...` | `conference <conf> <verb> ...` | 会议管理：list/kick/mute/set_moderator/lock/record/floor/transfer/destroy |
+| `show [conferences\|calls\|channels\|registrations]` | `show ...` | 查询 |
+| `kill/mute/hold/park` | `uuid_kill / uuid_mute / uuid_hold / uuid_park` | 通道控制 |
+| `event <topics>` / `event off` | `sub` / `unsub` | 运行时改订阅（events,cdr,log,trace,metrics） |
+| `raw <cmd>` | 原样发送 | 新命令先行试验 |
+
+设计要点：
+
+- **双连接**：命令走独立连接（避免异步事件截断 `nsbc>` 响应）；事件连接只 `sub` + 阻塞读。
+- **只同机可用**：control.sock 权限 `0600`，与 README 的 canonical surface 规则一致；
+  跨机集成仍走 nsbc-web HTTPS + SSE。
+- nsbcd 内置的 ESL 8021 监听当前在 `src/oam/oam_module.c` 里被 `#if 0` 关闭，
+  `control.sock` 是等价且实际启用的通道（同样具备"命令 + 订阅推送"能力）。
+
 
 ### Go
 ```bash

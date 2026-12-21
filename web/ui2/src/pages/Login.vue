@@ -34,8 +34,14 @@
                 <div v-if="captchaSvg" v-html="captchaSvg"
                   class="h-9 w-24 border border-gray-300 rounded cursor-pointer overflow-hidden bg-white"
                   @click="refreshCaptcha" :title="t('Click to refresh captcha')"></div>
-                <div v-else class="h-9 w-24 border border-gray-300 rounded bg-gray-100 flex items-center justify-center text-xs text-gray-400">
-                  <i class="fa-solid fa-spinner fa-spin mr-1"></i>{{ t('Loading...') }}
+                <div v-else class="h-9 w-24 border border-gray-300 rounded bg-gray-100 flex items-center justify-center text-xs text-gray-400 cursor-pointer"
+                  @click="refreshCaptcha" :title="captchaError || t('Loading...')">
+                  <template v-if="captchaError">
+                    <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-500"></i>重试
+                  </template>
+                  <template v-else>
+                    <i class="fa-solid fa-spinner fa-spin mr-1"></i>{{ t('Loading...') }}
+                  </template>
                 </div>
               </div>
               <button @click="refreshCaptcha" type="button"
@@ -71,7 +77,7 @@ import { useRouter } from 'vue-router';
 import API from '@/api/client.js';
 import { useAuth } from '@/stores/auth.js';
 import { t, getLang, setLang } from '@/stores/i18n.js';
-import { takeStashedSetupPassword } from '@/stores/setup.js';
+import { takeStashedSetupPassword, loadSetupStatus, setupRequired } from '@/stores/setup.js';
 import BrandLogo from '@/components/BrandLogo.vue';
 
 // 旧版：web/static/js/app-core.js 的登录区（captchaSvg + refreshCaptcha + login）
@@ -82,17 +88,45 @@ const { login, state: auth } = useAuth();
 const form = reactive({ username: '', password: '', captcha_code: '' });
 const captchaSvg = ref('');
 const captchaId = ref('');
+// 验证码加载失败原因：非空时界面显示“重试”，避免永远停在“加载中”
+const captchaError = ref('');
 const loading = ref(false);
 const error = ref('');
 // 旧版 clientIp 是死变量（恒为 '---'，从未被赋值），此处保持同口径
 const clientIp = ref('---');
 
+// 给请求加超时：网络黑洞 / 服务端正处于 setup 模式时，不能让验证码永远停在“加载中”
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('request timeout')), ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
 async function refreshCaptcha() {
+  captchaError.value = '';
   try {
-    const r = await API.get('/auth/captcha');
+    const r = await withTimeout(API.get('/auth/captcha'), 10000);
     captchaId.value = r.captcha_id;
     captchaSvg.value = r.svg;
-  } catch (e) { /* 验证码加载失败不阻塞登录 */ }
+  } catch (e) {
+    // 不再静默吞掉异常：拿不到验证码时给出可见状态与重试入口，
+    // 否则界面会一直转圈，无法判断是网络、鉴权还是服务端未就绪。
+    captchaSvg.value = '';
+    captchaError.value = (e && e.message) || 'captcha request failed';
+    // 404/405/503 ⇒ /api/v1 未挂载，服务端处于初始化模式：直接切到 /setup，
+    // 不再让人停在登录页点“重试”。
+    const st = e && e.status;
+    if (st === 404 || st === 405 || st === 503) {
+      try {
+        const need = setupRequired.value || (await loadSetupStatus());
+        if (need) { router.replace('/setup'); return; }
+      } catch (_) { /* 探测失败则保留重试入口 */ }
+    }
+  }
 }
 
 async function doLogin() {

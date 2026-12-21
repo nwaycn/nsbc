@@ -14,7 +14,13 @@
       <!-- 未提交：配置数据库 -->
       <div v-if="!done" class="space-y-3">
         <p class="text-xs text-slate-500 leading-relaxed">
-          {{ t('Security tokens and the initial admin password are generated automatically. Only choose where the database lives.') }}
+          {{ t('Security tokens are generated automatically. A fresh database is bootstrapped with admin / Admin123 (override with NSBC_DEFAULT_ADMIN_PW); an existing database keeps its current password — only choose where the database lives.') }}
+        </p>
+
+        <!-- 仅在服务端显式设置 NSBC_SETUP_LOOPBACK_ONLY=1 时才会出现（默认允许远程初始化） -->
+        <p v-if="setupBlocked"
+           class="text-[11px] leading-relaxed text-amber-700 bg-amber-50 border border-amber-200 rounded py-2 px-3">
+          服务端设置了 NSBC_SETUP_LOOPBACK_ONLY=1，只允许本机发起初始化。请移除该环境变量后重启 nsbc-web，或在运维机上用 SSH 端口转发访问。
         </p>
 
         <div class="flex items-center gap-3">
@@ -65,7 +71,7 @@
         <p class="text-green-700 text-sm bg-green-50 border border-green-100 rounded py-2 px-3">
           <i class="fa-solid fa-circle-check mr-1"></i>{{ t('Initialization complete') }}
         </p>
-        <div class="text-xs text-slate-500">{{ t('Sign in with the generated credentials:') }}</div>
+        <div class="text-xs text-slate-500">{{ t('Sign in with the admin account:') }}</div>
         <div class="font-mono text-sm bg-slate-50 border border-slate-200 rounded p-3 space-y-1">
           <div>user: <b>{{ adminUser || 'admin' }}</b></div>
           <div>pass: <b>{{ adminPassword || t('keep existing password') }}</b></div>
@@ -81,7 +87,7 @@
 <script setup>
 import { reactive, ref, onMounted } from 'vue';
 import { t } from '@/stores/i18n.js';
-import { waitSetupRestart, stashSetupPassword } from '@/stores/setup.js';
+import { waitSetupRestart, stashSetupPassword, setupBlocked } from '@/stores/setup.js';
 
 // 旧版：web/static/js/app-core.js 的 setup 状态机（setup.reactive + submitSetup + waitSetupRestart）
 // 后端契约（web/src/setup.rs）：SetupReq = { backend, host, port, user, password, database }

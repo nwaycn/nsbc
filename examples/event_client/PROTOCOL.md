@@ -393,3 +393,44 @@ async def ws_media_loop(call_id: str, token: str):
 
 新字段（非破坏性）遵循：改此文档 → Python reference → 全语言 builder 对齐 → commit message 带 REQ 编号。
 破坏性变更（删字段、改类型）bumps 协议版本 + 同步 README。
+
+---
+
+## §7 运维终端（Event Socket 风格）
+
+参考实现：`python/nsbc_shell.py`。面向同机运维，能力对齐 FreeSWITCH `fs_cli` / ESL 客户端
+（`api <cmd>` + `event plain <classes>` 的心智模型），但复用现有 control.sock 文本协议。
+
+### 7.1 双连接模型（必须遵守）
+
+| 连接 | 用途 | 协议 |
+|------|------|------|
+| 命令连接 | 发送 `originate` / `conference ...` / `show ...` / `uuid_*` | 每行一条命令，读到 `nsbc> ` 为一个响应结束 |
+| 事件连接 | `sub <topics>` 后只读推送 | 推送行为 `YYYY-MM-DDTHH:MM:SS.mmm <DOMAIN> <body>` |
+
+禁止在同一连接上混用：异步事件会插进命令响应中，导致 `nsbc> ` 提前命中、响应被截断。
+SDK 层若要做"一条连接全干"，必须先实现帧边界与响应相关性（当前不提供）。
+
+### 7.2 命令映射
+
+| 终端命令 | 发送到核心的命令 |
+|----------|-----------------|
+| `call <ext> app=park video=on hangup=3600` | `originate {audio_codecs=...,video_codecs=...,sched_hangup=3600}user/<ext> &park` |
+| `dial <conf> <uri> [role=moderator]` | `conference <conf> dial uri <uri> role=moderator` |
+| `conf <conf> list` | `conference <conf> list` |
+| `conf <conf> kick 1003` | `conference <conf> kick 1003` |
+| `show conferences` | `show conferences` |
+| `kill <call-id>` | `uuid_kill <call-id>` |
+
+会议命令的语义、参数与 FreeSWITCH 对照见
+[`docs/conference.md` §7.4](../../../docs/conference.md)。核心已注册
+`conference`（L2 + 审计）与 `show conferences`；`dial uri` 的命令解析已就绪，
+但外呼入会回调尚未注入组合根（返回 `ERR dial unavailable (not wired)`），
+其余 verb（list/kick/mute/mod/record/floor/transfer/destroy 等）均可用。
+
+### 7.3 ESL 8021 现状
+
+`src/oam/esl_server.c` 实现了同类协议（`auth` / `api` / `event plain` / `Content-Length` 帧），
+但 `src/oam/oam_module.c` 中的启动块自 2026-10-20 起被 `#if 0` 关闭（control.sock 已覆盖全部能力）。
+因此终端默认走 control.sock；如需恢复 8021，需同时恢复启动块、配置密码并让客户端实现
+`auth` + ESL 事件帧解析（`Event-Name` + `Content-Length`）。

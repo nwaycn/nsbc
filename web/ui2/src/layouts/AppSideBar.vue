@@ -102,7 +102,8 @@ const menuGroups = computed(() => ([
       { path: '/ai-backends',   label: t('AI Backends'), icon: 'fa-solid fa-robot' },
       { path: '/time-groups',  label: t('Time Groups'), icon: 'fa-solid fa-clock' },
       { path: '/queues',       label: t('Extension Queues'), icon: 'fa-solid fa-people-group' },
-      { path: '/queue-agents', label: '队列座席状态', icon: 'fa-solid fa-user-clock' },
+      { path: '/queue-agents', label: t('Queue Agent Status'), icon: 'fa-solid fa-user-clock' },
+      { path: '/conferences',  label: t('Conference Rooms'), icon: 'fa-solid fa-users-rectangle' },
       { path: '/ivr-menus',    label: t('IVR Menus'), icon: 'fa-solid fa-circle-question' },
     ],
   },
@@ -129,9 +130,9 @@ const menuGroups = computed(() => ([
     key: 'extapi',
     title: t('Sidebar: External API'),
     items: [
-      { path: '/ext/keys',     label: '🔑 API Key 管理', icon: 'fa-solid fa-key' },
-      { path: '/ext/webhooks', label: '🔔 Webhook 回调', icon: 'fa-solid fa-plug' },
-      { path: '/ext/guide',    label: '📡 外部 API 使用指南', icon: 'fa-solid fa-book-open' },
+      { path: '/ext/keys',     label: '🔑 ' + t('API Key Management'), icon: 'fa-solid fa-key' },
+      { path: '/ext/webhooks', label: '🔔 ' + t('Webhook Callbacks'), icon: 'fa-solid fa-plug' },
+      { path: '/ext/guide',    label: '📡 ' + t('External API Guide'), icon: 'fa-solid fa-book-open' },
     ],
   },
 ]));

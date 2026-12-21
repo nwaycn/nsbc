@@ -273,6 +273,14 @@ struct b2b_call {
      * b2bua 见 1 → 不建 B 腿，直接对 A 腿 200 OK（SDP 由 media_bridge 单腿
      * relay 生成），媒体由 ai/ai_dialog app 在 A 腿上消费/注入。 */
     uint8_t local_media;
+    /* ★ 会议腿：dialplan target="conference:<room>[@<profile>]" 或 app
+     * "conference" 命中时填入；b2bua 在 bridge_local_start 成功后
+     * conf_engine_attach（媒体接入 + 控制面入会）。 */
+    char    conf_room[32];
+    char    conf_profile[16];
+    char    conf_tenant[32];
+    char    conf_pin[16];
+    uint8_t conf_attached;
     /* ★ 拨号规则级 3GPP IMS 强制覆盖（从 dp_result_t 透传，三态：0=auto/1=开/2=关）
      * 优先级链：call->force_* (dialplan route) → call->prof->enable_* (profile) → 默认
      * 例：IMS 中继 route 强制 force_precondition=1，老 PSTN 中继强制 force_precondition=2 */
@@ -681,6 +689,7 @@ typedef struct {
 #define B2B_APP_PARK   1   /* answer 后 hold 双腿（暂停媒体） */
 #define B2B_APP_HANGUP 2   /* answer 后立即挂断 */
 #define B2B_APP_ECHO   3   /* answer 后开启 RTP 环回（两侧各自 side→side，听自己回声） */
+#define B2B_APP_CONFERENCE 4 /* answer 后把该腿接入会议（单腿直连混音，不建桥接） */
 
 /* 主动外呼（originate，REQ-SIP-012）：从 dialplan/API 触发 */
 typedef struct {
@@ -735,6 +744,12 @@ typedef struct {
      * 与 bridge_url 互斥（语法只有一个 app）：bridge_url 非空时走 bridge 顺序外呼；
      * 否则按 post_app 在 B 腿 answer 后执行 park(hold 双腿)/hangup(terminate)。 */
     int post_app;
+    /* 外呼入会（post_app=B2B_APP_CONFERENCE）：接通后把该腿接入 conf_room
+     * （裸房间名，不带 conference: 前缀）。conf_ext 仅用于成员表显示，
+     * conf_role 非 0 时 attach 后提升为主持人。 */
+    const char *conf_room;
+    const char *conf_ext;
+    int         conf_role;
     /* REQ-ORIGINATE-004：originate 自动 SDP 的 codec 控制。
      * 由 cmd_originate 从 FS brace vars {audio_codecs=PCMU,G722} /
      * {video_codecs=H264} 解析填入；空串 = 用默认（PCMU 单音频，无 video）。

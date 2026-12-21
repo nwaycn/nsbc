@@ -35,6 +35,7 @@
 #include "module.h"       /* Phase 5: show modules / show event_bus */
 #include "event_bus.h"    /* Phase 5: show event_bus 内核状态 */
 #include "media_codec.h"  /* Phase 5: show codecs registry */
+#include "conference.h"   /* show conferences：会议室摘要 */
 #include "cdr_wal.h"      /* Phase 6: show cdr_wal */
 #include "endpoint_registry.h" /* Phase 审计: show endpoints */
 #include "ai_backend_registry.h" /* Phase R-14: show ai_backends */
@@ -200,6 +201,7 @@ static void ctl_help(ctl_conn_t *c)
         "  show balances        account balances (L0)\n"
         "  show resv            active reservations (L4v2 tick debug, L0)\n"
         "  show transcode       active media bridge sessions (L0)\n"
+        "  show conferences     conference rooms and member counts (L0)\n"
         "  rate.reload <json>   full rate table swap from DB (L1, audited)\n"
         "  rate.upsert <json>   single rate entry upsert (L1, audited)\n"
         "  rate.delete <prefix> remove one rate entry (L1, audited)\n"
@@ -1197,8 +1199,52 @@ static void dispatch(ctl_conn_t *c, char *line)
                 bridge_foreach_call(bm, (bridge_iter_cb)bridge_show_cb, &ud);
             }
         }
-    } else if (strcmp(line, "show") == 0 && strcmp(arg, "modules") == 0) {
-        /* ---- show modules：按 category 分组列出全部模块 ---- */
+    } else if (strcmp(line, "show") == 0 &&
+               (strcmp(arg, "conferences") == 0 ||
+                strcmp(arg, "conference") == 0)) {
+        /* show conference <url> 等价 `conference <url> list`（文档 §7.4）；
+         * show conferences / show conference（无参数）输出全局摘要。 */
+        const char *curl = NULL;
+        if (strcmp(arg, "conference") == 0) {
+            const char *q = strstr(line, "conference");
+            curl = q ? q + strlen("conference") : NULL;
+            while (curl && (*curl == ' ' || *curl == '\t'))
+                ++curl;
+        }
+        if (curl && *curl) {
+            char urlbuf[CONF_NAME_MAX + 40];
+            char lbuf[4096];
+            char *argv[4];
+            size_t ul = strlen(curl);
+            while (ul && (curl[ul - 1] == ' ' || curl[ul - 1] == '\t' ||
+                          curl[ul - 1] == '\r' || curl[ul - 1] == '\n'))
+                --ul;
+            if (ul >= sizeof(urlbuf))
+                ul = sizeof(urlbuf) - 1;
+            memcpy(urlbuf, curl, ul);
+            urlbuf[ul] = '\0';
+            argv[0] = (char *)"conference";
+            argv[1] = urlbuf;
+            argv[2] = (char *)"list";
+            memset(lbuf, 0, sizeof(lbuf));
+            if (conf_cmd_exec(conf_global(), 3, argv, lbuf, sizeof(lbuf)) ==
+                NSBC_OK)
+                ctl_write(c, lbuf, strlen(lbuf));
+            else
+                ctl_printf(c, "%s", lbuf);
+        } else {
+            char *body = malloc(8192);
+            if (!body) {
+                ctl_printf(c, "ERR oom\n");
+            } else {
+                if (conf_show_all(conf_global(), body, 8192) == NSBC_OK)
+                    ctl_write(c, body, strlen(body));
+                else
+                    ctl_printf(c, "ERR conferences failed\n");
+                free(body);
+            }
+        }
+    } else if (strcmp(line, "show") == 0 && strcmp(arg, "modules") == 0) {        /* ---- show modules：按 category 分组列出全部模块 ---- */
         nsbc_modmgr_t *mm = modmgr_get_global();
         if (!mm) {
             ctl_printf(c, "ERR module manager not initialized\n");

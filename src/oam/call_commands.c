@@ -23,6 +23,7 @@
 #include "app_ctx.h"
 #include "b2bua.h"
 #include "cmd_registry.h"
+#include "conference.h"   /* conference <url> <verb>：会议室控制面 */
 #include "log.h"
 #include "media_bug.h"
 #include "media_bridge.h"   /* §3.4 snapshot：视频状态 / PLI */
@@ -2335,6 +2336,33 @@ static int cmd_uuid_wait_for_answer(cmd_ctx_t *c, int argc, char **argv, void *u
  *   ctx   : 全局 nsbc_ctx_t（每个 cmd_desc_t.ud 共享，命令内解引用拿 b2b/sip_tr/rec_mgr）
  * ==================================================================*/
 
+/* ==================================================================
+ * conference <url> <verb> [args]（REQ-MEET，L2 审计）
+ *   url   = [conference:]<room>[@<profile>][:<pin>]
+ *   verbs = list/show/count/get/set/kick/hup/mute/unmute/vmute/vunmute/
+ *           deaf/undeaf/set_moderator/unset_moderator/lock/unlock/
+ *           record/floor/dial/transfer/destroy
+ * 输出由控制面统一渲染（与 REST 共用 conf_cmd_exec）；本函数只做权限、
+ * 审计与 IO。dial 需要组合根注入回调（当前未接线，返回 NOTSUP）。
+ * ==================================================================*/
+static int cmd_conference(cmd_ctx_t *c, int argc, char **argv, void *ud)
+{
+    char out[8192];
+    int rc;
+    const char *url = (argc > 1) ? argv[1] : "-";
+    const char *verb = (argc > 2) ? argv[2] : "-";
+    (void)ud;
+
+    if (!c || !c->io_printf)
+        return NSBC_INVAL;
+    rc = conf_cmd_exec(conf_global(), argc, argv, out, sizeof(out));
+    if (out[0])
+        c->io_printf(c->io_ud, "%s", out);
+    log_audit("oam", "conference", "url=%s verb=%s result=%s rc=%d",
+              url, verb, rc == NSBC_OK ? "ok" : "err", rc);
+    return rc;
+}
+
 void call_commands_register(cmd_reg_t *reg, nsbc_ctx_t *ctx)
 {
     if (!reg) return;
@@ -2440,6 +2468,10 @@ void call_commands_register(cmd_reg_t *reg, nsbc_ctx_t *ctx)
         /* ---- misc 测试 ---- */
         { "test_push_cdr", "往 data.sock 推一条模拟 CDR 验证 write-through",
           "misc", CMD_L2_ADMIN, cmd_test_push_cdr, ctx },
+
+        /* ---- 会议室（REQ-MEET）---- */
+        { "conference",    "会议室管理 <room[@profile][:pin]> <verb> [args]（L2，审计）",
+          "conf", CMD_L2_ADMIN, cmd_conference, ctx },
     };
     for (size_t i = 0; i < sizeof(descs)/sizeof(descs[0]); ++i) {
         int rc = cmd_register(reg, &descs[i]);

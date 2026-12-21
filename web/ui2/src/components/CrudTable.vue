@@ -80,9 +80,11 @@
             <span v-else class="text-slate-700">{{ row[c.key] != null && row[c.key] !== '' ? row[c.key] : '-' }}</span>
           </template>
         </el-table-column>
-        <el-table-column :label="t('Actions')" width="210" align="center" fixed="right">
+        <el-table-column :label="t('Actions')" :width="hasRowActions ? 400 : 210" align="center" fixed="right">
           <template #default="{ row }">
             <div style="display:flex; gap:4px; justify-content:center; align-items:center; flex-wrap:nowrap;">
+              <!-- 实体自定义的行操作（如会议的"实时成员/生成拨号规则"），插槽缺省时行为不变 -->
+              <slot name="row-actions" :row="row"></slot>
               <el-button link type="primary" size="small" @click="openEdit(row)">
                 <el-icon><Edit /></el-icon>{{ t('Edit') }}
               </el-button>
@@ -119,10 +121,10 @@
       destroy-on-close :before-close="beforeClose">
       <el-form class="crud-form" tag="div" :model="form" label-position="top">
         <template v-for="(f, i) in formSchema" :key="f.key">
-          <el-divider v-if="sectionAt(i)" class="crud-section" content-position="left">
+          <el-divider v-if="!f.hidden && sectionAt(i)" class="crud-section" content-position="left">
             {{ sectionAt(i) }}
           </el-divider>
-          <el-form-item :label="f.label" :class="{ 'is-half': f.half }">
+          <el-form-item v-if="!f.hidden" :label="f.label" :class="{ 'is-half': f.half }">
             <template v-if="f.type === 'select'">
               <el-select v-model="form[f.key]" :placeholder="t('Please select')" style="width:100%" clearable :disabled="locked(f)">
                 <el-option v-for="o in f.options" :key="o.value" :label="o.label" :value="o.value"></el-option>
@@ -185,7 +187,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount, useSlots } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useDebounceFn, useEventListener, useStorage } from '@vueuse/core';
 import API from '@/api/client.js';
@@ -203,7 +205,8 @@ const props = defineProps({
   entity: { type: Object, required: true },        // { label, icon }
   path: { type: String, required: true },          // 列表 API 路径
   columns: { type: Array, required: true },        // [{ key, label, type }]
-  formSchema: { type: Array, required: true },     // [{ key, label, type, options, default, help, editor, section, half }]
+  formSchema: { type: Array, required: true },     // [{ key, label, type, options, default, help, editor, section, half, hidden }]
+                                                   // hidden: true → 不参与通用渲染（由 #dialog-extra 里的专用编辑器渲染），仍随表单提交
   asyncLoaders: { type: Object, default: null },   // { [formKey]: async () => [{value,label}] }
 });
 const emit = defineEmits(['loaded']);
@@ -229,6 +232,9 @@ const density = useStorage('nsbc.crud.density', 'default');
 const pageSize = useStorage('nsbc.crud.limit:' + props.path, 50);
 
 const hasBoolColumn = computed(() => props.columns.some((c) => c.type === 'bool'));
+// 行操作插槽：Conferences.vue 用它挂"实时成员/生成拨号规则"，有插槽时给操作列多留点宽度
+const slots = useSlots();
+const hasRowActions = computed(() => !!slots['row-actions']);
 const visibleColumns = computed(() => props.columns.filter((c) => colVis.value[c.key] !== false));
 const dirty = computed(() => showModal.value && JSON.stringify(form) !== initialSnapshot.value);
 
@@ -443,6 +449,9 @@ onMounted(() => {
 });
 onBeforeUnmount(() => window.removeEventListener('nsbc-tenant-changed', onTenantChanged));
 watch([page, pageSize, filterEnabled], load);
+
+// 供父级在外部动作（如会议抽屉里"销毁房间"）后立即刷新列表
+defineExpose({ reload: load });
 </script>
 
 <style>

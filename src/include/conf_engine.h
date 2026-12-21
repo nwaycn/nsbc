@@ -1,0 +1,97 @@
+#ifndef NSBC_CONF_ENGINE_H
+#define NSBC_CONF_ENGINE_H
+
+/* 会议媒体引擎（P0 音频 / P2 视频 SFU）
+ *
+ * 每腿管线：
+ *   relay 收 RTP → rec_feed_hook 投递 payload → 解码到 PCM16 8k 单声道
+ *   → 每腿 PCM 环 → 20ms tick: mixer_process → 编码 → bridge_send_raw
+ *
+ * 线程模型：一个全局引擎线程（20ms 周期）遍历所有房间；relay 线程只把
+ * payload 投递进无锁环（单生产者/单消费者，满则丢弃最旧样本）。媒体快
+ * 路径不做 malloc/free：所有缓冲在 attach 时预分配。
+ *
+ * 视频：relay 线程在本地媒体（local_media）腿把完整 RTP 包交给引擎，
+ * 由引擎按"显式 floor 或最近一个带视频的说话人"选单一视频源转发（同 codec
+ * 才能看，跨 codec 不转码），换源时向源腿请求关键帧。这是 P2 的明确边界；
+ * 多画面合屏（layout）属 P3，未实现。
+ */
+#include "nsbc_common.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 腿接入会议：bridge_mgr 为 media_bridge 管理器（b2b_core.cfg.media_ud），
+ * call_key 为 b2b_call_t*；sdp 为该腿协商 SDP（用于建立 PT→codec 映射）。
+ * 成功返回 NSBC_OK；房间不存在/锁定/满员返回对应错误码。 */
+int  conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
+                        const char *room, const char *ext, const char *pin,
+                        const char *sdp, size_t sdp_len, int tx_side,
+                        char *err, size_t errsz);
+
+/* 腿离开会议（幂等）。必须在 bridge_release_call 之前调用。 */
+void conf_engine_detach(void *call_key);
+
+/* 该 call_key 是否在会议中（热路径用；O(表项数) 线性查表，256 上限） */
+int  conf_engine_is_conf(void *call_key);
+
+/* DTMF 处理：媒体线程调用，返回 1=已消费。
+ * "*" 先缓存，随后 1..9 组成 "*N" 交给控制面。 */
+int  conf_engine_dtmf(void *call_key, char digit);
+
+/* 视频入向（relay 线程，完整 RTP 包）。非视频 PT 直接忽略。 */
+void conf_engine_video_in(void *call_key, int side,
+                          const uint8_t *rtp, size_t len);
+
+/* 房间录音开关（控制面调用，媒体线程执行）。path 为空时自动生成。 */
+int  conf_engine_record(const char *tenant, const char *room, int on,
+                        const char *path);
+
+/* 踢人：调用 b2b_terminate(call_key, cause)。 */
+int  conf_engine_kick(void *call_key, int cause);
+
+/* 成员静音/视频静音/旁听状态同步（控制面改动后调用，媒体线程无锁读） */
+void conf_engine_set_member_flags(void *call_key, int muted, int vmuted,
+                                  int deaf);
+
+/* 房间混音模式（0/1=单讲者（默认：谁大声全场听谁）, 2=全员混音） */
+void conf_engine_set_mix_mode(const char *tenant, const char *room, int mode);
+/* 入会提示音（内置双短音，8k/mono/PCM16）：房间存在即注入提示音缓冲，
+ * 所有成员下一 tick 起都能听到。无外部 WAV 依赖。 */
+int conf_engine_play_join_tone(const char *tenant, const char *room);
+
+/* 房间视频开关/模式（none/sfu/floor）；对已在会成员即时生效 */
+void conf_engine_set_video(const char *tenant, const char *room, int on,
+                           const char *mode);
+
+/* 成员媒体状态查询（控制面渲染用；1=命中） */
+int  conf_engine_member_state(void *call_key, int *talking, int *video);
+
+/* 显式指定 floor（视频只转发该腿）；NULL=恢复自动跟随说话人 */
+int  conf_engine_set_floor(void *call_key);
+
+/* 成员换会议：把该腿整体迁移到另一个房间（不重新协商 SIP）。
+ * 目标房间不存在时自动创建；房间满返回 NSBC_NOSPC。 */
+int  conf_engine_move_leg(void *call_key, const char *tenant,
+                          const char *to_room);
+
+/* re-INVITE 后按新 SDP 重建该腿的 PT 映射/转码会话（tx PT 同步更新）。 */
+int  conf_engine_refresh_pt(void *call_key, const char *sdp, size_t len);
+
+/* 房间提示音（8k mono PCM16）：控制面调用，媒体线程下一帧开始叠加。 */
+int  conf_engine_play_prompt(const char *tenant, const char *room,
+                             const int16_t *pcm, size_t samples);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* NSBC_CONF_ENGINE_H */
+
+/*
+    Author:       李浩 (Li Hao)
+    Company:      上海宁卫信息技术有限公司 (Shanghai Nway Co., Ltd.)
+    Email:        1354608370@qq.com
+    Licensed:     Apache License 2.0
+    Copyright:    2024-2026
+*/

@@ -11,8 +11,17 @@ void mixer_init(mixer_t *m, int count)
     m->vad_per_sample = VAD_DEFAULT_PER_SAMPLE;
     m->hangover = MIX_HANGOVER_FRAMES;
     m->last_speaker = -1;
+    m->mode = MIX_MODE_ALL;
     for (int i = 0; i < count; ++i)
         m->members[i].present = 1;
+}
+
+void mixer_set_mode(mixer_t *m, int mode)
+{
+    if (!m)
+        return;
+    m->mode = (mode == MIX_MODE_SINGLE_TALKER) ? MIX_MODE_SINGLE_TALKER
+                                               : MIX_MODE_ALL;
 }
 
 static int16_t sat_s16(int32_t v)
@@ -37,6 +46,12 @@ static uint64_t frame_energy(const int16_t *p, int frames)
 
 int mixer_process(mixer_t *m, const int16_t *const *in, int16_t **out,
                   int frames)
+{
+    return mixer_process_master(m, in, out, frames, NULL);
+}
+
+int mixer_process_master(mixer_t *m, const int16_t *const *in, int16_t **out,
+                         int frames, int16_t *master)
 {
     if (!m || !in || !out || frames <= 0)
         return -1;
@@ -78,11 +93,45 @@ int mixer_process(mixer_t *m, const int16_t *const *in, int16_t **out,
         m->last_speaker = -1;
     }
 
-    /* 3. 每路输出 = 其余活跃成员之和按活跃数归一化（能量归一化 + 削波保护） */
+    /* 3. master：全体活跃者混音（含自身），录音用 */
+    if (master) {
+        int divisor = active_cnt > 0 ? active_cnt : 1;
+        for (int k = 0; k < frames; ++k) {
+            int32_t sum = 0;
+            if (m->mode == MIX_MODE_SINGLE_TALKER && m->last_speaker >= 0 &&
+                m->members[m->last_speaker].present &&
+                !m->members[m->last_speaker].muted &&
+                in[m->last_speaker] != NULL) {
+                master[k] = in[m->last_speaker][k];
+                continue;
+            }
+            for (int i = 0; i < n; ++i)
+                if (active[i])
+                    sum += in[i][k];
+            master[k] = sat_s16(sum / divisor);
+        }
+    }
+
+    /* 4. 每路输出：
+     *   ALL           = 其余活跃成员之和按活跃数归一化（去自身音 + 削波保护）
+     *   SINGLE_TALKER = 只放最大声者一路（听不到他人叠加底噪） */
     int divisor = active_cnt > 0 ? active_cnt : 1;
     for (int j = 0; j < n; ++j) {
         if (!m->members[j].present) {
             memset(out[j], 0, frames * sizeof(int16_t));
+            continue;
+        }
+        if (m->mode == MIX_MODE_SINGLE_TALKER) {
+            const int16_t *src = NULL;
+            if (m->last_speaker >= 0 && m->last_speaker != j &&
+                m->members[m->last_speaker].present &&
+                !m->members[m->last_speaker].muted)
+                src = in[m->last_speaker];
+            if (src) {
+                memcpy(out[j], src, frames * sizeof(int16_t));
+            } else {
+                memset(out[j], 0, frames * sizeof(int16_t));
+            }
             continue;
         }
         for (int k = 0; k < frames; ++k) {

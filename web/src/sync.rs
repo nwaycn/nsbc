@@ -127,6 +127,63 @@ pub struct QueueSyncDto {
     pub members:      Vec<String>,
 }
 
+/// Conference room sync DTO: DB ConferenceRoom → C `conference.reload` JSON array.
+/// Field names/types strictly match C-side conf_rooms_reload_json (src/media/conf/conf_room.c).
+#[derive(Debug, serde::Serialize)]
+pub struct ConferenceRoomSyncDto {
+    pub tenant:             String,
+    pub name:               String,
+    pub profile:            String,
+    pub pin:                String,
+    pub mod_pin:            String,
+    pub max_members:        i64,
+    pub announce_join_leave: i64,
+    pub record_enabled:     i64,
+    pub locked:             i64,
+    pub wait_for_moderator: i64,
+    pub mix_mode:           i64,
+    pub video:              i64,
+    pub video_mode:         String,
+    pub audio_codecs:       String,
+    // 会议管理面补列：字段名全部 snake_case，与 C 侧后续对齐。
+    // 当前 C 侧 conf_rooms_reload_json 不认识的 key 会被忽略（多字段不影响下发）。
+    pub enabled:            i64,
+    pub display_name:       String,
+    pub layout:             String,
+    pub video_codec:        String,
+    pub welcome_sound:      String,
+    pub moh_sound:          String,
+    pub options_json:       String,
+}
+
+impl From<(crate::db::ConferenceRoom, String)> for ConferenceRoomSyncDto {
+    fn from((c, tenant_name): (crate::db::ConferenceRoom, String)) -> Self {
+        Self {
+            tenant:             tenant_name,
+            name:               c.name.clone(),
+            profile:            c.profile.clone(),
+            pin:                c.pin.clone(),
+            mod_pin:            c.mod_pin.clone(),
+            max_members:        c.max_members,
+            announce_join_leave: (c.announce_join_leave != 0) as i64,
+            record_enabled:     (c.record_enabled != 0) as i64,
+            locked:             (c.locked != 0) as i64,
+            wait_for_moderator: (c.wait_for_moderator != 0) as i64,
+            mix_mode:           c.mix_mode,
+            video:              (c.video != 0) as i64,
+            video_mode:         c.video_mode.clone(),
+            audio_codecs:       c.audio_codecs.clone(),
+            enabled:            (c.enabled != 0) as i64,
+            display_name:       c.display_name.clone(),
+            layout:             c.layout.clone(),
+            video_codec:        c.video_codec.clone(),
+            welcome_sound:      c.welcome_sound.clone(),
+            moh_sound:          c.moh_sound.clone(),
+            options_json:       c.options_json.clone(),
+        }
+    }
+}
+
 /// Security-blacklist sync DTO: DB SecurityBlacklist → C security_blacklist_reload_json.
 /// Field names strictly match C-side parsing schema (security.c: kind/type/value/comment/enabled).
 #[derive(Debug, serde::Serialize)]
@@ -159,6 +216,7 @@ pub enum Kind {
     DialplanRules,
     SipProfiles,
     Queues,
+    ConferenceRooms,
     SecurityBlacklist,
     Gateways,
     HaGroups,
@@ -171,12 +229,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 14] = [
+    pub const ALL: [Kind; 15] = [
         Kind::Extensions,
         Kind::Trunks,
         Kind::DialplanRules,
         Kind::SipProfiles,
         Kind::Queues,
+        Kind::ConferenceRooms,
         Kind::SecurityBlacklist,
         Kind::Gateways,
         Kind::HaGroups,
@@ -194,6 +253,7 @@ impl Kind {
             Kind::DialplanRules     => "dialplan-rules",
             Kind::SipProfiles       => "sip-profiles",
             Kind::Queues            => "queues",
+            Kind::ConferenceRooms   => "conference-rooms",
             Kind::SecurityBlacklist => "security-blacklist",
             Kind::Gateways          => "gateways",
             Kind::HaGroups          => "ha-groups",
@@ -272,6 +332,20 @@ async fn snapshot<C: CoreApi + Clone + Send + Sync>(
                     members,
                 }
             }).collect();
+            let n = dtos.len();
+            serde_json::to_string(&dtos).map(|j| (j, n)).map_err(|e| e.to_string())
+        }
+        Kind::ConferenceRooms => {
+            let rows = st
+                .db
+                .list_enabled_conference_rooms()
+                .await
+                .map_err(|e| format!("db: {e}"))?;
+            // rows is Vec<(ConferenceRoom, tenant_name)> — realm from tenants table
+            let dtos: Vec<ConferenceRoomSyncDto> = rows
+                .into_iter()
+                .map(ConferenceRoomSyncDto::from)
+                .collect();
             let n = dtos.len();
             serde_json::to_string(&dtos).map(|j| (j, n)).map_err(|e| e.to_string())
         }
@@ -553,6 +627,7 @@ async fn push_kind<C: CoreApi + Clone + Send + Sync>(
             Kind::DialplanRules => st.core.reload_dialplan_rules(&json).await,
             Kind::SipProfiles   => st.core.reload_sip_profiles(&json).await,
             Kind::Queues        => st.core.reload_queues(&json).await,
+            Kind::ConferenceRooms => st.core.reload_conferences(&json).await,
             Kind::SecurityBlacklist => st.core.reload_security_blacklist(&json).await,
             Kind::Gateways          => st.core.reload_gateways(&json).await,
             Kind::HaGroups          => st.core.reload_ha_groups(&json).await,

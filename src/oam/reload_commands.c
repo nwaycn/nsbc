@@ -44,6 +44,7 @@ extern int gw_table_reload_json(const char *json, char *out_err, size_t err_sz);
 extern int trunk_table_reload_json(const char *json, char *out_err, size_t err_sz);
 extern int dp_rules_reload_json(const char *json, char *out_err, size_t err_sz);
 extern int queue_table_reload_json(const char *json, char *out_err, size_t err_sz);
+extern int conf_rooms_reload_json(const char *json, char *out_err, size_t err_sz);
 
 /* ---- 通用 reload handler（5 个命令共享） ---- */
 
@@ -99,6 +100,7 @@ static int cmd_reload_generic(
     else if (strcmp(module, "profiles") == 0)   rc = sip_profiles_reload_json(json_buf, err, sizeof(err));
     else if (strcmp(module, "queues") == 0)    rc = queue_table_reload_json(json_buf, err, sizeof(err));
     else if (strcmp(module, "ivr") == 0)        rc = ivr_menus_reload_json(json_buf, err, sizeof(err));
+    else if (strcmp(module, "conference") == 0) rc = conf_rooms_reload_json(json_buf, err, sizeof(err));
     else { rc = NSBC_INVAL; snprintf(err, sizeof(err), "unknown module %s", module); }
 
     if (rc == NSBC_OK) {
@@ -143,6 +145,8 @@ static int cmd_queues_reload(cmd_ctx_t *c, int argc, char **argv, void *ud)
     { (void)ud; return cmd_reload_generic(c, argc, argv, (void *)"queues"); }
 static int cmd_ivr_reload(cmd_ctx_t *c, int argc, char **argv, void *ud)
     { (void)ud; return cmd_reload_generic(c, argc, argv, (void *)"ivr"); }
+static int cmd_conference_reload(cmd_ctx_t *c, int argc, char **argv, void *ud)
+    { (void)ud; return cmd_reload_generic(c, argc, argv, (void *)"conference"); }
 
 static int cmd_profiles_list(cmd_ctx_t *c, int argc, char **argv, void *ud)
 {
@@ -451,6 +455,7 @@ void reload_commands_register(cmd_reg_t *reg)
         { "trunks.reload",         "Reload trunks from JSON (trunk_t)",               "reload", CMD_L2_ADMIN, cmd_trunks_reload,     NULL },
         { "dialplan-rules.reload", "Reload dialplan rules from JSON (dp_rule)",       "reload", CMD_L2_ADMIN, cmd_dialplan_rules_reload, NULL },
         { "queues.reload",         "Reload ACD queues from JSON (cc_mgr)",            "reload", CMD_L2_ADMIN, cmd_queues_reload,     NULL },
+        { "conference.reload",     "Reload conference rooms from JSON (conf_mgr)",    "reload", CMD_L2_ADMIN, cmd_conference_reload, NULL },
         { "profiles.reload",       "Reload SIP profiles RCU atomic replace",          "reload", CMD_L2_ADMIN, cmd_profiles_reload,   NULL },
         { "ha.reload",             "Reload HA groups (Web DB authoritative)",         "reload", CMD_L2_ADMIN, cmd_reload_noop, (void*)"ha" },
         { "ivr.reload",            "Reload IVR menus from JSON (nodes JSON tree)",    "reload", CMD_L2_ADMIN, cmd_ivr_reload,     NULL },

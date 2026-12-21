@@ -95,6 +95,7 @@ fn required_level(method: &Method, path: &str) -> Role {
                     | "gateways"
                     | "rates"
                     | "queues"
+                    | "conferences"
                     | "ivr-menus"
                     | "ivr-prompts"
                     | "sip-profiles"
@@ -129,7 +130,7 @@ fn required_level(method: &Method, path: &str) -> Role {
             "version" | "config" | "listens" | "calls" | "channels"
             | "registrations" | "metrics" | "cdrs" | "recordings" | "bans"
             | "blacklist" | "tenants" | "extensions" | "trunks" | "gateways"
-            | "rates" | "balances" | "queues" | "ivr-menus" | "sip-profiles"
+            | "rates" | "balances" | "queues" | "conferences" | "ivr-menus" | "sip-profiles"
             | "dialplan-rules" | "sounds" | "ai-backends" | "time-groups"
             | "route-groups" | "ha-groups" | "codecs" | "transcode"
             | "dialplan-apps" | "ext-docs" | "firewall" | "enabled",

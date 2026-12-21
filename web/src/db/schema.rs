@@ -1883,6 +1883,216 @@ sqlx::query(acct_ddl).execute(pool).await?;
         }
     }
 
+    // ================ conference_rooms (会议室 / 会议桥房间) ================
+    // 字段与 C 侧 conf_rooms_reload_json（src/media/conf/conf_room.c）解析的 JSON key
+    // 一一对应（snake_case）；tenant_id 同 queues，由 JOIN tenants 得到 realm 下发。
+    let cr_ddl = match backend {
+        "sqlite" => r#"
+            CREATE TABLE IF NOT EXISTS conference_rooms (
+                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id           INTEGER NOT NULL DEFAULT 1,
+                name                TEXT    NOT NULL,
+                profile             TEXT    NOT NULL DEFAULT 'default',
+                pin                 TEXT    NOT NULL DEFAULT '',
+                mod_pin             TEXT    NOT NULL DEFAULT '',
+                max_members         INTEGER NOT NULL DEFAULT 32,
+                announce_join_leave INTEGER NOT NULL DEFAULT 0,
+                record_enabled      INTEGER NOT NULL DEFAULT 0,
+                locked              INTEGER NOT NULL DEFAULT 0,
+                wait_for_moderator  INTEGER NOT NULL DEFAULT 0,
+                mix_mode            INTEGER NOT NULL DEFAULT 1,
+                video               INTEGER NOT NULL DEFAULT 0,
+                video_mode          TEXT    NOT NULL DEFAULT 'sfu',
+                audio_codecs        TEXT    NOT NULL DEFAULT 'PCMA,PCMU',
+                enabled             INTEGER NOT NULL DEFAULT 1,
+                display_name        TEXT    NOT NULL DEFAULT '',
+                layout              TEXT    NOT NULL DEFAULT 'grid-2x2',
+                video_codec         TEXT    NOT NULL DEFAULT 'h264',
+                welcome_sound       TEXT    NOT NULL DEFAULT '',
+                moh_sound           TEXT    NOT NULL DEFAULT '',
+                options_json        TEXT    NOT NULL DEFAULT '{}',
+                created_at          TEXT    NOT NULL DEFAULT (datetime('now')),
+                updated_at          TEXT    NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(tenant_id, name)
+            )
+        "#,
+        "postgres" => r#"
+            CREATE TABLE IF NOT EXISTS conference_rooms (
+                id                  BIGSERIAL PRIMARY KEY,
+                tenant_id           BIGINT  NOT NULL DEFAULT 1,
+                name                TEXT    NOT NULL,
+                profile             VARCHAR(32)  NOT NULL DEFAULT 'default',
+                pin                 VARCHAR(32)  NOT NULL DEFAULT '',
+                mod_pin             VARCHAR(32)  NOT NULL DEFAULT '',
+                max_members         INT     NOT NULL DEFAULT 32,
+                announce_join_leave INTEGER NOT NULL DEFAULT 0,
+                record_enabled      INTEGER NOT NULL DEFAULT 0,
+                locked              INTEGER NOT NULL DEFAULT 0,
+                wait_for_moderator  INTEGER NOT NULL DEFAULT 0,
+                mix_mode            INTEGER NOT NULL DEFAULT 1,
+                video               INTEGER NOT NULL DEFAULT 0,
+                video_mode          VARCHAR(16)  NOT NULL DEFAULT 'sfu',
+                audio_codecs        VARCHAR(128) NOT NULL DEFAULT 'PCMA,PCMU',
+                enabled             INTEGER NOT NULL DEFAULT 1,
+                display_name        TEXT    NOT NULL DEFAULT '',
+                layout              VARCHAR(16)  NOT NULL DEFAULT 'grid-2x2',
+                video_codec         VARCHAR(16)  NOT NULL DEFAULT 'h264',
+                welcome_sound       TEXT    NOT NULL DEFAULT '',
+                moh_sound           TEXT    NOT NULL DEFAULT '',
+                options_json        TEXT    NOT NULL DEFAULT '{}',
+                created_at          TEXT NOT NULL DEFAULT (to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') || 'T' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI:SS.MS') || 'Z'),
+                updated_at          TEXT NOT NULL DEFAULT (to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') || 'T' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI:SS.MS') || 'Z'),
+                UNIQUE(tenant_id, name)
+            )
+        "#,
+        _ => r#"
+            CREATE TABLE IF NOT EXISTS conference_rooms (
+                id                  BIGINT AUTO_INCREMENT PRIMARY KEY,
+                tenant_id           BIGINT       NOT NULL DEFAULT 1,
+                name                VARCHAR(32)  NOT NULL,
+                profile             VARCHAR(32)  NOT NULL DEFAULT 'default',
+                pin                 VARCHAR(32)  NOT NULL DEFAULT '',
+                mod_pin             VARCHAR(32)  NOT NULL DEFAULT '',
+                max_members         INT          NOT NULL DEFAULT 32,
+                announce_join_leave TINYINT(1)   NOT NULL DEFAULT 0,
+                record_enabled      TINYINT(1)   NOT NULL DEFAULT 0,
+                locked              TINYINT(1)   NOT NULL DEFAULT 0,
+                wait_for_moderator  TINYINT(1)   NOT NULL DEFAULT 0,
+                mix_mode            INT          NOT NULL DEFAULT 1,
+                video               TINYINT(1)   NOT NULL DEFAULT 0,
+                video_mode          VARCHAR(16)  NOT NULL DEFAULT 'sfu',
+                audio_codecs        VARCHAR(128) NOT NULL DEFAULT 'PCMA,PCMU',
+                enabled             TINYINT(1)   NOT NULL DEFAULT 1,
+                display_name        VARCHAR(64)  NOT NULL DEFAULT '',
+                layout              VARCHAR(16)  NOT NULL DEFAULT 'grid-2x2',
+                video_codec         VARCHAR(16)  NOT NULL DEFAULT 'h264',
+                welcome_sound       VARCHAR(255) NOT NULL DEFAULT '',
+                moh_sound           VARCHAR(255) NOT NULL DEFAULT '',
+                options_json        VARCHAR(4096) NOT NULL DEFAULT '',
+                created_at          DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+                updated_at          DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+                UNIQUE KEY uq_conf_tenant_name (tenant_id, name)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    };
+    sqlx::query(cr_ddl).execute(pool).await?;
+
+    // conference_rooms 幂等升级：旧库补列（同 queues 的 REQUIRED_COLS 写法）
+    {
+        const CONF_REQUIRED_COLS: &[(&str, &str, &str, &str)] = &[
+            ("profile",
+             "TEXT NOT NULL DEFAULT 'default'",
+             "VARCHAR(32) NOT NULL DEFAULT 'default'",
+             "VARCHAR(32) NOT NULL DEFAULT 'default'"),
+            ("pin",
+             "TEXT NOT NULL DEFAULT ''",
+             "VARCHAR(32) NOT NULL DEFAULT ''",
+             "VARCHAR(32) NOT NULL DEFAULT ''"),
+            ("mod_pin",
+             "TEXT NOT NULL DEFAULT ''",
+             "VARCHAR(32) NOT NULL DEFAULT ''",
+             "VARCHAR(32) NOT NULL DEFAULT ''"),
+            ("max_members",
+             "INTEGER NOT NULL DEFAULT 32",
+             "INT NOT NULL DEFAULT 32",
+             "INT NOT NULL DEFAULT 32"),
+            ("announce_join_leave",
+             "INTEGER NOT NULL DEFAULT 0",
+             "INTEGER NOT NULL DEFAULT 0",
+             "TINYINT(1) NOT NULL DEFAULT 0"),
+            ("record_enabled",
+             "INTEGER NOT NULL DEFAULT 0",
+             "INTEGER NOT NULL DEFAULT 0",
+             "TINYINT(1) NOT NULL DEFAULT 0"),
+            ("locked",
+             "INTEGER NOT NULL DEFAULT 0",
+             "INTEGER NOT NULL DEFAULT 0",
+             "TINYINT(1) NOT NULL DEFAULT 0"),
+            ("wait_for_moderator",
+             "INTEGER NOT NULL DEFAULT 0",
+             "INTEGER NOT NULL DEFAULT 0",
+             "TINYINT(1) NOT NULL DEFAULT 0"),
+            ("mix_mode",
+             "INTEGER NOT NULL DEFAULT 0",
+             "INTEGER NOT NULL DEFAULT 0",
+             "INT NOT NULL DEFAULT 0"),
+            ("video",
+             "INTEGER NOT NULL DEFAULT 0",
+             "INTEGER NOT NULL DEFAULT 0",
+             "TINYINT(1) NOT NULL DEFAULT 0"),
+            ("video_mode",
+             "TEXT NOT NULL DEFAULT 'sfu'",
+             "VARCHAR(16) NOT NULL DEFAULT 'sfu'",
+             "VARCHAR(16) NOT NULL DEFAULT 'sfu'"),
+            ("audio_codecs",
+             "TEXT NOT NULL DEFAULT 'PCMA,PCMU'",
+             "VARCHAR(128) NOT NULL DEFAULT 'PCMA,PCMU'",
+             "VARCHAR(128) NOT NULL DEFAULT 'PCMA,PCMU'"),
+            // 会议管理面补齐的字段（C 侧 conf_rooms_reload_json 暂未消费，多字段被忽略）
+            ("enabled",
+             "INTEGER NOT NULL DEFAULT 1",
+             "INTEGER NOT NULL DEFAULT 1",
+             "TINYINT(1) NOT NULL DEFAULT 1"),
+            ("display_name",
+             "TEXT NOT NULL DEFAULT ''",
+             "TEXT NOT NULL DEFAULT ''",
+             "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("layout",
+             "TEXT NOT NULL DEFAULT 'grid-2x2'",
+             "VARCHAR(16) NOT NULL DEFAULT 'grid-2x2'",
+             "VARCHAR(16) NOT NULL DEFAULT 'grid-2x2'"),
+            ("video_codec",
+             "TEXT NOT NULL DEFAULT 'h264'",
+             "VARCHAR(16) NOT NULL DEFAULT 'h264'",
+             "VARCHAR(16) NOT NULL DEFAULT 'h264'"),
+            ("welcome_sound",
+             "TEXT NOT NULL DEFAULT ''",
+             "TEXT NOT NULL DEFAULT ''",
+             "VARCHAR(255) NOT NULL DEFAULT ''"),
+            ("moh_sound",
+             "TEXT NOT NULL DEFAULT ''",
+             "TEXT NOT NULL DEFAULT ''",
+             "VARCHAR(255) NOT NULL DEFAULT ''"),
+            ("options_json",
+             "TEXT NOT NULL DEFAULT '{}'",
+             "TEXT NOT NULL DEFAULT '{}'",
+             "VARCHAR(4096) NOT NULL DEFAULT ''"),
+        ];
+
+        if backend == "sqlite" {
+            let cols: Vec<(i64, String)> = sqlx::query_as(
+                "PRAGMA table_info(conference_rooms)"
+            ).fetch_all(pool).await.unwrap_or_default();
+            let col_names: Vec<&str> = cols.iter().map(|(_, c)| c.as_str()).collect();
+            for (name, sql_type, _pg_type, _my_type) in CONF_REQUIRED_COLS {
+                if !col_names.contains(name) {
+                    let _ = sqlx::query(&format!(
+                        "ALTER TABLE conference_rooms ADD COLUMN {} {}", name, sql_type
+                    )).execute(pool).await;
+                }
+            }
+        } else if backend == "postgres" {
+            for (name, _sqlite, pg_type, _my) in CONF_REQUIRED_COLS {
+                let _ = sqlx::query(&format!(
+                    "ALTER TABLE conference_rooms ADD COLUMN IF NOT EXISTS {} {}", name, pg_type
+                )).execute(pool).await;
+            }
+        } else if backend == "mysql" {
+            let mut missing: Vec<String> = Vec::new();
+            for (name, _sq, _pg, my_type) in CONF_REQUIRED_COLS {
+                let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name='conference_rooms' AND column_name=?")
+                    .bind(name).fetch_one(pool).await.unwrap_or(0);
+                if cnt == 0 {
+                    missing.push(format!("ADD COLUMN {} {}", name, my_type));
+                }
+            }
+            if !missing.is_empty() {
+                let sql = format!("ALTER TABLE conference_rooms {}", missing.join(", "));
+                let _ = sqlx::query(&sql).execute(pool).await;
+            }
+        }
+    }
+
     // ================ ivr_menus (IVR menus) ================
     // 三层数据模型（REQ-PBX-IVR-001~006）：
     //   tenant_id        — 绑到 SIP Domain（同 extensions/gateways 多租户模型）
@@ -2353,6 +2563,64 @@ sqlx::query(acct_ddl).execute(pool).await?;
             .bind(*name).bind(*layer).bind(*mx)
             .bind(prio).bind(strip).bind(*target)
             .bind(*action).bind(en).bind(*desc)
+            .execute(pool).await;
+    }
+
+    // ================ 默认会议室 + 3500 拨号规则 ================
+    // 全新库开箱即用：conference_rooms 为空时建默认房间 3500（对齐 extensions 的
+    // “空表才 seed”策略），并幂等补一条“拨 3500 直入该会议”的拨号规则。
+    // prio=5 高于内置 ^\d{4}$ 分机直呼（prio=10），确保 3500 走会议而不是被当成分机。
+    let conf_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conference_rooms")
+        .fetch_one(pool).await.unwrap_or(0);
+    if conf_count == 0 {
+        info!("conference_rooms is empty — seeding default conference room '3500'");
+        let sql = match backend {
+            "postgres" =>
+                "INSERT INTO conference_rooms \
+                 (tenant_id, name, profile, max_members, audio_codecs, enabled, display_name) \
+                 VALUES (1, $1, 'default', 32, 'PCMA,PCMU', 1, $2) \
+                 ON CONFLICT (tenant_id, name) DO NOTHING",
+            "mysql" =>
+                "INSERT IGNORE INTO conference_rooms \
+                 (tenant_id, name, profile, max_members, audio_codecs, enabled, display_name) \
+                 VALUES (1, ?, 'default', 32, 'PCMA,PCMU', 1, ?)",
+            _ =>
+                "INSERT OR IGNORE INTO conference_rooms \
+                 (tenant_id, name, profile, max_members, audio_codecs, enabled, display_name) \
+                 VALUES (1, $1, 'default', 32, 'PCMA,PCMU', 1, $2)",
+        };
+        let _ = sqlx::query(sql)
+            .bind("3500")
+            .bind("默认会议室 3500")
+            .execute(pool).await;
+    } else {
+        info!("conference_rooms already has {conf_count} rows — skipping default conference seed");
+    }
+    {
+        let sql = match backend {
+            "postgres" =>
+                "INSERT INTO dialplan_rules \
+                 (tenant_id, name, layer, profile_name, match_expr, caller_match, prio, strip, \
+                  target, action_json, app_chain, enabled, description) \
+                 VALUES (1, $1, 'biz', 'internal', '=3500', '', 5, 0, \
+                         'conference:3500@default', '{}', '[]', 1, $2) \
+                 ON CONFLICT (tenant_id, name) DO NOTHING",
+            "mysql" =>
+                "INSERT IGNORE INTO dialplan_rules \
+                 (tenant_id, name, layer, profile_name, match_expr, caller_match, prio, strip, \
+                  target, action_json, app_chain, enabled, description) \
+                 VALUES (1, ?, 'biz', 'internal', '=3500', '', 5, 0, \
+                         'conference:3500@default', '{}', '[]', 1, ?)",
+            _ =>
+                "INSERT OR IGNORE INTO dialplan_rules \
+                 (tenant_id, name, layer, profile_name, match_expr, caller_match, prio, strip, \
+                  target, action_json, app_chain, enabled, description) \
+                 VALUES (1, $1, 'biz', 'internal', '=3500', '', 5, 0, \
+                         'conference:3500@default', '{}', '[]', 1, $2)",
+        };
+        let _ = sqlx::query(sql)
+            .bind("会议室 3500 直入")
+            .bind("拨 3500 直接进入默认会议室 conference:3500@default")
             .execute(pool).await;
     }
 

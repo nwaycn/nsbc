@@ -1785,9 +1785,11 @@ static void sdp_xc_parse(const char *sdp, size_t len, sdp_mtype_t type,
     }
 }
 
-/* 视频 codec 是否可双向处理：目前只支持 H.264 / VP9（video_xcode 组合）。
- * 返回 CODEC_NONE 表示该编码名不能作为视频转码的一端。 */
-static codec_id_t xc_video_cid(const char *enc)
+/* 视频 codec 名称 → id，只看名称与类别，不看本机有没有编解码器。
+ *  两侧 codec 相同时是纯透传，SBC 不需要解码/编码（无 FFmpeg 构建同样要能
+ *  协商视频）；若在这里按能力过滤，合法的 m=video 会被摘成 port=0，
+ *  表现为对端完全没有视频。 */
+static codec_id_t xc_video_cid_name(const char *enc)
 {
     if (enc == NULL || enc[0] == '\0') return CODEC_NONE;
     size_t nlen = strlen(enc);
@@ -1803,13 +1805,22 @@ static codec_id_t xc_video_cid(const char *enc)
     if (ops->id != CODEC_H264 && ops->id != CODEC_VP9 &&
         ops->id != CODEC_VP8 && ops->id != CODEC_H265)
         return CODEC_NONE;
+    return ops->id;
+}
+
+/* 视频 codec 是否可双向处理（能作为 video_xcode 转码的一端）。
+ * 返回 CODEC_NONE 表示该编码名不能作为视频转码的一端。 */
+static codec_id_t xc_video_cid(const char *enc)
+{
+    codec_id_t c = xc_video_cid_name(enc);
+    if (c == CODEC_NONE) return CODEC_NONE;
     /* H.265：常见于“只透传 / 仅录制（H265→H264）”场景，只需要解码器；
      * 是否具备编码器由具体转码方向在 video_xcode_create 时决定并记录告警。 */
-    if (ops->id == CODEC_H265)
-        return codec_can_decode(ops->id) ? ops->id : CODEC_NONE;
-    if (!codec_can_decode(ops->id) || !codec_can_encode(ops->id))
+    if (c == CODEC_H265)
+        return codec_can_decode(c) ? c : CODEC_NONE;
+    if (!codec_can_decode(c) || !codec_can_encode(c))
         return CODEC_NONE;
-    return ops->id;
+    return c;
 }
 
 
@@ -1824,7 +1835,7 @@ int sdp_video_select(const char *sdp, size_t len, sdp_vsel_t *out)
     out->port = vm.port;
     for (int i = 0; i < vm.n; ++i) {
         if (vm.c[i].te) continue;
-        codec_id_t cid = xc_video_cid(vm.c[i].enc);
+        codec_id_t cid = xc_video_cid_name(vm.c[i].enc);
         if (cid == CODEC_NONE) continue;
         out->ok   = 1;
         out->pt   = vm.c[i].pt;
@@ -2609,29 +2620,47 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
     int v_rewrite = 0;
     int a_vidx = -1;
     if (av.found && bv.found && bv.port > 0) {
+        codec_id_t a_cid = CODEC_NONE, b_cid = CODEC_NONE;
+        const char *a_enc = NULL, *b_enc = NULL;
         for (int i = 0; i < av.n; ++i) {
             if (av.c[i].te) continue;
-            if (xc_video_cid(av.c[i].enc) != CODEC_NONE) {
+            a_cid = xc_video_cid_name(av.c[i].enc);
+            if (a_cid != CODEC_NONE) {
                 a_vidx = i;
+                a_enc = av.c[i].enc;
                 break;
             }
         }
-        int b_ok = 0;
         for (int i = 0; i < bv.n; ++i) {
             if (bv.c[i].te) continue;
-            if (xc_video_cid(bv.c[i].enc) != CODEC_NONE) {
-                b_ok = 1;
+            codec_id_t c = xc_video_cid_name(bv.c[i].enc);
+            if (c != CODEC_NONE) {
+                b_cid = c;
+                b_enc = bv.c[i].enc;
                 break;
             }
         }
-        if (a_vidx >= 0 && b_ok) v_rewrite = 1;
-        else vport_zero = 1;
+        if (a_cid != CODEC_NONE && b_cid != CODEC_NONE) {
+            /*  两侧同一 codec = 纯透传，本机不需要编解码器（无 FFmpeg 构建
+             *  也必须保留视频段）；只有两侧 codec 不同才依赖 video_xcode
+             *  的双向编解码能力，缺能力时才降级成纯音频。 */
+            if (a_cid == b_cid) {
+                v_rewrite = 1;
+            } else if (xc_video_cid(a_enc) != CODEC_NONE &&
+                       xc_video_cid(b_enc) != CODEC_NONE) {
+                v_rewrite = 1;
+            } else {
+                vport_zero = 1;
+            }
+        } else {
+            vport_zero = 1;
+        }
         if (vport_zero) {
             llog(LOG_WARN, "media",
                  "sdp_xc_answer_for_a: video rejected — A[found=%d port=%d "
-                 "n=%d a_vidx=%d] B[found=%d port=%d n=%d b_ok=%d]",
-                 av.found, av.port, av.n, a_vidx,
-                 bv.found, bv.port, bv.n, b_ok);
+                 "n=%d cid=%d enc=%s] B[found=%d port=%d n=%d cid=%d enc=%s]",
+                 av.found, av.port, av.n, (int)a_cid, a_enc ? a_enc : "-",
+                 bv.found, bv.port, bv.n, (int)b_cid, b_enc ? b_enc : "-");
         }
     } else {
         llog(LOG_INFO, "media",

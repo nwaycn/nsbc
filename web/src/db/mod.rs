@@ -53,11 +53,12 @@ pub use dialect::ha1_of;
 pub use ext::{ExtKeyRow, WebhookRow};
 #[allow(unused_imports)]
 pub use pbx_config::{
-    AiBackend, AiBackendCreate, AiBackendUpdate, DialplanRule, DialplanRuleCreate,
-    DialplanRuleUpdate, HaGroup, HaGroupCreate, HaGroupUpdate, IvrMenu, IvrMenuCreate,
-    IvrMenuUpdate, Queue, QueueCreate, QueueUpdate, Route, RouteCreate, RouteUpdate, SipProfile,
-    SipProfileCreate, SipProfileUpdate, Tenant, TenantCreate, TenantUpdate, TimeGroup,
-    TimeGroupCreate, TimeGroupUpdate,
+    AiBackend, AiBackendCreate, AiBackendUpdate, ConferenceRoom, ConferenceRoomCreate,
+    ConferenceRoomUpdate, DialplanRule, DialplanRuleCreate, DialplanRuleUpdate, HaGroup,
+    HaGroupCreate, HaGroupUpdate, IvrMenu, IvrMenuCreate, IvrMenuUpdate, Queue, QueueCreate,
+    QueueUpdate, Route, RouteCreate, RouteUpdate, SipProfile, SipProfileCreate,
+    SipProfileUpdate, Tenant, TenantCreate, TenantUpdate, TimeGroup, TimeGroupCreate,
+    TimeGroupUpdate,
 };
 #[allow(unused_imports)]
 pub use sip_entities::{
@@ -333,8 +334,10 @@ impl Db {
     }
 
     /// Ensure at least one enabled admin user exists in the web_users table.
-    /// Called at startup: checks whether an enabled=1 user already exists; injects
-    /// the default admin if not.
+    /// Called at startup / by the first-run setup wizard: when an admin row already has a
+    /// non-empty password_phc it is NEVER overwritten (the database is the authoritative
+    /// credential source — a password changed through the UI survives restarts).
+    /// Only an empty/missing PHC is seeded; ops emergency reset uses `NSBC_RESET_ADMIN=1`.
     /// Default password is read from the NSBC_DEFAULT_ADMIN_PW env var; "Admin123" if unset.
     /// PHC is pre-computed and passed in by the caller (Db does not depend on the auth module).
     pub async fn ensure_default_web_user(

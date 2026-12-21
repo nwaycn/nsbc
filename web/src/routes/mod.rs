@@ -6,6 +6,7 @@ pub mod billing;
 pub mod calls;
 pub mod cdrs;
 pub mod codecs;
+pub mod conferences;
 pub mod config;
 pub mod dialplan_apps;
 pub mod dialplan_rules;

@@ -231,6 +231,9 @@
               <el-option value="ivr:"       :label="t('ivr:<IVR> → BIZ voice menu')"></el-option>
               <el-option value="hangup"     :label="t('hangup → BIZ hangup')"></el-option>
             </el-option-group>
+            <el-option-group v-if="conferenceOptions.length" :label="t('— CONFERENCE —')">
+              <el-option v-for="o in conferenceOptions" :key="o.value" :value="o.value" :label="o.label"></el-option>
+            </el-option-group>
             <el-option-group :label="t('— LOCAL —')">
               <el-option value="local:ai"   :label="t('local:ai → 🤖 AI conversation (via the ai_backends table)')"></el-option>
             </el-option-group>
@@ -238,7 +241,8 @@
           <div class="text-xs text-slate-400 mt-1">
             <b>★ 设计解耦</b>：<b>{{ t('The target resource only drives routing') }}</b>{{ t(', the callee number transform (strip/${N}/dst_override) is configured on its own under "Dial Action" below. This avoids a cartesian explosion.') }}<br>
             <b>{{ t('e.g.') }}</b>：match=<code>^(\d{3,6})(\d{11})$</code>，target=gateway:all_trunks，<b>dst_override=${2}</b> → 外呼 捕获组2@all_trunks ✅<br>
-            <b>队列</b>：target=<code>queue:队列名</code>，按队列策略选成员振铃；strip/dst_override 不参与队列选路。
+            <b>队列</b>：target=<code>queue:队列名</code>，按队列策略选成员振铃；strip/dst_override 不参与队列选路。<br>
+            <b>会议</b>：target=<code>conference:房间名@profile</code>（profile 可省略），呼入命中后自动单腿接入该会议室（房间需先在“会议”页创建并下发）。
           </div>
         </el-form-item>
         <div class="grid grid-cols-2 gap-4">
@@ -581,6 +585,7 @@ const matchTestResult = ref(null); // null=未测试, true=能Match, false=不Ma
 const trunkOptions = ref([]);     // [{ value: 'trunk:xxx', label }]
 const gatewayOptions = ref([]);    // [{ value: 'gateway:xxx', label }]
 const queueOptions = ref([]);      // [{ value: 'queue:xxx', label }]
+const conferenceOptions = ref([]); // [{ value: 'conference:room@profile', label }]
 const trunkApiOk = ref(false);
 // Tenant下拉（tenant_id 外Key）
 const tenantOptions = ref([]);    // [{ id, tenant_name, enabled }]
@@ -638,6 +643,18 @@ async function fetchQueueOptions() {
       return { value: 'queue:' + q.name, label: `队列 ${q.name}（${n} 成员）` };
     });
   } catch (e) { /* 静默——/queues 503 时后端还没配 DB */ }
+}
+
+/* 会议室下拉（BIZ 路由：conference:<room>[@<profile>]）。
+ * 呼入命中该 target 后由 C 侧单腿接入会议，不产生 B 腿。 */
+async function fetchConferenceOptions() {
+  try {
+    const r = await API.get('/conferences?limit=500&offset=0');
+    conferenceOptions.value = (r.items || []).map(c => ({
+      value: `conference:${c.name}@${c.profile || 'default'}`,
+      label: `会议 ${c.name}（上限 ${c.max_members} 人${c.video ? ' · 视频' : ''}）`,
+    }));
+  } catch (e) { /* 静默——/conferences 503 或未启用时不影响拨号规则编辑 */ }
 }
 
 /* 本地按 profile 过滤 + 分 */
@@ -871,7 +888,7 @@ function onGlobalTenantChanged(e) {
   if (id !== scopeTenant.value) { scopeTenant.value = id; load(); }
 }
 onMounted(() => {
-  load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchTenants();
+  load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchConferenceOptions(); fetchTenants();
   window.addEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
 });
 onBeforeUnmount(() => window.removeEventListener('nsbc-tenant-changed', onGlobalTenantChanged));

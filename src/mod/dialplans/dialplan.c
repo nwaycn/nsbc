@@ -409,6 +409,10 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
                 (strncmp(route_part, "extension:", 10) == 0) ||
                 (strncmp(route_part, "queue:", 6) == 0) ||
                 (strncmp(route_part, "ivr:", 4) == 0) ||
+                /* ★ 会议：target="conference:<room>[@<profile>]" 是路由指令，
+                 * 不是被叫号码。若不在名单里，dst_number 会被覆盖成
+                 * "conference:board@default"，导致 CDR/呼叫记录的被叫号码错误。 */
+                (strncmp(route_part, "conference:", 11) == 0) ||
                 (strncmp(route_part, "hangup", 6) == 0);
             int no_apply = (r->strip == 0 && addprefix_sub[0] == '\0');
             if (no_apply && !is_route_pfx && route_part[0]) {

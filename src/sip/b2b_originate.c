@@ -12,6 +12,8 @@
 #include "log.h"
 #include "media_bridge.h"
 #include "media_codec.h"
+#include "conference.h"
+#include "conf_engine.h"
 #include "nsbc_id.h"
 #include "sip_profile.h"
 #include "uDS_client.h"
@@ -549,7 +551,8 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
          * &echo 现在有环回媒体实现：设置 relay->echo_mode=1，让两侧各自
          * 环回自己的 RTP peer（side→side），通话方听到自己回声。 */
         if (o->post_app == B2B_APP_PARK || o->post_app == B2B_APP_HANGUP
-            || o->post_app == B2B_APP_ECHO) {
+            || o->post_app == B2B_APP_ECHO
+            || o->post_app == B2B_APP_CONFERENCE) {
             int wait_ms = (o->timeout_ms > 0) ? o->timeout_ms : 60000;
             int waited = 0;
             while (waited < wait_ms) {
@@ -575,6 +578,65 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
             } else if (o->post_app == B2B_APP_HANGUP) {
                 llog(LOG_INFO, "b2b", "originate &hangup terminating callid=%s", b->callid);
                 b2b_terminate(c, 0);
+            } else if (o->post_app == B2B_APP_CONFERENCE) {
+                /* 外呼入会：等 relay 建好后把该腿直接接入会议（单腿，不桥接）。
+                 * 失败必须挂断这通外呼，并释放房间的 dial 并发计数。 */
+                nsbc_ctx_t *ctx = nsbc_get_ctx();
+                bridge_mgr_t *m = (ctx && ctx->bridge)
+                                  ? (bridge_mgr_t *)ctx->bridge : NULL;
+                rtp_relay_t *relay = NULL;
+                nsbc_sa_t peer_unused[2];
+                char err[128] = "";
+                int lrc = NSBC_NOENT, arc = NSBC_ERR;
+                long wait_ms = 2000;
+
+                if (ctx)
+                    cfg_get_int(ctx->cfg, "b2b.relay_wait_ms", &wait_ms, NULL);
+                if (wait_ms < 100)
+                    wait_ms = 2000;
+                for (long w = 0; m && !co->stopping && w < wait_ms; w += 50) {
+                    lrc = bridge_lookup_relay(m, c, &relay, peer_unused);
+                    if (lrc == NSBC_OK && relay)
+                        break;
+                    usleep(50000);
+                }
+                if (!m || lrc != NSBC_OK || !relay) {
+                    snprintf(err, sizeof(err), "relay not ready");
+                } else if (!o->conf_room || !o->conf_room[0]) {
+                    snprintf(err, sizeof(err), "conf_room missing");
+                } else {
+                    arc = conf_engine_attach(m, c, NULL, o->conf_room,
+                                             o->conf_ext, NULL,
+                                             b->answer, b->answer_len, 1,
+                                             err, sizeof(err));
+                    if (arc == NSBC_OK && o->conf_role)
+                        (void)conf_room_set_moderator(conf_global(), NULL,
+                                                      o->conf_room, c);
+                }
+                if (arc != NSBC_OK) {
+                    char extra[256];
+                    snprintf(extra, sizeof(extra),
+                             "\"ok\":false,\"cause\":\"%s\"",
+                             err[0] ? err : "attach-failed");
+                    conf_event_emit("CONF_DIAL_RESULT", NULL, o->conf_room,
+                                    o->to_uri, extra);
+                    llog(LOG_WARN, "b2b",
+                         "originate &conference attach failed: %s callid=%s",
+                         err, b->callid);
+                    b2b_terminate(c, 0);
+                    return NSBC_ERR;
+                }
+                {
+                    char extra[192];
+                    snprintf(extra, sizeof(extra),
+                             "\"ok\":true,\"role\":\"%s\"",
+                             o->conf_role ? "moderator" : "guest");
+                    conf_event_emit("CONF_DIAL_RESULT", NULL, o->conf_room,
+                                    o->to_uri, extra);
+                }
+                llog(LOG_INFO, "b2b",
+                     "originate &conference attached room=%s ext=%s callid=%s",
+                     o->conf_room, o->conf_ext ? o->conf_ext : "-", b->callid);
             } else { /* B2B_APP_ECHO */
                 nsbc_ctx_t *ctx = nsbc_get_ctx();
                 if (ctx && ctx->bridge) {

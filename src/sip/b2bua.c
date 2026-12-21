@@ -22,6 +22,8 @@
 #include "location_db.h"    /* WS 断线宽限：按 AoR 查最新 ws_conn 重绑 */
 #include "media_bug.h"
 #include "media_bridge.h"   /* REQ-ORIGINATE-003 &echo: bridge_lookup_relay + rtp_relay_set_echo */
+#include "conf_engine.h"    /* 会议腿：local_media 接通后接入会议引擎 */
+#include "conference.h"     /* 会议 SDP 能力裁剪 / 房间配置查询 */
 #include "srtp_session.h"   /* ★ HA P3-3: nsbc_srtp_session_create / get_material */
 #include "media_codec.h"    /* codec_registry_find_name — codec 名称 → PT/CR 映射 */
 #include "playback_engine.h"  /* ringback app：LEG_CONFIRMED 接通点自动停放音 */
@@ -869,6 +871,10 @@ static void call_destroy(b2b_call_t *c)
     /* IVR 会话回收：IVR 菜单会话持有 profile 堆快照，必须随呼叫释放
      * （否则每通 IVR 泄漏一份快照 + 活跃表残留悬垂 call_key）。 */
     ivr_glue_call_cleanup(c);
+    /* 会议腿：先摘成员（等 relay 在途 feed 回调退出），再走 bridge 释放。
+     * conf_engine_detach 内部会调用 conf_room_leave。 */
+    if (c->conf_attached || c->conf_room[0])
+        conf_engine_detach(c);
     /* SIP Profile active_calls 对称递减（handle_new_invite 归属时 +1 配对）。
      * ★ 注意：不能在这里置 c->prof=NULL —— 后面 g_end_hooks / on_end / b2b_emit_cdr(END)
      * 都要读 c->prof->name 发事件。真正的 NULL 赋值在 mem_obj_release 之前。 */
@@ -2700,6 +2706,15 @@ static void maybe_restart_media(b2b_call_t *c,
     b2b_core_t *co = c->core;
     if (!co->cfg.media)
         return;
+    /* 会议单腿：没有 B 腿 SDP，re-INVITE 后只需按新 offer 刷新引擎侧
+     * PT→codec 映射与出向 PT（bridge_confirm 不适用于 local_media）。 */
+    if (c->local_media && c->conf_room[0] && conf_engine_is_conf(c)) {
+        const char *sdp = (sdp0 && len0) ? sdp0 : ((sdp1 && len1) ? sdp1 : NULL);
+        size_t len = (sdp0 && len0) ? len0 : len1;
+        if (sdp && len)
+            (void)conf_engine_refresh_pt((void *)c, sdp, len);
+        return;
+    }
     if (!sdp0 || !len0 || !sdp1 || !len1)
         return;
 
@@ -6726,7 +6741,27 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
         : (c->prof && c->prof->external_rtp_ip[0]) ? c->prof->external_rtp_ip
         : (co->cfg.external_rtp_ip && co->cfg.external_rtp_ip[0]) ? co->cfg.external_rtp_ip
         : co->cfg.external_sip_ip;  /* 允许 NULL */
-    if (nat_rtp_ip && nat_rtp_ip[0] && a->offer_len) {
+    /* ★ B 腿目标在私网（同为内网端点）→ 跳过本层 NAT 改写：
+     * offer_hook 已按"对端内网 → 通告 local_ip"写好 SDP，这里再改回
+     * 公网映射会让 B 端又把 RTP 发往公网 IP，家宽/企业网关不做 hairpin
+     * → 包到不了 nsbcd，latch 学不到地址 → 双向静音。 */
+    int b_dst_private = 0;
+    {
+        char b_dst_ip[INET6_ADDRSTRLEN] = "";
+        if (b->dst.ss.ss_family == AF_INET) {
+            inet_ntop(AF_INET,
+                      &((const struct sockaddr_in *)&b->dst.ss)->sin_addr,
+                      b_dst_ip, sizeof(b_dst_ip));
+            b_dst_private = b2b_is_private_ip(b_dst_ip);
+        }
+        if (b_dst_private && nat_rtp_ip && nat_rtp_ip[0]) {
+            llog(LOG_INFO, "b2b",
+                 "bridge: B 腿目标 %s 在私网 → 跳过 b2b 层 NAT SDP 改写"
+                 "（nat=[%s] 仅用于公网对端）",
+                 b_dst_ip, nat_rtp_ip);
+        }
+    }
+    if (!b_dst_private && nat_rtp_ip && nat_rtp_ip[0] && a->offer_len) {
         /* 确保 rewritten 有当前 out_sdp 的完整拷贝（offer_hook 可能没写 rewritten） */
         if (out_sdp != rewritten)
             memcpy(rewritten, out_sdp, out_sdp_len);
@@ -7530,10 +7565,81 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
             call_destroy(c);
             return;
         }
+        /* 会议媒体端点必须自己宣告能力集（文档 §4.3）：只保留引擎可
+         * 解码/编码的 codec，避免客户端发 H.263/G.729 等无法处理的内容。
+         * 放在拷贝 a->answer 之前，保证后续 re-INVITE 用同一份 SDP。 */
+        if (c->conf_room[0]) {
+            char filtered[B2B_SDP_MAX];
+            char alw_v[16] = "";
+            const conf_room_t *rcfg =
+                conf_room_get_by_name(conf_global(), c->conf_room);
+            if (rcfg && rcfg->video) {
+                if (strcasecmp(rcfg->video_codec, "h265") == 0)
+                    snprintf(alw_v, sizeof(alw_v), "H265");
+                else if (strcasecmp(rcfg->video_codec, "vp8") == 0)
+                    snprintf(alw_v, sizeof(alw_v), "VP8");
+                else if (strcasecmp(rcfg->video_codec, "vp9") == 0)
+                    snprintf(alw_v, sizeof(alw_v), "VP9");
+                else
+                    snprintf(alw_v, sizeof(alw_v), "H264");
+            }
+            int fn = conf_sdp_filter(ans, (size_t)n,
+                                     "PCMA,PCMU,telephone-event",
+                                     alw_v, filtered, sizeof(filtered));
+            if (fn > 0) {
+                memcpy(ans, filtered, (size_t)fn);
+                ans[fn] = '\0';
+                n = fn;
+            } else {
+                llog(LOG_WARN, "b2b",
+                     "conference sdp filter failed rc=%d room=%s (keep ASIS)",
+                     fn, c->conf_room);
+            }
+            /* 视频能不能进会议只看这三件事：对端是否带 m=video、房间 video
+             * 开关是否打开、房间 video_codec 是否与该 PT 的 rtpmap 匹配。
+             * 任一不满足这里会把整段 m=video 从 answer 里删掉（音频照常）。 */
+            llog(LOG_INFO, "b2b",
+                 "conference sdp room=%s offer_video=%d room_video=%d "
+                 "video_codec=%s allowed_video=[%s] answer_video=%d",
+                 c->conf_room, strstr(a->offer, "m=video") ? 1 : 0,
+                 rcfg ? rcfg->video : -1,
+                 rcfg ? rcfg->video_codec : "-", alw_v,
+                 strstr(ans, "m=video") ? 1 : 0);
+        }
         if ((size_t)n < sizeof(a->answer)) {
             memcpy(a->answer, ans, (size_t)n);
             a->answer[(size_t)n] = '\0';
             a->answer_len = (size_t)n;
+        }
+        /* ★ 会议腿：媒体就绪后接入会议引擎（混音 + 控制面入会）。
+         * 失败必须在 200 OK 之前拒绝：PIN 错→403，锁定/满员→486/503。 */
+        if (c->conf_room[0]) {
+            char cerr[128];
+            int crc = conf_engine_attach(co->cfg.media_ud, c, c->conf_tenant,
+                                         c->conf_room,
+                                         c->orig_number[0] ? c->orig_number
+                                                           : c->dst_number,
+                                         c->conf_pin,
+                                         a->offer, a->offer_len, 0,
+                                         cerr, sizeof(cerr));
+            if (crc != NSBC_OK) {
+                int code = (crc == NSBC_AUTH || crc == NSBC_PERM_DENIED) ? 403
+                         : (crc == NSBC_NOENT) ? 404
+                         : (crc == NSBC_NOSPC || crc == NSBC_BUSY) ? 486
+                         : 488;
+                llog(LOG_WARN, "b2b",
+                     "conference attach failed rc=%d (%s) room=%s → %d",
+                     crc, cerr, c->conf_room, code);
+                c->a_final = (uint8_t)code;
+                respond_txn(co, t, code, NULL, NULL, NULL, 0);
+                a->state = LEG_TERMINATED;
+                add_atomic(&co->failed, 1);
+                call_destroy(c);
+                return;
+            }
+            c->conf_attached = 1;
+            llog(LOG_INFO, "b2b", "conference attached room=%s callid=%s",
+                 c->conf_room, a->callid);
         }
         /* IVR 按 200 OK 应答后的正常通话处理（提示音/收号都在 answer 之后），
          * 转分机由 IVR glue 发 REFER 给主叫话机完成（RFC3515），这里不做特殊分支。 */
@@ -7584,6 +7690,43 @@ static void handle_indialog_invite(b2b_call_t *c, int leg, sip_txn_t *t,
     b2b_leg_t *l = &c->leg[leg];
     int other = leg ^ 1;
     b2b_leg_t *o = &c->leg[other];
+    /* ★ 单腿本地媒体（会议 3500 / AI / IVR）：没有 B 腿，下面
+     * "对端腿必须 CONFIRMED" 的校验恒不成立 → 每个 re-INVITE 都回 491。
+     * 现场：nsip 客户端 hold/resume 与 re-anchor 全部 491
+     * （HoldStateChanged ok:false reason:"491"），重新锚定后媒体被挂起。
+     * 单腿场景本地终结：刷新 relay A 侧媒体目标 → 用已通告的 SDP 回 200 OK。 */
+    if (c->local_media) {
+        b2b_leg_t *a0 = &c->leg[0];
+        if (!sip_upd_begin(&l->guard)) {
+            respond_txn(co, t, 491, NULL, NULL, NULL, 0);
+            return;
+        }
+        leg_txn_store(&l->srv_txn, t);
+        txn_set_ud(t, c);
+        txn_set_tu(t, b2b_server_tu); /* re-INVITE 2xx 无 ACK：Timer H */
+        if (m->body.len) {
+            if (m->body.len > B2B_SDP_MAX) {
+                sip_upd_end(&l->guard);
+                leg_txn_store(&l->srv_txn, NULL);
+                respond_txn(co, t, 488, NULL, NULL, NULL, 0);
+                return;
+            }
+            memcpy(l->offer, m->body.p, m->body.len);
+            l->offer_len = m->body.len;
+            /* 客户端换本地 RTP 端口（re-anchor）→ 混音/AI 回送改发新端口 */
+            if (co->cfg.media_ud)
+                (void)bridge_local_update(c, l->offer, l->offer_len,
+                                          co->cfg.media_ud);
+        }
+        if (co->cfg.sess_timer_enabled)
+            sess_timer_on_refresh_received(co, c, leg);
+        respond_a(c, 200, a0->answer, a0->answer_len);
+        sip_upd_end(&l->guard);
+        llog(LOG_INFO, "b2b",
+             "local_media: re-INVITE 本地终结 callid=%s offer=%zu answer=%zu",
+             a0->callid, l->offer_len, a0->answer_len);
+        return;
+    }
     if (o->state != LEG_CONFIRMED) {
         respond_txn(co, t, 491, NULL, NULL, NULL, 0);
         return;
@@ -8563,6 +8706,40 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         obs_event(6, "SIP_UPDATE",
             "call_id=%s leg=%d sdp=%d",
             c->leg[0].callid, leg, m->body.len > 0 ? 1 : 0);
+        /* ★ 单腿本地媒体（会议/AI/IVR）：UPDATE 同样本地终结 —— 无 B 腿，
+         * 下面的对端腿状态校验恒不成立 → 恒 491（会话刷新/hold 失败）。 */
+        if (c->local_media) {
+            b2b_leg_t *a0 = &c->leg[0];
+            if (!sip_upd_begin(&l->guard)) {
+                call_unlock(c);
+                call_put(c);
+                respond_txn(co, t, 491, NULL, NULL, NULL, 0);
+                return;
+            }
+            txn_set_ud(t, c);
+            txn_set_tu(t, b2b_server_tu);
+            if (m->body.len && m->body.len <= B2B_SDP_MAX) {
+                memcpy(l->offer, m->body.p, m->body.len);
+                l->offer_len = m->body.len;
+                if (co->cfg.media_ud)
+                    (void)bridge_local_update(c, l->offer, l->offer_len,
+                                              co->cfg.media_ud);
+            }
+            if (co->cfg.sess_timer_enabled &&
+                sip_hdr_get(m, SIP_H_SESSION_EXPIRES))
+                sess_timer_on_refresh_received(co, c, leg);
+            respond_txn(co, t, 200, NULL,
+                        a0->answer_len ? "Content-Type: application/sdp\r\n"
+                                       : NULL,
+                        a0->answer_len ? a0->answer : NULL, a0->answer_len);
+            sip_upd_end(&l->guard);
+            llog(LOG_INFO, "b2b",
+                 "local_media: UPDATE 本地终结 callid=%s answer=%zu",
+                 a0->callid, a0->answer_len);
+            call_unlock(c);
+            call_put(c);
+            return;
+        }
         /* UPDATE 可在 EARLY 或 CONFIRMED 状态发送（RFC 3311） */
         if (o->state != LEG_CONFIRMED && o->state != LEG_EARLY) {
             call_unlock(c);

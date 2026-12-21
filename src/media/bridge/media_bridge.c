@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #endif
 #include "media_bridge.h"
+#include "conf_engine.h"  /* 会议腿视频 tap / DTMF 主持人指令入口 */
 #include "b2bua.h"        /* b2b_call_t.muted[] + .ivr_sess — uuid_mute + DTMF→IVR 入口 */
 #include "sip_profile.h"  /* sip_profile_t.enable_precondition — RFC 3312 gate 守卫 */
 #include "sdp.h"
@@ -1411,6 +1412,12 @@ packet_ready:
                 ++r->drops;
                 continue;
             }
+            /*  会议腿视频 tap：conf_engine_attach 打开后才走这里。
+             *  只挑动态 PT（>=96）：会议视频一律动态 PT，音频 G.711/G.722
+             *  不进入该分支，热路径只多读一个字节 + 一次比较。 */
+            if (r->node && r->node->conf_video && pkt.pt >= 96 &&
+                r->node->call)
+                conf_engine_video_in(r->node->call, side, buf, (size_t)n);
             /*  REQ-VQ-001：RTP seq-gap 丢包计数——按 SSRC 分槽
              * 多 SSRC（audio + rejected video 交替）不再互相污染。
              * relay_cb 单线程写 primed/ssrc/last_seq（无原子），
@@ -1540,7 +1547,10 @@ packet_ready:
                         /* dtmf_rx 去重通过（首个 end-of-event 包或状态转移）→ 喂 IVR */
                         if (b2b_call_is_alive(r->node->call)) {
                             b2b_call_t *call = (b2b_call_t *)r->node->call;
-                            if (call->ivr_sess) {
+                            if (call->conf_room[0]) {
+                                /* 会议主持人指令：*1 静音 / *3 锁房 / *4 录音 */
+                                (void)conf_engine_dtmf(call, ev.digit);
+                            } else if (call->ivr_sess) {
                                 /* 统一走 IVR glue：状态机 + 终态动作（转接/挂机）+ 会话回收 */
                                 int rc = ivr_glue_on_dtmf(call, ev.digit);
                                 static __thread int di_cnt = 0;
@@ -2897,6 +2907,53 @@ static int mb_ipv4_is_private(const char *ip)
     return 0;
 }
 
+/* 某条腿对端的信令源 IP（0=A / 1=B）。非 b2b 呼叫 / 非 IPv4 → 空串。
+ * 与 offer_hook / answer_hook 既有 NAT 兜底同口径：
+ * b2b_call_is_alive 先校验 call_key 没被释放，再读 leg[].dst。 */
+static void mb_leg_sip_peer_ip(void *call, int leg, char *out, size_t outsz)
+{
+    b2b_call_t *bc;
+    if (!out || outsz == 0)
+        return;
+    out[0] = '\0';
+    if (!call || (leg != 0 && leg != 1))
+        return;
+    bc = b2b_call_is_alive(call) ? (b2b_call_t *)call : NULL;
+    if (!bc || bc->leg[leg].dst.ss.ss_family != AF_INET)
+        return;
+    inet_ntop(AF_INET,
+              &((const struct sockaddr_in *)&bc->leg[leg].dst.ss)->sin_addr,
+              out, outsz);
+}
+
+/* SDP c= / ICE candidate 通告给某条腿的媒体地址。
+ * 原实现一律用 profile.external_rtp_ip（SBC 在 NAT 后的公网映射），同一份
+ * 地址也被通告给内网端点：内网端点按 SDP 把 RTP 发往公网 IP，家宽/企业
+ * 网关普遍不做 RTP 端口映射/hairpin → 包到不了 nsbcd，comedia latch 学不到
+ * 真实地址，服务器也不回包 → 双向静音（现场：LAN 内 nsip 客户端呼叫
+ * 3500 会议，nsbcd 侧 relay 始终 latched[0]=0，客户端 recv=0）。
+ * 规则：该腿对端的信令源是私网（内网直达）→ 通告 local_ip；
+ *       对端在公网 → 保持 external_rtp_ip（NAT 场景必需）。 */
+static const char *mb_sdp_adv_ip(const bridge_mgr_t *m, const cnode_t *e,
+                                 int side)
+{
+    const char *local = m->cfg.local_ip;
+    char peer[64] = "";
+    mb_leg_sip_peer_ip(e ? e->call : NULL, side, peer, sizeof(peer));
+    if (local && local[0] && peer[0] && mb_ipv4_is_private(peer)) {
+        if (e && e->external_rtp_ip[0]) {
+            static __thread int adv_diag = 0;
+            if (adv_diag++ < 8)
+                llog(LOG_INFO, "media",
+                     "SDP_ADV_IP side=%d peer=%s 内网 → 通告 local_ip=%s"
+                     "（忽略 external_rtp_ip=%s）",
+                     side, peer, local, e->external_rtp_ip);
+        }
+        return local;
+    }
+    return (e && e->external_rtp_ip[0]) ? e->external_rtp_ip : local;
+}
+
 static cnode_t *entry_get(bridge_mgr_t *m, void *call)
 {
     br_shard_t *s = &m->sh[ptr_shard(call)];
@@ -3327,7 +3384,7 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
     if (!is_bypass && dir != MB_SDP_WS && e->relay)
         rewrite_vport = rtp_relay_video_port(e->relay, 1);
     int n = bridge_rewrite_sdp(in, inlen, out, outsz,
-                               (e->external_rtp_ip[0]) ? e->external_rtp_ip : m->cfg.local_ip,
+                               mb_sdp_adv_ip(m, e, 1),
                                rewrite_port, rewrite_vport, dir);
     llog(LOG_INFO, "media",
          "REWRITE_CALL: rewrite_port=%u video_port=%u dir=%d mode=%d is_bypass=%d a_ws=%d b_ws=%d n=%d",
@@ -3393,6 +3450,7 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
             const dtls_cfg_t *dcp =
                 dtls_server_cfg((const dtls_server_t *)e->dtls[1]);
             char ice_extra[352];
+            const char *adv_ip = mb_sdp_adv_ip(m, e, 1);
             int ne = snprintf(ice_extra, sizeof(ice_extra),
                      "a=ice-ufrag:%s\r\n"
                      "a=ice-pwd:%s\r\n"
@@ -3400,8 +3458,7 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
                      "a=setup:actpass\r\n"
                      "a=candidate:1 1 udp 2113937151 %s %u typ host\r\n",
                      dcp->ice_ufrag, dcp->ice_pwd, dcp->fp_sha256,
-                     e->external_rtp_ip[0] ? e->external_rtp_ip
-                                           : (m->cfg.local_ip ? m->cfg.local_ip : "0.0.0.0"),
+                     adv_ip ? adv_ip : "0.0.0.0",
                      (unsigned)ports.b_rtp);
             if (ne <= 0 || (size_t)ne >= sizeof(ice_extra)) {
                 llog(LOG_WARN, "dtls", "offer ice_extra truncated ne=%d", ne);
@@ -3550,6 +3607,22 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
 
     admit_ssrc_from_sdp(e->relay, 0, offer, offer_len);
 
+    /*  单腿本地媒体的视频 PT 登记（会议 SFU 必需）：
+     *  - relay 靠 video_pt_allowed 区分视频/音频，避免把 H264 当音频转码；
+     *  - conf_engine_video_in 也用同一份协商结果对照（见 conf_engine.c）；
+     *  - vid_feed_pt 供录制/抓图旁路使用。 */
+    {
+        uint8_t vpts[8];
+        int vn = sdp_extract_video_codecs(offer, offer_len, vpts, 8);
+        if (vn > 0) {
+            e->video_pt_allowed_count[0] = vn;
+            memcpy(e->video_pt_allowed[0], vpts, (size_t)vn);
+            e->vid_feed_pt_n[0] = vn;
+            memcpy(e->vid_feed_pt[0], vpts, (size_t)vn);
+            e->neg_v_valid = 1;
+        }
+    }
+
     if (e->a_ip[0]) {
         nsbc_sa_t sa;
         if (nsbc_sa_from(&sa, e->a_ip, e->a_port, AF_UNSPEC) == NSBC_OK)
@@ -3582,8 +3655,7 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
     }
 
     int n = bridge_rewrite_sdp(offer, offer_len, out, outsz,
-                               e->external_rtp_ip[0] ? e->external_rtp_ip
-                                                     : m->cfg.local_ip,
+                               mb_sdp_adv_ip(m, e, 0),
                                ports.a_rtp, ports.a_vrtp, MB_SDP_ASIS);
     if (n < 0) return NSBC_NOSPC;
     llog(LOG_INFO, "media",
@@ -3591,6 +3663,51 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
          call_key, (unsigned)ports.a_rtp, (unsigned)ports.b_rtp,
          e->a_ip[0] ? e->a_ip : "(null)", (unsigned)e->a_port, n);
     return n;
+}
+
+/*  单腿本地媒体：对话内 re-INVITE/UPDATE（hold/resume、客户端重新锚定
+ *  本地 RTP 端口）后刷新 relay 的 A 侧媒体目标。
+ *  原先 local_media 呼叫对入向 re-INVITE 一律回 491，客户端 hold 失败；
+ *  即使放行，混音/AI 回送也还发往旧端口 → 恢复后单向无声。
+ *  sdp 为客户端本次 offer：c=/m= 给出新的接收地址与端口。
+ *  hold（m= 端口 0 或 c=0.0.0.0）不更新，保留原目标（latch 仍可纠正）。 */
+int bridge_local_update(void *call_key, const char *sdp, size_t sdp_len,
+                        void *ud)
+{
+    bridge_mgr_t *m = ud;
+    cnode_t *e;
+    char ip[64] = "";
+    uint16_t port = 0;
+    sdp_vsel_t va;
+
+    if (!m || !call_key || !sdp || !sdp_len)
+        return NSBC_INVAL;
+    e = entry_get(m, call_key);
+    if (!e || !e->relay)
+        return NSBC_NOENT;
+
+    memset(&va, 0, sizeof(va));
+    parse_media_addr(sdp, sdp_len, ip, sizeof(ip), &port);
+    /* c=0.0.0.0（legacy hold）与 m= 端口 0 都不代表可用接收地址 */
+    if (!ip[0] || port == 0 || strcmp(ip, "0.0.0.0") == 0) {
+        llog(LOG_INFO, "media",
+             "local_update: call=%p hold/无媒体地址 ip=%s port=%u（保持原目标）",
+             call_key, ip[0] ? ip : "(null)", (unsigned)port);
+        return NSBC_OK;
+    }
+    snprintf(e->a_ip, sizeof(e->a_ip), "%s", ip);
+    e->a_port = port;
+
+    nsbc_sa_t sa;
+    if (nsbc_sa_from(&sa, ip, port, AF_UNSPEC) == NSBC_OK)
+        rtp_relay_set_peer_a(e->relay, &sa);
+    if (sdp_video_select(sdp, sdp_len, &va) && va.port > 0 &&
+        nsbc_sa_from(&sa, ip, (uint16_t)va.port, AF_UNSPEC) == NSBC_OK)
+        rtp_relay_set_peer_video(e->relay, 0, &sa);
+    llog(LOG_INFO, "media",
+         "local_update: call=%p a_ip=%s a_port=%u vport=%u",
+         call_key, ip, (unsigned)port, (unsigned)va.port);
+    return NSBC_OK;
 }
 
 int bridge_answer_hook(void *call, const char *in, size_t inlen,
@@ -3777,7 +3894,7 @@ int bridge_answer_hook(void *call, const char *in, size_t inlen,
     if (!a_bypass && adir != MB_SDP_WS && e->relay)
         a_rewrite_vport = rtp_relay_video_port(e->relay, 0);
     int n = bridge_rewrite_sdp(in, inlen, out, outsz,
-                               (e->external_rtp_ip[0]) ? e->external_rtp_ip : m->cfg.local_ip,
+                               mb_sdp_adv_ip(m, e, 0),
                                a_rewrite_port, a_rewrite_vport, adir);
     if (n < 0) return NSBC_NOSPC;
     llog(LOG_INFO, "media",
@@ -3915,6 +4032,7 @@ int bridge_answer_hook(void *call, const char *in, size_t inlen,
         const dtls_cfg_t *dcp =
             dtls_server_cfg((const dtls_server_t *)e->dtls[0]);
         char ice_extra[352];
+        const char *adv_ip = mb_sdp_adv_ip(m, e, 0);
         int ne = snprintf(ice_extra, sizeof(ice_extra),
                  "a=ice-ufrag:%s\r\n"
                  "a=ice-pwd:%s\r\n"
@@ -3922,8 +4040,7 @@ int bridge_answer_hook(void *call, const char *in, size_t inlen,
                  "a=setup:passive\r\n"
                  "a=candidate:1 1 udp 2113937151 %s %u typ host\r\n",
                  dcp->ice_ufrag, dcp->ice_pwd, dcp->fp_sha256,
-                 e->external_rtp_ip[0] ? e->external_rtp_ip
-                                       : (m->cfg.local_ip ? m->cfg.local_ip : "0.0.0.0"),
+                 adv_ip ? adv_ip : "0.0.0.0",
                  (unsigned)ports.a_rtp);
         if (ne <= 0 || (size_t)ne >= sizeof(ice_extra)) {
             llog(LOG_WARN, "dtls", "answer ice_extra truncated ne=%d", ne);
@@ -4100,8 +4217,7 @@ int bridge_offer_hook_rev(void *call, const char *in, size_t inlen,
      * 两端直连绕过 SBC，转码与录音同时失效。dir=ASIS 只改端口/c=。 */
     {
         int rn = bridge_rewrite_sdp(in, inlen, out, outsz,
-                                    (e->external_rtp_ip[0]) ? e->external_rtp_ip
-                                                            : m->cfg.local_ip,
+                                    mb_sdp_adv_ip(m, e, 0),
                                     rtp_relay_port(e->relay, 0),
                                     rtp_relay_video_port(e->relay, 0),
                                     MB_SDP_ASIS);
@@ -4185,8 +4301,7 @@ int bridge_answer_hook_rev(void *call, const char *in, size_t inlen,
     /* 回给 B 的 answer 先锚定到 relay 的 B 侧端口（对称于正向 answer → A
      * 用 a_rtp），否则 B 会把远端地址改成 A，re-INVITE 后绕过 SBC。 */
     int rn = bridge_rewrite_sdp(in, inlen, out, outsz,
-                                (e->external_rtp_ip[0]) ? e->external_rtp_ip
-                                                        : m->cfg.local_ip,
+                                mb_sdp_adv_ip(m, e, 1),
                                 rtp_relay_port(e->relay, 1),
                                 rtp_relay_video_port(e->relay, 1),
                                 MB_SDP_PLAIN);
@@ -4373,8 +4488,7 @@ int bridge_register_call(bridge_mgr_t *m, void *call_key,
  * ====================================================================== */
 int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
                     const void *payload, size_t len, uint8_t pt,
-                    uint32_t ssrc, uint16_t *seq, uint32_t *ts, uint32_t ts_inc)
-{
+                    uint32_t ssrc, uint16_t *seq, uint32_t *ts, uint32_t ts_inc){
     if (!m || !call_key || !payload || len == 0 || leg < 0 || leg > 1) return -EINVAL;
 
     rtp_relay_t *r = NULL;
@@ -4433,6 +4547,66 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
         *ts  = ts_cur + ts_inc;
     }
     return ret;
+}
+
+/* ======================================================================
+ * 会议视频回送（conf_engine）：整包 RTP 注入到指定腿
+ *
+ * 与 bridge_send_raw 的差异：
+ *   - 保留调用方组好的完整 RTP 包（PT/marker/时间戳/分片语义不变）
+ *   - 走该腿的视频 fd（明文腿 fd_vrtp，WebRTC BUNDLE 腿回退 fd_rtp）
+ *   - 目标地址用 relay_video_dst_sel（含 NAT 回退与 comedia latch）
+ *   - SRTP 腿自动 protect
+ * 返回 sendto 字节数；<0 表示失败（-ENODEV 未 latch / 无 relay）。
+ * ====================================================================== */
+int bridge_send_video(bridge_mgr_t *m, void *call_key, int leg,
+                      const void *rtp_pkt, size_t len)
+{
+    rtp_relay_t *r = NULL;
+    nsbc_sa_t peer[2];
+    const nsbc_sa_t *dst;
+    uint8_t buf[RELAY_BUF];
+    size_t slen;
+    int dst_side, ofd;
+
+    if (!m || !call_key || !rtp_pkt || len < 12 || leg < 0 || leg > 1)
+        return -EINVAL;
+    if (bridge_lookup_relay(m, call_key, &r, peer) != NSBC_OK || !r)
+        return -ENODEV;
+
+    dst_side = 1 - leg;
+    if (r->node && r->node->local_media)
+        dst_side = 0;
+
+    dst = relay_video_dst_sel(r, dst_side);
+    if (!dst || dst->ss.ss_family == AF_UNSPEC || dst->len == 0)
+        return -ENODEV;
+    if (len + 128 > sizeof(buf))
+        return -EMSGSIZE;
+
+    memcpy(buf, rtp_pkt, len);
+    slen = len;
+    if (r->srtp[dst_side]) {
+        if (nsbc_srtp_protect_rtp(r->srtp[dst_side], buf, &slen,
+                                  sizeof(buf)) != NSBC_OK)
+            return -EIO;
+    }
+    ofd = (r->fd_vrtp[dst_side] >= 0) ? r->fd_vrtp[dst_side]
+                                      : r->fd_rtp[dst_side];
+    return (int)sendto(ofd, buf, slen, MSG_NOSIGNAL,
+                       (const struct sockaddr *)&dst->ss, dst->len);
+}
+
+int bridge_enable_conf_video(bridge_mgr_t *m, void *call_key, int on)
+{
+    cnode_t *e;
+    if (!m || !call_key)
+        return NSBC_INVAL;
+    e = entry_get(m, call_key);
+    if (!e)
+        return NSBC_NOENT;
+    __atomic_store_n(&e->conf_video, on ? 1 : 0, __ATOMIC_RELEASE);
+    return NSBC_OK;
 }
 
 /* REQ-AI-001：rec_feed_fn 动态 hook 注册。

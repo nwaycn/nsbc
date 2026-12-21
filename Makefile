@@ -139,10 +139,13 @@ SRC_DIRS := $(shell find src -type d)
 #                         must be kept (core/moat_bridge/obs_control hard-depend on codec_registry_*/transcode_*)
 #   src/media/playback_engine.c — ghost file (old location)，远程服务器残留
 #   src/media/play/player.c — 旧播放器链已被 src/media/play/snd_file.c 完全替代，排除
+#   src/media/mix/video_mixer.c — 依赖 libavcodec/libswscale（主程序不链接 FFmpeg），
+#                                 合屏接入后由 av 模块链接，当前排除避免链接失败
 SRCS_CORE ?= $(shell find src -name '*.c' ! -name 'nsbc_cli.c' \
               ! -path 'src/mod/*' ! -path 'src/media/rec/*' \
               ! -path 'src/db/*' ! -path 'src/media/codec/g*.c' \
               ! -path 'src/media/playback_engine.c' \
+              ! -path 'src/media/mix/video_mixer.c' \
               ! -path 'src/media/play/player.c')
 # default hand-picked STATIC modules (fallback when no configure)
 # note: intentionally excludes src/mod/codecs/*——codecs go DYNAMIC, g711.c hard-linked separately into main binary
@@ -199,7 +202,9 @@ SRCS_BASE := $(sort $(SRCS_CORE) \
 # cdr_wal.c INTENTIONALLY kept —— billing STATIC module depends on it
 # src/media/playback* — ghost file exclusion (remote servers may have old version residue)
 # $(PLAYBACK_DYN_ENTRY) — DYNAMIC module entry, prevent accidental STATIC link
-SRCS_BASE := $(filter-out src/db/%.c src/media/playback% $(PLAYBACK_DYN_ENTRY),$(SRCS_BASE))
+SRCS_BASE := $(filter-out src/db/%.c src/media/playback% \
+                         src/media/mix/video_mixer.c \
+                         $(PLAYBACK_DYN_ENTRY),$(SRCS_BASE))
 
 # vendored bcg729 —— compile into mod_codecs.so, no longer into nsbcd
 BCG729_SRCS := $(wildcard 3rd/bcg729/src/*.c)
