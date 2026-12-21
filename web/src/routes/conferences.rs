@@ -44,6 +44,8 @@ where C: CoreApi + Clone + 'static,
         .route("/conferences/:id/floor", post(floor_body::<C>))
         .route("/conferences/:id/transfer", post(transfer::<C>))
         .route("/conferences/:id/dial", post(dial::<C>))
+        .route("/conferences/:id/room_type",
+            get(room_type::<C>).post(set_room_type::<C>))
         .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()))
 }
 
@@ -239,6 +241,8 @@ fn parse_room_head(line: &str) -> serde_json::Value {
     let mut locked = false;
     let mut mix = String::new();
     let mut video = String::new();
+    let mut room_type = String::new();
+    let mut caps = 0i64;
     for tok in line.split_whitespace() {
         let Some((k, v)) = tok.split_once('=') else { continue };
         match k {
@@ -253,6 +257,9 @@ fn parse_room_head(line: &str) -> serde_json::Value {
             "locked" => locked = v == "1" || v.eq_ignore_ascii_case("true"),
             "mix" => mix = v.to_string(),
             "video" => video = v.to_string(),
+            // C 侧 render_members 头部的房间类型与能力位（1=SFU 2=MCU）
+            "room_type" | "type" => room_type = v.to_string(),
+            "caps" => caps = v.parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -264,6 +271,8 @@ fn parse_room_head(line: &str) -> serde_json::Value {
         "locked": locked,
         "mix": mix,
         "video": video,
+        "room_type": room_type,
+        "caps": caps,
     })
 }
 
@@ -502,6 +511,71 @@ pub struct DialBody {
     pub uri:  String,
     #[serde(default)]
     pub role: String,
+}
+
+// ===================================================================
+// 房间类型（voice / sfu / mcu）实时切换
+//   与 UI 的三选一语义一致；内部仍落到 C 侧 video + video_mode
+//   （none / sfu / layout），不断呼叫、不重新协商 SDP。
+// ===================================================================
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RoomTypeBody {
+    #[serde(default)]
+    pub room_type: String,
+}
+
+fn valid_room_type(s: &str) -> bool {
+    matches!(s, "voice" | "sfu" | "mcu")
+}
+
+/// GET：当前房间类型 + 本进程能力（mcu 需要 mod_av/FFmpeg，不可用时前端置灰）
+pub async fn room_type<C: CoreApi + Clone + Send + Sync>(
+    State(st): State<Arc<AppState<C>>>, Path(id): Path<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    let out = exec_room_cmd(&st, id, "get room_type").await?;
+    let rt = out.lines().next().unwrap_or("").trim().to_string();
+    // 能力查询失败不影响主流程：保守认为 sfu 可用、mcu 不可用
+    let mut sfu = true;
+    let mut mcu = false;
+    if let Ok(caps_out) = exec_room_cmd(&st, id, "get video_caps").await {
+        for tok in caps_out.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("sfu=") { sfu = v == "1"; }
+            if let Some(v) = tok.strip_prefix("mcu=") { mcu = v == "1"; }
+        }
+    }
+    Ok(Json(json!({
+        "room_type": rt,
+        "caps": { "sfu": sfu, "mcu": mcu },
+    })))
+}
+
+/// POST：`{ "room_type": "voice|sfu|mcu" }`；失败返回 C 侧原因（如 mcu 不可用）
+pub async fn set_room_type<C: CoreApi + Clone + Send + Sync>(
+    State(st): State<Arc<AppState<C>>>, Path(id): Path<i64>,
+    Json(body): Json<RoomTypeBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let requested = body.room_type.trim().to_ascii_lowercase();
+    if !valid_room_type(&requested) {
+        return Err(ApiError::BadRequest("room_type must be voice|sfu|mcu".into()));
+    }
+    let out = exec_room_cmd(&st, id, &format!("set room_type {}", requested)).await?;
+    // C 侧输出：`OK room_type=<effective> effective=<effective>`
+    let effective = out
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("effective="))
+        .unwrap_or(requested.as_str())
+        .to_string();
+    let _ = st.db.insert_config_history(
+        "api", "conference.room_type", &format!("conferences/{id}"), None,
+        &format!("requested={requested} effective={effective}"),
+    ).await;
+    Ok(Json(json!({
+        "ok": true,
+        "requested": requested,
+        "effective": effective,
+        "output": out,
+    })))
 }
 
 pub async fn dial<C: CoreApi + Clone + Send + Sync>(

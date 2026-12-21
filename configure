@@ -497,6 +497,7 @@ if command -v pkg-config >/dev/null 2>&1 \
 else
     echo "  ↑ FFmpeg NOT compatible — need libavcodec>=59 (FFmpeg 6.x) + libswresample>=4.5" >&2
     echo "    apt install libavcodec-dev libavutil-dev libswresample-dev libswscale-dev" >&2
+    echo "    !! 会议 MCU 合屏（video_mixer）不会编译，房间类型 mcu 将不可用" >&2
     HAVE_FFMPEG=0
 fi
 
@@ -578,6 +579,12 @@ mkdir -p build build/mod src/core
         in_list "$name" "$DYNAMIC_MODS" || continue
         echo "MOD_SRC_${name} = \$(shell find $dir -name '*.c')"
     done < "$MODS_DB"
+    # av special case: 会议 MCU 合屏 video_mixer.c 依赖 FFmpeg，仅在 HAVE_FFMPEG=1
+    # 时编进 mod_av.so（否则 stub 构建会链接失败）；主程序只经函数表调用
+    # （见 src/media/mix/video_mix_registry.c）
+    if in_list "av" "$DYNAMIC_MODS" && [ "$HAVE_FFMPEG" -eq 1 ]; then
+        echo "MOD_SRC_av = \$(shell find src/mod/av -name '*.c') src/media/mix/video_mixer.c"
+    fi
     # recording special case: src/mod/recording + src/media/rec must both be built in
     in_list "recording" "$DYNAMIC_MODS" && echo "MOD_SRC_recording = \$(shell find src/mod/recording src/media/rec -name '*.c')"
     # ai_dialog special case: also depends on src/mod/codecs/g711_codec.c (mock encode/decode)

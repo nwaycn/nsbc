@@ -21,6 +21,7 @@
  */
 #include "module.h"
 #include "media_codec.h"
+#include "video_mixer.h"
 #include "log.h"
 
 /* av_codec.c 里提供：把 10 个 codec_ops_t 注册进 registry */
@@ -33,6 +34,13 @@ static int av_init(struct nsbc_ctx *ctx)
     int rc = av_register_all_codecs();
 
 #ifdef HAVE_FFMPEG
+    /* 会议 MCU 合屏：把 video_mixer 实现注册进核心函数表（核心不链接 FFmpeg）。
+     * stub 构建（无 FFmpeg）根本不编译 video_mixer.c，这里必须同等条件编译，
+     * 否则 mod_av.so 会出现未定义符号。 */
+    if (video_mixer_install() != NSBC_OK)
+        llog(LOG_WARN, "av", "video mixer install failed: MCU disabled");
+    else
+        llog(LOG_INFO, "av", "video mixer registered: MCU enabled");
     if (rc == NSBC_OK)
         llog(LOG_INFO, "av",
              "HAVE_FFMPEG: 10 codecs registered (G722/G723.1/G726_16/24/32/40/Opus/H264/VP8/VP9)");
@@ -64,6 +72,9 @@ static void av_fini(struct nsbc_ctx *ctx)
     codec_registry_unregister(CODEC_VP8);
     codec_registry_unregister(CODEC_VP9);
     codec_registry_unregister(CODEC_H265);
+
+    /* 撤销合屏函数表：核心后续的 MCU 切换会按不可用处理 */
+    (void)video_mix_registry_register(NULL);
 
 #ifdef HAVE_FFMPEG
     llog(LOG_INFO, "av", "all 10 FFmpeg-backed codecs unregistered");

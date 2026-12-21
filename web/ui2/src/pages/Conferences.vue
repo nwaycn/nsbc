@@ -34,7 +34,7 @@
         <span class="text-xs text-[var(--ink-4)]">
           {{ t('Members') }}: {{ roomState.members ?? memberRows.length }} / {{ roomState.max_members || currentRoom?.max_members || '-' }}
         </span>
-        <span class="text-xs text-[var(--ink-4)]">video: {{ dash(roomState.video) }} · mix: {{ dash(roomState.mix) }}</span>
+        <span class="text-xs text-[var(--ink-4)]">type: {{ dash(roomState.room_type) }} · video: {{ dash(roomState.video) }} · mix: {{ dash(roomState.mix) }}</span>
         <span class="text-xs text-[var(--ink-4)] ml-auto flex items-center gap-1">
           <i class="fa-solid fa-rotate" :class="membersLoading ? 'fa-spin' : ''"></i>
           {{ t('Auto refresh every 2s') }}
@@ -49,6 +49,13 @@
         <el-button size="small" @click="toggleRecord">
           {{ recording ? t('Stop recording') : t('Start recording') }}
         </el-button>
+        <!-- 房间类型热切换：立即改媒体面，不断呼叫、不重新协商 SDP -->
+        <el-select :model-value="roomTypeNow" size="small" style="width:160px"
+          :title="t('Switch room type in realtime')" @change="switchRoomType">
+          <el-option value="voice" :label="t('Voice only')"></el-option>
+          <el-option value="sfu" label="SFU" :disabled="!capsSfu"></el-option>
+          <el-option value="mcu" label="MCU" :disabled="!capsMcu"></el-option>
+        </el-select>
         <el-select v-model="floorExt" size="small" style="width:170px" clearable
           :placeholder="t('Video floor member')">
           <el-option v-for="m in memberRows" :key="m.seq" :value="m.ext"
@@ -234,6 +241,24 @@ const membersLoading = ref(false);
 const recording = ref(false);
 const floorExt = ref('');
 let pollTimer = null;
+
+// ===================== 房间类型（voice / sfu / mcu） =====================
+// C 侧 list 头部带回 room_type 与 caps 位（bit0=SFU, bit1=MCU）；
+// 切换走 POST /conferences/:id/room_type，以后端返回的 effective 为准。
+const roomTypeNow = computed(() => {
+  const rt = roomState.value.room_type;
+  if (rt) return rt;
+  const v = roomState.value.video;
+  return v && v !== 'off' ? 'sfu' : 'voice';
+});
+const capsSfu = computed(() => (Number(roomState.value.caps ?? 1) & 1) !== 0);
+const capsMcu = computed(() => (Number(roomState.value.caps ?? 0) & 2) !== 0);
+
+async function switchRoomType(v) {
+  if (!v) return;
+  await roomAction('room_type', { room_type: v },
+    t('Room type') + ': ' + v);
+}
 
 const drawerTitle = computed(() =>
   currentRoom.value

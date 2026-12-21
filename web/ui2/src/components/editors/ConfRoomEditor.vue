@@ -26,17 +26,22 @@
       <span class="hint ml-auto">{{ t('Engine hard cap: 32') }}</span>
     </div>
 
-    <!-- 视频：关闭时不显示 video_mode / layout / video_codec（C 侧只在 video=1 时使用这些字段） -->
+    <!-- 房间类型：voice=纯语音 / sfu=单源转发 / mcu=服务端合屏（FFmpeg）。
+         内部仍写 video + video_mode：C 侧只在 video_mode=none 时摘掉 m=video，
+         所以这里两者必须同步改，不能只改一个。 -->
     <div class="struct-row">
-      <span class="struct-label">{{ t('Video') }}</span>
-      <el-switch v-model="videoOn" class="mx-2" :active-text="t('ON')" :inactive-text="t('OFF')" />
-      <span class="hint ml-auto">{{ t('Video mixing for this room') }}</span>
-    </div>
-    <div v-if="videoOn" class="struct-row">
-      <span class="struct-label">{{ t('Video mode') }}</span>
-      <el-select v-model="form.video_mode" size="small" style="width:200px">
-        <el-option v-for="o in videoModes" :key="o.value" :label="o.label" :value="o.value"></el-option>
+      <span class="struct-label">{{ t('Room type') }}</span>
+      <el-select v-model="roomType" size="small" style="width:220px">
+        <el-option value="voice" :label="t('Voice only (no video)')"></el-option>
+        <el-option value="sfu" :label="t('SFU (forward one video source)')"></el-option>
+        <el-option value="mcu" :label="t('MCU (server-side video mixing)')"></el-option>
       </el-select>
+      <span class="hint ml-auto">{{ t('MCU needs FFmpeg (mod_av + encoder); live switching is in the Members panel') }}</span>
+    </div>
+    <div v-if="roomType === 'sfu'" class="struct-row">
+      <span class="struct-label">{{ t('Follow speaker') }}</span>
+      <el-switch v-model="followSpeaker" class="mx-2" :active-text="t('ON')" :inactive-text="t('OFF')" />
+      <span class="hint ml-auto">{{ t('Only forward the floor / active speaker') }}</span>
     </div>
     <div v-if="showLayout" class="struct-row">
       <span class="struct-label">{{ t('Video layout') }}</span>
@@ -44,7 +49,7 @@
         <el-option v-for="o in layouts" :key="o.value" :label="o.label" :value="o.value"></el-option>
       </el-select>
     </div>
-    <div v-if="form.video && form.video_mode !== 'off' && form.video_mode !== 'none'" class="struct-row">
+    <div v-if="roomType !== 'voice'" class="struct-row">
       <span class="struct-label">{{ t('Video codec') }}</span>
       <el-select v-model="form.video_codec" size="small" style="width:200px">
         <el-option v-for="o in videoCodecs" :key="o.value" :label="o.label" :value="o.value"></el-option>
@@ -122,32 +127,36 @@ watch(
   { immediate: true },
 );
 
-const videoModes = [
-  { value: 'none', label: t('none (no video)') },
-  { value: 'sfu', label: t('sfu (server mixing)') },
-  { value: 'layout', label: t('layout (server-side tiling)') },
-  { value: 'floor', label: t('floor (speaker only)') },
-];
-
-// 「视频」开关与 video_mode 一一对应：核心侧视频能否协商取决于 video_mode
-// 是否为 none（video 布尔在一些库里不落库，只有它会让会议 answer 丢掉
-// m=video）。开 = video_mode 取 sfu/layout/floor，关 = none。
-const videoOn = computed({
-  get: () => (props.form.video_mode || 'sfu') !== 'none',
+// 房间类型（UI 语义层）↔ video/video_mode 的映射，与 C 侧
+// conf_room_type_name()/conf_room_type_apply() 完全一致：
+//   voice ↔ video=0, video_mode=none
+//   sfu   ↔ video=1, video_mode=sfu（floor 为"跟随发言人"策略）
+//   mcu   ↔ video=1, video_mode=layout
+const roomType = computed({
+  get: () => {
+    const mode = props.form.video_mode || 'sfu';
+    if (!props.form.video || mode === 'none' || mode === 'off') return 'voice';
+    return mode === 'layout' ? 'mcu' : 'sfu';
+  },
   set: (v) => {
-    props.form.video = v;
-    if (v) {
-      if (!props.form.video_mode || props.form.video_mode === 'none')
-        props.form.video_mode = 'sfu';
-    } else {
-      props.form.video_mode = 'none';
-    }
+    props.form.video = v !== 'voice';
+    if (v === 'voice') props.form.video_mode = 'none';
+    else if (v === 'mcu') props.form.video_mode = 'layout';
+    else props.form.video_mode = 'sfu';
   },
 });
 
-// 布局只在 sfu（服务端混流）与 layout（服务端排版）下有意义
-const showLayout = computed(() =>
-  ['sfu', 'layout'].includes(props.form.video_mode));
+// SFU 的选源策略：开 = floor（只跟发言人），关 = 自动选最近有视频的说话人
+const followSpeaker = computed({
+  get: () => props.form.video_mode === 'floor',
+  set: (v) => {
+    if (v) props.form.video_mode = 'floor';
+    else if (props.form.video_mode === 'floor') props.form.video_mode = 'sfu';
+  },
+});
+
+// 布局只在 MCU（服务端排版合屏）下有意义
+const showLayout = computed(() => roomType.value === 'mcu');
 
 const layouts = [
   { value: 'grid-2x2', label: t('grid-2x2 (4 tiles)') },

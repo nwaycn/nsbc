@@ -23,13 +23,30 @@
  *   - 启用：CPPFLAGS 加 -DNSBC_WITH_FFMPEG=1，并链接
  *           -lavcodec -lavutil -lswscale（参考 src/mod/av 的 pkg-config 写法）。
  */
+/* 是否编译合屏实现：以"头文件是否可用"为准，不能依赖项目宏。
+ * 现场踩过：mod_av 以 stub 模式构建（未定义 HAVE_FFMPEG）时，
+ * video_mixer.c 仍被编进 .so，若按 HAVE_FFMPEG 判断就会退化成空实现，
+ * 表现为 "video mixer not available" 且 MCU 永远降级成 SFU。 */
 #ifndef NSBC_WITH_FFMPEG
+#if defined(__has_include)
+#if __has_include(<libavcodec/avcodec.h>) && \
+    __has_include(<libswscale/swscale.h>)
+#define NSBC_WITH_FFMPEG 1
+#else
 #define NSBC_WITH_FFMPEG 0
 #endif
+#elif defined(HAVE_FFMPEG)
+#define NSBC_WITH_FFMPEG 1
+#else
+#define NSBC_WITH_FFMPEG 0
+#endif
+#endif
+
+/* 头文件必须无条件包含：无 FFmpeg 分支也要用 video_mix_ops_t / NSBC_NOTSUP */
+#include "video_mixer.h"
 
 #if NSBC_WITH_FFMPEG
 
-#include "video_mixer.h"
 #include "log.h"
 
 #include <libavcodec/avcodec.h>
@@ -465,9 +482,31 @@ int video_mix_frame(video_mix_t *m, const video_frame_t *const *in, int n,
     return NSBC_OK;
 }
 
+/* mod_av 模块 init 调用：把本文件实现注册进核心函数表（主程序不链接
+ * FFmpeg，只能经函数表间接调用）。 */
+static const video_mix_ops_t g_video_mix_ops = {
+    video_mix_create,
+    video_mix_destroy,
+    video_mix_frame,
+    video_mix_set_floor,
+    video_mix_set_layout,
+    video_mix_cell_count,
+};
+
+int video_mixer_install(void)
+{
+    return video_mix_registry_register(&g_video_mix_ops);
+}
+
 #else
 /* 未启用合屏实现：保留一个空符号，避免空翻译单元在 -Wpedantic 下告警 */
 typedef int nsbc_video_mixer_not_built_t;
+
+/* 无 FFmpeg 时也必须提供该符号（mod_av stub 模式会调用），返回 NOTSUP */
+int video_mixer_install(void)
+{
+    return NSBC_NOTSUP;
+}
 #endif /* NSBC_WITH_FFMPEG */
 
 /*

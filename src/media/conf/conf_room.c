@@ -45,6 +45,9 @@ struct conf_mgr {
 static conf_mgr_t  g_conf_mgr;
 static pthread_once_t g_conf_once = PTHREAD_ONCE_INIT;
 
+/* 房间类型（用户语义层）的渲染名；实现在 cmd_get 之前 */
+static const char *conf_room_type_name(const conf_room_t *cfg);
+
 /* 外呼入会回调（组合根注入；控制面不直接依赖 b2b_core 装配） */
 static conf_dial_fn g_conf_dial_fn;
 static void        *g_conf_dial_ud;
@@ -381,7 +384,9 @@ int conf_rooms_reload_json(const char *json, char *err, size_t errsz)
         }
         ++n;
         conf_engine_set_mix_mode(cfg.tenant, cfg.name, cfg.mix_mode);
-        conf_engine_set_video(cfg.tenant, cfg.name, cfg.video, cfg.video_mode);
+        (void)conf_engine_set_video(cfg.tenant, cfg.name, cfg.video,
+                                    cfg.video_mode, cfg.video_codec,
+                                    cfg.layout);
         /* 诊断：核心侧实际生效的房间参数（video=0 时会议 answer 会被
          * conf_sdp_filter 摘掉整个 m=video，终端自然没有视频会话）。 */
         llog(LOG_INFO, "conf",
@@ -735,11 +740,14 @@ static const char *role_name(const conf_member_t *m)
 static void render_members(conf_sbuf_t *b, conf_room_slot_t *s)
 {
     uint64_t now = nsbc_now_ms();
-    sb_printf(b, "room=%s tenant=%s members=%d/%d locked=%d mix=%s video=%s\n",
+    sb_printf(b,
+              "room=%s tenant=%s members=%d/%d locked=%d mix=%s video=%s "
+              "room_type=%s caps=%d\n",
               s->cfg.name, s->cfg.tenant, s->n_members, s->cfg.max_members,
               s->cfg.locked ? 1 : 0,
               s->cfg.mix_mode == 2 ? "all" : "single-talker",
-              s->cfg.video ? s->cfg.video_mode : "off");
+              s->cfg.video ? s->cfg.video_mode : "off",
+              conf_room_type_name(&s->cfg), conf_engine_video_caps());
     sb_printf(b, "%-3s %-16s %-10s %-6s %-5s %-6s %-5s %-6s %-9s %s\n",
               "#", "member", "role", "mute", "vid", "floor", "talk", "uptime",
               "last_talk", "call");
@@ -819,11 +827,13 @@ static void render_summary(conf_sbuf_t *b, conf_room_slot_t *s)
             ++mods;
     }
     sb_printf(b,
-              "room=%s members=%d/%d moderators=%d locked=%d mix=%s video=%s\n",
+              "room=%s members=%d/%d moderators=%d locked=%d mix=%s video=%s "
+              "room_type=%s caps=%d\n",
               s->cfg.name, s->n_members, s->cfg.max_members, mods,
               s->cfg.locked ? 1 : 0,
               s->cfg.mix_mode == 2 ? "all" : "single-talker",
-              s->cfg.video ? s->cfg.video_mode : "off");
+              s->cfg.video ? s->cfg.video_mode : "off",
+              conf_room_type_name(&s->cfg), conf_engine_video_caps());
 }
 
 /* 成员定位：支持 ext / "#N"（1-based 序号）/ "all" */
@@ -951,6 +961,55 @@ static int cmd_member_flags(conf_mgr_t *m, const char *tenant,
     return rc;
 }
 
+/* 房间类型（UI 语义层）：voice=纯语音 / sfu=单源转发 / mcu=合屏。
+ * 内部仍以 video + video_mode 落库，避免两套字段不一致。 */
+static const char *conf_room_type_name(const conf_room_t *cfg)
+{
+    if (!cfg)
+        return "voice";
+    if (!cfg->video || strcasecmp(cfg->video_mode, "none") == 0)
+        return "voice";
+    if (strcasecmp(cfg->video_mode, "layout") == 0 ||
+        strcasecmp(cfg->video_mode, "mcu") == 0)
+        return "mcu";
+    return "sfu";
+}
+
+/* voice/sfu/mcu → video + video_mode；floor 作为 sfu 的选源策略保留 */
+static int conf_room_type_apply(conf_room_t *cfg, const char *val)
+{
+    if (!cfg || !val)
+        return NSBC_INVAL;
+    if (strcasecmp(val, "voice") == 0 || strcasecmp(val, "audio") == 0 ||
+        strcasecmp(val, "off") == 0 || strcasecmp(val, "none") == 0 ||
+        strcmp(val, "0") == 0) {
+        cfg->video = 0;
+        snprintf(cfg->video_mode, sizeof(cfg->video_mode), "none");
+        return NSBC_OK;
+    }
+    if (strcasecmp(val, "mcu") == 0 || strcasecmp(val, "layout") == 0) {
+        cfg->video = 1;
+        snprintf(cfg->video_mode, sizeof(cfg->video_mode), "layout");
+        return NSBC_OK;
+    }
+    if (strcasecmp(val, "sfu") == 0) {
+        cfg->video = 1;
+        snprintf(cfg->video_mode, sizeof(cfg->video_mode), "sfu");
+        return NSBC_OK;
+    }
+    if (strcasecmp(val, "floor") == 0) {
+        cfg->video = 1;
+        snprintf(cfg->video_mode, sizeof(cfg->video_mode), "floor");
+        return NSBC_OK;
+    }
+    if (strcasecmp(val, "on") == 0 || strcmp(val, "1") == 0) {
+        cfg->video = 1;
+        snprintf(cfg->video_mode, sizeof(cfg->video_mode), "sfu");
+        return NSBC_OK;
+    }
+    return NSBC_INVAL;
+}
+
 static int cmd_get(conf_room_slot_t *s, const char *key, char *out,
                    size_t outsz)
 {
@@ -966,6 +1025,13 @@ static int cmd_get(conf_room_slot_t *s, const char *key, char *out,
         snprintf(out, outsz, "%s\n", s->cfg.pin[0] ? "set" : "none");
     } else if (strcmp(key, "mod_pin") == 0) {
         snprintf(out, outsz, "%s\n", s->cfg.mod_pin[0] ? "set" : "none");
+    } else if (strcmp(key, "room_type") == 0 || strcmp(key, "type") == 0) {
+        snprintf(out, outsz, "%s\n", conf_room_type_name(&s->cfg));
+    } else if (strcmp(key, "video_caps") == 0 || strcmp(key, "caps") == 0) {
+        int caps = conf_engine_video_caps();
+        snprintf(out, outsz, "sfu=%d mcu=%d\n",
+                 (caps & CONF_VIDEO_CAP_SFU) ? 1 : 0,
+                 (caps & CONF_VIDEO_CAP_MCU) ? 1 : 0);
     } else if (strcmp(key, "video") == 0) {
         snprintf(out, outsz, "%s\n", s->cfg.video ? s->cfg.video_mode : "off");
     } else if (strcmp(key, "mix") == 0 || strcmp(key, "mix_mode") == 0) {
@@ -1008,6 +1074,9 @@ static int cmd_set(conf_mgr_t *m, const char *tenant, const char *room,
         snprintf(out, outsz, "ERR room not found: %s\n", room);
         return NSBC_NOENT;
     }
+    int old_video = s->cfg.video;
+    char old_mode[8];
+    snprintf(old_mode, sizeof(old_mode), "%s", s->cfg.video_mode);
     if (strcmp(key, "max_members") == 0) {
         int v = atoi(val);
         if (v <= 0 || v > CONF_ROOM_MEMBER_MAX) {
@@ -1049,18 +1118,42 @@ static int cmd_set(conf_mgr_t *m, const char *tenant, const char *room,
         /* all/2=全员混音；single/1/0=单讲者（0 为历史默认值，语义同单讲者） */
         s->cfg.mix_mode =
             (strcmp(val, "all") == 0 || strcmp(val, "2") == 0) ? 2 : 1;
-    } else if (strcmp(key, "video") == 0) {
-        if (strcmp(val, "off") == 0 || strcmp(val, "none") == 0 ||
-            strcmp(val, "0") == 0) {
-            s->cfg.video = 0;
-            snprintf(s->cfg.video_mode, sizeof(s->cfg.video_mode), "none");
-        } else if (strcmp(val, "floor") == 0) {
-            s->cfg.video = 1;
-            snprintf(s->cfg.video_mode, sizeof(s->cfg.video_mode), "floor");
-        } else {
-            s->cfg.video = 1;
-            snprintf(s->cfg.video_mode, sizeof(s->cfg.video_mode), "sfu");
+    } else if (strcmp(key, "room_type") == 0) {
+        conf_room_t tmp = s->cfg;
+        if (conf_room_type_apply(&tmp, val) != NSBC_OK) {
+            pthread_mutex_unlock(&m->lock);
+            snprintf(out, outsz, "ERR room_type must be voice|sfu|mcu\n");
+            return NSBC_INVAL;
         }
+        if (tmp.video && strcasecmp(tmp.video_mode, "layout") == 0 &&
+            !(conf_engine_video_caps() & CONF_VIDEO_CAP_MCU)) {
+            pthread_mutex_unlock(&m->lock);
+            snprintf(out, outsz,
+                     "ERR mcu unavailable: FFmpeg (mod_av + encoder) not loaded\n");
+            return NSBC_NOTSUP;
+        }
+        s->cfg.video = tmp.video;
+        snprintf(s->cfg.video_mode, sizeof(s->cfg.video_mode), "%s",
+                 tmp.video_mode);
+    } else if (strcmp(key, "video") == 0) {
+        conf_room_t tmp = s->cfg;
+        /* 兼容旧取值，同时接受 UI 的房间类型别名（voice/mcu） */
+        if (conf_room_type_apply(&tmp, val) != NSBC_OK) {
+            pthread_mutex_unlock(&m->lock);
+            snprintf(out, outsz,
+                     "ERR video must be off|sfu|floor|mcu|voice\n");
+            return NSBC_INVAL;
+        }
+        if (tmp.video && strcasecmp(tmp.video_mode, "layout") == 0 &&
+            !(conf_engine_video_caps() & CONF_VIDEO_CAP_MCU)) {
+            pthread_mutex_unlock(&m->lock);
+            snprintf(out, outsz,
+                     "ERR mcu unavailable: FFmpeg (mod_av + encoder) not loaded\n");
+            return NSBC_NOTSUP;
+        }
+        s->cfg.video = tmp.video;
+        snprintf(s->cfg.video_mode, sizeof(s->cfg.video_mode), "%s",
+                 tmp.video_mode);
     } else if (strcmp(key, "announce") == 0) {
         s->cfg.announce_join_leave = atoi(val) ? 1 : 0;
     } else if (strcmp(key, "locked") == 0) {
@@ -1070,17 +1163,53 @@ static int cmd_set(conf_mgr_t *m, const char *tenant, const char *room,
         snprintf(out, outsz, "ERR unknown/readonly key: %s\n", key);
         return NSBC_INVAL;
     }
-    snprintf(out, outsz, "OK set %s=%s\n", key, val);
     {
-        char t[CONF_TENANT_MAX], r[CONF_NAME_MAX], vm[8];
+        char t[CONF_TENANT_MAX], r[CONF_NAME_MAX], vm[8], vc[8], lay[16];
+        char rt[8];
         int mode = s->cfg.mix_mode;
         int video = s->cfg.video;
+        int rc;
+        int is_type = (strcmp(key, "room_type") == 0 ||
+                       strcmp(key, "video") == 0);
+
         snprintf(t, sizeof(t), "%s", s->cfg.tenant);
         snprintf(r, sizeof(r), "%s", s->cfg.name);
         snprintf(vm, sizeof(vm), "%s", s->cfg.video_mode);
+        snprintf(vc, sizeof(vc), "%s", s->cfg.video_codec);
+        snprintf(lay, sizeof(lay), "%s", s->cfg.layout);
+        snprintf(rt, sizeof(rt), "%s", conf_room_type_name(&s->cfg));
         pthread_mutex_unlock(&m->lock);
+
         conf_engine_set_mix_mode(t, r, mode);
-        conf_engine_set_video(t, r, video, vm);
+        /* 运行时切换：不断呼叫、不改 SDP（仅无活跃引擎房间时返回 NOENT） */
+        rc = conf_engine_set_video(t, r, video, vm, vc, lay);
+        if (is_type && rc == NSBC_NOTSUP) {
+            /* MCU 初始化失败：回滚配置并恢复旧视频面，绝不假装成功 */
+            pthread_mutex_lock(&m->lock);
+            s = room_find_locked(m, tenant, room);
+            if (s) {
+                s->cfg.video = old_video;
+                snprintf(s->cfg.video_mode, sizeof(s->cfg.video_mode), "%s",
+                         old_mode);
+                snprintf(vc, sizeof(vc), "%s", s->cfg.video_codec);
+                snprintf(lay, sizeof(lay), "%s", s->cfg.layout);
+            }
+            pthread_mutex_unlock(&m->lock);
+            (void)conf_engine_set_video(t, r, old_video, old_mode, vc, lay);
+            snprintf(out, outsz,
+                     "ERR mcu unavailable: encoder init failed (kept %s)\n",
+                     old_mode);
+            return NSBC_NOTSUP;
+        }
+        if (is_type) {
+            char extra[128];
+            snprintf(extra, sizeof(extra),
+                     "\"requested\":\"%s\",\"effective\":\"%s\"", val, rt);
+            snprintf(out, outsz, "OK room_type=%s effective=%s\n", rt, rt);
+            conf_event_emit("CONF_ROOM_TYPE", t, r, rt, extra);
+        } else {
+            snprintf(out, outsz, "OK set %s=%s\n", key, val);
+        }
     }
     return NSBC_OK;
 }

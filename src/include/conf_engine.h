@@ -11,10 +11,11 @@
  * payload 投递进无锁环（单生产者/单消费者，满则丢弃最旧样本）。媒体快
  * 路径不做 malloc/free：所有缓冲在 attach 时预分配。
  *
- * 视频：relay 线程在本地媒体（local_media）腿把完整 RTP 包交给引擎，
- * 由引擎按"显式 floor 或最近一个带视频的说话人"选单一视频源转发（同 codec
- * 才能看，跨 codec 不转码），换源时向源腿请求关键帧。这是 P2 的明确边界；
- * 多画面合屏（layout）属 P3，未实现。
+ * 视频：relay 线程在本地媒体（local_media）腿把完整 RTP 包交给引擎。
+ *   - sfu/floor：按"显式 floor 或最近一个带视频的说话人"选单一源转发；
+ *   - layout（MCU）：独立线程解码各路 → video_mixer 合屏 → 一次编码后
+ *     分发给各腿，不占用 20ms 音频 tick。合屏实现由 mod_av 通过函数表
+ *     注册（video_mix_registry_*），主程序不链接 FFmpeg。
  */
 #include "nsbc_common.h"
 
@@ -61,9 +62,16 @@ void conf_engine_set_mix_mode(const char *tenant, const char *room, int mode);
  * 所有成员下一 tick 起都能听到。无外部 WAV 依赖。 */
 int conf_engine_play_join_tone(const char *tenant, const char *room);
 
-/* 房间视频开关/模式（none/sfu/floor）；对已在会成员即时生效 */
-void conf_engine_set_video(const char *tenant, const char *room, int on,
-                           const char *mode);
+/* 房间类型热切换：voice(none) / sfu(floor 为选源策略) / mcu(layout 合屏)。
+ * 对已在会成员即时生效，不挂断、不重协商 SDP。codec/layout 只在 MCU 下使用。
+ * 返回 NSBC_OK / NSBC_NOENT（引擎房间尚未创建）/ NSBC_NOTSUP（无 FFmpeg 或
+ * 编码器不可用，MCU 不可切）。 */
+#define CONF_VIDEO_CAP_SFU  (1u << 0)
+#define CONF_VIDEO_CAP_MCU  (1u << 1)
+int  conf_engine_video_caps(void);
+int  conf_engine_set_video(const char *tenant, const char *room, int on,
+                           const char *mode, const char *codec,
+                           const char *layout);
 
 /* 成员媒体状态查询（控制面渲染用；1=命中） */
 int  conf_engine_member_state(void *call_key, int *talking, int *video);

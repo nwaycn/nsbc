@@ -51,6 +51,7 @@
   - [5. Run](#5-run)
   - [6. Debian package deployment](#6-debian-package-deployment)
   - [7. Open and test](#7-open-and-test)
+- [For the management platform, the default database uses SQLite. The account is admin:Admin123, and you can access the management platform at https://:443.](#for-the-management-platform-the-default-database-uses-sqlite-the-account-is-adminadmin123-and-you-can-access-the-management-platform-at-https443)
 - [Configuration](#configuration)
 - [Web Management Console](#web-management-console)
 - [Architecture](#architecture)
@@ -236,6 +237,8 @@ apt-get update && apt-get install -y \
     libssl-dev libsrtp2-dev libpcre2-dev libedit-dev \
     libsqlite3-dev libpq-dev libmysqlclient-dev libopus-dev \
     libavcodec-dev libavutil-dev libswresample-dev libswscale-dev pkg-config
+
+
 
 # Rust toolchain (for nsbc-web sidecar)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh

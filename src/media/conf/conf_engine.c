@@ -20,6 +20,8 @@
 #include "mixer.h"
 #include "media_bridge.h"
 #include "media_codec.h"
+#include "video_mixer.h"
+#include "rtp_video.h"
 #include "g711.h"
 #include "sdp.h"
 #include "b2bua.h"
@@ -43,6 +45,7 @@ typedef struct {
     uint16_t len;
     uint16_t pad;
     uint32_t src_id;
+    uint64_t in_ms;      /* 入环时刻（诊断转发时延用） */
     uint8_t  data[CE_VPKT_MAX];
 } ce_vpkt_t;
 
@@ -95,9 +98,10 @@ typedef struct {
     int           n_vpts;
     uint32_t      vssrc;
     uint16_t      vseq;
-    uint32_t      vts_next;
+    uint32_t      vts_next;      /* 该腿视频出向时间线（只增不减） */
+    uint32_t      vsrc_ts;       /* 当前源最近一次的输入 RTP 时间戳 */
+    uint64_t      vts_wall;      /* 上一帧转发时的墙上时钟（ms，A/V 对齐用） */
     uint32_t      vsrc_id;
-    int64_t       vts_off;
     uint64_t      vfwd;
     uint64_t      vin;
 
@@ -121,6 +125,10 @@ typedef struct {
     uint32_t        cn_seed;       /* 舒适音 PRNG 状态（单人房下行底噪） */
     int             video_src_slot;/* 最近一个"有视频的说话人"（视频源） */
     uint64_t        next_leg_id;
+    /* 视频能力（控制面 cfg 的快照，MCU 初始化用） */
+    char            video_codec[8];
+    char            layout[16];
+    struct ce_mcu  *mcu;            /* non-NULL = MCU 合屏线程已启动 */
     FILE           *rec;
     uint32_t        rec_bytes;
     ce_vring_t     *vring;
@@ -224,6 +232,8 @@ static ce_room_t *room_get_locked(const char *tenant, const char *room,
     snprintf(r->name, sizeof(r->name), "%s", room);
     snprintf(r->tenant, sizeof(r->tenant), "%s", tenant ? tenant : "");
     snprintf(r->video_mode, sizeof(r->video_mode), "sfu");
+    snprintf(r->video_codec, sizeof(r->video_codec), "h264");
+    snprintf(r->layout, sizeof(r->layout), "grid-2x2");
     r->floor_slot = -1;
     r->last_speaker = -1;
     r->video_src_slot = -1;
@@ -522,6 +532,7 @@ static void vring_push(ce_room_t *r, const conf_leg_t *src, const uint8_t *pkt,
     ce_vpkt_t *s = &v->slot[v->head % CE_VSLOTS];
     s->len = (uint16_t)len;
     s->src_id = src->id;
+    s->in_ms = nsbc_now_ms();
     memcpy(s->data, pkt, len);
     ++v->head;
     pthread_mutex_unlock(&v->lock);
@@ -577,7 +588,7 @@ static uint32_t rd32(const uint8_t *p)
 }
 
 static void video_forward(ce_room_t *r, conf_leg_t *src, const uint8_t *pkt,
-                          size_t len)
+                          size_t len, uint64_t in_ms)
 {
     uint32_t ts_in = rd32(pkt + 4);
     for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
@@ -592,17 +603,39 @@ static void video_forward(ce_room_t *r, conf_leg_t *src, const uint8_t *pkt,
         if (len > sizeof(buf))
             continue;
         memcpy(buf, pkt, len);
+        /* 出向时间戳必须只增不减：同一目标的视频 SSRC 固定，客户端按 RTP TS
+         * 做播放排队。旧实现每次换源都用 `vts_next - ts_in` 重新对齐，源静默
+         * 一段时间后切回会让 TS 大幅回退，客户端抖动缓冲反复等待，表现为
+         * "越看越延时"。这里改为在目标腿自己的时间线上推进：
+         *   同帧多包 → TS 不变；新帧 → 按源帧间隔前进，源暂停/跳变时按
+         *   墙上时钟前进，保证出向 TS 单调且与音频 A/V 同步。 */
         if (t->vsrc_id != src->id) {
             t->vsrc_id = src->id;
-            t->vts_off = (int64_t)t->vts_next - (int64_t)ts_in;
+            t->vsrc_ts = ts_in;   /* 新源首包从当前 vts_next 继续 */
+            t->vts_wall = nsbc_now_ms();
             /* 换源：向源腿要关键帧，接收端才能立刻出图 */
             if (g_mgr)
                 (void)media_bridge_request_keyframe(g_mgr, src->call_key,
                                                     src->tx_side);
+        } else if (ts_in != t->vsrc_ts) {
+            uint64_t now = nsbc_now_ms();
+            uint32_t src_d = ts_in - t->vsrc_ts;   /* 天然处理 32bit 回绕 */
+            uint32_t wall_d = (uint32_t)((now - t->vts_wall) * 90u);
+            uint32_t d;
+            /* 正常帧间隔（1ms~1s）用源时间差，保持与源端 A/V 同步；
+             * 源暂停/时钟跳变则按墙上时钟推进，避免"静默 60s 只进一帧"
+             * 让视频时间线永久落后于音频。 */
+            if (src_d >= 90u && src_d <= 90000u)
+                d = src_d;
+            else
+                d = (wall_d >= 90u && wall_d <= 90000u) ? wall_d
+                                                        : CE_VIDEO_TS_STEP;
+            t->vts_next += d;
+            t->vsrc_ts = ts_in;
+            t->vts_wall = now;
         }
         seq = t->vseq++;
-        ts = (uint32_t)((int64_t)ts_in + t->vts_off);
-        t->vts_next = ts + CE_VIDEO_TS_STEP;
+        ts = t->vts_next;
         /*  每腿视频 PT 可能不同（如 A=96 / B=99 但同为 H264）：转发时必须
          *  改写成目标腿自己协商的 PT，否则对端按 PT 查表失败直接丢包，
          *  表现为"媒体在流但对方永远是黑屏"。 */
@@ -621,12 +654,601 @@ static void video_forward(ce_room_t *r, conf_leg_t *src, const uint8_t *pkt,
         if (g_mgr &&
             bridge_send_video(g_mgr, t->call_key, t->tx_side, buf, len) > 0) {
             ++t->vfwd;
-            if (t->vfwd % 300 == 1)
+            if (t->vfwd % 300 == 1) {
+                uint64_t now = nsbc_now_ms();
                 llog(LOG_INFO, "conf",
-                     "video fwd %s→%s pt=%u n=%llu", src->ext, t->ext,
-                     (unsigned)t->vpt, (unsigned long long)t->vfwd);
+                     "video fwd %s→%s pt=%u n=%llu age=%llums", src->ext,
+                     t->ext, (unsigned)t->vpt, (unsigned long long)t->vfwd,
+                     (unsigned long long)(now > in_ms ? now - in_ms : 0));
+            }
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* 视频 MCU 合屏（房间类型 layout）                                     */
+/*                                                                      */
+/* 独立性：MCU 用独立线程消费 vring，不在 20ms 音频 tick 里做解码/合屏/ */
+/* 编码，避免 8 路 720p 把音频周期拖爆（见 docs/conference.md §10）。   */
+/* 锁：线程只在每轮开头持 room->lock 拍腿快照，解码/合屏/编码/发包全在 */
+/* 锁外执行；vring 由 relay 线程按自身锁写入。                          */
+/* ------------------------------------------------------------------ */
+#define CE_MCU_W         640
+#define CE_MCU_H         360
+#define CE_MCU_FPS       30
+#define CE_MCU_ENC_CAP   (512 * 1024)
+#define CE_MCU_IDLE_MS   3000
+#define CE_MCU_PLI_MS    1000
+
+typedef struct {
+    int   used;
+    int   has_video;
+    int   vmuted;
+    int   tx_side;
+    uint8_t vpt;
+    codec_id_t vcid;
+    uint32_t id;
+    void *call_key;
+} ce_leg_snap_t;
+
+typedef struct {
+    int            used;
+    uint32_t       leg_id;
+    int            kind;        /* 1=H264 2=VP9 3=VP8 4=H265 0=不支持 */
+    codec_id_t     vcid;
+    const codec_ops_t *dops;
+    codec_sess_t  *dec;
+    union {
+        rtp_h264_depack_t h264;
+        rtp_h265_depack_t h265;
+        rtp_vp8_depack_t  vp8;
+        rtp_vp9_depack_t  vp9;
+    } dep;
+    video_frame_t  frame;
+    int            have;
+    uint64_t       dec_tick;
+    uint64_t       last_ms;
+} ce_mcu_src_t;
+
+typedef struct ce_mcu {
+    volatile int   run;
+    int            started;
+    ce_room_t     *room;
+    pthread_t      th;
+
+    int            out_w;
+    int            out_h;
+    char           layout[16];
+    video_mix_t   *mix;
+    const video_mix_ops_t *mix_ops;
+
+    codec_id_t     enc_cid;
+    const codec_ops_t *eops;
+    codec_sess_t  *enc;
+    uint8_t       *enc_buf;
+    size_t         enc_cap;
+    uint8_t       *yuv;
+    video_frame_t  out;
+
+    uint32_t       out_ts;
+    uint64_t       last_enc_ms;
+    uint64_t       tick;
+    int            force_key;
+
+    /* 每腿发送状态：slot 复用，leg_id 变化时重置 */
+    uint32_t       t_id[CE_LEG_PER_ROOM];
+    uint8_t        t_pt[CE_LEG_PER_ROOM];
+    uint16_t       t_seq[CE_LEG_PER_ROOM];
+    uint32_t       t_ts[CE_LEG_PER_ROOM];
+    uint32_t       t_ssrc[CE_LEG_PER_ROOM];
+    uint64_t       t_vfwd[CE_LEG_PER_ROOM];
+    uint64_t       pli_ms[CE_LEG_PER_ROOM];
+
+    ce_mcu_src_t   src[CE_LEG_PER_ROOM];
+} ce_mcu_t;
+
+static int ce_vcid_kind(codec_id_t cid)
+{
+    switch (cid) {
+    case CODEC_H264: return 1;
+    case CODEC_VP9:  return 2;
+    case CODEC_VP8:  return 3;
+    case CODEC_H265: return 4;
+    default:         return 0;
+    }
+}
+
+static codec_id_t ce_codec_from_name(const char *name)
+{
+    if (!name)
+        return CODEC_H264;
+    if (strcasecmp(name, "h265") == 0) return CODEC_H265;
+    if (strcasecmp(name, "vp8") == 0)  return CODEC_VP8;
+    if (strcasecmp(name, "vp9") == 0)  return CODEC_VP9;
+    return CODEC_H264;
+}
+
+static void mcu_src_reset(ce_mcu_src_t *s)
+{
+    if (!s)
+        return;
+    if (s->dec) {
+        if (s->have && s->dops && s->dops->vid_frame_free)
+            s->dops->vid_frame_free(s->dec, &s->frame);
+        if (s->dops && s->dops->fini)
+            s->dops->fini(s->dec);
+    }
+    if (s->kind == 1) rtp_h264_depack_free(&s->dep.h264);
+    else if (s->kind == 2) rtp_vp9_depack_free(&s->dep.vp9);
+    else if (s->kind == 3) rtp_vp8_depack_free(&s->dep.vp8);
+    else if (s->kind == 4) rtp_h265_depack_free(&s->dep.h265);
+    memset(s, 0, sizeof(*s));
+}
+
+/* 首次收到该腿视频包：建解包器 + 解码会话；不支持的编码返回 <0（该腿不进合屏） */
+static int mcu_src_open(ce_mcu_src_t *s, const ce_leg_snap_t *snap)
+{
+    int k = ce_vcid_kind(snap->vcid);
+    const codec_ops_t *ops = codec_registry_find(snap->vcid);
+
+    if (!k || !ops || !ops->vid_decode || !ops->vid_dec_init)
+        return NSBC_NOTSUP;
+    if (ops->vid_dec_init(NULL, &s->dec) != NSBC_OK) {
+        s->dec = NULL;
+        return NSBC_ERR;
+    }
+    s->dops = ops;
+    s->vcid = snap->vcid;
+    s->leg_id = snap->id;
+    s->kind = k;
+    s->used = 1;
+    if (k == 1) rtp_h264_depack_init(&s->dep.h264);
+    else if (k == 2) rtp_vp9_depack_init(&s->dep.vp9);
+    else if (k == 3) rtp_vp8_depack_init(&s->dep.vp8);
+    else rtp_h265_depack_init(&s->dep.h265);
+    return NSBC_OK;
+}
+
+/* RTP 视频包 → 载荷指针/长度/marker/seq/ts（支持 CSRC 与扩展头） */
+static int ce_rtp_video_split(const uint8_t *pkt, size_t len,
+                              const uint8_t **pay, size_t *plen,
+                              int *marker, uint16_t *seq, uint32_t *ts)
+{
+    size_t h = 12;
+
+    if (!pkt || len < 12 || (pkt[0] >> 6) != 2)
+        return 0;
+    h += (size_t)(pkt[0] & 0x0F) * 4u;
+    if (len < h)
+        return 0;
+    if (pkt[0] & 0x10) {   /* extension */
+        if (len < h + 4)
+            return 0;
+        h += 4 + 4u * (size_t)(((unsigned)pkt[h + 2] << 8) | pkt[h + 3]);
+        if (len < h)
+            return 0;
+    }
+    *pay = pkt + h;
+    *plen = len - h;
+    *marker = (pkt[1] & 0x80) ? 1 : 0;
+    *seq = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
+    *ts = ((uint32_t)pkt[4] << 24) | ((uint32_t)pkt[5] << 16) |
+          ((uint32_t)pkt[6] << 8) | pkt[7];
+    return 1;
+}
+
+/* 喂一个视频包：收齐 AU 即解码，最多每 tick 一帧（保证 frame 指针在合屏期间有效） */
+static void mcu_input(ce_mcu_t *m, ce_mcu_src_t *s, const uint8_t *pkt,
+                      size_t len)
+{
+    const uint8_t *pay = NULL;
+    const uint8_t *au = NULL;
+    size_t plen = 0;
+    size_t aulen = 0;
+    uint32_t ts = 0;
+    uint32_t auts = 0;
+    uint16_t seq = 0;
+    int marker = 0;
+    int key = 0;
+    int got = 0;
+
+    if (!s->dops || !s->dec || s->kind == 0)
+        return;
+    if (!ce_rtp_video_split(pkt, len, &pay, &plen, &marker, &seq, &ts) ||
+        plen == 0)
+        return;
+
+    if (s->kind == 1)
+        got = rtp_h264_depack_feed(&s->dep.h264, pay, plen, marker, seq, ts,
+                                   &au, &aulen, &auts, &key);
+    else if (s->kind == 2)
+        got = rtp_vp9_depack_feed(&s->dep.vp9, pay, plen, marker, ts,
+                                  &au, &aulen, &auts, &key);
+    else if (s->kind == 3)
+        got = rtp_vp8_depack_feed(&s->dep.vp8, pay, plen, marker, ts,
+                                  &au, &aulen, &auts, &key);
+    else
+        got = rtp_h265_depack_feed(&s->dep.h265, pay, plen, marker, seq, ts,
+                                   &au, &aulen, &auts, &key);
+    if (got != 1 || !au || aulen == 0)
+        return;
+    if (s->dec_tick == m->tick)
+        return;   /* 同一 tick 只解一帧：解码会复用内部 AVFrame */
+
+    if (s->have && s->dops->vid_frame_free) {
+        s->dops->vid_frame_free(s->dec, &s->frame);
+        s->have = 0;
+    }
+    memset(&s->frame, 0, sizeof(s->frame));
+    if (s->dops->vid_decode(s->dec, au, aulen, &s->frame) == NSBC_OK) {
+        s->have = 1;
+        s->dec_tick = m->tick;
+        s->last_ms = nsbc_now_ms();
+    }
+    (void)auts;
+    (void)key;
+}
+
+typedef struct {
+    ce_mcu_t *m;
+    int       slot;
+    void     *call_key;
+    int       tx_side;
+    uint8_t   pt;
+    uint32_t  ssrc;
+} ce_mcu_pack_t;
+
+static void mcu_emit_pkt(void *ud, const uint8_t *payload, size_t len,
+                         int marker)
+{
+    ce_mcu_pack_t *c = (ce_mcu_pack_t *)ud;
+    uint8_t pkt[12 + 1300];
+    uint16_t seq;
+    uint32_t ts;
+
+    if (!c || !c->m || !c->call_key || !payload || len == 0 ||
+        len + 12 > sizeof(pkt))
+        return;
+    if (c->pt == 0)
+        return;
+    seq = c->m->t_seq[c->slot]++;
+    ts = c->m->t_ts[c->slot];
+
+    pkt[0] = 0x80;
+    pkt[1] = (uint8_t)((marker ? 0x80 : 0x00) | (c->pt & 0x7F));
+    pkt[2] = (uint8_t)(seq >> 8);
+    pkt[3] = (uint8_t)seq;
+    pkt[4] = (uint8_t)(ts >> 24);
+    pkt[5] = (uint8_t)(ts >> 16);
+    pkt[6] = (uint8_t)(ts >> 8);
+    pkt[7] = (uint8_t)ts;
+    pkt[8]  = (uint8_t)(c->ssrc >> 24);
+    pkt[9]  = (uint8_t)(c->ssrc >> 16);
+    pkt[10] = (uint8_t)(c->ssrc >> 8);
+    pkt[11] = (uint8_t)c->ssrc;
+    memcpy(pkt + 12, payload, len);
+    if (g_mgr &&
+        bridge_send_video(g_mgr, c->call_key, c->tx_side, pkt, len + 12) > 0) {
+        if (++c->m->t_vfwd[c->slot] % 300 == 1)
+            llog(LOG_INFO, "conf", "mcu fwd slot=%d n=%llu",
+                 c->slot, (unsigned long long)c->m->t_vfwd[c->slot]);
+    }
+}
+
+/* 合屏一帧 → 编码一次 → 按腿打包发送（同编码目标腿） */
+static void mcu_render(ce_mcu_t *m, const ce_leg_snap_t *snap, int floor_slot,
+                       int speaker)
+{
+    const video_frame_t *in[VIDEO_MIX_MAX];
+    int idx[VIDEO_MIX_MAX];
+    uint64_t now = nsbc_now_ms();
+    size_t aulen = 0;
+    int key = 0;
+    int n = 0;
+    int floor_idx = -1;
+    int need_idr = 0;
+    uint32_t ts_step = CE_VIDEO_TS_STEP;
+
+    if (!m->mix || !m->mix_ops || !m->enc || !m->eops || !m->eops->vid_encode)
+        return;
+    if (m->last_enc_ms && now - m->last_enc_ms < (uint64_t)(1000 / CE_MCU_FPS))
+        return;
+    /* 按真实经过时间推进 90kHz 时间戳，编码偶发变慢时不至于让时间线落后
+     * 于墙上时钟（否则客户端会越积越多缓冲）。 */
+    if (m->last_enc_ms && now > m->last_enc_ms) {
+        uint64_t dt = now - m->last_enc_ms;
+        if (dt > 200)
+            dt = 200;
+        ts_step = (uint32_t)(dt * 90u);
+    }
+
+    for (int i = 0; i < CE_LEG_PER_ROOM && n < VIDEO_MIX_MAX; ++i) {
+        ce_mcu_src_t *s = &m->src[i];
+        if (!s->used || !s->have || s->kind == 0)
+            continue;
+        if (!snap[i].used || !snap[i].has_video ||
+            snap[i].id != s->leg_id || snap[i].vmuted)
+            continue;
+        if (now > s->last_ms && now - s->last_ms > CE_MCU_IDLE_MS)
+            continue;
+        idx[n] = i;
+        in[n] = &s->frame;
+        if (i == floor_slot)
+            floor_idx = n;
+        ++n;
+    }
+    if (n == 0)
+        return;
+    if (floor_idx < 0 && speaker >= 0) {
+        for (int k = 0; k < n; ++k) {
+            if (idx[k] == speaker) {
+                floor_idx = k;
+                break;
+            }
+        }
+    }
+    if (m->mix_ops->set_floor)
+        m->mix_ops->set_floor(m->mix, floor_idx);
+
+    m->out.width = m->out_w;
+    m->out.height = m->out_h;
+    m->out.format = 0;   /* AV_PIX_FMT_YUV420P */
+    m->out.pts = m->out_ts;
+    m->out.keyframe = m->force_key;
+    if (m->mix_ops->frame(m->mix, in, n, &m->out) != NSBC_OK)
+        return;
+    if (m->eops->vid_encode(m->enc, &m->out, m->enc_buf, m->enc_cap,
+                            &aulen, &key) != NSBC_OK || aulen == 0)
+        return;
+
+    for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
+        ce_mcu_pack_t c;
+        if (!snap[i].used || !snap[i].has_video || snap[i].vmuted)
+            continue;
+        if (snap[i].vpt == 0 || snap[i].vcid != m->enc_cid)
+            continue;
+        if (m->t_id[i] != snap[i].id) {
+            m->t_id[i] = snap[i].id;
+            m->t_pt[i] = snap[i].vpt;
+            m->t_seq[i] = (uint16_t)(nsbc_now_ms() & 0x7FFF);
+            m->t_ts[i] = m->out_ts;
+            m->t_ssrc[i] = 0x4D435500u ^ snap[i].id;
+            need_idr = 1;       /* 新目标腿：下一帧强制 IDR */
+        }
+        m->t_pt[i] = snap[i].vpt;
+        c.m = m;
+        c.slot = i;
+        c.call_key = snap[i].call_key;
+        c.tx_side = snap[i].tx_side;
+        c.pt = snap[i].vpt;
+        c.ssrc = m->t_ssrc[i];
+        if (m->eops->payload == RTP_PAYLOAD_H265)
+            rtp_h265_pack(m->enc_buf, aulen, RTP_VIDEO_MTU_DEFAULT,
+                          mcu_emit_pkt, &c);
+        else if (m->eops->payload == RTP_PAYLOAD_VP8)
+            rtp_vp8_pack(m->enc_buf, aulen, RTP_VIDEO_MTU_DEFAULT,
+                         mcu_emit_pkt, &c);
+        else if (m->eops->payload == RTP_PAYLOAD_VP9)
+            rtp_vp9_pack(m->enc_buf, aulen, RTP_VIDEO_MTU_DEFAULT,
+                         mcu_emit_pkt, &c);
+        else
+            rtp_h264_pack(m->enc_buf, aulen, RTP_VIDEO_MTU_DEFAULT,
+                          mcu_emit_pkt, &c);
+        m->t_ts[i] += ts_step;
+    }
+
+    m->force_key = need_idr;
+    m->last_enc_ms = now;
+    m->out_ts += ts_step;
+    if (key && m->t_vfwd[0] == 1)
+        llog(LOG_INFO, "conf", "mcu first keyframe room=%s out=%zu",
+             m->room ? m->room->name : "-", aulen);
+}
+
+/* 源腿缺帧时请求关键帧（每个腿最多 1s 一次，避免 PLI 风暴） */
+static void mcu_request_keys(ce_mcu_t *m, const ce_leg_snap_t *snap,
+                             uint64_t now)
+{
+    if (!g_mgr)
+        return;
+    for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
+        ce_mcu_src_t *s = &m->src[i];
+        if (!snap[i].used || !snap[i].has_video || snap[i].vmuted)
+            continue;
+        if (s->used && s->leg_id == snap[i].id && s->have)
+            continue;
+        if (m->pli_ms[i] && now - m->pli_ms[i] < CE_MCU_PLI_MS)
+            continue;
+        m->pli_ms[i] = now;
+        (void)media_bridge_request_keyframe(g_mgr, snap[i].call_key,
+                                            snap[i].tx_side);
+    }
+}
+
+static void *ce_mcu_thread(void *arg)
+{
+    ce_mcu_t *m = (ce_mcu_t *)arg;
+    ce_room_t *r = m->room;
+
+    while (__atomic_load_n(&m->run, __ATOMIC_ACQUIRE)) {
+        ce_leg_snap_t snap[CE_LEG_PER_ROOM];
+        ce_vring_t *vring;
+        int floor_slot;
+        int speaker;
+        int active;
+        uint64_t now;
+        struct timespec nap = {0, 10 * 1000 * 1000};   /* 10ms */
+
+        memset(snap, 0, sizeof(snap));
+        pthread_mutex_lock(&r->lock);
+        active = r->video && strcmp(r->video_mode, "layout") == 0;
+        floor_slot = r->floor_slot;
+        speaker = r->last_speaker;
+        vring = r->vring;   /* 指针在房间生命周期内只创建不释放 */
+        for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
+            conf_leg_t *l = &r->legs[i];
+            if (!l->used)
+                continue;
+            snap[i].used = 1;
+            snap[i].has_video = l->has_video;
+            snap[i].vmuted = l->vmuted;
+            snap[i].tx_side = l->tx_side;
+            snap[i].vpt = l->vpt;
+            snap[i].vcid = l->vcid;
+            snap[i].id = l->id;
+            snap[i].call_key = l->call_key;
+        }
+        ++m->tick;
+        pthread_mutex_unlock(&r->lock);
+
+        if (!active)
+            break;   /* 房间已切走：线程自然退出，由切走方 join */
+
+        /* 1) 消费入向视频包 */
+        if (vring) {
+            ce_vpkt_t batch[8];
+            for (;;) {
+                int bn = 0;
+                pthread_mutex_lock(&vring->lock);
+                while (bn < (int)NSBC_ARRAY_SIZE(batch) &&
+                       vring->tail != vring->head) {
+                    batch[bn++] = vring->slot[vring->tail % CE_VSLOTS];
+                    ++vring->tail;
+                }
+                pthread_mutex_unlock(&vring->lock);
+                if (bn == 0)
+                    break;
+                for (int k = 0; k < bn; ++k) {
+                    int slot = -1;
+                    ce_mcu_src_t *s;
+                    for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
+                        if (snap[i].used && snap[i].id == batch[k].src_id) {
+                            slot = i;
+                            break;
+                        }
+                    }
+                    if (slot < 0 || !snap[slot].has_video)
+                        continue;
+                    s = &m->src[slot];
+                    if (!s->used || s->leg_id != snap[slot].id ||
+                        s->vcid != snap[slot].vcid) {
+                        mcu_src_reset(s);
+                        s->used = 1;          /* 记录 leg_id，避免重复重试 */
+                        s->leg_id = snap[slot].id;
+                        s->vcid = snap[slot].vcid;
+                        if (mcu_src_open(s, &snap[slot]) != NSBC_OK)
+                            s->kind = 0;      /* 不支持的编码：该腿只出音频 */
+                    }
+                    if (s->kind == 0)
+                        continue;
+                    mcu_input(m, s, batch[k].data, batch[k].len);
+                }
+            }
+        }
+
+        /* 2) 合屏 + 编码 + 发送 */
+        now = nsbc_now_ms();
+        mcu_request_keys(m, snap, now);
+        mcu_render(m, snap, floor_slot, speaker);
+
+        nanosleep(&nap, NULL);
+    }
+    return NULL;
+}
+
+static void ce_mcu_destroy(ce_mcu_t *m)
+{
+    if (!m)
+        return;
+    __atomic_store_n(&m->run, 0, __ATOMIC_RELEASE);
+    if (m->started)
+        pthread_join(m->th, NULL);
+    for (int i = 0; i < CE_LEG_PER_ROOM; ++i)
+        mcu_src_reset(&m->src[i]);
+    if (m->enc && m->eops && m->eops->fini)
+        m->eops->fini(m->enc);
+    if (m->mix && m->mix_ops)
+        m->mix_ops->destroy(m->mix);
+    free(m->enc_buf);
+    free(m->yuv);
+    free(m);
+}
+
+static ce_mcu_t *ce_mcu_create(ce_room_t *r, const char *layout,
+                               const char *codec)
+{
+    const video_mix_ops_t *ops = video_mix_registry_get();
+    codec_id_t cid = ce_codec_from_name(codec);
+    const codec_ops_t *eops = codec_registry_find(cid);
+    ce_mcu_t *m;
+
+    if (!ops || !eops || !eops->vid_enc_init || !eops->vid_encode)
+        return NULL;
+
+    m = (ce_mcu_t *)calloc(1, sizeof(*m));
+    if (!m)
+        return NULL;
+    m->room = r;
+    m->mix_ops = ops;
+    m->enc_cid = cid;
+    m->eops = eops;
+    m->out_w = CE_MCU_W;
+    m->out_h = CE_MCU_H;
+    snprintf(m->layout, sizeof(m->layout), "%s",
+             (layout && layout[0]) ? layout : "grid-2x2");
+    m->mix = ops->create(m->layout, m->out_w, m->out_h);
+    m->enc_cap = CE_MCU_ENC_CAP;
+    m->enc_buf = (uint8_t *)malloc(m->enc_cap);
+    m->yuv = (uint8_t *)calloc(1, (size_t)CE_MCU_W * CE_MCU_H * 3 / 2);
+    if (!m->mix || !m->enc_buf || !m->yuv)
+        goto fail;
+    if (eops->vid_enc_init(NULL, &m->enc) != NSBC_OK) {
+        m->enc = NULL;
+        goto fail;
+    }
+    {
+        const int ls0 = CE_MCU_W;
+        const int ls1 = CE_MCU_W / 2;
+        const size_t ysz = (size_t)ls0 * CE_MCU_H;
+        const size_t usz = (size_t)ls1 * (CE_MCU_H / 2);
+        m->out.data[0] = m->yuv;
+        m->out.data[1] = m->yuv + ysz;
+        m->out.data[2] = m->yuv + ysz + usz;
+        m->out.data[3] = NULL;
+        m->out.linesize[0] = ls0;
+        m->out.linesize[1] = ls1;
+        m->out.linesize[2] = ls1;
+        m->out.linesize[3] = 0;
+        m->out.width = CE_MCU_W;
+        m->out.height = CE_MCU_H;
+        m->out.format = 0;
+    }
+    m->out_ts = (uint32_t)((nsbc_now_ms() * 90u) & 0xFFFFFFFFu);
+    m->force_key = 1;
+    m->run = 1;
+    if (pthread_create(&m->th, NULL, ce_mcu_thread, m) != 0) {
+        m->run = 0;
+        goto fail;
+    }
+    m->started = 1;
+    llog(LOG_INFO, "conf", "mcu start room=%s layout=%s codec=%s out=%dx%d",
+         r->name, m->layout,
+         eops->sdp_name ? eops->sdp_name : eops->name, CE_MCU_W, CE_MCU_H);
+    return m;
+
+fail:
+    ce_mcu_destroy(m);
+    return NULL;
+}
+
+static void ce_vring_clear(ce_room_t *r)
+{
+    ce_vring_t *v = __atomic_load_n(&r->vring, __ATOMIC_ACQUIRE);
+    if (!v)
+        return;
+    pthread_mutex_lock(&v->lock);
+    v->tail = v->head;
+    pthread_mutex_unlock(&v->lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -847,8 +1469,11 @@ static void room_tick(ce_room_t *r)
         }
     }
 
-    /* 视频：drain + 转发（同一房间只转发一个源：显式 floor 或当前说话人） */
-    if (r->video && r->vring) {
+    /* 视频：drain + 转发（同一房间只转发一个源：显式 floor 或当前说话人）。
+     * layout（MCU）由独立线程消费 vring，音频 tick 不碰视频；MCU 未就绪时
+     * 也直接丢弃，绝不能退回 SFU 单源转发（会把 N 路互相串流）。 */
+    if (r->video && r->vring && !r->mcu &&
+        strcmp(r->video_mode, "layout") != 0) {
         ce_vpkt_t batch[8];
         for (;;) {
             int n = 0;
@@ -880,7 +1505,8 @@ static void room_tick(ce_room_t *r)
                      * 最近一个"有视频的说话人"，换源时向源腿要关键帧。 */
                     continue;
                 }
-                video_forward(r, src, batch[k].data, batch[k].len);
+                video_forward(r, src, batch[k].data, batch[k].len,
+                              batch[k].in_ms);
             }
         }
     }
@@ -944,6 +1570,10 @@ int conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
     int slot = -1;
     int role = 0;
     int enable_video = 0;
+    int video_on = 0;
+    char vmode[8] = {0};
+    char vcodec[8] = {0};
+    char vlayout[16] = {0};
     uint32_t id;
     int rc;
 
@@ -1028,6 +1658,24 @@ int conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
             r->mix_mode = cfg->mix_mode;
             snprintf(r->video_mode, sizeof(r->video_mode), "%s",
                      cfg->video_mode[0] ? cfg->video_mode : "sfu");
+            snprintf(r->video_codec, sizeof(r->video_codec), "%s",
+                     cfg->video_codec[0] ? cfg->video_codec : "h264");
+            snprintf(r->layout, sizeof(r->layout), "%s",
+                     cfg->layout[0] ? cfg->layout : "grid-2x2");
+            video_on = r->video;
+            snprintf(vmode, sizeof(vmode), "%s", r->video_mode);
+            snprintf(vcodec, sizeof(vcodec), "%s", r->video_codec);
+            snprintf(vlayout, sizeof(vlayout), "%s", r->layout);
+        }
+        /* 配置是 MCU，但本进程没有合屏能力（mod_av/FFmpeg 缺失）：降级为
+         * SFU 并告警，避免"配置成功但从头到尾没有画面"。 */
+        if (video_on && strcmp(vmode, "layout") == 0 &&
+            !(conf_engine_video_caps() & CONF_VIDEO_CAP_MCU)) {
+            snprintf(vmode, sizeof(vmode), "sfu");
+            snprintf(r->video_mode, sizeof(r->video_mode), "sfu");
+            llog(LOG_WARN, "conf",
+                 "room=%s configured mcu but FFmpeg unavailable, fallback sfu",
+                 room);
         }
     }
     if (r->video && l->has_video) {
@@ -1059,6 +1707,10 @@ int conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
     /* 3) rec_feed hook（每个 bridge_mgr 一次）+ 引擎线程 */
     if (enable_video)
         (void)bridge_enable_conf_video((bridge_mgr_t *)bridge_mgr, call_key, 1);
+    /* 房间类型：layout（MCU）必须有独立合屏线程。set_video 幂等，
+     * 已在运行时只补 tap，不会重启视频管线。 */
+    if (video_on)
+        (void)conf_engine_set_video(tenant, room, 1, vmode, vcodec, vlayout);
     if (!g_hook)
         g_hook = bridge_add_rec_feed_hook((bridge_mgr_t *)bridge_mgr, ce_rec_feed,
                                           NULL);
@@ -1084,6 +1736,7 @@ void conf_engine_detach(void *call_key)
     ce_map_t *e;
     ce_room_t *r;
     conf_leg_t *l;
+    ce_mcu_t *dead_mcu = NULL;
     int ri, slot;
 
     if (!call_key)
@@ -1136,8 +1789,15 @@ void conf_engine_detach(void *call_key)
         r->video_src_slot = -1;
     if (r->last_speaker == slot)
         r->last_speaker = -1;
+    /* 空房间：停掉 MCU 合屏线程（锁内摘指针，锁外 join/释放） */
+    if (r->n_legs == 0 && r->mcu) {
+        dead_mcu = r->mcu;
+        r->mcu = NULL;
+    }
     pthread_mutex_unlock(&r->lock);
 
+    if (dead_mcu)
+        ce_mcu_destroy(dead_mcu);
     (void)conf_room_leave(conf_global(), call_key);
     llog(LOG_INFO, "conf", "detach room=%s call=%p members_left=%d",
          r->name, call_key, r->n_legs);
@@ -1285,13 +1945,66 @@ void conf_engine_set_mix_mode(const char *tenant, const char *room, int mode)
     pthread_mutex_unlock(&g_lock);
 }
 
-void conf_engine_set_video(const char *tenant, const char *room, int on,
-                           const char *mode)
+int conf_engine_video_caps(void)
+{
+    int caps = 0;
+    const codec_ops_t *v = codec_find_by_name_kind("H264", 4, CODEC_KIND_VIDEO);
+
+    /* SFU 是整包转发，不依赖 FFmpeg 解码：只要注册了 H264 就算可用；
+     * MCU 需要解码 + 编码 + 合屏函数表三者齐全。 */
+    if (v)
+        caps |= CONF_VIDEO_CAP_SFU;
+    if (v && v->vid_decode && v->vid_enc_init && v->vid_encode &&
+        video_mix_registry_get())
+        caps |= CONF_VIDEO_CAP_MCU;
+    return caps;
+}
+
+int conf_engine_set_video(const char *tenant, const char *room, int on,
+                          const char *mode, const char *codec,
+                          const char *layout)
 {
     ce_room_t *target = NULL;
+    ce_mcu_t *old = NULL;
+    ce_mcu_t *fresh = NULL;
+    char nmode[8];
+    char ncodec[8];
+    char nlayout[16];
+    int n_on;
+    int want_mcu;
+    int same;
+    int assigned = 0;
     (void)tenant;
-    if (!room)
-        return;
+
+    if (!room || !room[0])
+        return NSBC_INVAL;
+
+    /* 归一化：voice/off/none → 纯语音；mcu/layout → 合屏；其余 → SFU */
+    snprintf(nmode, sizeof(nmode), "%s", (mode && mode[0]) ? mode : "sfu");
+    if (!on || strcasecmp(nmode, "none") == 0 ||
+        strcasecmp(nmode, "off") == 0 || strcmp(nmode, "0") == 0) {
+        n_on = 0;
+        snprintf(nmode, sizeof(nmode), "none");
+    } else if (strcasecmp(nmode, "mcu") == 0 ||
+               strcasecmp(nmode, "layout") == 0) {
+        n_on = 1;
+        snprintf(nmode, sizeof(nmode), "layout");
+    } else {
+        n_on = 1;
+        snprintf(nmode, sizeof(nmode), "%s",
+                 strcasecmp(nmode, "floor") == 0 ? "floor" : "sfu");
+    }
+    want_mcu = (n_on && strcmp(nmode, "layout") == 0);
+    snprintf(ncodec, sizeof(ncodec), "%s",
+             (codec && codec[0]) ? codec : "h264");
+    snprintf(nlayout, sizeof(nlayout), "%s",
+             (layout && layout[0]) ? layout : "grid-2x2");
+
+    /* MCU 依赖 FFmpeg（mod_av + video_mixer 函数表）；不可用时明确拒绝，
+     * 交由控制面回 ERR，绝不"配置成功但没画面"。 */
+    if (want_mcu && !(conf_engine_video_caps() & CONF_VIDEO_CAP_MCU))
+        return NSBC_NOTSUP;
+
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_nrooms; ++i) {
         ce_room_t *r = g_rooms[i];
@@ -1302,28 +2015,92 @@ void conf_engine_set_video(const char *tenant, const char *room, int on,
     }
     pthread_mutex_unlock(&g_lock);
     if (!target)
-        return;
+        return NSBC_NOENT;
 
     pthread_mutex_lock(&target->lock);
-    target->video = on ? 1 : 0;
-    snprintf(target->video_mode, sizeof(target->video_mode), "%s",
-             (mode && mode[0]) ? mode : (on ? "sfu" : "none"));
-    if (target->video) {
-        if (!target->vring) {
-            target->vring = (ce_vring_t *)calloc(1, sizeof(*target->vring));
-            if (target->vring)
-                pthread_mutex_init(&target->vring->lock, NULL);
+    if (n_on && !target->vring) {
+        target->vring = (ce_vring_t *)calloc(1, sizeof(*target->vring));
+        if (target->vring)
+            pthread_mutex_init(&target->vring->lock, NULL);
+    }
+    same = (target->video == n_on) &&
+           strcmp(target->video_mode, nmode) == 0 &&
+           strcmp(target->video_codec, ncodec) == 0 &&
+           strcmp(target->layout, nlayout) == 0 &&
+           (!want_mcu || target->mcu != NULL);
+
+    /* 幂等：状态一致时只补 tap（新入会腿已在 attach 里开过，这里兜底） */
+    if (same) {
+        if (n_on) {
+            for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
+                conf_leg_t *l = &target->legs[i];
+                if (!l->used || !l->has_video)
+                    continue;
+                if (g_mgr)
+                    (void)bridge_enable_conf_video((bridge_mgr_t *)g_mgr,
+                                                   l->call_key, 1);
+                if (!want_mcu && target->video_src_slot < 0)
+                    target->video_src_slot = i;
+            }
         }
-        /* 已在会且有视频的腿：补开 tap（新入会腿在 attach 里处理） */
-        for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
-            conf_leg_t *l = &target->legs[i];
-            if (l->used && l->has_video && g_mgr)
-                bridge_enable_conf_video((bridge_mgr_t *)g_mgr, l->call_key, 1);
-            if (l->used && l->has_video && target->video_src_slot < 0)
+        pthread_mutex_unlock(&target->lock);
+        return NSBC_OK;
+    }
+
+    target->video = n_on;
+    snprintf(target->video_mode, sizeof(target->video_mode), "%s", nmode);
+    snprintf(target->video_codec, sizeof(target->video_codec), "%s", ncodec);
+    snprintf(target->layout, sizeof(target->layout), "%s", nlayout);
+
+    old = target->mcu;
+    target->mcu = NULL;   /* 锁内摘指针，锁外 join/释放旧管线 */
+
+    for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
+        conf_leg_t *l = &target->legs[i];
+        if (!l->used || !l->has_video)
+            continue;
+        if (n_on) {
+            if (g_mgr)
+                (void)bridge_enable_conf_video((bridge_mgr_t *)g_mgr,
+                                               l->call_key, 1);
+            if (!want_mcu && target->video_src_slot < 0)
                 target->video_src_slot = i;
+            if (g_mgr)
+                (void)media_bridge_request_keyframe(g_mgr, l->call_key,
+                                                    l->tx_side);
+        } else {
+            if (g_mgr)
+                (void)bridge_enable_conf_video((bridge_mgr_t *)g_mgr,
+                                               l->call_key, 0);
         }
     }
+    if (!n_on)
+        target->video_src_slot = -1;
+    ce_vring_clear(target);   /* 切换瞬间清空旧包，避免混入新管线 */
     pthread_mutex_unlock(&target->lock);
+
+    if (old)
+        ce_mcu_destroy(old);
+
+    if (!want_mcu)
+        return NSBC_OK;
+
+    fresh = ce_mcu_create(target, nlayout, ncodec);
+    if (!fresh)
+        return NSBC_NOTSUP;
+
+    pthread_mutex_lock(&target->lock);
+    if (target->video && strcmp(target->video_mode, "layout") == 0 &&
+        target->mcu == NULL) {
+        target->mcu = fresh;
+        fresh = NULL;
+        assigned = 1;
+    }
+    pthread_mutex_unlock(&target->lock);
+
+    if (fresh)
+        ce_mcu_destroy(fresh);
+    return assigned ? NSBC_OK : NSBC_NOTSUP;
 }
 
 /* ------------------------------------------------------------------ */

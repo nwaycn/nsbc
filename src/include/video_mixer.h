@@ -53,6 +53,28 @@ int video_mix_cell_count(const video_mix_t *m);
 /* 运行时切换布局（返回 0 成功） */
 int video_mix_set_layout(video_mix_t *m, const char *layout);
 
+/* ---- 函数表注册（核心不链接 FFmpeg 的桥）--------------------------------
+ * video_mixer.c 编译进 mod_av.so（依赖 libavcodec/libswscale），主程序只
+ * 通过本函数表间接调用，避免 nsbcd 链接 FFmpeg。
+ * 注册由 mod_av 的模块 init 完成；返回 NULL 表示当前进程不具备合屏能力
+ * （mod_av 未加载 / 无 FFmpeg），此时 MCU 房间类型应报不可用。 */
+typedef struct {
+    video_mix_t *(*create)(const char *layout, int out_w, int out_h);
+    void (*destroy)(video_mix_t *m);
+    int  (*frame)(video_mix_t *m, const video_frame_t *const *in, int n,
+                  video_frame_t *out);
+    void (*set_floor)(video_mix_t *m, int floor_idx);
+    int  (*set_layout)(video_mix_t *m, const char *layout);
+    int  (*cell_count)(const video_mix_t *m);
+} video_mix_ops_t;
+
+/* ops=NULL 表示撤销（模块卸载） */
+int video_mix_registry_register(const video_mix_ops_t *ops);
+const video_mix_ops_t *video_mix_registry_get(void);
+
+/* video_mixer.c 内的安装入口：mod_av init 调用，把自身实现注册进核心 */
+int video_mixer_install(void);
+
 #ifdef __cplusplus
 }
 #endif
