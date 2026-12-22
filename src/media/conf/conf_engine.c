@@ -688,6 +688,7 @@ typedef struct {
     uint8_t vpt;
     codec_id_t vcid;
     uint32_t id;
+    uint32_t vssrc;   /* 该腿出向视频 SSRC（与 answer SDP 的 a=ssrc 一致） */
     void *call_key;
 } ce_leg_snap_t;
 
@@ -930,8 +931,10 @@ static void mcu_emit_pkt(void *ud, const uint8_t *payload, size_t len,
     if (g_mgr &&
         bridge_send_video(g_mgr, c->call_key, c->tx_side, pkt, len + 12) > 0) {
         if (++c->m->t_vfwd[c->slot] % 300 == 1)
-            llog(LOG_INFO, "conf", "mcu fwd slot=%d n=%llu",
-                 c->slot, (unsigned long long)c->m->t_vfwd[c->slot]);
+            llog(LOG_INFO, "conf", "mcu fwd slot=%d n=%llu pt=%u ssrc=%08x "
+                 "(must match answer a=ssrc)",
+                 c->slot, (unsigned long long)c->m->t_vfwd[c->slot],
+                 (unsigned)c->pt, (unsigned)c->ssrc);
     }
 }
 
@@ -1012,7 +1015,8 @@ static void mcu_render(ce_mcu_t *m, const ce_leg_snap_t *snap, int floor_slot,
             m->t_pt[i] = snap[i].vpt;
             m->t_seq[i] = (uint16_t)(nsbc_now_ms() & 0x7FFF);
             m->t_ts[i] = m->out_ts;
-            m->t_ssrc[i] = 0x4D435500u ^ snap[i].id;
+            m->t_ssrc[i] = snap[i].vssrc ? snap[i].vssrc
+                                         : (0x4D435500u ^ snap[i].id);
             need_idr = 1;       /* 新目标腿：下一帧强制 IDR */
         }
         m->t_pt[i] = snap[i].vpt;
@@ -1096,6 +1100,7 @@ static void *ce_mcu_thread(void *arg)
             snap[i].vpt = l->vpt;
             snap[i].vcid = l->vcid;
             snap[i].id = l->id;
+            snap[i].vssrc = l->vssrc;
             snap[i].call_key = l->call_key;
         }
         ++m->tick;
@@ -1891,6 +1896,43 @@ int conf_engine_member_state(void *call_key, int *talking, int *video)
     return 1;
 }
 
+/* 出向 SSRC 查询：WebRTC 腿的 answer SDP 必须声明这两个值（见
+ * b2bua 在 conf_engine_attach 之后的 bridge_answer_add_media_ssrc 注入）。
+ * 只在 attach 之后调用，此时 leg 已落 slot；detach 后返回 0。 */
+uint32_t conf_engine_leg_audio_ssrc(void *call_key)
+{
+    ce_map_t *e;
+    uint32_t s = 0;
+    if (!call_key)
+        return 0;
+    pthread_mutex_lock(&g_lock);
+    e = map_find_locked(call_key);
+    if (e) {
+        conf_leg_t *l = &g_rooms[e->room]->legs[e->slot];
+        if (!__atomic_load_n(&l->dead, __ATOMIC_ACQUIRE))
+            s = l->ssrc;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return s;
+}
+
+uint32_t conf_engine_leg_video_ssrc(void *call_key)
+{
+    ce_map_t *e;
+    uint32_t s = 0;
+    if (!call_key)
+        return 0;
+    pthread_mutex_lock(&g_lock);
+    e = map_find_locked(call_key);
+    if (e) {
+        conf_leg_t *l = &g_rooms[e->room]->legs[e->slot];
+        if (!__atomic_load_n(&l->dead, __ATOMIC_ACQUIRE) && l->has_video)
+            s = l->vssrc;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return s;
+}
+
 int conf_engine_set_floor(void *call_key)
 {
     ce_map_t *e;
@@ -2305,6 +2347,11 @@ int conf_engine_refresh_pt(void *call_key, const char *sdp, size_t len)
     }
     l->rx_cid = CODEC_NONE;
     l->n_vpts = 0;
+    /* 视频 PT 必须一起失效：build_pmap 只在 vcid 为空时采信第一个视频
+     * codec。若沿用旧 vcid/vpt，answer 裁剪后（例如只留 H264）腿的出向
+     * PT 仍是 offer 里已被删掉的 VP8 PT → 对端按 answer 查表失败丢包。 */
+    l->vcid = CODEC_NONE;
+    l->vpt = 0;
     build_pmap(l, sdp, len);
     pthread_mutex_unlock(&r->lock);
     pthread_mutex_unlock(&g_lock);

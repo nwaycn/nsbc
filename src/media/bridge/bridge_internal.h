@@ -437,6 +437,10 @@ size_t  mb__sdp_answer_fix_directions(char *ans, size_t len, size_t cap,
                                       const char *offer, size_t offer_len);
 size_t  mb__sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,
                                 uint32_t ssrc);
+/* 按媒体类型（"audio"/"video"）给 answer 段追加 a=ssrc 声明：
+ * 会议引擎每腿自选出向 SSRC，WebRTC 端必须在 SDP 中看到该值。 */
+size_t  mb__sdp_answer_add_media_ssrc(char *ans, size_t len, size_t cap,
+                                      const char *media, uint32_t ssrc);
 int     mb__sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
                                 const char *a_offer, size_t a_off_len,
                                 int a_pt);

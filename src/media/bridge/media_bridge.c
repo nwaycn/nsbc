@@ -58,6 +58,7 @@
 #define sdp_xc_add_offer_audio mb__sdp_xc_add_offer_audio
 #define sdp_answer_fix_directions mb__sdp_answer_fix_directions
 #define sdp_answer_add_ssrc mb__sdp_answer_add_ssrc
+#define sdp_answer_add_media_ssrc mb__sdp_answer_add_media_ssrc
 #define sdp_xc_answer_for_a mb__sdp_xc_answer_for_a
 #define sdp_extract_audio_codecs mb__sdp_extract_audio_codecs
 #define sdp_extract_video_codecs mb__sdp_extract_video_codecs
@@ -2954,6 +2955,67 @@ static const char *mb_sdp_adv_ip(const bridge_mgr_t *m, const cnode_t *e,
     return (e && e->external_rtp_ip[0]) ? e->external_rtp_ip : local;
 }
 
+/*  构造 WebRTC 腿的 ICE 附件（per-section 注入的公共实现）。
+ *
+ *  历史 bug：原来每个 candidate 只广告一个"推断出来的"地址
+ *  （对端私网→local_ip，否则 external_rtp_ip）。WebRTC 分机走 WS 接入，
+ *  传输层没有 UDP 信令对端，mb_leg_sip_peer_ip() 返回空 → 推断失败 →
+ *  退回 external_rtp_ip。内网浏览器拿到 NAT 后的公网映射地址后连不上
+ *  （家宽/企业网关不做 UDP hairpin），STUN/DTLS 一个包都到不了服务器，
+ *  iceDisconnected → 20 多秒后客户端主动挂断，表现为"接通但没音视频"。
+ *  反过来，公网浏览器也连不到内网 local_ip。
+ *
+ *  ICE 本来就允许一次广告多个候选、由客户端并发做连通性检查，所以这里
+ *  同时广告「relay 实际绑定的本机地址」和「profile 配置的外网映射地址」，
+ *  由 ICE 自己选出可达的那条——接入方式（内网/公网、SIP/WebRTC）不再需要
+ *  在代码里区分。 */
+static int mb_ice_extra_build(const bridge_mgr_t *m, const cnode_t *e, int side,
+                              uint16_t port, const char *setup,
+                              char *buf, size_t cap)
+{
+    const dtls_cfg_t *dcp;
+    if (!m || !e || !e->dtls[side] || !buf || cap < 128)
+        return 0;
+    dcp = dtls_server_cfg((const dtls_server_t *)e->dtls[side]);
+    if (!dcp)
+        return 0;
+
+    int off = snprintf(buf, cap,
+                       "a=ice-ufrag:%s\r\n"
+                       "a=ice-pwd:%s\r\n"
+                       "a=fingerprint:sha-256 %s\r\n"
+                       "a=setup:%s\r\n",
+                       dcp->ice_ufrag, dcp->ice_pwd, dcp->fp_sha256,
+                       setup ? setup : "passive");
+    if (off <= 0 || (size_t)off >= cap)
+        return -1;
+
+    const char *local = m->cfg.local_ip;
+    const char *ext = (e->external_rtp_ip[0] &&
+                       (!local || strcmp(e->external_rtp_ip, local) != 0))
+                      ? e->external_rtp_ip : NULL;
+    int k = 0;
+    if (local && local[0] && strcmp(local, "0.0.0.0") != 0) {
+        off += snprintf(buf + off, cap - (size_t)off,
+                        "a=candidate:%d 1 udp 2113937151 %s %u typ host\r\n",
+                        ++k, local, (unsigned)port);
+    }
+    if (ext && ext[0]) {
+        off += snprintf(buf + off, cap - (size_t)off,
+                        "a=candidate:%d 1 udp 1694498815 %s %u typ host\r\n",
+                        ++k, ext, (unsigned)port);
+    }
+    if (k == 0) {
+        const char *adv = mb_sdp_adv_ip(m, e, side);
+        off += snprintf(buf + off, cap - (size_t)off,
+                        "a=candidate:1 1 udp 2113937151 %s %u typ host\r\n",
+                        adv ? adv : "0.0.0.0", (unsigned)port);
+    }
+    if (off <= 0 || (size_t)off >= cap)
+        return -1;
+    return off;
+}
+
 static cnode_t *entry_get(bridge_mgr_t *m, void *call)
 {
     br_shard_t *s = &m->sh[ptr_shard(call)];
@@ -3447,19 +3509,9 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
              "offer_hook: b_ws but dtls[1]==NULL — skip ICE/DTLS inject call=%p",
              call);
     if (b_ws && e->dtls[1]) {
-            const dtls_cfg_t *dcp =
-                dtls_server_cfg((const dtls_server_t *)e->dtls[1]);
-            char ice_extra[352];
-            const char *adv_ip = mb_sdp_adv_ip(m, e, 1);
-            int ne = snprintf(ice_extra, sizeof(ice_extra),
-                     "a=ice-ufrag:%s\r\n"
-                     "a=ice-pwd:%s\r\n"
-                     "a=fingerprint:sha-256 %s\r\n"
-                     "a=setup:actpass\r\n"
-                     "a=candidate:1 1 udp 2113937151 %s %u typ host\r\n",
-                     dcp->ice_ufrag, dcp->ice_pwd, dcp->fp_sha256,
-                     adv_ip ? adv_ip : "0.0.0.0",
-                     (unsigned)ports.b_rtp);
+            char ice_extra[512];
+            int ne = mb_ice_extra_build(m, e, 1, ports.b_rtp, "actpass",
+                                        ice_extra, sizeof(ice_extra));
             if (ne <= 0 || (size_t)ne >= sizeof(ice_extra)) {
                 llog(LOG_WARN, "dtls", "offer ice_extra truncated ne=%d", ne);
             } else {
@@ -3494,9 +3546,8 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
                     out[n] = '\0';
                 }
             }
-            llog(LOG_DEBUG, "dtls", "SRTP_RELAY: offer inject B-side ICE credentials "
-                 "fd=%d ice_ufrag=%s fp=%s",
-                 e->relay->fd_rtp[1], dcp->ice_ufrag, dcp->fp_sha256);
+            llog(LOG_DEBUG, "dtls", "SRTP_RELAY: offer inject B-side ICE "
+                 "credentials fd=%d n=%d", e->relay->fd_rtp[1], ne);
     }
     /*  诊断：原始 A 的 offer + 最终 offer（改写后） */
     {
@@ -3542,7 +3593,9 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
  *   - B 侧设一个 discard sink（127.0.0.1:9），只为让 relay 转发路径/rec hook
  *     （ai rx）正常触发；AI 的音频注入走 bridge_send_raw → cnode->local_media
  *     强制 dst_side=0 发回 A，不会产生回声。
- *   - WebRTC A 腿（需 DTLS 终结）暂不支持，返回 NSBC_NOTSUP。 */
+ *   - A 腿是 WebRTC（会议 / 网页话机）时与两腿路径完全同构：
+ *     在 relay A 侧 fd 上终结 DTLS-SRTP，向 answer 注入 ICE/DTLS 凭证，
+ *     引擎只看到明文 RTP。WebRTC 与 SIP 终端在媒体面不再有区别。 */
 int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
                        char *out, size_t outsz, void *ud)
 {
@@ -3550,20 +3603,10 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
     if (!m || !call_key || !offer || !offer_len || !out || !outsz)
         return NSBC_INVAL;
 
-    /* WebRTC SDP 特征：UDP/TLS / fingerprint / ice-ufrag。
-     * local:ai 单腿模式本来只支持明文 RTP（media_bridge 内部是明文 relay，
-     * 没有 DTLS-SRTP 终结逻辑）。
-     * 但 488 NOTSUP 会直接把用户拒在门外，更糟。此处改 warn 后继续走
-     * cleartext relay（bridge_rewrite_sdp 把 SDP 里的 UDP/TLS/RTP/SAVPF
-     * 改写成 RTP/AVP，剥掉 fingerprint/crypto 行），用户可能听不到声音
-     * （WebRTC 客户端等待 SRTP 收不到就静默），但至少不会被拒。
-     * P1 规划：在 signaling 层 local_media 分支前置 mixed_ws 检测，
-     * 让 WebRTC offer 先走 DTLS 终结再把明文凭据传给 local_start。 */
-    if (is_webrtc_sdp(offer, offer_len)) {
-        llog(LOG_WARN, "media",
-             "local_start: WebRTC A-leg detected — warn only, force cleartext relay "
-             "(P1: add DTLS-SRTP termination for local:ai)");
-    }
+    /*  A 腿端点类型：SDP 带 UDP/TLS + fingerprint + ice-ufrag 即 WebRTC。
+     *  与 offer_hook 的 a_ws 判定同一函数，保证两条路径语义一致——
+     *  接入方式（SIP / WebRTC / WS）只影响传输与加密形态，不影响业务能力。 */
+    const int a_ws = is_webrtc_sdp(offer, offer_len);
 
     cnode_t *e = entry_get(m, call_key);
     if (!e) {
@@ -3572,7 +3615,7 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
     }
     e->mode = MB_RELAY;
     e->local_media = 1;
-    e->a_ws = 0;
+    e->a_ws = (uint8_t)a_ws;
     e->b_ws = 0;
     e->precond_active = 0;
     e->precond_met = 0;
@@ -3592,8 +3635,10 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
         m->cfg.call_port_range(m->cfg.call_port_range_ud, call_key, &rlo, &rhi);
     relay_ports_t ports;
     memset(&ports, 0, sizeof(ports));
-    /* 单腿本地媒体（hold/AI 放音）：A 腿按明文 SIP 处理，需要独立视频端口 */
-    ports.want_video = 1;
+    /*  明文腿（SIP 话机/网关）：A 腿需要独立视频端口，视频包从该 socket 收发。
+     *  WebRTC 腿：BUNDLE 语义——音视频共用第一对端口，视频随 SRTP 走
+     *  fd_rtp[0]，与 offer_hook 的 ports.want_video 位完全一致。 */
+    ports.want_video = a_ws ? 0 : 1;
     if (rtp_relay_start(m, &e->relay, &ports, rlo, rhi) != NSBC_OK &&
         (rlo != 0 || rhi != 0)) {
         llog(LOG_WARN, "media",
@@ -3623,7 +3668,10 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
         }
     }
 
-    if (e->a_ip[0]) {
+    /*  明文腿：SDP c=/m= 就是真实 RTP 目标，预先设 peer（comedia 仍可覆盖）。
+     *  WebRTC 腿：ICE 选出的候选地址/端口与 SDP c= 不一致，一律交给
+     *  comedia latch 从首包学习（与 offer_hook 的 set_peer_a(!a_ws) 同口径）。 */
+    if (e->a_ip[0] && !a_ws) {
         nsbc_sa_t sa;
         if (nsbc_sa_from(&sa, e->a_ip, e->a_port, AF_UNSPEC) == NSBC_OK)
             rtp_relay_set_peer_a(e->relay, &sa);
@@ -3639,6 +3687,41 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
         if (nsbc_sa_from(&sink, "127.0.0.1", 9, AF_UNSPEC) == NSBC_OK)
             rtp_relay_set_peer_b(e->relay, &sink);
     }
+
+    /*  DTLS-SRTP 终结（与 offer_hook 同一套实现）：
+     *  dtls_server 直接挂在 relay 的裸 fd 上，由 relay_recv_one 统一 demux
+     *  （STUN→回 Binding Response / DTLS→推进握手 / SRTP→解密后走明文路径），
+     *  握手完成时 relay 侧自动 take_srtp 填 r->srtp[0]，之后入向解密、
+     *  出向（bridge_send_raw / bridge_send_video）自动加密。
+     *  没有这一步，浏览器发的是 SRTP，SBC 按明文丢弃 → 双向无声 → 客户端
+     *  等不到媒体发 BYE（历史现象：attach 成功后 16ms 就被挂断）。 */
+    if (a_ws && m->cfg.re) {
+        dtls_cfg_t dc = { .srtp_profile_id = 0x0007 };  /* SRTP_AEAD_AES_128_GCM */
+        dtls_server_t *ds = NULL;
+        if (dtls_server_create(e->relay->fd_rtp[0], DTLS_ROLE_SERVER,
+                               &dc, &ds) == NSBC_OK) {
+            e->dtls[0] = ds;
+            /* 对端（浏览器 offer）的 fingerprint 立即注入，握手时校验 */
+            inject_peer_fp(ds, offer, offer_len);
+            llog(LOG_INFO, "dtls",
+                 "local_start: dtls[0] attached fd=%d (WebRTC A-leg, "
+                 "DTLS-SRTP termination enabled)",
+                 e->relay->fd_rtp[0]);
+        } else {
+            /* 不静默降级：没有 DTLS 终结器，浏览器发的是 SRTP、SBC 只能按
+             * 明文丢弃 → 必然"接通即挂断"。直接失败，让上层回 488，
+             * 现场一眼能看出是构建缺 OpenSSL/SRTP，而不是"能打通但没声音"。 */
+            llog(LOG_ERR, "dtls",
+                 "local_start: dtls_server_create FAIL fd=%d — WebRTC A-leg "
+                 "无法终结 DTLS(检查 OpenSSL/SRTP 编译开关) → 488",
+                 e->relay->fd_rtp[0]);
+            rtp_relay_stop(e->relay);
+            e->relay = NULL;
+            return NSBC_NOTSUP;
+        }
+    }
+    /*  RACE-FIX（同 offer_hook）：DTLS server / peer / ssrc 全部就绪后再
+     * 注册 reactor fd，避免首包 ClientHello 到达时 dtls[0] 还没挂上。 */
     rtp_relay_arm(m, e->relay);
 
     /* 单腿本地媒体（IVR/AI 等无 B leg）没有 bridge_confirm 流程，
@@ -3654,14 +3737,65 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
              call_key, (unsigned)e->dtmf_pt[0], rx ? "ok" : "fail");
     }
 
+    /*  answer SDP 改写方向（与 offer_hook / answer_hook 同一套枚举）：
+     *    ASIS —— 明文腿：proto 不改（RTP/AVP），只把 c=/m= 指向 relay；
+     *    WS   —— WebRTC 腿：proto 保持 UDP/TLS/RTP/SAVPF，剥掉对端旧
+     *            ICE/DTLS 凭证后由下面注入 SBC 自己的（否则浏览器收不到
+     *            a=fingerprint 就不发 DTLS ClientHello，媒体永远建不起来）。
+     *  WebRTC 腿 BUNDLE：所有 m= 段共用 fd_rtp[0] 端口 → video_port 传 0。 */
+    mb_sdp_dir_t dir = a_ws ? MB_SDP_WS : MB_SDP_ASIS;
+    uint16_t vport = a_ws ? 0 : ports.a_vrtp;
     int n = bridge_rewrite_sdp(offer, offer_len, out, outsz,
                                mb_sdp_adv_ip(m, e, 0),
-                               ports.a_rtp, ports.a_vrtp, MB_SDP_ASIS);
+                               ports.a_rtp, vport, dir);
     if (n < 0) return NSBC_NOSPC;
+
+    /*  WebRTC answer 补齐：ICE 凭证 / DTLS 指纹 / setup / rtcp-mux / 方向 /
+     *  出向 SSRC。次序与 answer_hook 一致，缺任何一项浏览器都会拒收。 */
+    if (a_ws) {
+        if (e->dtls[0]) {
+            char ice_extra[512];
+            int ne = mb_ice_extra_build(m, e, 0, ports.a_rtp, "passive",
+                                        ice_extra, sizeof(ice_extra));
+            if (ne <= 0 || (size_t)ne >= sizeof(ice_extra)) {
+                llog(LOG_WARN, "dtls", "local_start ice_extra truncated ne=%d", ne);
+            } else {
+                char tmp[8192];
+                int n2 = sdp_inject_per_section(out, (size_t)n, tmp, sizeof(tmp),
+                                                ice_extra, (size_t)ne, 1);
+                if (n2 > 0 && (size_t)n2 < outsz) {
+                    memcpy(out, tmp, (size_t)n2);
+                    n = n2;
+                    out[n] = '\0';
+                } else if (n2 > 0) {
+                    return NSBC_NOSPC;
+                }
+            }
+        }
+        /*  RFC 5761：BUNDLE 每段都要显式 a=rtcp-mux */
+        {
+            int mn = sdp_ensure_rtcp_mux(out, outsz, (size_t)n);
+            if (mn > 0) n = mn;
+        }
+        /*  answer 媒体方向必须相对 offer 反向推导（offer sendonly → answer
+         *  recvonly），直接照抄 offer 会让浏览器以为对端也在发。 */
+        {
+            size_t dl = sdp_answer_fix_directions(out, (size_t)n, outsz,
+                                                  offer, offer_len);
+            if (dl > 0 && dl != (size_t)n) n = (int)dl;
+        }
+        /*  出向 SSRC 由会议引擎/SFU 决定，answer 里无法预知——由
+         *  b2bua 在 conf_engine_attach 之后调用 bridge_answer_add_media_ssrc
+         *  补齐（a=ssrc 缺失时 Chrome 按"未声明 SSRC"丢弃媒体）。 */
+    }
+
     llog(LOG_INFO, "media",
-         "local_start: call=%p a_rtp=%u b_rtp=%u a_ip=%s a_port=%u sdp=%dB",
-         call_key, (unsigned)ports.a_rtp, (unsigned)ports.b_rtp,
-         e->a_ip[0] ? e->a_ip : "(null)", (unsigned)e->a_port, n);
+         "local_start: call=%p a_ws=%d a_rtp=%u b_rtp=%u a_vrtp=%u a_ip=%s "
+         "a_port=%u dtls=%d sdp=%dB",
+         call_key, a_ws, (unsigned)ports.a_rtp, (unsigned)ports.b_rtp,
+         (unsigned)ports.a_vrtp,
+         e->a_ip[0] ? e->a_ip : "(null)", (unsigned)e->a_port,
+         e->dtls[0] ? 1 : 0, n);
     return n;
 }
 
@@ -3697,6 +3831,16 @@ int bridge_local_update(void *call_key, const char *sdp, size_t sdp_len,
     }
     snprintf(e->a_ip, sizeof(e->a_ip), "%s", ip);
     e->a_port = port;
+
+    /*  WebRTC 腿（BUNDLE/ICE）：SDP c=/m= 只是候选之一，真实源由 comedia
+     *  latch 学习。re-INVITE 后若把 SDP 地址写成固定 peer，会覆盖 latch 并
+     *  触发 PEER-MISMATCH 丢弃 → 恢复通话后单向无声。这里只更新明文腿。 */
+    if (e->a_ws) {
+        llog(LOG_INFO, "media",
+             "local_update: call=%p WebRTC A-leg → keep comedia latch "
+             "(sdp=%s:%u ignored as peer)", call_key, ip, (unsigned)port);
+        return NSBC_OK;
+    }
 
     nsbc_sa_t sa;
     if (nsbc_sa_from(&sa, ip, port, AF_UNSPEC) == NSBC_OK)
@@ -4029,19 +4173,9 @@ int bridge_answer_hook(void *call, const char *in, size_t inlen,
              "answer_hook: a_ws but dtls[0]==NULL — skip ICE/DTLS inject call=%p",
              call);
     if (e->a_ws && e->dtls[0]) {
-        const dtls_cfg_t *dcp =
-            dtls_server_cfg((const dtls_server_t *)e->dtls[0]);
-        char ice_extra[352];
-        const char *adv_ip = mb_sdp_adv_ip(m, e, 0);
-        int ne = snprintf(ice_extra, sizeof(ice_extra),
-                 "a=ice-ufrag:%s\r\n"
-                 "a=ice-pwd:%s\r\n"
-                 "a=fingerprint:sha-256 %s\r\n"
-                 "a=setup:passive\r\n"
-                 "a=candidate:1 1 udp 2113937151 %s %u typ host\r\n",
-                 dcp->ice_ufrag, dcp->ice_pwd, dcp->fp_sha256,
-                 adv_ip ? adv_ip : "0.0.0.0",
-                 (unsigned)ports.a_rtp);
+        char ice_extra[512];
+        int ne = mb_ice_extra_build(m, e, 0, ports.a_rtp, "passive",
+                                    ice_extra, sizeof(ice_extra));
         if (ne <= 0 || (size_t)ne >= sizeof(ice_extra)) {
             llog(LOG_WARN, "dtls", "answer ice_extra truncated ne=%d", ne);
         } else {
@@ -4076,9 +4210,8 @@ int bridge_answer_hook(void *call, const char *in, size_t inlen,
                 out[n] = '\0';
             }
         }
-        llog(LOG_DEBUG, "dtls", "SRTP_RELAY: answer inject A-side ICE credentials "
-             "fd=%d ice_ufrag=%s fp=%s",
-             e->relay->fd_rtp[0], dcp->ice_ufrag, dcp->fp_sha256);
+        llog(LOG_DEBUG, "dtls", "SRTP_RELAY: answer inject A-side ICE "
+             "credentials fd=%d n=%d", e->relay->fd_rtp[0], ne);
     }
     /*  RFC 5761 最终兜底：WebRTC 腿音视频共用同一媒体端口（BUNDLE）时，
      *  answer 每个未拒绝 m= 段都必须显式带 a=rtcp-mux。骨架缺失/被上游
@@ -4608,6 +4741,35 @@ int bridge_enable_conf_video(bridge_mgr_t *m, void *call_key, int on)
     __atomic_store_n(&e->conf_video, on ? 1 : 0, __ATOMIC_RELEASE);
     return NSBC_OK;
 }
+
+/*  A 腿端点是否 WebRTC（单腿本地媒体 / 会议腿）。
+ *  返回 1=WebRTC，0=明文 SIP，<0=无此呼叫。
+ *  上层（b2bua）据此决定是否给 answer 补 a=ssrc 等 WebRTC 专属属性——
+ *  业务层不重复解析 SDP，端点类型由媒体层单一来源给出。 */
+int bridge_call_is_webrtc(void *call_key, void *ud)
+{
+    bridge_mgr_t *m = ud;
+    cnode_t *e;
+    if (!m || !call_key)
+        return NSBC_INVAL;
+    e = entry_get(m, call_key);
+    if (!e)
+        return NSBC_NOENT;
+    return e->a_ws ? 1 : 0;
+}
+
+/*  给 answer 的指定 m= 段（media="audio"/"video"）追加 a=ssrc 声明。
+ *  WebRTC 必需：SBC 会重写/自选出向 SSRC（会议引擎每腿独立 SSRC），
+ *  不在 SDP 里声明，浏览器按"未声明 SSRC"把整条流丢弃。
+ *  返回新长度；未变更返回原 len。 */
+size_t bridge_answer_add_media_ssrc(char *ans, size_t len, size_t cap,
+                                    const char *media, uint32_t ssrc)
+{
+    if (!ans || !media || !ssrc || len == 0 || len >= cap)
+        return len;
+    return sdp_answer_add_media_ssrc(ans, len, cap, media, ssrc);
+}
+
 
 /* REQ-AI-001：rec_feed_fn 动态 hook 注册。
  * add 返回 hook 节点指针（调用方保存，remove 时传同指针）。

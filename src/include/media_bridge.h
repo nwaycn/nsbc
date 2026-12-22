@@ -186,6 +186,13 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
  * 返回 NSBC_OK / NSBC_NOENT（无 relay）/ NSBC_INVAL。 */
 int bridge_local_update(void *call_key, const char *sdp, size_t sdp_len,
                         void *ud);
+/* 单腿本地媒体 / 会议腿的端点类型：1=WebRTC（DTLS-SRTP），0=明文 SIP，
+ * <0=无此呼叫。业务层据此补 WebRTC 专属 SDP 属性，无需自己解析 SDP。 */
+int bridge_call_is_webrtc(void *call_key, void *ud);
+/* 给 answer 指定 m= 段（"audio"/"video"）追加 a=ssrc 声明 —— WebRTC 端
+ * 必需（会议引擎自选出向 SSRC）。返回新长度；未变更返回原 len。 */
+size_t bridge_answer_add_media_ssrc(char *ans, size_t len, size_t cap,
+                                    const char *media, uint32_t ssrc);
 int bridge_answer_hook(void *call_key, const char *in, size_t inlen,
                        char *out, size_t outsz, void *ud);
 /* B 腿作为 offerer（B 发起 re-INVITE）的对称逐腿 SDP 终结：

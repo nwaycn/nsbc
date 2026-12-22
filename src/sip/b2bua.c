@@ -7640,6 +7640,38 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
             c->conf_attached = 1;
             llog(LOG_INFO, "b2b", "conference attached room=%s callid=%s",
                  c->conf_room, a->callid);
+            /* ★ WebRTC A 腿：与 SIP 腿唯一的差别就在这里——浏览器要求
+             * answer SDP 显式声明 SSRC。会议引擎的出向 SSRC 是 attach 时
+             * 才分配的，所以在 attach 之后回填（音频 + 视频），值直接取自
+             * 引擎实际写进 RTP 头的 ssrc/vssrc，保证一致。SIP 腿跳过
+             * （传统 UA 不看 a=ssrc，多写反而可能被严格实现拒绝）。 */
+            if (bridge_call_is_webrtc(c, co->cfg.media_ud) == 1) {
+                size_t al = (size_t)n;
+                uint32_t as = conf_engine_leg_audio_ssrc(c);
+                uint32_t vs = conf_engine_leg_video_ssrc(c);
+                al = bridge_answer_add_media_ssrc(ans, al, sizeof(ans),
+                                                   "audio", as);
+                al = bridge_answer_add_media_ssrc(ans, al, sizeof(ans),
+                                                   "video", vs);
+                if (al != (size_t)n) {
+                    n = (int)al;
+                    if ((size_t)n < sizeof(a->answer)) {
+                        memcpy(a->answer, ans, (size_t)n);
+                        a->answer[(size_t)n] = '\0';
+                        a->answer_len = (size_t)n;
+                    }
+                    llog(LOG_INFO, "b2b",
+                         "conference webrtc sdp room=%s a=ssrc audio=%08x "
+                         "video=%08x sdp=%dB",
+                         c->conf_room, (unsigned)as, (unsigned)vs, n);
+                }
+            }
+            /*  ans 已被 conf_sdp_filter 收窄（音频只留 PCMA/PCMU、视频只留
+             *  房间 codec）。腿的出向 PT / 视频 PT 必须按**实际发出的
+             *  answer** 重建：否则 SFU/合屏会用 offer 里已被裁掉的 PT 发包，
+             *  对端按 answer 查表失败直接丢弃（"有流但黑屏/无声"）。
+             *  浏览器与 SIP 终端同一套逻辑，不区分接入方式。 */
+            (void)conf_engine_refresh_pt(c, ans, (size_t)n);
         }
         /* IVR 按 200 OK 应答后的正常通话处理（提示音/收号都在 answer 之后），
          * 转分机由 IVR glue 发 REFER 给主叫话机完成（RFC3515），这里不做特殊分支。 */

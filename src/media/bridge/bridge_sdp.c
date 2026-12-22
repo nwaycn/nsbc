@@ -2492,11 +2492,13 @@ size_t sdp_answer_fix_directions(char *ans, size_t len, size_t cap,
  *  追加位置在该段其它所有 a= 之后（§1.1：追加属性写在段末，绝不插到 c= 前）。
  *  段内已存在同 SSRC 的 a=ssrc 则不重复注入。
  *  成功返回新长度；任何失败返回原长度（缓冲区不动）。 */
-size_t sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,
-                                  uint32_t ssrc)
+size_t mb__sdp_answer_add_media_ssrc(char *ans, size_t len, size_t cap,
+                                     const char *media, uint32_t ssrc)
 {
-    if (ans == NULL || ssrc == 0 || len == 0 || len >= cap)
+    if (ans == NULL || media == NULL || media[0] == '\0' || ssrc == 0 ||
+        len == 0 || len >= cap)
         return len;
+    const size_t mlen = strlen(media);
     char line[80];
     int ll = snprintf(line, sizeof(line), "a=ssrc:%u cname:nsbc%08x\r\n",
                       (unsigned)ssrc, (unsigned)ssrc);
@@ -2508,7 +2510,7 @@ size_t sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,
         return len;
 
     size_t used = 0;
-    int in_audio = 0, dup = 0;
+    int in_media = 0, dup = 0;
     const char *p = ans, *end = ans + len;
     while (p < end) {
         const char *eol = memchr(p, '\n', (size_t)(end - p));
@@ -2518,16 +2520,17 @@ size_t sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,
         if (tl > 0 && p[tl - 1] == '\r') --tl;
 
         if (tl >= 2 && p[0] == 'm' && p[1] == '=') {
-            /* 上一段结束：若它是有效 audio 段且未重复声明，追加在段末 */
-            if (in_audio && !dup) {
+            /* 上一段结束：若它是目标媒体类型的有效段且未重复声明，追加在段末 */
+            if (in_media && !dup) {
                 if (used + (size_t)ll >= cap) { free(nb); return len; }
                 memcpy(nb + used, line, (size_t)ll);
                 used += (size_t)ll;
             }
-            in_audio = 0;
+            in_media = 0;
             dup = 0;
-            /* 只处理未拒绝（port != 0）的 audio 段 */
-            if (tl >= 8 && memcmp(p + 2, "audio", 5) == 0) {
+            /* 只处理未拒绝（port != 0）的目标媒体段 */
+            if (tl >= 2 + mlen && memcmp(p + 2, media, mlen) == 0 &&
+                (tl == 2 + mlen || p[2 + mlen] == ' ')) {
                 const char *ps = NULL, *pe = NULL;
                 xc_mline_port_span(p, tl, &ps, &pe);
                 int port = 0;
@@ -2538,9 +2541,9 @@ size_t sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,
                     pb[pl] = '\0';
                     port = atoi(pb);
                 }
-                in_audio = (port != 0);
+                in_media = (port != 0);
             }
-        } else if (in_audio && tl > 7 && memcmp(p, "a=ssrc:", 7) == 0) {
+        } else if (in_media && tl > 7 && memcmp(p, "a=ssrc:", 7) == 0) {
             unsigned v = 0;
             const char *q = p + 7;
             while (q < p + tl && *q >= '0' && *q <= '9') {
@@ -2561,8 +2564,8 @@ size_t sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,
             p = end;
         }
     }
-    /* SDP 末尾的 audio 段（后面没有下一个 m=）同样追加 */
-    if (in_audio && !dup) {
+    /* SDP 末尾的目标媒体段（后面没有下一个 m=）同样追加 */
+    if (in_media && !dup) {
         /* 兜底：SDP 末行若没有以换行结束，先补 CRLF，避免与新属性粘连 */
         if (used > 0 && nb[used - 1] != '\n') {
             if (used + 2 >= cap) { free(nb); return len; }
@@ -2579,6 +2582,12 @@ size_t sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,
     ans[used] = '\0';
     free(nb);
     return used;
+}
+
+size_t sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,
+                                  uint32_t ssrc)
+{
+    return mb__sdp_answer_add_media_ssrc(ans, len, cap, "audio", ssrc);
 }
 
 /* answer → A：只保留 A 侧选定的音频 codec + A 的 telephone-event。

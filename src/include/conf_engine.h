@@ -76,6 +76,12 @@ int  conf_engine_set_video(const char *tenant, const char *room, int on,
 /* 成员媒体状态查询（控制面渲染用；1=命中） */
 int  conf_engine_member_state(void *call_key, int *talking, int *video);
 
+/* 该腿出向 SSRC（混音音频 / 视频）。WebRTC 端必须在 answer SDP 里
+ * 看到 a=ssrc 与 RTP 头一致，否则按"未声明 SSRC"丢弃媒体。
+ * 呼叫不在会/已 detach 返回 0。 */
+uint32_t conf_engine_leg_audio_ssrc(void *call_key);
+uint32_t conf_engine_leg_video_ssrc(void *call_key);
+
 /* 显式指定 floor（视频只转发该腿）；NULL=恢复自动跟随说话人 */
 int  conf_engine_set_floor(void *call_key);
 

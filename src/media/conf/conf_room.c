@@ -1920,7 +1920,19 @@ int conf_sdp_filter(const char *in, size_t inlen, const char *allowed_audio,
                 all_pts[nall++] = atoi(tok);
             }
         }
+        /*  WebRTC offer：传输层带 DTLS（音视频 UDP/TLS/RTP/SAVPF，
+         *  datachannel UDP/DTLS/SCTP）。answer 的 m= 段数/顺序必须与
+         *  offer 完全一致（RFC 3264），少一段浏览器直接拒收整个 answer
+         *  → 呼叫立即 BYE。所以 WebRTC 腿一律"保留段、只裁 PT"，
+         *  绝不像传统 SIP 那样整段删除。 */
+        const int webrtc = (strstr(proto, "UDP/TLS") != NULL) ||
+                           (strstr(proto, "UDP/DTLS") != NULL);
         if (!media[0] || nall == 0) {
+            if (webrtc && media[0]) {
+                /* 无 PT 的段（如 m=application webrtc-datachannel）原样保留 */
+                for (k = i; k < j; ++k)
+                    CONF_SDP_APPEND(lines[k].p, lines[k].len);
+            }
             i = j;  /* 没有 PT 的段直接丢弃 */
             continue;
         }
@@ -1954,6 +1966,15 @@ int conf_sdp_filter(const char *in, size_t inlen, const char *allowed_audio,
 
         is_audio = (strcmp(media, "audio") == 0);
         is_video = (strcmp(media, "video") == 0);
+        if (webrtc && !is_audio && !is_video) {
+            /* 其它 WebRTC 媒体段（application/datachannel 等）：会议引擎不处理，
+             * 但必须原样回给浏览器以保持 answer 段数与 BUNDLE 一致性。
+             * 不能用上面的 PT 重写路径——该类段的 fmt 不是数字 PT。 */
+            for (k = i; k < j; ++k)
+                CONF_SDP_APPEND(lines[k].p, lines[k].len);
+            i = j;
+            continue;
+        }
         for (k = 0; k < nall; ++k) {
             const char *enc = have_enc[k] ? encs[k] : NULL;
             int ok = 0;
@@ -1965,8 +1986,16 @@ int conf_sdp_filter(const char *in, size_t inlen, const char *allowed_audio,
                 keep[nkeep++] = all_pts[k];
         }
         if (nkeep == 0) {
-            i = j;  /* 该 m= 段没有引擎可处理的 codec：整段删除 */
-            continue;
+            if (webrtc) {
+                /* WebRTC：不能删段（否则 answer m= 数量不匹配 → 拒收）。
+                 * 保留原 PT 列表让该段保持"启用"：SIP 侧照常工作，
+                 * 引擎不处理的 codec/媒体类型由媒体层静默丢弃。 */
+                for (k = 0; k < nall && nkeep < (int)(sizeof(keep) / sizeof(keep[0])); ++k)
+                    keep[nkeep++] = all_pts[k];
+            } else {
+                i = j;  /* 该 m= 段没有引擎可处理的 codec：整段删除 */
+                continue;
+            }
         }
 
         /* 重写 m= 行的 PT 列表 */
@@ -1998,7 +2027,10 @@ int conf_sdp_filter(const char *in, size_t inlen, const char *allowed_audio,
                 CONF_SDP_APPEND(mout, ol);
             }
         }
-        /* 段内其余行：rtpmap/fmtp 按 PT 过滤，其它原样保留 */
+        /* 段内其余行：rtpmap/fmtp/rtcp-fb 按 PT 过滤，其它原样保留。
+         * rtcp-fb 必须一起过滤：WebRTC offer 里每种 codec 都有
+         * a=rtcp-fb:<pt> nack/pli，PT 被裁掉后残留的就是孤儿属性，
+         * 浏览器 SDP 校验会当成非法字段拒收整个 answer。 */
         for (k = i + 1; k < j; ++k) {
             const conf_sdp_line_t *ln = &lines[k];
             int drop = 0;
@@ -2006,6 +2038,9 @@ int conf_sdp_filter(const char *in, size_t inlen, const char *allowed_audio,
                 drop = !conf_sdp_pt_in(keep, nkeep, atoi(ln->p + 9));
             else if (ln->len > 8 && strncasecmp(ln->p, "a=fmtp:", 7) == 0)
                 drop = !conf_sdp_pt_in(keep, nkeep, atoi(ln->p + 7));
+            else if (ln->len > 10 && strncasecmp(ln->p, "a=rtcp-fb:", 10) == 0 &&
+                     ln->p[10] >= '0' && ln->p[10] <= '9')
+                drop = !conf_sdp_pt_in(keep, nkeep, atoi(ln->p + 10));
             if (!drop)
                 CONF_SDP_APPEND(ln->p, ln->len);
         }
