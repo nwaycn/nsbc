@@ -48,12 +48,14 @@
       <el-select v-model="form.layout" size="small" style="width:200px">
         <el-option v-for="o in layouts" :key="o.value" :label="o.label" :value="o.value"></el-option>
       </el-select>
+      <span class="hint ml-auto">{{ t('Server-side tile arrangement for MCU; ignored under SFU') }}</span>
     </div>
     <div v-if="roomType !== 'voice'" class="struct-row">
       <span class="struct-label">{{ t('Video codec') }}</span>
       <el-select v-model="form.video_codec" size="small" style="width:200px">
         <el-option v-for="o in videoCodecs" :key="o.value" :label="o.label" :value="o.value"></el-option>
       </el-select>
+      <span class="hint ml-auto">{{ t('Preferred RTP codec both sides must negotiate; MCU encoder matches this') }}</span>
     </div>
 
     <!-- 混音模式：1=single-talker（单讲者，默认：谁大声全场听谁） 2=all（全员混音） -->
@@ -63,6 +65,7 @@
         <el-option :label="t('single-talker')" :value="1"></el-option>
         <el-option :label="t('all (mix everyone)')" :value="2"></el-option>
       </el-select>
+      <span class="hint ml-auto">{{ t('single-talker = loudest speaker wins (low load); all = everyone summed') }}</span>
     </div>
 
     <!-- 声音文件：留空 = 走核心默认提示音 -->
@@ -80,18 +83,22 @@
     <div class="struct-row">
       <span class="struct-label">{{ t('Announce join/leave') }}</span>
       <el-switch v-model="form.announce_join_leave" class="mx-2" :active-text="t('ON')" :inactive-text="t('OFF')" />
+      <span class="hint ml-auto">{{ t('Play a name announcement when members enter or exit') }}</span>
     </div>
     <div class="struct-row">
       <span class="struct-label">{{ t('Wait for moderator') }}</span>
       <el-switch v-model="form.wait_for_moderator" class="mx-2" :active-text="t('ON')" :inactive-text="t('OFF')" />
+      <span class="hint ml-auto">{{ t('Members hear MOH until a moderator joins; set with moderator PIN above') }}</span>
     </div>
     <div class="struct-row">
       <span class="struct-label">{{ t('Allow recording') }}</span>
       <el-switch v-model="form.record_enabled" class="mx-2" :active-text="t('ON')" :inactive-text="t('OFF')" />
+      <span class="hint ml-auto">{{ t('Enables record start/stop from the live Members panel; files land in records/') }}</span>
     </div>
     <div class="struct-row">
       <span class="struct-label">{{ t('Room locked') }}</span>
       <el-switch v-model="form.locked" class="mx-2" :active-text="t('ON')" :inactive-text="t('OFF')" />
+      <span class="hint ml-auto">{{ t('Reject new joiners once the room reaches its live session state') }}</span>
     </div>
   </div>
 </template>
