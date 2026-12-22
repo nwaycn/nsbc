@@ -51,10 +51,14 @@
         </el-button>
         <!-- 房间类型热切换：立即改媒体面，不断呼叫、不重新协商 SDP -->
         <el-select :model-value="roomTypeNow" size="small" style="width:160px"
-          :title="t('Switch room type in realtime')" @change="switchRoomType">
+          :title="mcuOverCapacity
+            ? t('MCU tiles full') + ': ' + videoMemberCount + '/' + layoutCells +
+              ' — ' + t('switch again after someone leaves, or use speaker layout')
+            : t('Switch room type in realtime')" @change="switchRoomType">
           <el-option value="voice" :label="t('Voice only')"></el-option>
           <el-option value="sfu" label="SFU" :disabled="!capsSfu"></el-option>
-          <el-option value="mcu" label="MCU" :disabled="!capsMcu"></el-option>
+          <el-option value="mcu" label="MCU"
+            :disabled="!capsMcu || mcuOverCapacity"></el-option>
         </el-select>
         <el-select v-model="floorExt" size="small" style="width:170px" clearable
           :placeholder="t('Video floor member')">
@@ -254,10 +258,33 @@ const roomTypeNow = computed(() => {
 const capsSfu = computed(() => (Number(roomState.value.caps ?? 1) & 1) !== 0);
 const capsMcu = computed(() => (Number(roomState.value.caps ?? 0) & 2) !== 0);
 
+// MCU 一帧只能画固定格子数（与 C 侧 ce_layout_cells / vmi_apply_layout 一致）。
+// 房间里有视频的成员超过格子数时，C 侧会强制降级 SFU，所以这里直接置灰，
+// 避免"点了 MCU 又立刻跳回 SFU"的来回闪。大房间请改用 speaker 布局
+// （只画主讲人一路，CPU 与 SFU 相当）。
+const layoutCells = computed(() => {
+  const lay = roomState.value.layout || currentRoom.value?.layout || '';
+  if (!lay) return 9;              // 拿不到布局时按最大格子数，避免误禁
+  if (lay === 'speaker') return 1;
+  if (lay === '1+5') return 6;
+  if (lay === 'grid-3x3') return 9;
+  return 4;                        // grid-2x2 及未知布局
+});
+const videoMemberCount = computed(() =>
+  memberRows.value.filter(m => Number(m.video) === 1 || m.video === true).length);
+const mcuOverCapacity = computed(() => videoMemberCount.value > layoutCells.value);
+
 async function switchRoomType(v) {
   if (!v) return;
-  await roomAction('room_type', { room_type: v },
+  const r = await roomAction('room_type', { room_type: v },
     t('Room type') + ': ' + v);
+  // 引擎按容量/能力降级时（如 mcu 格子不够），以后端 effective 为准并明确告知，
+  // 不静默改类型。
+  const eff = r && typeof r === 'object' ? r.effective : '';
+  if (eff && eff !== v) {
+    ElMessage.warning(t('Requested') + ' ' + v + ' → ' + t('effective') + ' ' + eff +
+      ' (' + t('MCU tiles full') + ')');
+  }
 }
 
 const drawerTitle = computed(() =>
@@ -335,10 +362,10 @@ function openMembers(row) {
 async function roomAction(path, body, okMsg) {
   if (!currentRoom.value) return false;
   try {
-    await API.post(`/conferences/${currentRoom.value.id}/${path}`, body);
+    const r = await API.post(`/conferences/${currentRoom.value.id}/${path}`, body);
     if (okMsg) ElMessage.success(okMsg);
     await loadMembers();
-    return true;
+    return r ?? true;
   } catch (e) {
     ElMessage.error(t('Action failed: ') + (e.message || e));
     return false;

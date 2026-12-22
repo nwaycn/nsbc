@@ -331,7 +331,12 @@ static void vmi_build_map(const video_mix_t *m, int n, int *map)
     }
 
     if (m->layout == VMI_L_SPEAKER) {
-        map[0] = (n > 0) ? 0 : -1;
+        /* speaker：单格永远给 floor（自动跟随发言人），
+         * 没有 floor 时才退回第 0 路。大房间（>VIDEO_MIX_MAX）用这个布局
+         * 只需解码一路，CPU 与大房间 SFU 相当，且观众始终看到主讲人。 */
+        map[0] = (n > 0)
+                 ? ((m->floor_idx >= 0 && m->floor_idx < n) ? m->floor_idx : 0)
+                 : -1;
         return;
     }
 

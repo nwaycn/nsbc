@@ -72,6 +72,15 @@ int  conf_engine_video_caps(void);
 int  conf_engine_set_video(const char *tenant, const char *room, int on,
                            const char *mode, const char *codec,
                            const char *layout);
+/* 同上，但通过 eff 回传"实际生效"的房间类型（voice/sfu/mcu）：
+ * MCU 合屏最多 VIDEO_MIX_MAX 格，房间里有视频的成员超过该上限时引擎
+ * 自动降级为 SFU（WARN），调用方据此同步配置并告诉 UI，避免出现
+ * "配置成 mcu 但实际跑 sfu"的静默不一致。eff 可为 NULL。 */
+int  conf_engine_set_video_ex(const char *tenant, const char *room, int on,
+                              const char *mode, const char *codec,
+                              const char *layout, char *eff, size_t effsz);
+/* MCU 单帧可同时合屏的最大路数（=video_mixer 的 VIDEO_MIX_MAX）。 */
+int  conf_engine_mcu_capacity(void);
 
 /* 成员媒体状态查询（控制面渲染用；1=命中） */
 int  conf_engine_member_state(void *call_key, int *talking, int *video);

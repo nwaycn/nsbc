@@ -36,7 +36,7 @@
         <el-option value="sfu" :label="t('SFU (forward one video source)')"></el-option>
         <el-option value="mcu" :label="t('MCU (server-side video mixing)')"></el-option>
       </el-select>
-      <span class="hint ml-auto">{{ t('MCU needs FFmpeg (mod_av + encoder); live switching is in the Members panel') }}</span>
+      <span class="hint ml-auto">{{ t('MCU needs FFmpeg; it shows up to 1/4/6/9 tiles by layout, more video members auto-fall back to SFU (use speaker for big rooms)') }}</span>
     </div>
     <div v-if="roomType === 'sfu'" class="struct-row">
       <span class="struct-label">{{ t('Follow speaker') }}</span>
@@ -48,7 +48,7 @@
       <el-select v-model="form.layout" size="small" style="width:200px">
         <el-option v-for="o in layouts" :key="o.value" :label="o.label" :value="o.value"></el-option>
       </el-select>
-      <span class="hint ml-auto">{{ t('Server-side tile arrangement for MCU; ignored under SFU') }}</span>
+      <span class="hint ml-auto">{{ t('Server-side tile arrangement for MCU; speaker follows the active talker and is the cheapest for big rooms') }}</span>
     </div>
     <div v-if="roomType !== 'voice'" class="struct-row">
       <span class="struct-label">{{ t('Video codec') }}</span>

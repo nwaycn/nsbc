@@ -243,6 +243,8 @@ fn parse_room_head(line: &str) -> serde_json::Value {
     let mut video = String::new();
     let mut room_type = String::new();
     let mut caps = 0i64;
+    let mut layout = String::new();
+    let mut mcu_cap = 0i64;
     for tok in line.split_whitespace() {
         let Some((k, v)) = tok.split_once('=') else { continue };
         match k {
@@ -260,6 +262,9 @@ fn parse_room_head(line: &str) -> serde_json::Value {
             // C 侧 render_members 头部的房间类型与能力位（1=SFU 2=MCU）
             "room_type" | "type" => room_type = v.to_string(),
             "caps" => caps = v.parse().unwrap_or(0),
+            // MCU 合屏布局与其格子数上限（前端据此置灰按钮、提示何时降级）
+            "layout" => layout = v.to_string(),
+            "mcu_cap" => mcu_cap = v.parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -273,6 +278,8 @@ fn parse_room_head(line: &str) -> serde_json::Value {
         "video": video,
         "room_type": room_type,
         "caps": caps,
+        "layout": layout,
+        "mcu_cap": mcu_cap,
     })
 }
 

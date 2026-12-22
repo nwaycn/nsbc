@@ -680,6 +680,22 @@ static void video_forward(ce_room_t *r, conf_leg_t *src, const uint8_t *pkt,
 #define CE_MCU_IDLE_MS   3000
 #define CE_MCU_PLI_MS    1000
 
+/* 布局能同时显示的格子数（与 video_mixer 的 vmi_apply_layout 一致）：
+ * speaker 只画一路（大房间首选，CPU 与 SFU 相当），1+5 六格，grid 4/9 格。
+ * 房间里有视频的成员超过该值时 MCU 注定有人不上屏 → 自动降级 SFU。 */
+static int ce_layout_cells(const char *lay)
+{
+    if (!lay)
+        return 4;
+    if (strcmp(lay, "speaker") == 0)
+        return 1;
+    if (strcmp(lay, "1+5") == 0)
+        return 6;
+    if (strcmp(lay, "grid-3x3") == 0)
+        return 9;
+    return 4;   /* grid-2x2 及未知布局 */
+}
+
 typedef struct {
     int   used;
     int   has_video;
@@ -965,8 +981,31 @@ static void mcu_render(ce_mcu_t *m, const ce_leg_snap_t *snap, int floor_slot,
         ts_step = (uint32_t)(dt * 90u);
     }
 
+    /*  主讲人优先入列。speaker 布局只有 1 格、grid 布局也只显示前
+     *  VIDEO_MIX_MAX 路；若按 slot 序收集，主讲人 slot 较大时会被截断，
+     *  大房间就变成"看不到正在说话的人"。先放 floor（否则最近发言人），
+     *  再按 slot 序补其余输入。 */
+    {
+        int primary = (floor_slot >= 0) ? floor_slot : speaker;
+        if (primary >= 0 && primary < CE_LEG_PER_ROOM) {
+            ce_mcu_src_t *s = &m->src[primary];
+            int stale = (now > s->last_ms &&
+                         now - s->last_ms > CE_MCU_IDLE_MS);
+            if (s->used && s->have && s->kind != 0 &&
+                snap[primary].used && snap[primary].has_video &&
+                snap[primary].id == s->leg_id && !snap[primary].vmuted &&
+                !stale) {
+                idx[n] = primary;
+                in[n] = &s->frame;
+                floor_idx = n;
+                ++n;
+            }
+        }
+    }
     for (int i = 0; i < CE_LEG_PER_ROOM && n < VIDEO_MIX_MAX; ++i) {
         ce_mcu_src_t *s = &m->src[i];
+        if (floor_idx >= 0 && i == idx[floor_idx])
+            continue;   /* 主讲人已在队首 */
         if (!s->used || !s->have || s->kind == 0)
             continue;
         if (!snap[i].used || !snap[i].has_video ||
@@ -976,8 +1015,6 @@ static void mcu_render(ce_mcu_t *m, const ce_leg_snap_t *snap, int floor_slot,
             continue;
         idx[n] = i;
         in[n] = &s->frame;
-        if (i == floor_slot)
-            floor_idx = n;
         ++n;
     }
     if (n == 0)
@@ -1682,6 +1719,27 @@ int conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
                  "room=%s configured mcu but FFmpeg unavailable, fallback sfu",
                  room);
         }
+        /* 容量降级：有视频的成员超过当前布局格子数（speaker=1 / 1+5=6 /
+         * grid-2x2=4 / grid-3x3=9）时，MCU 注定有人永远不上屏，还要为每路
+         * 解码吃满 CPU。大房间切 SFU 更合理：终端按需拉流，全员可被看到。
+         * 之后若有人离会回到容量内，控制面重新切回 mcu 即可。 */
+        if (video_on && strcmp(vmode, "layout") == 0) {
+            int n_vid = 0;
+            for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
+                if (r->legs[i].used && r->legs[i].has_video &&
+                    !r->legs[i].vmuted)
+                    ++n_vid;
+            }
+            if (n_vid > ce_layout_cells(vlayout)) {
+                snprintf(vmode, sizeof(vmode), "sfu");
+                snprintf(r->video_mode, sizeof(r->video_mode), "sfu");
+                llog(LOG_WARN, "conf",
+                     "room=%s join ext=%s video_members=%d > layout '%s' "
+                     "cells=%d → mcu auto downgraded to sfu",
+                     room, ext ? ext : "-", n_vid, vlayout,
+                     ce_layout_cells(vlayout));
+            }
+        }
     }
     if (r->video && l->has_video) {
         if (r->video_src_slot < 0)
@@ -2002,9 +2060,32 @@ int conf_engine_video_caps(void)
     return caps;
 }
 
+int conf_engine_mcu_capacity(void)
+{
+    return VIDEO_MIX_MAX;
+}
+
+/* 回传实际生效的房间类型（控制面据此同步配置） */
+static void ce_eff_name(int on, const char *mode, char *eff, size_t effsz)
+{
+    if (!eff || !effsz)
+        return;
+    snprintf(eff, effsz, "%s",
+             !on ? "voice"
+                 : (strcmp(mode, "layout") == 0 ? "mcu" : "sfu"));
+}
+
 int conf_engine_set_video(const char *tenant, const char *room, int on,
                           const char *mode, const char *codec,
                           const char *layout)
+{
+    return conf_engine_set_video_ex(tenant, room, on, mode, codec, layout,
+                                    NULL, 0);
+}
+
+int conf_engine_set_video_ex(const char *tenant, const char *room, int on,
+                             const char *mode, const char *codec,
+                             const char *layout, char *eff, size_t effsz)
 {
     ce_room_t *target = NULL;
     ce_mcu_t *old = NULL;
@@ -2016,8 +2097,11 @@ int conf_engine_set_video(const char *tenant, const char *room, int on,
     int want_mcu;
     int same;
     int assigned = 0;
+    int n_vid = 0;
     (void)tenant;
 
+    if (eff && effsz)
+        eff[0] = '\0';
     if (!room || !room[0])
         return NSBC_INVAL;
 
@@ -2060,6 +2144,26 @@ int conf_engine_set_video(const char *tenant, const char *room, int on,
         return NSBC_NOENT;
 
     pthread_mutex_lock(&target->lock);
+    /*  MCU 容量闸门：video_mixer 单帧最多 VIDEO_MIX_MAX 格。房间里有视频的
+     *  成员超过该上限时，继续开 MCU 只会让排在后面的人"永远不上屏"，却把
+     *  单机 CPU 全吃在 32 路解码上。这里直接降级为 SFU —— 每个终端按需拉
+     *  看 1~2 路，全员都能被看到，CPU 只有 MCU 的几分之一。
+     *  与"无 FFmpeg 降级"同口径：明确 WARN，并回传实际生效模式。 */
+    if (want_mcu) {
+        for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
+            conf_leg_t *l = &target->legs[i];
+            if (l->used && l->has_video && !l->vmuted)
+                ++n_vid;
+        }
+        if (n_vid > ce_layout_cells(nlayout)) {
+            llog(LOG_WARN, "conf",
+                 "room=%s video_members=%d > layout '%s' cells=%d → "
+                 "auto downgrade mcu→sfu (use layout=speaker for big rooms)",
+                 room, n_vid, nlayout, ce_layout_cells(nlayout));
+            snprintf(nmode, sizeof(nmode), "sfu");
+            want_mcu = 0;
+        }
+    }
     if (n_on && !target->vring) {
         target->vring = (ce_vring_t *)calloc(1, sizeof(*target->vring));
         if (target->vring)
@@ -2086,6 +2190,7 @@ int conf_engine_set_video(const char *tenant, const char *room, int on,
             }
         }
         pthread_mutex_unlock(&target->lock);
+        ce_eff_name(n_on, nmode, eff, effsz);
         return NSBC_OK;
     }
 
@@ -2124,8 +2229,10 @@ int conf_engine_set_video(const char *tenant, const char *room, int on,
     if (old)
         ce_mcu_destroy(old);
 
-    if (!want_mcu)
+    if (!want_mcu) {
+        ce_eff_name(n_on, nmode, eff, effsz);
         return NSBC_OK;
+    }
 
     fresh = ce_mcu_create(target, nlayout, ncodec);
     if (!fresh)
@@ -2142,6 +2249,7 @@ int conf_engine_set_video(const char *tenant, const char *room, int on,
 
     if (fresh)
         ce_mcu_destroy(fresh);
+    ce_eff_name(n_on, nmode, eff, effsz);
     return assigned ? NSBC_OK : NSBC_NOTSUP;
 }
 

@@ -742,12 +742,13 @@ static void render_members(conf_sbuf_t *b, conf_room_slot_t *s)
     uint64_t now = nsbc_now_ms();
     sb_printf(b,
               "room=%s tenant=%s members=%d/%d locked=%d mix=%s video=%s "
-              "room_type=%s caps=%d\n",
+              "room_type=%s caps=%d layout=%s mcu_cap=%d\n",
               s->cfg.name, s->cfg.tenant, s->n_members, s->cfg.max_members,
               s->cfg.locked ? 1 : 0,
               s->cfg.mix_mode == 2 ? "all" : "single-talker",
               s->cfg.video ? s->cfg.video_mode : "off",
-              conf_room_type_name(&s->cfg), conf_engine_video_caps());
+              conf_room_type_name(&s->cfg), conf_engine_video_caps(),
+              s->cfg.layout, conf_engine_mcu_capacity());
     sb_printf(b, "%-3s %-16s %-10s %-6s %-5s %-6s %-5s %-6s %-9s %s\n",
               "#", "member", "role", "mute", "vid", "floor", "talk", "uptime",
               "last_talk", "call");
@@ -828,12 +829,13 @@ static void render_summary(conf_sbuf_t *b, conf_room_slot_t *s)
     }
     sb_printf(b,
               "room=%s members=%d/%d moderators=%d locked=%d mix=%s video=%s "
-              "room_type=%s caps=%d\n",
+              "room_type=%s caps=%d layout=%s mcu_cap=%d\n",
               s->cfg.name, s->n_members, s->cfg.max_members, mods,
               s->cfg.locked ? 1 : 0,
               s->cfg.mix_mode == 2 ? "all" : "single-talker",
               s->cfg.video ? s->cfg.video_mode : "off",
-              conf_room_type_name(&s->cfg), conf_engine_video_caps());
+              conf_room_type_name(&s->cfg), conf_engine_video_caps(),
+              s->cfg.layout, conf_engine_mcu_capacity());
 }
 
 /* 成员定位：支持 ext / "#N"（1-based 序号）/ "all" */
@@ -1181,8 +1183,27 @@ static int cmd_set(conf_mgr_t *m, const char *tenant, const char *room,
         pthread_mutex_unlock(&m->lock);
 
         conf_engine_set_mix_mode(t, r, mode);
-        /* 运行时切换：不断呼叫、不改 SDP（仅无活跃引擎房间时返回 NOENT） */
-        rc = conf_engine_set_video(t, r, video, vm, vc, lay);
+        /* 运行时切换：不断呼叫、不改 SDP（仅无活跃引擎房间时返回 NOENT）。
+         * 用 set_video_ex 拿"实际生效"类型：房间里有视频的成员超过布局格子
+         * 数（speaker=1/1+5=6/grid-2x2=4/grid-3x3=9）时引擎会降级 sfu，
+         * 配置必须跟着改，否则下次 reload 又回到跑不动的 mcu。 */
+        {
+            char eff[16];
+            snprintf(eff, sizeof(eff), "%s", rt);
+            rc = conf_engine_set_video_ex(t, r, video, vm, vc, lay,
+                                          eff, sizeof(eff));
+            if (rc == NSBC_OK && is_type && eff[0] && strcmp(eff, rt) != 0) {
+                pthread_mutex_lock(&m->lock);
+                s = room_find_locked(m, tenant, room);
+                if (s)
+                    (void)conf_room_type_apply(&s->cfg, eff);
+                pthread_mutex_unlock(&m->lock);
+                llog(LOG_WARN, "conf",
+                     "room_type requested=%s effective=%s (capacity/capability "
+                     "downgrade, config synced)", rt, eff);
+                snprintf(rt, sizeof(rt), "%s", eff);
+            }
+        }
         if (is_type && rc == NSBC_NOTSUP) {
             /* MCU 初始化失败：回滚配置并恢复旧视频面，绝不假装成功 */
             pthread_mutex_lock(&m->lock);
