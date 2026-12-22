@@ -137,7 +137,7 @@ SRC_DIRS := $(shell find src -type d)
 #   src/media/codec/g*  — codec impl files (g711/g729): g711 hard-linked for recorder (added separately in SRCS_BASE),
 #                         g729 goes to mod_codecs.so dynamic module; media_codec.c (registry + transcode engine)
 #                         must be kept (core/moat_bridge/obs_control hard-depend on codec_registry_*/transcode_*)
-#   src/media/playback_engine.c — ghost file (old location)，远程服务器残留
+#   src/media/playback_engine.c — ghost file (old location)，已删除（2026-12-22）
 #   src/media/play/player.c — 旧播放器链已被 src/media/play/snd_file.c 完全替代，排除
 #   src/media/mix/video_mixer.c — 依赖 libavcodec/libswscale（主程序不链接 FFmpeg），
 #                                 合屏接入后由 av 模块链接，当前排除避免链接失败
@@ -165,7 +165,7 @@ STATIC_MOD_SRCS ?= $(SRCS_MOD_STATIC)
 #   2) src/db/dbal_module.c     —— same as above (config.mk may include dbal as a module)
 #   3) src/mod/codecs/*.c      —— codec impl files go DYNAMIC module chain, hard-link causes multiple definition
 #   4) src/media/codec/g*.c    —— same as above (g711 hard-linked separately, g729 goes DYNAMIC)
-#   5) src/media/playback*     —— ghost 文件（老版本残留），排掉防重复定义
+#   5) src/media/playback*     —— ghost 文件（老版本残留，已删除），排掉防重复定义
 # ⚠️ note: src/mod/playback/playback_engine.c MUST NOT be excluded —— 硬链进 nsbcd
 # （main.c pb_bind_ctx_slots / oam_module.c pb_engine_start / app_registry.c pb_start 等都是 STATIC 调用）
 # src/mod/playback/playback.c 是 DYNAMIC 入口（pb_engine_start 注册 Dialplan apps），排掉防重复
@@ -183,8 +183,8 @@ G711_SRC := $(firstword $(wildcard src/media/codec/g711.c) $(wildcard src/mod/co
 # is hard-depended by STATIC modules: main.c (ctx slots), oam_module.c (engine start/stop),
 # app_registry.c (pb_start/start_chain/stop_if_playing for dialplan apps).
 # Must be compiled into nsbcd — same dual-use pattern as g711.c (also goes into mod_playback.so).
-# Pick whichever actually exists: src/mod/playback/playback_engine.c (new canonical)
-# or src/media/playback_engine.c (old ghost, excluded above by find -prune — but fallback anyway).
+# Pick whichever actually exists: src/mod/playback/playback_engine.c (canonical).
+# src/media/playback_engine.c (old ghost) was deleted 2026-12-22; wildcard kept for safety.
 PLAYBACK_ENGINE_SRC := $(firstword $(wildcard src/mod/playback/playback_engine.c) $(wildcard src/media/playback_engine.c))
 
 # src/mod/playback/playback.c is DYNAMIC module entry (pb_engine_start registers dialplan apps),
