@@ -1,9 +1,10 @@
-# NSBC Cookbook — v0.5.0-beta
+# NSBC Cookbook — v0.7.2
 
-> **Version**: `v0.5.0-beta` (commit `28f0136`)
+> **Version**: `v0.7.2` (tag `v0.7.2`)
 > **Scope**: End-to-end operation manual from `nsbc-web` (Rust sidecar) to `nsbcd` (C daemon)
 > **Audience**: SREs, SIP developers, secondary developers
 > **Prerequisites**: [architecture.md](architecture.md) · [user-guide.md](user-guide.md) · [README.md](../README.md)
+> **Changelog**: v0.5.0 → v0.7.2 diff in [Appendix C](#appendix-c-v072-release-notes)
 
 ---
 
@@ -43,6 +44,10 @@
     - [10.3 trunk Sinks Are Empty After Reload](#103-trunk-sinks-are-empty-after-reload)
     - [10.4 Media One-Way Audio](#104-media-one-way-audio)
     - [10.5 control.sock `cfg.pull_all` Timeouts](#105-controlsock-cfgpull_all-timeouts)
+    - [10.6 WebRTC Leg Answers Then Hangs Up (DTLS)](#106-webrtc-leg-answers-then-hangs-up-dtls)
+    - [10.7 Conference Video Black But Audio OK](#107-conference-video-black-but-audio-ok)
+    - [10.8 MCU Requested But Room Runs SFU](#108-mcu-requested-but-room-runs-sfu)
+    - [10.9 Ghost Registrations After nsbcd Restart](#109-ghost-registrations-after-nsbcd-restart)
 
 ---
 
@@ -79,9 +84,19 @@
 │                                                                     │
 │  ┌─ SIP Signaling ──┐  ┌─ Registrar ──┐  ┌─ Media Bridge ──┐      │
 │  │  B2BUA core      │  │ location_db  │  │ DTLS-SRTP       │      │
-│  │  dialplan route  │  │ HA1 auth     │  │ jitter buffer   │      │
+│  │  dialplan route  │  │ HA1 auth     │  │ ICE candidates  │      │
 │  │  txn state mach  │  │ rate limit   │  │ SDP rewrite     │      │
 │  └───────────────────┘  └──────────────┘  └─────────────────┘      │
+│                                                                     │
+│  ┌─ Conference Engine (v0.7.x) ─────────────────────────────────┐   │
+│  │  conf_engine  音频混音 20ms tick · video SFU / floor / MCU   │   │
+│  │  conf_room    房间/成员/角色/DTMF/热切换 voice·sfu·mcu        │   │
+│  │  video_mixer  MCU 合屏（仅 mod_av + FFmpeg 可用时）           │   │
+│  └──────────────────────────────────────────────────────────────┘   │
+│                                                                     │
+│  ┌─ Applications ───────────────────────────────────────────────┐   │
+│  │  IVR 树形多级菜单 · collect-finish · HTTP/webhook · ACD      │   │
+│  └──────────────────────────────────────────────────────────────┘   │
 │                                                                     │
 │  ┌─ Route Table (RCU) ──────────────────────────────────────────┐   │
 │  │  trunk_table → rt_trunk_list[] · RTU atomic swap on reload   │   │
@@ -98,6 +113,14 @@
 
 Then `nsbcd` connects to both UDS sockets and pulls all config tables via `cfg.pull_all`.
 
+**Media ingress paths (v0.7.x)**:
+
+| Client | Signaling | Media |
+|--------|-----------|-------|
+| SIP endpoint (UDP/TCP/TLS) | SIP directly to nsbcd | RTP / SRTP terminated by media_bridge |
+| WebRTC browser | WSS → nsbc-web signaling, bridged to nsbcd | DTLS-SRTP **terminated** by media_bridge (incl. conference `local_media` legs) |
+| Conference room | `dialplan target=conference:<room>@<profile>` | one local RTP leg per member, mixed by conf_engine |
+
 ---
 
 ## 2. Prerequisites & Build
@@ -110,6 +133,12 @@ sudo apt-get update && sudo apt-get install -y \
     libssl-dev libsrtp2-dev libpcre2-dev libedit-dev \
     libsqlite3-dev libpq-dev libcurl4-openssl-dev libopus-dev \
     sipp
+
+# FFmpeg 6.x dev headers — REQUIRED for the MCU conference path (mod_av +
+# video_mixer). Without them ./configure sets HAVE_FFMPEG=0, mod_av builds
+# without video transcoding and MCU (layout) rooms cannot be switched on.
+sudo apt-get install -y \
+    libavcodec-dev libavutil-dev libswresample-dev libswscale-dev
 
 # Rust toolchain (nsbc-web only)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -125,6 +154,11 @@ git clone https://github.com/nsbc/nsbc.git && cd nsbc
 chmod +x configure
 ./configure                           # auto-scans src/, reads conf/modules.conf
 make -j$(nproc)                      # ~3-5 min on 4 cores
+
+# Verify FFmpeg was detected — MCU (layout) conference needs it:
+./configure 2>&1 | grep -i ffmpeg
+# Expect: "↑ FFmpeg detected (avcodec+avutil+swresample+swscale)"
+# If it says "NOT compatible", install libavcodec-dev >= 59 (FFmpeg 6.x).
 
 # Optional: ./configure --prefix=/opt/nsbc --without-modules=ai_dialog,hello
 # Optional: ./configure --reactor N   # force N reactor threads (default=1)
@@ -591,6 +625,7 @@ Commands split into two families: **built-in** (hardcoded if-chain in obs_contro
 | `show balances` | L0 | Account balances |
 | `show transcode` | L0 | Transcoding session table |
 | `show cdr` | L0 | Recent CDR records |
+| `show conferences` | L0 | All conference rooms: name, members, moderator, floor, record, video mode (v0.7.x) |
 | `log dump [N]` | L0 | Last N log lines (default=100) |
 | `hangup <call-id>` | L1 | Force-terminate a call |
 | `reload` | L1 | **v0.5.0**: reload YAML + pull all DB tables via cfg.pull_all |
@@ -669,6 +704,7 @@ Commands split into two families: **built-in** (hardcoded if-chain in obs_contro
 | `dialplan-rules.reload <json>` | L2 | Direct RCU swap of dp_rules |
 | `extensions.reload <json>` | L2 | RCU swap of endpoints table |
 | `ivr.reload <json>` | L2 | RCU swap of IVR menus |
+| `conference.reload <json>` | L2 | RCU swap of conference rooms (conf_mgr). Web pushes it on every room save |
 | `queues.reload <json>` | L2 | RCU swap of ACD queues |
 | `ha.reload <json>` | L2 | HA groups (no-op — Web DB authoritative) |
 | `route_groups.reload <json>` | L2 | Route groups (no-op) |
@@ -680,6 +716,39 @@ Commands split into two families: **built-in** (hardcoded if-chain in obs_contro
 | `profiles.list` | L1 | Loaded SIP profiles (port, transport, auth_calls) |
 | `trunks.list` | L1 | route_table trunks with name/host/port/enabled/open/in_use |
 | `dialplan.show` | L1 | dp_ctx.active rules sorted by priority |
+
+#### Registry: [conference] Conference room control (v0.7.x)
+
+Unified syntax shared by OAM CLI and REST:
+
+```
+conference <room[@profile][:pin]> <verb> [args...]
+```
+
+| Verb | Description |
+|------|-------------|
+| `list [pretty\|summary\|json]` | All members with role / muted / video / floor / duration |
+| `show member` | Alias of `list` |
+| `count` | Member count |
+| `get <key>` | Read a room param: `count` `locked` `pin` `mod_pin` `room_type` `video_caps` `video` `mix` `max_members` `layout` `video_codec` `enabled` `record` `codecs` |
+| `set <key> <value>` | Write a room param; `set room_type <voice\|sfu\|mcu>` hot-switches **without hanging up or re-INVITE** |
+| `kick <member>` / `hup <member>` / `kick all` | Hang up and remove member(s) |
+| `mute` / `unmute <member>` | Audio mute (stops feeding the mixer) |
+| `vmute` / `unvmute <member>` | Video mute (stops forwarding the video) |
+| `deaf` / `undeaf <member>` | Stop/restore sending the mix to that member |
+| `set_moderator` / `unset_moderator <member>` | Change/clear floor moderator |
+| `lock` / `unlock` | Reject / accept new joins |
+| `record start [path]` / `record stop` | Conference recording |
+| `floor <member>` / `floor none` | Pin / release the video floor holder |
+| `dial <uri> [role=moderator]` / `dial uri <uri>` | Outbound-dial a SIP URI into the room (async, max 8 concurrent per room) |
+| `transfer <member> <room>` | Move a member to another room without re-negotiating |
+| `destroy` | Clear the room (config stays in DB) |
+
+`show conference <room>` is equivalent to `conference <room> list`.
+
+> `set room_type mcu` returns `NSBC_NOTSUP` when FFmpeg / encoder is missing.
+> When the room's video member count exceeds the MCU cell budget the engine
+> auto-downgrades to `sfu` and reports the effective type — see [10.8](#108-mcu-requested-but-room-runs-sfu).
 
 #### Registry: [security] Topology hiding & ban
 
@@ -748,7 +817,7 @@ echo "help" | nc -U /var/run/nsbc/control.sock
 | `outreg` | Outbound SIP trunk registration |
 | `endpoints` | Endpoint auth (HA1) |
 | `security` | Topology hiding, blacklist, rate limit, auto-ban |
-| `applications` | IVR, voicemail, ring group, conference |
+| `applications` | IVR (tree menus, collect-finish, HTTP/webhook), voicemail, ring group, conference |
 | `billing` | CDR, rating, WAL persistence |
 | `recording` | Media recording |
 | `agent_pool` / `queue` | ACD call center |
@@ -756,6 +825,19 @@ echo "help" | nc -U /var/run/nsbc/control.sock
 | `oam` | Operations & maintenance (control socket, metrics) |
 | `ha` | High-availability heartbeat |
 | `dbal` | DB abstraction (stubbed — core has **zero** SQLite dependency) |
+
+**Conference subsystem (v0.7.x)** — not a loadable module; lives under
+`src/media/conf/` and is compiled into `media_bridge`/`applications`:
+
+| File | Responsibility |
+|------|----------------|
+| `conf_engine.c` | Per-leg PCM ring, 20ms mixer tick, video SFU/floor/MCU dispatch, room hot-switch, SSRC |
+| `conf_room.c` | Room/member/role model, DTMF verbs, `conference` command implementation, `conference.reload` |
+| `video_mixer.c` | MCU canvas composition (`VIDEO_MIX_MAX` = 9 cells); only active when `mod_av` + FFmpeg are present |
+
+> The C core never links FFmpeg directly. `video_mixer` calls into `mod_av`
+> through `video_mix_registry_*`; if FFmpeg is absent, MCU rooms are rejected
+> with `NSBC_NOTSUP` and only SFU works.
 
 ### Dynamically Loaded (`mod_*.so`)
 
@@ -1016,9 +1098,95 @@ sqlite3 data/nsbc.db ".tables"   # should show trunks, dialplan_rules, ...
 # After=network.target nsbc-web.service
 ```
 
+### 10.6 WebRTC Leg Answers Then Hangs Up (DTLS)
+
+**Symptom**: a browser (WSS) call receives 200 OK with SDP, then BYE within a
+few milliseconds and no media flows.
+
+**What to verify**: the answer SDP must carry DTLS attributes (`a=fingerprint`,
+`a=setup`) and an `a=ssrc` line per media section, and the ICE section must
+advertise every reachable candidate. A leg counts as WebRTC when its SDP uses
+`UDP/TLS` plus a fingerprint and `ice-ufrag`.
+
+```bash
+grep -E 'conference webrtc sdp|a=ssrc|a=fingerprint' logs/nsbcd.log | tail -20
+grep -E 'candidate' logs/nsbcd.log | tail -20
+grep 'is_webrtc_sdp' logs/nsbcd.log
+```
+
+**Correct configuration**: a DTLS certificate must be configured for the SIP
+profile (`sip.profiles.*.media`), and `media.external_rtp_ip` must be the
+address the browser can reach. nsbcd then terminates DTLS-SRTP for WebRTC legs
+— including conference `local_media` legs — and bridges them to plain RTP.
+
+### 10.7 Conference Video Black But Audio OK
+
+**Symptom**: members hear each other, but the video window stays black.
+
+**What to verify**: the SSRC in the outgoing RTP stream must match the `a=ssrc`
+declared in the answer SDP. Browsers silently drop RTP whose SSRC was not
+signalled.
+
+```bash
+grep -E 'mcu fwd slot=.*ssrc=' logs/nsbcd.log | tail -10
+```
+
+Each conference leg derives its SSRC deterministically, and the answer SDP is
+built from the same values, so the two always agree:
+
+```
+audio  l->ssrc  = 0x434F4E46 ^ call_key
+video  l->vssrc = l->ssrc ^ 0x56564F31
+```
+
+### 10.8 MCU Requested But Room Runs SFU
+
+**Symptom**: a room is configured `video_mode = mcu`, but no composite canvas
+appears; members only see the active speaker.
+
+**Why**: MCU composes a fixed number of cells per layout — speaker = 1,
+1+5 = 6, grid-2x2 = 4, grid-3x3 = 9 (`VIDEO_MIX_MAX`). A room with more video
+members than the current layout has cells is served as SFU instead, so no
+participant is silently dropped from the canvas. The engine logs a WARN and the
+room reports its effective type.
+
+**What to verify**:
+```bash
+grep -E 'auto downgrade mcu|config synced' logs/nsbcd.log
+
+echo "conference board@default get room_type"  | nc -U /var/run/nsbc/control.sock
+echo "conference board@default get video_caps"  | nc -U /var/run/nsbc/control.sock
+# video_caps: sfu=1 mcu=1  (mcu=0 means FFmpeg / mod_av is unavailable)
+```
+
+The Web API room header also exposes `layout=<..> mcu_cap=<..>`.
+
+**Options**: switch the layout to `speaker` (1 cell, always fits), reduce the
+number of members sending video, or keep SFU. MCU for more than 9 concurrent
+video sources needs a larger canvas, which is on the roadmap.
+
+### 10.9 Ghost Registrations After nsbcd Restart
+
+**Symptom**: after restarting nsbcd, `show registrations` or the Web UI still
+lists contacts that have already expired.
+
+**What to verify**:
+```bash
+grep -iE 'ghost|stale|registrar' logs/nsbcd.log | tail -20
+echo "show registrations" | nc -U /var/run/nsbc/control.sock
+```
+
+The registrar reconciles the location DB against live bindings on startup, so
+expired rows are removed automatically. If stale entries persist, confirm that
+nsbc-web is running and reachable over UDS — the location DB is owned by the
+sidecar.
+
 ---
 
 ## Appendix A: v0.5.0-beta Feature Matrix
+
+> Historical snapshot of what v0.5.0 introduced. For the current release see
+> [Appendix C](#appendix-c-v072-release-notes).
 
 | Feature | Description | Key Command / Code Path |
 |---------|-------------|------------------------|
@@ -1034,6 +1202,9 @@ sqlite3 data/nsbc.db ".tables"   # should show trunks, dialplan_rules, ...
 
 ## Appendix B: Open Issues (v0.5.0-beta)
 
+> Historical list as of v0.5.0-beta. Items already resolved are struck through;
+> unchecked items may or may not still apply — verify against current code.
+
 | Priority | Issue | Description |
 |----------|-------|-------------|
 | ~~P2~~ | ~~`cfg.pull_all` only pulls 3 tables~~ | ✅ **Done**: extended to 8 — extensions, gateways, trunks, dialplan_rules, sip_profiles, queues, ivr_menus, security_blacklist (incl. fence_mode / ratelimit / auto_ban config blob) |
@@ -1046,6 +1217,84 @@ sqlite3 data/nsbc.db ".tables"   # should show trunks, dialplan_rules, ...
 
 ---
 
+## Appendix C: v0.7.2 Release Notes
+
+> Capability summary for the v0.7.2 release. This is a feature overview, not a
+> change history; operational detail lives in the chapters above.
+
+### C.1 Conferencing
+
+- Audio mixing for up to 32 members per room on a single 20 ms engine tick;
+  the media fast path performs no malloc/free.
+- Three video modes — SFU passthrough, active-speaker floor, and MCU
+  multi-party layout (max 9 cells, `VIDEO_MIX_MAX`).
+- Room type (`voice` / `sfu` / `mcu`) switches at runtime with no hangup and no
+  re-INVITE. MCU requires `mod_av` + FFmpeg.
+- MCU capacity is bounded by the layout's cell count (speaker = 1, 1+5 = 6,
+  grid-2x2 = 4, grid-3x3 = 9). Rooms that exceed it run as SFU so the active
+  speaker is never dropped.
+- Speaker layout follows the active floor: the current speaker occupies the
+  first cell and is never cut by the cell limit.
+- The web console shows each room's `layout` and `mcu_cap`, and disables the
+  MCU option when the room has more video members than cells.
+
+Key APIs: `conf_engine_attach` / `conf_engine_detach`,
+`conf_engine_video_in`, `conf_engine_set_video_ex` (returns the effective
+type), `conf_engine_mcu_capacity`.
+
+### C.2 WebRTC ↔ SIP
+
+- DTLS-SRTP is terminated inside nsbcd for all WebRTC legs, including
+  conference `local_media` legs; they bridge to plain RTP like SIP legs.
+- ICE answers advertise both the host `local_ip` and `external_rtp_ip`
+  candidates so browsers behind NAT can connect.
+- Per-leg SSRC is deterministic and shared between the answer SDP and the
+  outgoing RTP, so browsers accept conference video:
+
+```
+audio  l->ssrc  = 0x434F4E46 ^ call_key
+video  l->vssrc = l->ssrc ^ 0x56564F31
+```
+
+A leg is treated as WebRTC when its SDP uses `UDP/TLS` plus a fingerprint and
+`ice-ufrag`.
+
+### C.3 IVR
+
+- Tree-based multi-level menus with extension digit collection.
+- Full collect-finish pipeline: prompts, ringback, HTTP lookup (HTTP and
+  HTTPS), and failover.
+- Webhook notification after digit collection.
+- Visual editor: flow canvas with auto layout, search, subtree copy, JSON
+  import/export, inline prompt preview, undo/redo, and unsaved-change guards.
+- Field lengths (node name, clips, URL) enforced to match the core limits.
+
+### C.4 Limits
+
+| Constant | Value | Location |
+|----------|-------|----------|
+| `CE_LEG_PER_ROOM` | `MIX_MAX_MEMBERS` = 32 | `conf_engine.c` |
+| `CE_MCU_W` / `H` / `FPS` | 640 / 360 / 30 | `conf_engine.c` |
+| `VIDEO_MIX_MAX` | 9 (MCU cells per frame) | `video_mixer.h` |
+| `MIX_MAX_MEMBERS` | 32 | `mixer.h` |
+
+### C.5 Verification checklist
+
+```bash
+./configure 2>&1 | grep -i ffmpeg     # MCU needs FFmpeg 6.x
+make -j$(nproc)
+
+grep -E "auto downgrade mcu|config synced" logs/nsbcd.log
+grep -E "mcu fwd slot=.*ssrc=" logs/nsbcd.log
+```
+
+1. A grid-2x2 room with more video members than cells runs as SFU and logs a
+   downgrade warning.
+2. Switching to the speaker layout keeps MCU active and follows the speaker.
+3. A WebRTC browser joins over WSS with two-way audio and video.
+
+---
+
 **NSBC is Apache 2.0 licensed.** Copyright © 2024-2026 李浩 (Li Hao), 上海宁卫信息技术有限公司.
 
-Cite this cookbook as: `NSBC Cookbook — v0.5.0-beta`, 2026-10-31, `docs/cookbook.md`.
+Cite this cookbook as: `NSBC Cookbook — v0.7.2`, 2026-12-22, `docs/cookbook.md`.

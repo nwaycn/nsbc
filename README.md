@@ -118,6 +118,7 @@ graph TD
             BR[Bridge / Bug<br/>media_bug.c]
             DS[DTLS-SRTP<br/>dtls_srtp.c]
             JIT[Jitter Buffer + VAD]
+            CE["Conference Engine<br/>conf_engine.c<br/>audio mix + video SFU/MCU"]
         end
 
         subgraph Registrar
@@ -154,6 +155,8 @@ graph TD
     B2B --> MB
     MB --> BR
     MB --> DS
+    B2B --> CE
+    CE --> MB
     B2B --> HEP
     B2B --> PSTN
     B2B --> Trunk
@@ -203,7 +206,9 @@ sequenceDiagram
 - **Media anchoring with DTLS-SRTP** — OpenSSL-backed DTLS-SRTP keying, libsrtp2 media encryption, jitter buffering, VAD, and T.38 fax pass-through.
 - **True B2BUA, not proxy** — Every call is terminated and re-originated. Built-in topology hiding, DoS protection, and fraud detection live at the signaling layer.
 - **Custom module system** — Compile-time selection via `./configure`, with both statically-linked built-ins and dynamically-loaded `.so` modules. FreeSWITCH-inspired but without the bloat.
-- **WebRTC ready** — Integrated STUN/TURN/ICE handling, WebSocket transport, DTLS fingerprint verification.
+- **WebRTC ready** — Integrated STUN/TURN/ICE handling, WebSocket transport, DTLS fingerprint verification. DTLS-SRTP is terminated inside nsbcd, so browser legs (including conference legs) mix natively with SIP endpoints.
+- **Built-in conferencing** — Up to 32 members per room with audio mixing, plus three video modes: SFU passthrough, active-speaker floor, and MCU multi-party layout (max 9 cells). Room type (`voice` / `sfu` / `mcu`) switches at runtime without hanging up or re-INVITE.
+- **IVR and call flows** — Tree-based multi-level IVR menus, digit collection with HTTP/webhook lookup, prompt playback, ringback and failover — all configurable from the web console.
 - **ACD call center** — Agent pools, queue management, skills-based routing (REQUIRED at build time).
 - **Recording & billing** — Per-channel WAV / G.729 recording and WAL-based CDR with rating hooks.
 - **AI dialog module** — Optional ASR/TTS pipeline (Whisper + ElevenLabs via cURL) for real-time voice AI (feature-gated).
@@ -493,6 +498,7 @@ Open `https://<host>:443` in your browser.
 |-----------------|---------|
 | `src/sip/`      | SIP transaction engine, B2BUA, digest auth, session timer, REFER, TOPO hide |
 | `src/media/`    | RTP bridge, DTLS-SRTP, jitter buffer, VAD, DTMF, mixer, T.38 fax, media FEC |
+| `src/media/conf/` | Conference engine — audio mixing, video SFU / floor / MCU, room hot-switch |
 | `src/registrar/`| Location DB + REGISTER transaction management |
 | `src/mod/`      | Module implementations (one directory per module) |
 | `src/oam/`      | Operations & maintenance: Esl server, observability, control commands |
@@ -574,7 +580,7 @@ At **build time**, the Makefile honors `HARD_STATIC` overrides and ensures the C
 | `outreg`     | `src/mod/outbound_reg/`        | Outbound SIP trunk registration |
 | `billing`    | `src/mod/billing/`             | CDR, rating, WAL persistence |
 | `recording`  | `src/mod/recording/` + `src/media/rec/` | Media recording, SIPREC |
-| `applications`| `src/mod/applications/`        | IVR, voicemail, ring group, conference, call control |
+| `applications`| `src/mod/applications/`        | IVR (tree menus, collect-finish, HTTP/webhook), voicemail, ring group, conference, call control |
 | `media_bug`  | `src/media/bridge/media_bug.c` | Media Bug — passive audio tap for monitoring |
 | `ha`         | `src/ha/`                       | HA heartbeat, active/standby role gating |
 
@@ -651,6 +657,13 @@ nsbc_cli originate <url>       # outbound call origination
 nsbc_cli security.ban.list         # ban table
 nsbc_cli security.blacklist.reload # hot-push blacklist JSON
 
+# Conferencing (conference group)
+nsbc_cli show conferences                     # all rooms: members, moderator, video mode
+nsbc_cli conference board@default list        # members in room "board"
+nsbc_cli conference board@default set room_type mcu   # hot-switch voice/sfu/mcu
+nsbc_cli conference board@default mute 1003   # mute a member
+nsbc_cli conference board@default dial uri sip:1004@10.0.0.25
+
 # SIP trace
 nsbc_cli sofia siptrace on
 nsbc_cli console loglevel debug
@@ -684,7 +697,8 @@ Measured on a single Intel Xeon E5-2680 v4 (2.4 GHz, 14C/28T), 64 GB RAM, 10 Gbp
 
 ## Roadmap
 
-- **Q4 2026** — Full WebRTC SFU mode with Selective Forwarding + Simulcast
+- **Q1 2027** — Simulcast / multi-layer source selection for the conference SFU
+- **Q1 2027** — MCU canvas beyond 9 cells (larger canvas + multi-core video decode)
 - **Q4 2026** — STIR/SHAKEN attestation & verification (signaling module, partial today)
 - **Q1 2027** — Transcoding cluster (gRPC RPC to dedicated media nodes)
 - **Q1 2027** — Redis backend for cachedb module

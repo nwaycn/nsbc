@@ -117,6 +117,7 @@ graph TD
             BR["Bridge / Media Bug<br/>media_bug.c"]
             DS["DTLS-SRTP<br/>dtls_srtp.c"]
             JIT["Jitter Buffer + VAD"]
+            CE["会议引擎<br/>conf_engine.c<br/>混音 + 视频 SFU/MCU"]
         end
 
         subgraph Registrar["注册"]
@@ -153,6 +154,8 @@ graph TD
     B2B --> MB
     MB --> BR
     MB --> DS
+    B2B --> CE
+    CE --> MB
     B2B --> HEP
     B2B --> PSTN
     B2B --> Trunk
@@ -202,7 +205,9 @@ sequenceDiagram
 - **媒体锚定 + DTLS-SRTP** — OpenSSL 驱动的 DTLS-SRTP 密钥协商，libsrtp2 媒体加密，jitter buffer，VAD，T.38 Fax 透传。
 - **真 B2BUA 而非代理** — 每通呼叫都被终止并重新发起，拓扑隐藏、DoS 防护、欺诈检测内置于信令层。
 - **自定义模块系统** — `./configure` 编译期选择，同时支持静态链接的内置模块和动态加载的 `.so`。灵感源自 FreeSWITCH，但已去除冗余。
-- **WebRTC 就绪** — 内置 STUN/TURN/ICE 处理、WebSocket 传输、DTLS 指纹校验。
+- **WebRTC 就绪** — 内置 STUN/TURN/ICE 处理、WebSocket 传输、DTLS 指纹校验。DTLS-SRTP 在 nsbcd 内部终结，浏览器腿（含会议腿）可与 SIP 终端原生混流。
+- **内置会议** — 单房间最多 32 方音频混音，视频支持三种模式：SFU 转发、发言人 floor、MCU 多画面合屏（最多 9 格）。房间类型（`voice` / `sfu` / `mcu`）运行时可切换，无需挂断或重新协商。
+- **IVR 与呼叫流程** — 树形多级 IVR 菜单、数字收集（含 HTTP/webhook 查询）、提示音播放、回铃音与失败转移，全部可在 Web 控制台配置。
 - **ACD 呼叫中心** — 坐席池、技能队列（构建时 REQUIRED，不可禁用）。
 - **录音与计费** — 每通道 WAV / G.729 录音 + WAL 式 CDR，可挂接计费 hooks。
 - **AI 对话模块** — 可选 ASR/TTS 管线（Whisper + ElevenLabs，通过 libcurl），实时语音 AI（feature-gated）。
@@ -493,6 +498,7 @@ cd .. && ./nsbc-web  # HTTPS :443
 |------------------|------|
 | `src/sip/`       | SIP 事务引擎、B2BUA、Digest 认证、会话定时器、REFER、拓扑隐藏 |
 | `src/media/`     | RTP bridge、DTLS-SRTP、Jitter Buffer、VAD、DTMF、Mixer、T.38 Fax、媒体 FEC |
+| `src/media/conf/` | 会议引擎 —— 音频混音、视频 SFU / floor / MCU、房间类型热切换 |
 | `src/registrar/` | Location DB + REGISTER 事务管理 |
 | `src/mod/`       | 各模块实现（一模块一目录） |
 | `src/oam/`       | 运维维护：Esl server、可观测性、控制命令 |
@@ -574,7 +580,7 @@ install 阶段（make install PREFIX=/usr/local）：
 | `outreg`       | `src/mod/outbound_reg/`        | 外呼 SIP trunk 注册 |
 | `billing`      | `src/mod/billing/`             | CDR、计费、WAL 持久化 |
 | `recording`    | `src/mod/recording/` + `src/media/rec/` | 媒体录音、SIPREC |
-| `applications` | `src/mod/applications/`        | IVR、语音信箱、ring group、conference、呼叫控制 |
+| `applications` | `src/mod/applications/`        | IVR（树形菜单、collect-finish、HTTP/webhook）、语音信箱、ring group、会议、呼叫控制 |
 | `media_bug`    | `src/media/bridge/media_bug.c` | Media Bug —— 被动音频旁路用于监控 |
 | `ha`           | `src/ha/`                      | HA 心跳、active/standby 角色门控 |
 
@@ -635,6 +641,13 @@ nsbc_cli calls list          # 列出所有活跃 B2BUA 呼叫
 nsbc_cli calls hangup <id>   # 挂断指定呼叫
 nsbc_cli reload              # 重载拨号计划 / 安全配置
 nsbc_cli metrics             # dump 内部 metric registry
+
+# 会议（conference 命令组）
+nsbc_cli show conferences                          # 全部房间：成员数、主持人、视频模式
+nsbc_cli conference board@default list             # 房间成员列表
+nsbc_cli conference board@default set room_type mcu # 热切换 voice/sfu/mcu
+nsbc_cli conference board@default mute 1003        # 静音某成员
+nsbc_cli conference board@default dial uri sip:1004@10.0.0.25
 ```
 
 ### Web 管理 API
@@ -663,7 +676,8 @@ nsbc_cli metrics             # dump 内部 metric registry
 
 ## 路线图
 
-- **2026 Q4** —— 完整 WebRTC SFU：Selective Forwarding + Simulcast
+- **2027 Q1** —— 会议 SFU 的 Simulcast / 多层选源
+- **2027 Q1** —— MCU 合屏扩展到 9 格以上（更大画布 + 多核视频解码）
 - **2026 Q4** —— STIR/SHAKEN 签发与验证（signaling 模块，目前部分实现）
 - **2027 Q1** —— 转码集群（gRPC 调用专用媒体节点）
 - **2027 Q1** —— cachedb 模块 Redis 后端
