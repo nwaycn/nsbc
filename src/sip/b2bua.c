@@ -15,6 +15,7 @@
 #include "dialplan.h"        /* dp_execute — 拨号规则预匹配（防扫号器） */
 #include "endpoint_registry.h"  /* Phase 5 XL: INVITE 入站 endpoint_registry 分发 */
 #include "event_bus.h"          /* 白皮书 §10.3: SESSION_CREATE/ANSWER/END 事件触发 */
+#include "ai_backend_registry.h" /* AI 转人工座席挂机 → ai_set_producer 解除 AI 挂起 */
 #include "ha.h"                 /* REQ-HA-001: 主备角色门控（ha_role，主二进制内符号）
                                  * HA P1: ha_repl_publish() — 主→备对话状态复制接线点 */
 #include "topo_hide.h"          /* REQ-SEC-004: 拓扑隐藏 ingress hook（b2b_on_rx 内）*/
@@ -139,6 +140,8 @@ static void disarm_sched_hangup_timer(b2b_call_t *c);
 static void sched_hangup_expire_cb(uint64_t cb_now, void *arg);
 static void call_limit_expire_cb(uint64_t cb_now, void *arg);
 static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase);
+/* AI 转人工座席挂机 → 交还 AI（BYE handler 用，定义在文件末尾 attach_b 之后） */
+static void b2b_ai_resume_after_agent_bye(b2b_call_t *c);
 
 /* nsbc_sa_t → 纯 IP 字符串（无端口；nsbc_sa_fmt 带 ":port" 不能喂 CIDR 匹配）。
  * AF_UNSPEC（WS 桥 padding 藏 ws_conn*）→ 空串（profile ACL 跳过，WS 有
@@ -5028,6 +5031,18 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     call_unlock(c);
                     return;
                 }
+                /* ★ AI 转人工失败（座席拒接/忙/不可达）：主叫仍在与 NSBC 通话，
+                 * 不能 BYE 掉主叫，回滚成"单腿本地媒体 + AI 会话继续"。 */
+                if (c->ai_human_xfer &&
+                    (c->leg[0].state == LEG_CONFIRMED || c->a_final == 200)) {
+                    llog(LOG_WARN, "b2b",
+                         "AI 转人工失败 status=%d → 回滚 AI 会话 cid=%s",
+                         st, c->leg[0].callid);
+                    c->leg[1].state = LEG_TERMINATED;
+                    call_unlock(c);
+                    b2b_ai_resume_after_agent_bye(c);
+                    return;
+                }
                 c->leg[1].state = LEG_TERMINATED;
                 /* ★ OAM：B 腿 3xx-6xx 终态 → events 主题可见 */
                 obs_event(st >= 500 ? 4 : 6, "SIP_FAILED",
@@ -5094,6 +5109,16 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 if (c->queue_wait && !c->a_final && !c->dead) {
                     /* 3.3：等待中派发的成员无最终响应 → 退回队列继续等待 */
                     b2b_queue_requeue(c, 408);
+                } else if (c->ai_human_xfer &&
+                           (c->leg[0].state == LEG_CONFIRMED || c->a_final == 200)) {
+                    /* ★ AI 转人工座席无应答/超时：主叫仍在通话中 → 回滚 AI */
+                    llog(LOG_WARN, "b2b",
+                         "AI 转人工无应答(408) → 回滚 AI 会话 cid=%s",
+                         c->leg[0].callid);
+                    c->leg[1].state = LEG_TERMINATED;
+                    call_unlock(c);
+                    b2b_ai_resume_after_agent_bye(c);
+                    return;
                 } else {
                     finish_with_a_response(c, 408, NULL, 0);
                     /* ★ P0-1：解锁后再销毁 */
@@ -8332,6 +8357,17 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         c->leg[leg].state = LEG_TERMINATING;
         /* ★ 记录谁发起的挂断：leg=0→A腿(主叫)发BYE，leg=1→B腿(被叫)发BYE */
         c->hangup_by = leg + 1;
+        /* ★ AI 转人工座席挂机：主叫仍在通话中，不拆整通呼叫，交还 AI 继续服务。
+         * 单腿 local:ai 呼叫转人工时置了 ai_human_xfer（b2b_mark_ai_human_xfer），
+         * 座席腿只是"补"出来的 B 腿，挂机等于人机切换而不是通话结束。 */
+        if (leg == 1 && c->ai_human_xfer && !c->dead &&
+            (c->leg[0].state == LEG_CONFIRMED || c->a_final == 200)) {
+            c->leg[1].state = LEG_TERMINATED;
+            call_unlock(c);
+            b2b_ai_resume_after_agent_bye(c);
+            call_put(c);
+            return;
+        }
         int other = leg ^ 1;
         int other_ready = (c->leg[other].state == LEG_CONFIRMED) ||
                           (other == 0 && c->a_final == 200);
@@ -10332,6 +10368,12 @@ static int b2b_transfer_attach_bid(b2b_core_t *co, const char *callid,
         return NSBC_NOENT;
     }
     snprintf(c->ivr_xfer_dest, sizeof(c->ivr_xfer_dest), "%s", dest);
+    /* ★ 已应答的单腿呼叫（local:ai / IVR）media_done 早已是 1。
+     * 补 B 腿后必须清 0：否则 B 答 200 时 maybe_start_media 直接返回，
+     * bridge_confirm 不执行 → relay 没有 A/B 两侧 PT 表与 B 对端地址，
+     * 转接后主叫与座席双向无声（历史现场：1001 接起听不到声音即挂机）。
+     * relay 已存在，bridge_confirm 会重入只更新 PT/对端，不重建端口。 */
+    c->media_done = 0;
     pthread_mutex_unlock(&c->lock);
 
     llog(LOG_NOTICE, "b2b", "attach_b: 服务端转接 dest=%s ruri=%s cid=%s",
@@ -10350,6 +10392,74 @@ int b2b_transfer_attach_b(b2b_call_t *call, const char *dest, int ringback)
     char callid[DLG_CALLID_MAX];
     snprintf(callid, sizeof(callid), "%s", call->leg[0].callid);
     return b2b_transfer_attach_bid(co, callid, dest, ringback);
+}
+
+/* AI 转人工座席标记：置 1 后 B 腿（座席）挂机不拆整通呼叫（见 BYE handler）。 */
+void b2b_mark_ai_human_xfer(b2b_call_t *call, int on)
+{
+    if (!call) return;
+    call_lock(call);
+    if (!call->dead) call->ai_human_xfer = on ? 1 : 0;
+    call_unlock(call);
+}
+
+/* 座席（B 腿）挂机 → 把呼叫交还给 AI 继续服务。
+ *
+ * 单腿 local:ai 呼叫转人工是"补一条 B 腿"实现的（A 腿 dialog 全程不变），
+ * 所以座席挂机不需要拆呼叫：把 B 腿复位成空闲腿（dialog/事务/tag/并发槽
+ * 全部释放，供下一次转人工复用），媒体桥复用原 relay 切回单腿本地形态，
+ * 再解除 ai_dialog 的挂起（producer=1 → 恢复抓音 / 注入 / VAD）。
+ *
+ * 调用约束：调用方已 call_unlock()，且仍持有 call 引用（call_put 由调用方做）。 */
+static void b2b_ai_resume_after_agent_bye(b2b_call_t *c)
+{
+    b2b_core_t *co = c->core;
+    b2b_leg_t *b = &c->leg[1];
+
+    call_lock(c);
+    if (b->dlg && co->cfg.dlg) dlg_close(co->cfg.dlg, b->dlg);
+    b->dlg = NULL;
+    leg_txn_store(&b->inv_txn, NULL);
+    leg_txn_store(&b->out_txn, NULL);
+    leg_txn_store(&b->srv_txn, NULL);
+    leg_txn_store(&b->cancel_txn, NULL);
+    leg_txn_store(&b->refresh_txn, NULL);
+    leg_txn_store(&c->cancel_wait_inv, NULL);
+    b->state = LEG_IDLE;
+    b->callid[0] = '\0';
+    b->loc_tag[0] = '\0';
+    b->rem_tag[0] = '\0';
+    b->peer_tag[0] = '\0';
+    b->target[0] = '\0';
+    b->ruri[0] = '\0';
+    b->last_branch[0] = '\0';
+    b->offer_len = 0;
+    b->answer_len = 0;
+    b->cseq = 0;
+    b->nroutes = 0;
+    b->reinv = 0;
+    b->reinv_from_peer = 0;
+    b->last_prov_status = 0;
+    b->timer_effective = 0;
+    b->session_expires[0] = '\0';
+    /* 座席腿消失 → 释放转人工时占的 per-key 并发槽，下一次转人工才能重新占 */
+    if (c->key_held) {
+        perkey_dec(co, c->b_key);
+        c->key_held = 0;
+        c->b_key[0] = '\0';
+    }
+    c->ai_human_xfer = 0;
+    c->media_done = 1;   /* relay 仍在，无需重走 maybe_start_media */
+    call_unlock(c);
+
+    pb_stop_if_playing(c);   /* 转接时给主叫放的回铃音必须停 */
+    if (co->cfg.media_ud)
+        (void)bridge_local_resume(c, co->cfg.media_ud);
+    /* producer=1：解除 ai_dialog 的挂起（清 suspended）+ 重启 VAD */
+    (void)ai_set_producer(c, 1);
+    llog(LOG_NOTICE, "b2b",
+         "AI 转人工结束（座席挂机/转接失败）→ 媒体交还 AI 会话 callid=%s",
+         c->leg[0].callid);
 }
 
 void b2b__start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,

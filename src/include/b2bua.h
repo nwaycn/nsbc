@@ -273,6 +273,11 @@ struct b2b_call {
      * b2bua 见 1 → 不建 B 腿，直接对 A 腿 200 OK（SDP 由 media_bridge 单腿
      * relay 生成），媒体由 ai/ai_dialog app 在 A 腿上消费/注入。 */
     uint8_t local_media;
+    /* ★ AI 转人工座席在途（单腿 local:ai 专用）：
+     * ai_dialog 在给该呼叫补 B 腿（b2b_transfer_attach_b）前置 1。
+     * B 腿（座席）挂机时不拆整通呼叫，而是把媒体交还单腿本地通道并
+     * 解除 AI 会话挂起，让主叫继续和 AI 对话（见 BYE handler）。 */
+    uint8_t ai_human_xfer;
     /* ★ 会议腿：dialplan target="conference:<room>[@<profile>]" 或 app
      * "conference" 命中时填入；b2bua 在 bridge_local_start 成功后
      * conf_engine_attach（媒体接入 + 控制面入会）。 */
@@ -948,6 +953,11 @@ int b2b_refer_to_ua(b2b_call_t *call, int leg, const char *dest);
  * 由 bridge 完成 A↔B 媒体桥接；REFER 被拒（405/501）时的兜底路径。
  * ringback=1 时 B 腿振铃期间向主叫放内置回铃音（B 接通自动停）。 */
 int b2b_transfer_attach_b(b2b_call_t *call, const char *dest, int ringback);
+
+/* AI 转人工座席标记（单腿 local:ai）：置 1 后，B 腿（座席）挂机不再拆整通
+ * 呼叫，而是恢复单腿本地媒体 + 解除 AI 会话挂起；置 0 撤销。
+ * 由 ai_dialog 在补 B 腿（b2b_transfer_attach_b）前调用。 */
+void b2b_mark_ai_human_xfer(b2b_call_t *call, int on);
 
 /* REFER 回退看门狗延时：无终响应等 2.5s，2xx 但话机没动等 6s */
 #define B2B_REFER_FALLBACK_MS       2500

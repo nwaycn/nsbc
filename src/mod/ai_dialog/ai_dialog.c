@@ -176,6 +176,10 @@ typedef struct ai_session {
      * b2b_transfer_call 发 REFER + 设置 running=0 让线程退出。 */
     char      transfer_dest[256];
     int       transfer_pending;
+    /* 转人工座席通话中挂起：1 → 不抓音（ring 不写）、不接受 TTS 注入，
+     * 但会话与线程保留（座席挂机后由 ai_set_producer(call,1) 解除挂起，
+     * 同一通呼叫继续服务，历史上下文不丢）。 */
+    int       suspended;
 
     struct ai_session *next;
     struct ai_session *hnext;   /* P1-3：call_key 哈希桶链，替代热路径 O(N) 线性扫描 */
@@ -658,6 +662,11 @@ static void ai_rec_feed(void *ud, void *call_key,
     pthread_mutex_unlock(&st->lock);
     if (!s) return;   /* 没有 dialplan ai app 触发 → 跳过 */
 
+    /* 转人工座席通话中：AI 不参与，不写 ring（否则座席挂机恢复后
+     * agent 会把人和人之间的对话当成用户输入一起回复）。 */
+    if (__atomic_load_n(&s->suspended, __ATOMIC_RELAXED))
+        return;
+
     /*   codec layer: static PT maps to codec_id. Dynamic PT (>=96, e.g. Opus) needs SDP rtpmap
      * 建立 per-session 映射（见 media_codec.h），暂不支持 → drop，不污染 ring。 */
     const codec_ops_t *ops = codec_registry_find_pt(pt, 8000);
@@ -837,9 +846,17 @@ int ai_set_producer(void *call_key, int producer)
     pthread_mutex_lock(&s->lock);
     int old_producer = s->producer;
     s->producer = producer ? 1 : 0;
+    /* producer=1 是"恢复到 AI 服务"的信号（AI 转人工座席挂机后由 b2bua 调）：
+     * 解除挂起，让 ring/注入/VAD 重新工作。 */
+    int was_suspended = 0;
+    if (producer && s->suspended) {
+        was_suspended = 1;
+        s->suspended = 0;
+    }
     pthread_mutex_unlock(&s->lock);
     pthread_mutex_unlock(&g_ai.lock);
-    llog(LOG_INFO, "ai", "ai_set_producer call=%p producer=%d", call_key, producer);
+    llog(LOG_INFO, "ai", "ai_set_producer call=%p producer=%d%s", call_key,
+         producer, was_suspended ? " (resume: 解除转人工挂起)" : "");
 
     /* producer mode auto-starts/stops VAD monitoring
      * producer=1 → 对 A 腿（被叫用户腿）启动 VAD，Go 侧按 VAD 边界切句
@@ -913,7 +930,7 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
     /* 读 session 字段用 s->lock —— 与 ai_rec_feed 更新 in_codec/rx_tc/tx_tc 同一把锁，
      * 避免 codec 重建（re-INVITE）与 TX 转码的并发竞态。 */
     pthread_mutex_lock(&s->lock);
-    if (!s->running) { pthread_mutex_unlock(&s->lock); return NSBC_NOENT; }
+    if (!s->running || s->suspended) { pthread_mutex_unlock(&s->lock); return NSBC_NOENT; }
 
     codec_id_t in_codec = s->in_codec;
     uint8_t   pt       = 8;  /* 默认 PCMA */
@@ -1087,26 +1104,71 @@ static void *ai_session_thread_stub(void *arg)
     llog(LOG_INFO, "ai", "thread start call=%p", s->call_key);
 
     while (s->running) {
-        /* transfer 触发（移到最前，producer 与任何模式都能触发，修复原 bug）*/
+        /* transfer 触发（移到最前，producer 与任何模式都能触发，修复原 bug）
+         * 锁只用来摘 transfer_dest/pending，之后必须已经释放（原实现在
+         * 分支内 unlock 后又在循环尾 unlock 一次 → 重复解锁 UB）。 */
+        char dest[256];
+        int has_xfer = 0;
+        dest[0] = '\0';
         pthread_mutex_lock(&s->lock);
         if (s->transfer_pending && s->transfer_dest[0]) {
-            char dest[256];
             snprintf(dest, sizeof(dest), "%s", s->transfer_dest);
             s->transfer_pending = 0;
-            pthread_mutex_unlock(&s->lock);
-
-            llog(LOG_INFO, "ai", "ai_session transfer trigger call=%p dest=%s",
-                 s->call_key, dest);
-            int trc = b2b_transfer_call((b2b_call_t *)s->call_key,
-                                        -1, dest,
-                                        CCF_XFER_BLIND, NULL, NULL);
-            llog(trc == NSBC_OK ? LOG_INFO : LOG_WARN, "ai",
-                 "ai_session transfer rc=%d call=%p dest=%s", trc, s->call_key, dest);
-
-            s->running = 0;
-            break;
+            has_xfer = 1;
         }
         pthread_mutex_unlock(&s->lock);
+
+        if (has_xfer) {
+            llog(LOG_INFO, "ai", "ai_session transfer trigger call=%p dest=%s",
+                 s->call_key, dest);
+            /* ★ 单腿 local:ai 呼叫没有 B 腿：b2b_transfer_call 的 REFER 状态机
+             * 按"A 被 BYE 后 B↔C 继续"建模（b2b__xfer_invite_c 取 leg[ua^1] 当
+             * 保活腿），单腿场景下那条腿不存在 → 会把主叫直接 BYE 掉，坐席
+             * 应答后也没有对端媒体（1001 一听无声立刻挂机）。
+             * 改走服务端补 B 腿（与 IVR 转接同一能力）：INVITE 坐席 → 应答后
+             * offer/answer hook 复用 A 腿已通告的 relay 端口，A↔B 双向桥接。 */
+            b2b_call_t *xc = (b2b_call_t *)s->call_key;
+            int single_leg = (xc->local_media != 0);
+            int trc;
+            if (single_leg) {
+                /* 标记：坐席（B 腿）挂机时不拆呼叫，交还 AI 继续服务 */
+                b2b_mark_ai_human_xfer(xc, 1);
+                trc = b2b_transfer_attach_b(xc, dest, 1);
+                if (trc != NSBC_OK) b2b_mark_ai_human_xfer(xc, 0);
+                llog(trc == NSBC_OK ? LOG_INFO : LOG_WARN, "ai",
+                     "ai_session transfer(attach_b) rc=%d call=%p dest=%s",
+                     trc, s->call_key, dest);
+            } else {
+                trc = b2b_transfer_call(xc, -1, dest,
+                                        CCF_XFER_BLIND, NULL, NULL);
+                llog(trc == NSBC_OK ? LOG_INFO : LOG_WARN, "ai",
+                     "ai_session transfer(refer) rc=%d call=%p dest=%s",
+                     trc, s->call_key, dest);
+            }
+
+            if (trc == NSBC_OK && single_leg) {
+                /* 单腿：会话不销毁，只挂起（人物直通期间 AI 不抓音/不播出）。
+                 * 坐席挂机后 b2bua 会调 ai_set_producer(call,1) 解除挂起，
+                 * 同一通呼叫继续人机对话，多轮上下文保留。 */
+                pthread_mutex_lock(&s->lock);
+                s->suspended = 1;
+                s->r_tail = s->r_head;   /* 丢掉转人工前残留音频 */
+                pthread_mutex_unlock(&s->lock);
+                ai_set_producer(s->call_key, 0);   /* 停 VAD，坐席通话期间 AI 不参与 */
+                llog(LOG_INFO, "ai",
+                     "ai_session 挂起（转人工座席通话中）call=%p — 座席挂机后自动恢复",
+                     s->call_key);
+            } else if (trc == NSBC_OK) {
+                s->running = 0;
+                break;
+            } else {
+                /* 失败（目标未注册 404 / 目标拒绝）不能结束会话：
+                 * 主叫会听到长时间静音，表现为"回了一句就没有下文"。 */
+                llog(LOG_WARN, "ai",
+                     "ai_session transfer 未完成，保留 AI 会话继续服务 call=%p",
+                     s->call_key);
+            }
+        }
         nanosleep((const struct timespec[]){{0, 20 * 1000 * 1000}}, NULL);
     }
 

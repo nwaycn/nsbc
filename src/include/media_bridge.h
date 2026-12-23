@@ -186,6 +186,12 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
  * 返回 NSBC_OK / NSBC_NOENT（无 relay）/ NSBC_INVAL。 */
 int bridge_local_update(void *call_key, const char *sdp, size_t sdp_len,
                         void *ud);
+/* 单腿本地媒体恢复（AI 转人工座席挂机 → 交还 AI）：
+ * 复用呼叫现存的 relay（A 腿 200 OK 里通告过的端口不能变），把 B 侧目标
+ * 复位为 discard sink、local_media 标记置回 1 —— A 音继续只喂 rec hook，
+ * bridge_send_raw 的 AI 注入重新只发 A 腿。
+ * 返回 NSBC_OK / NSBC_NOENT（无 relay）/ NSBC_INVAL。 */
+int bridge_local_resume(void *call_key, void *ud);
 /* 单腿本地媒体 / 会议腿的端点类型：1=WebRTC（DTLS-SRTP），0=明文 SIP，
  * <0=无此呼叫。业务层据此补 WebRTC 专属 SDP 属性，无需自己解析 SDP。 */
 int bridge_call_is_webrtc(void *call_key, void *ud);

@@ -3854,6 +3854,39 @@ int bridge_local_update(void *call_key, const char *sdp, size_t sdp_len,
     return NSBC_OK;
 }
 
+/*  单腿本地媒体恢复（AI 转人工座席挂机后把呼叫交还给 AI/IVR）：
+ *  转人工期间 offer/answer hook 已把这条 relay 交接给 B 腿
+ *  （local_media=0、peer_b=坐席 RTP 地址），这里切回单腿本地形态：
+ *   - 复用同一个 relay：A 腿 200 OK 里通告过的端口不能变，否则主叫
+ *     继续往老端口发 RTP，恢复后单向无声；
+ *   - B 侧目标改回 discard sink，A 音继续只走 rec hook（AI rx）；
+ *   - local_media=1 → bridge_send_raw 的注入重新只发 A 腿（side 0）。
+ *  B 侧 DTLS/SRTP 不在这里拆：坐席腿已结束，残留状态只影响发往 discard
+ *  的包，而销毁 dtls server 会与 relay 线程竞争（relay_stop 统一释放）。 */
+int bridge_local_resume(void *call_key, void *ud)
+{
+    bridge_mgr_t *m = ud;
+    if (!m || !call_key)
+        return NSBC_INVAL;
+    cnode_t *e = entry_get(m, call_key);
+    if (!e || !e->relay)
+        return NSBC_NOENT;
+
+    e->mode = MB_RELAY;
+    e->local_media = 1;
+    e->b_ws = 0;
+    e->b_answer_fresh = 0;   /* 坐席腿的 SDP 作废（buffer 由 release 统一释放） */
+    {
+        nsbc_sa_t sink;
+        if (nsbc_sa_from(&sink, "127.0.0.1", 9, AF_UNSPEC) == NSBC_OK)
+            rtp_relay_set_peer_b(e->relay, &sink);
+    }
+    llog(LOG_INFO, "media",
+         "local_resume: call=%p 单腿本地媒体恢复（B 侧回 discard，AI 接管）",
+         call_key);
+    return NSBC_OK;
+}
+
 int bridge_answer_hook(void *call, const char *in, size_t inlen,
                        char *out, size_t outsz, void *ud)
 {
@@ -4613,6 +4646,50 @@ int bridge_register_call(bridge_mgr_t *m, void *call_key,
     return NSBC_OK;
 }
 
+/* 录音回调统一分发：主槽 cfg.rec_feed_fn + 动态 rec_hooks（recording 模块自注册）。
+ * RX 方向原本内联了一份；注入方向（bridge_send_raw）也必须走同一套 ——
+ * recording 模块 Phase 0 起已改为 bridge_add_rec_feed_hook 自注册，
+ * cfg.rec_feed_fn 往往是 NULL，只喂主槽 → AI/IVR 注入音频进不了录音。 */
+static void bridge_rec_dispatch(bridge_mgr_t *m, void *call_key,
+                                const void *payload, size_t len, int leg, int pt)
+{
+    if (!m || !payload || len == 0) return;
+    if (m->cfg.rec_feed_fn)
+        m->cfg.rec_feed_fn(m->cfg.rec_feed_ud, call_key, payload, len, leg, pt);
+
+    void *head = __atomic_load_n(&m->rec_hooks, __ATOMIC_ACQUIRE);
+    if (!head) return;
+
+    mb_rec_hook_t *local[MB_REC_HOOK_MAX];
+    int nh = 0;
+    pthread_mutex_lock(&m->rec_hook_lock);
+    for (mb_rec_hook_t *h = __atomic_load_n(&m->rec_hooks, __ATOMIC_RELAXED);
+         h && nh < MB_REC_HOOK_MAX; h = h->next) {
+        __atomic_add_fetch(&h->refs, 1, __ATOMIC_RELAXED);
+        local[nh++] = h;
+    }
+    pthread_mutex_unlock(&m->rec_hook_lock);
+
+    ++rec_hook_dispatch_depth;
+    for (int hi = 0; hi < nh; ++hi)
+        local[hi]->fn(local[hi]->ud, call_key, payload, len, leg, pt);
+    --rec_hook_dispatch_depth;
+
+    if (nh > 0) {
+        int wake = 0;
+        for (int hi = 0; hi < nh; ++hi) {
+            if (__atomic_sub_fetch(&local[hi]->refs, 1, __ATOMIC_SEQ_CST) == 0 &&
+                __atomic_load_n(&m->rec_hook_waiters, __ATOMIC_SEQ_CST) > 0)
+                wake = 1;
+        }
+        if (wake) {
+            pthread_mutex_lock(&m->rec_hook_lock);
+            pthread_cond_broadcast(&m->rec_hook_cond);
+            pthread_mutex_unlock(&m->rec_hook_lock);
+        }
+    }
+}
+
 /* ======================================================================
  * REQ-AI-001：RTP payload 注入（给 ai_dialog / hold / 未来 broadcast 用）
  * 桥接层只做：找 relay → 选 dst（latch 优先 peer fallback）→ 构造 RTP 头 → sendto
@@ -4678,6 +4755,14 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
         /* 成功才推进计数器（让调用方知道下次用什么值） */
         *seq = (uint16_t)(seq_cur + 1);
         *ts  = ts_cur + ts_inc;
+        /* ★ 录音"系统侧"轨（2026-12-23）：AI / IVR / 回铃音的注入音频以前
+         * 完全不进录音，只有主叫话机喇叭的回声（音量极小），所以录音里
+         * AI 声音"听得见但很小"。这里按 leg=1 喂给录音（B 腿＝系统侧：
+         * 转人工前后分别是"人工座席 / AI"），配合 recorder 的时间轴对齐，
+         * 立体声 mix 左=主叫、右=AI或座席，时间轴一致。
+         * 注意必须走 bridge_rec_dispatch：recording 模块是动态 hook 注册，
+         * 只喂 cfg.rec_feed_fn（可能为 NULL）等于没喂。 */
+        bridge_rec_dispatch(m, call_key, payload, len, 1, (int)pt);
     }
     return ret;
 }

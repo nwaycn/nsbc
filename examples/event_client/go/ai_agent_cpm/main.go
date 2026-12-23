@@ -485,9 +485,15 @@ func (t *wsTransport) close() {
 // =============================================================================
 
 // transferKeywords / hangupKeywords — 两种 provider 共用的关键词表
+//
+// 注意：MiniCPM-o 不会严格照 prompt 原样输出，同一个“帮我转人工”它可能回
+// “好的，正在为您转接人工客服”“好的，请您稍等”“抱歉，目前我无法执行转接操作”。
+// 因此判定必须覆盖“转”语义的各种说法，而不是只认“转人工”。
 var (
 	transferKeywords = []string{"转人工", "人工", "客服", "人工服务", "找人工", "转客服",
-		"agent", "human", "operator", "representative", "帮我转"}
+		"agent", "human", "operator", "representative", "帮我转",
+		"转接", "为您转", "帮您转", "转给", "真人", "找同事", "转过去",
+		"接通", "为您联系", "帮您联系"}
 	hangupKeywords = []string{"挂断", "再见", "拜拜", "hangup", "bye"}
 )
 

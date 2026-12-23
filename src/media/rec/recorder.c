@@ -23,6 +23,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <math.h>          /* sqrt —— 录音通道响度对齐 */
 #include <time.h>
 #include <unistd.h>
 
@@ -118,6 +119,14 @@ struct rec_sess {
     int              pt_warned;     /* 非 G.711 PT 只告警一次（视频 PT 已在 bridge 过滤，这里只剩音频） */
     _Atomic int      video_pending; /* 在途帧数（媒体线程 ++，writer --，stop 等 0） */
     struct rec_video_slot *video_slots;
+    /* ★ 时间轴对齐（2026-12-23）：分腿 mono sess 不按"到达顺序追写"，而按
+     * "相对 sess open 时刻的偏移"落盘，中间空档补静音。
+     * 起因：转人工补 B 腿时 B 腿 sess 早就 open 了（dialplan 规则同时开两条腿），
+     * 但第一包在转接时刻才到 —— 顺序追写把 17s 人工对话贴到 342s 录音的
+     * 最前端，AI 阶段反而听到人工的声音。
+     * 同一时间轴还让"AI 注入（系统侧）+ 人工座席"共用 B 腿轨而不互相污染。 */
+    uint64_t         start_ms;      /* sess open 的单调时钟（时间轴 0 点） */
+    uint64_t         write_slot;    /* 已推进到的样本位置（含补零） */
 };
 
 /* ---------- segment helpers（在 lock 保护下调用） ---------- */
@@ -452,6 +461,8 @@ int rec_open(rec_mgr_t *m, const rec_open_t *req, rec_sess_t **out)
     s->seq = 0;
     s->segment_switching = 0;
     s->feed_mode = 0;  /* 未定 —— 第一帧进来时由 rec_feed/rec_feed_raw 锁定 */
+    s->start_ms = nsbc_now_ms();   /* 时间轴 0 点（同一次 dp 规则里两条腿近乎同时 open） */
+    s->write_slot = 0;
     pthread_mutex_init(&s->lock, NULL);
 
     /* 1. 日期目录 + 存储�?sess */
@@ -539,6 +550,46 @@ int rec_resume(rec_sess_t *s)
  *   - segment 切换进行中（segment_switching=1）→ skip 这包（掉 1 帧可接受）
  *   - segment close/open、第一帧 WAV 头重写这些 FILE* 非线程安全操作 → 持 mutex
  */
+/* ---------- 时间轴对齐写 PCM（补静音 + 追加） ----------
+ * 每帧先按 (now - start_ms) 算出应落的样本位置：比已写位置靠后就补静音。
+ * 目的：同一通呼叫的各条腿 mono 文件共享同一条时间轴，B 腿（人工座席）
+ * 晚到时不再被贴在文件最前端 —— 历史现场 342s 录音里 0~17s 是人工对话，
+ * AI 阶段反而听到人工的声音。
+ * 调用方需持 s->lock（补零 + 追加是两步 FILE* 操作，不能被 segment 切换打断）。 */
+static void rec_wav_write_timed_locked(rec_sess_t *s, const int16_t *pcm,
+                                       size_t samples)
+{
+    if (s == NULL || s->fp == NULL || pcm == NULL || samples == 0) return;
+    int rate = (s->rate > 0) ? s->rate : 8000;
+    uint64_t now = nsbc_now_ms();
+    uint64_t want = (now > s->start_ms)
+                    ? (now - s->start_ms) * (uint64_t)rate / 1000u
+                    : 0;
+    if (want > s->write_slot) {
+        uint64_t gap = want - s->write_slot;
+        /* 上限 2 小时：防时钟跳变写出病态空洞文件 */
+        uint64_t cap = (uint64_t)rate * 7200u;
+        if (gap > cap) gap = cap;
+        static const int16_t zeros[512] = {0};
+        fseek(s->fp, 0, SEEK_END);
+        for (uint64_t left = gap; left > 0; ) {
+            size_t n = (left > 512) ? 512 : (size_t)left;
+            if (fwrite(zeros, 2, n, s->fp) != n) break;
+            left -= n;
+        }
+        uint64_t pb = gap * 2;
+        s->bytes += pb;
+        s->total_bytes += pb;
+        s->write_slot += gap;
+    }
+    fseek(s->fp, 0, SEEK_END);
+    if (fwrite(pcm, 2, samples, s->fp) == samples) {
+        s->bytes += samples * 2;
+        s->total_bytes += samples * 2;
+        s->write_slot += samples;
+    }
+}
+
 static int rec_feed_impl(rec_sess_t *s, int leg, const media_frame_t *frm)
 {
     if (s == NULL || frm == NULL || frm->pcm == NULL) return NSBC_INVAL;
@@ -620,10 +671,11 @@ static int rec_feed_impl(rec_sess_t *s, int leg, const media_frame_t *frm)
         }
     }
 
-    if (fwrite(frm->pcm, 1, nbytes, s->fp) == nbytes) {
-        s->bytes += nbytes;
-        s->total_bytes += nbytes;
-    }
+    /* ★ 时间轴对齐写（持锁：补静音 + 追加两步 FILE* 操作） */
+    pthread_mutex_lock(&s->lock);
+    if (!s->closing && s->state == REC_ST_RECORDING && s->fp != NULL)
+        rec_wav_write_timed_locked(s, frm->pcm, frm->samples);
+    pthread_mutex_unlock(&s->lock);
     return NSBC_OK;
 }
 
@@ -852,10 +904,11 @@ static int rec_feed_raw_impl(rec_sess_t *s, int leg, const void *payload,
             }
         }
 
-        if (fwrite(pcm_buf, 1, pcm_bytes, s->fp) == pcm_bytes) {
-            s->bytes += pcm_bytes;
-            s->total_bytes += pcm_bytes;
-        }
+        /* ★ 时间轴对齐写（持锁：补静音 + 追加两步 FILE* 操作） */
+        pthread_mutex_lock(&s->lock);
+        if (!s->closing && s->state == REC_ST_RECORDING && s->fp != NULL)
+            rec_wav_write_timed_locked(s, pcm_buf, pcm_samples);
+        pthread_mutex_unlock(&s->lock);
     }
 
     return NSBC_OK;
@@ -1030,6 +1083,36 @@ static int read_mono_wav_pcm(const char *path, int *rate_out,
     return NSBC_OK;
 }
 
+/* 有声段 RMS（跳过静音帧，避免长静音把均值拉低）—— 通道响度对齐用 */
+static double pcm_speech_rms(const int16_t *pcm, size_t n)
+{
+    if (pcm == NULL || n == 0) return 0.0;
+    const size_t win = 160;   /* 20ms @ 8kHz */
+    double acc = 0.0;
+    size_t frames = 0;
+    for (size_t i = 0; i + win <= n; i += win) {
+        double s = 0.0;
+        for (size_t j = 0; j < win; ++j)
+            s += (double)pcm[i + j] * (double)pcm[i + j];
+        if (s / (double)win > 300.0 * 300.0) { acc += s; ++frames; }
+    }
+    if (frames == 0) return 0.0;
+    return sqrt(acc / (double)frames / (double)win);
+}
+
+/* 定点增益（带削顶保护），上限 +12dB —— 只用于录音后处理，不动在线通话 */
+static void pcm_apply_gain(int16_t *pcm, size_t n, double gain)
+{
+    if (pcm == NULL || n == 0 || gain <= 1.001) return;
+    if (gain > 4.0) gain = 4.0;
+    for (size_t i = 0; i < n; ++i) {
+        double v = (double)pcm[i] * gain;
+        if (v > 32767.0) v = 32767.0;
+        else if (v < -32768.0) v = -32768.0;
+        pcm[i] = (int16_t)v;
+    }
+}
+
 int merge_stereo_wav(const char *a_path, const char *b_path,
                      const char *out_path)
 {
@@ -1045,6 +1128,27 @@ int merge_stereo_wav(const char *a_path, const char *b_path,
         free(pcm_a); return NSBC_ERR;
     }
     int rate = rate_a > 0 ? rate_a : rate_b;
+
+    /* ★ 通道响度对齐（2026-12-23）：AI 的 TTS 注入电平天然比主叫话机低
+     * ~10dB（实测模型输出 rms≈2256 / peak≈14459，主叫 G.711 话务 rms≈7000+），
+     * 混成立体声后听录音就是"AI 那边非常非常小"。
+     * 按有声段 RMS 把明显偏弱的一路抬到强的一路水平（上限 +12dB，静音底噪
+     * 不放大），只影响录音文件，不改变在线通话音量。 */
+    {
+        double rms_a = pcm_speech_rms(pcm_a, samp_a);
+        double rms_b = pcm_speech_rms(pcm_b, samp_b);
+        double loud = (rms_a > rms_b) ? rms_a : rms_b;
+        if (loud > 500.0) {
+            if (rms_a > 500.0 && rms_b > 500.0) {
+                if (rms_b < rms_a * 0.7)
+                    pcm_apply_gain(pcm_b, samp_b, rms_a / rms_b);
+                else if (rms_a < rms_b * 0.7)
+                    pcm_apply_gain(pcm_a, samp_a, rms_b / rms_a);
+            }
+        }
+        llog(LOG_INFO, "rec",
+             "MERGE loudness: rms_a=%.0f rms_b=%.0f (gain capped +12dB)", rms_a, rms_b);
+    }
 
     size_t mix_samp = samp_a > samp_b ? samp_a : samp_b;
     size_t mix_bytes = mix_samp * 2 * 2; /* stereo 16bit = 4 bytes/sample */
