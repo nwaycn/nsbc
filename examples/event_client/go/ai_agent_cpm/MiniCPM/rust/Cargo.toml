@@ -1,0 +1,23 @@
+[package]
+name = "minicpm-omni-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "MiniCPM-o 4.5 语音问答桥：NSBC PCM16 8kHz <-> llama-omni-server"
+
+[[bin]]
+name = "minicpm-omni-bridge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hound = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

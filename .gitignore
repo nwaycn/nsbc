@@ -94,6 +94,11 @@ examples/event_client/go/ai_agent_cpm/MiniCPM/minicpm-omni-bridge
 examples/event_client/go/ai_agent_cpm/MiniCPM/minicpm-omni-bridge.exe
 # 模型权重体积 7 GB+，只保留在本地，不入库
 examples/event_client/go/ai_agent_cpm/MiniCPM/Models/
+# 引擎默认从 ./tools/omni/convert/gguf/ 发现子模型，这里是 Models/ 的运行期副本
+# （§2.3 推荐直接软链到 Models/），同样 2.7 GB，不入库
+examples/event_client/go/ai_agent_cpm/MiniCPM/tools/omni/convert/
+# 引擎把 TTS wav / llm_debug 调试产物写到 tools/omni/output/，运行期临时文件
+examples/event_client/go/ai_agent_cpm/MiniCPM/tools/omni/output/
 # 例外目录内的 Rust 构建产物仍需忽略（否则 cargo target/ 会被 staged）
 examples/event_client/go/ai_agent_cpm/**/target/
 
