@@ -542,7 +542,7 @@ func buildASR(name string, apiKey string, nwayAddr string, nasrClient string) AS
 func buildLLM(name, transferDest string, apiKey, endpoint, model string, transferKeywords []string) LLMProvider {
 	switch name {
 	case "ollama", "openai_chat", "deepseek":
-		return &OllamaLLM{Model: model, Endpoint: endpoint, APIKey: apiKey,
+		return &OllamaLLM{Driver: name, Model: model, Endpoint: endpoint, APIKey: apiKey,
 			TransferDest: transferDest, TransferKeywords: transferKeywords, TimeoutS: 30}
 	}
 	return &MockLLM{TransferDest: transferDest,
@@ -1026,6 +1026,7 @@ func main() {
 	nwayTTSAddr := flag.String("nway-tts-addr", "127.0.0.1:8090", "NTTS TCP 服务地址")
 	nasrClient := flag.String("nasr-client", "/home/lihao/nway_asr/nasr-client", "nasr-client 可执行文件路径")
 	recordDir := flag.String("record-dir", "records", "录音落盘目录（每通 call 一个 .pcmu + .wav）")
+	backendName := flag.String("backend", "default", "AI Backends 名称（页面配置；启动时与每通来电各解析一次）")
 
 	flag.Parse()
 
@@ -1044,25 +1045,52 @@ func main() {
 	}
 
 	// --- providers ---
-	transferKeywords := []string{"转人工", "人工", "客服", "人工服务", "找人工", "转客服",
-		"agent", "human", "operator", "representative"}
-	asr := buildASR(*asrName, *apiKeyWhisper, *nwayASRAddr, *nasrClient)
-	llm := buildLLM(*llmName, *transferDest, *apiKeyLLM, *llmEndpoint, *llmModel, transferKeywords)
-	tts := buildTTS(*ttsName, *apiKeyTTS, *ttsVoiceID, *nwayTTSAddr)
+	// ★ 页面「AI Backends」运行期配置：启动时按 -backend 解析一次，
+	//   之后每通来电按 AI_SESSION_OPENED 下发（local:ai:<name>）再解析一次，
+	//   拉取失败 / 行不存在 / 已停用 都自动回落命令行启动配置。
+	resolver := newAgentBackendResolver(backendDefaults{
+		apiBase:  *apiBase,
+		apiToken: *apiToken,
+
+		asrName:     *asrName,
+		apiKeyASR:   *apiKeyWhisper,
+		nwayASRAddr: *nwayASRAddr,
+		nasrClient:  *nasrClient,
+
+		llmName:     *llmName,
+		apiKeyLLM:   *apiKeyLLM,
+		llmEndpoint: *llmEndpoint,
+		llmModel:    *llmModel,
+
+		ttsName:     *ttsName,
+		apiKeyTTS:   *apiKeyTTS,
+		ttsVoiceID:  *ttsVoiceID,
+		nwayTTSAddr: *nwayTTSAddr,
+
+		transferDest: *transferDest,
+		bargeIn:      *bargeInEnabled,
+		bargeInRMS:   *bargeInRMS,
+		recordDir:    *recordDir,
+		vadMode:      *vadMode,
+	})
+	profile := resolver.resolve(*backendName)
+	pendings := newBackendNotes()
 
 	// ============================================================
 	// 单通模式：--call-id 已指定 → 直接跑，不启 daemon
 	// ============================================================
 	if *callID != "" {
 		fmt.Printf("\n%s\n", strings.Repeat("=", 70))
-		fmt.Printf("[ai_agent Go] 单通模式 call=%s transfer_dest=%s\n", *callID, *transferDest)
-		fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, *bargeInEnabled, *chunkBytes)
-		fmt.Printf("  ASR=%s  LLM=%s  TTS=%s\n", *asrName, *llmName, *ttsName)
+		fmt.Printf("[ai_agent Go] 单通模式 call=%s transfer_dest=%s\n", *callID, profile.transferDest)
+		fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, profile.bargeIn, *chunkBytes)
+		fmt.Printf("  ASR=%s  LLM=%s  TTS=%s\n",
+			providerName(profile.asr), providerName(profile.llm), providerName(profile.tts))
 		fmt.Printf("%s\n\n", strings.Repeat("=", 70))
 
 		cs := newCallSession(*callID, "?", "?")
-		handleCall(cs, *apiBase, *apiToken, *transferDest, *chunkBytes,
-			*bargeInEnabled, *bargeInRMS, *transport, *recordDir, *vadMode, asr, llm, tts)
+		handleCall(cs, *apiBase, *apiToken, profile.transferDest, *chunkBytes,
+			profile.bargeIn, profile.bargeInRMS, *transport, profile.recordDir, profile.vadMode,
+			profile.asr, profile.llm, profile.tts)
 		return
 	}
 
@@ -1072,13 +1100,15 @@ func main() {
 	fmt.Printf("\n%s\n", strings.Repeat("=", 70))
 	fmt.Printf("[ai_agent Go] ★ DAEMON 模式 — 常驻监听\n")
 	fmt.Printf("  api_base=%s\n", *apiBase)
-	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, *bargeInEnabled, *chunkBytes)
-	fmt.Printf("  ASR=%s  LLM=%s  TTS=%s\n", *asrName, *llmName, *ttsName)
+	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, profile.bargeIn, *chunkBytes)
+	fmt.Printf("  ASR=%s  LLM=%s  TTS=%s\n",
+		providerName(profile.asr), providerName(profile.llm), providerName(profile.tts))
 	fmt.Printf("  等待新来电 ... (Ctrl+C 退出)\n")
 	fmt.Printf("%s\n\n", strings.Repeat("=", 70))
 
 	// 预合成欢迎语（静态文本）一次，后续每通来电零延迟直发。
-	cachedGreeting = tts.Synthesize(welcomeText)
+	// 注意：用启动 profile 的 TTS；按通话切 TTS 时欢迎语仍是这条（PCM16 与模型无关）。
+	cachedGreeting = profile.tts.Synthesize(welcomeText)
 	fmt.Printf("[daemon] 欢迎语预合成 %d bytes\n", len(cachedGreeting))
 
 	// 组装 SSE URL：/ext/v1/events/stream（ext API Key 鉴权；
@@ -1163,13 +1193,20 @@ func main() {
 				cid := strField(frame.Fields, "call_id")
 				if cid != "" && cid != "?" && cid != "unknown" {
 					aiTracker.markOpened(cid)
-					fmt.Printf("[sse] 🤖 AI_SESSION_OPENED call_id=%s (dialplan hit 'ai' app)\n", cid)
+					backendForCall := ""
+					if bk := strField(frame.Fields, "backend"); bk != "" && bk != "?" {
+						pendings.set(cid, bk)
+						backendForCall = " backend=" + bk
+					}
+					fmt.Printf("[sse] 🤖 AI_SESSION_OPENED call_id=%s (dialplan hit 'ai' app)%s\n",
+						cid, backendForCall)
 				}
 
 			case "AI_SESSION_CLOSED":
 				cid := strField(frame.Fields, "call_id")
 				if cid != "" && cid != "?" && cid != "unknown" {
 					aiTracker.markClosed(cid)
+					pendings.drop(cid)
 					fmt.Printf("[sse] 🤖 AI_SESSION_CLOSED call_id=%s\n", cid)
 				}
 
@@ -1189,10 +1226,15 @@ func main() {
 
 				cs := newCallSession(callID, orig, to)
 				if tracker.add(cs) {
+					backendForCall := pendings.take(callID)
 					go func() {
 						defer tracker.remove(callID)
-						handleCall(cs, *apiBase, *apiToken, *transferDest, *chunkBytes,
-							*bargeInEnabled, *bargeInRMS, *transport, *recordDir, *vadMode, asr, llm, tts)
+						/* 每通按 backend 名解析（15s 缓存）：页面改完下一通即生效；
+						 * 放在 goroutine 里，HTTP 再慢也不堵 SSE 事件循环。 */
+						p := resolver.resolve(backendForCall)
+						handleCall(cs, *apiBase, *apiToken, p.transferDest, *chunkBytes,
+							p.bargeIn, p.bargeInRMS, *transport, p.recordDir, p.vadMode,
+							p.asr, p.llm, p.tts)
 					}()
 				} else {
 					fmt.Printf("[sse] ⚠ 该通话已在处理中，跳过\n")
@@ -1205,6 +1247,7 @@ func main() {
 				}
 				fmt.Printf("[sse] ❌ CALL_END call=%s %s→%s disp=%s\n",
 					callID, orig, to, disp)
+				pendings.drop(callID)
 				tracker.stopCall(callID)
 
 			case "CALL_INCOMING":

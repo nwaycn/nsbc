@@ -188,12 +188,23 @@ impl OmniClient {
 
     /// 送一轮用户语音（16 kHz f32，base64 后的 PCM16 LE 16 kHz）。
     pub async fn prefill(&self, call_id: &str, pcm16k_f32: &[f32]) -> Result<Value> {
+        self.prefill_ext(call_id, pcm16k_f32, None).await
+    }
+
+    /// prefill 并附带文本（引擎 stream_prefill 的 `text` 字段）。
+    /// 用于「按指定文字说话」：静音音频 + text 指令，让模型输出该句的语音。
+    pub async fn prefill_ext(
+        &self,
+        call_id: &str,
+        pcm16k_f32: &[f32],
+        text: Option<&str>,
+    ) -> Result<Value> {
         // llama.cpp-omni 新版 prefill 只接受 audio_path_prefix（文件路径），不认 base64 内联音频。
         // 这里把 16 kHz f32 → 写临时 WAV → 传路径。
         let (wav_path, _n_samples) = write_temp_wav(call_id, pcm16k_f32, audio::OMNI_RATE)?;
         // cnt 是轮次编号（首轮 0），不是采样点数——引擎把它当 KV cache 的 index 用
         let cnt = self.call_round(call_id, false);
-        let body = json!({
+        let mut body = json!({
             "msg_type": 1,
             "media_type": 1,
             "session_id": call_id,
@@ -201,18 +212,23 @@ impl OmniClient {
             "audio_path_prefix": wav_path,
             "cnt": cnt,
         });
+        if let Some(t) = text {
+            if !t.is_empty() {
+                body["text"] = json!(t);
+            }
+        }
         let url = format!("{}/v1/stream/prefill", self.base);
-        self.log_req("prefill", &url, &json!({"session_id": call_id, "cnt": cnt}));
+        self.log_req("prefill", &url, &json!({"session_id": call_id, "cnt": cnt, "text": text.unwrap_or("")}));
         let resp = self.http.post(&url).json(&body).send().await?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        self.log_resp("prefill", &text);
+        let text_resp = resp.text().await.unwrap_or_default();
+        self.log_resp("prefill", &text_resp);
         if !status.is_success() {
-            bail!("prefill 失败 {status}: {text}");
+            bail!("prefill 失败 {status}: {text_resp}");
         }
         // 用完删掉临时文件
         let _ = std::fs::remove_file(&wav_path);
-        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+        Ok(serde_json::from_str(&text_resp).unwrap_or(Value::Null))
     }
 
     /// 读 SSE 流 + 从引擎磁盘 output 拼 TTS 音频。
@@ -365,6 +381,21 @@ impl OmniClient {
         }
         Ok(())
     }
+
+    /// 关闭引擎侧 session（挂机时清理 KV cache / 多轮上下文）。
+    /// 引擎端点：DELETE /sessions/:session_id/close
+    pub async fn close_session(&self, call_id: &str) -> Result<()> {
+        let url = format!("{}/sessions/{}/close", self.base, call_id);
+        let resp = self.http.delete(&url).send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            tracing::warn!("close_session 失败 {status}: {text}");
+        } else {
+            tracing::info!("close_session[{call_id}]: 引擎 session 已清理");
+        }
+        Ok(())
+    }
 }
 
 /// 把 f32 PCM（单声道，给定采样率）写入临时 WAV 文件。
@@ -442,13 +473,18 @@ async fn collect_from_round(output_root: &Path, round: u32) -> Result<Vec<u8>> {
     // 此时旧 flag 仍在，必须只认"比进入时更新"的 flag，否则会读到上一轮音频。
     let old_flag_mtime = std::fs::metadata(&flag).ok().and_then(|m| m.modified().ok());
 
-    // 等 tts_wav 目录出现（最多 30s）
-    for _ in 0..60 {
+    // 等 tts_wav 目录出现（最多 8s）
+    //
+    // 正常情况 SSE done 后 1s 内就出现。只有引擎/桥刚启动、T2W vocoder 尚未
+    // 预热时才会迟迟不出——那种情况下干等 30s 会把单轮拖到 35s（实测首通
+    // "45 秒才听到声音"）。这里降到 8s：拿不到音频就当轮只回文本，由启动期
+    // 预热（warmup）保证后续轮次正常。
+    for _ in 0..16 {
         if tts_wav.is_dir() { break; }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     if !tts_wav.is_dir() {
-        bail!("等了 30s 还没看到 {}", tts_wav.display());
+        bail!("等了 8s 还没看到 {}", tts_wav.display());
     }
 
     // 主判定：等 generation_done.flag（最多 120s）

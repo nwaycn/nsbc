@@ -47,7 +47,9 @@ typedef enum {
 
 /* ===== 能量阈值（PCM sample avg abs 值，绝对基线）===== */
 #define VAD_SILENCE_VOLUME_THRESHOLD  40    /* 绝对噪声 floor（更低，更灵敏）*/
-#define VAD_ACTIVE_VOLUME_THRESHOLD   400   /* 绝对阈值 ceiling（PCMA 8k 幅度范围 ±2048）*/
+/* 起判能量 ceiling：原 400，呼吸/气声的 RMS 常在 200~350 之间，越过即被判 SPEECH。
+ * 提到 480 后，正常说话（RMS 600+）不受影响，呼吸与键盘/空调噪声被挡掉。 */
+#define VAD_ACTIVE_VOLUME_THRESHOLD   480
 
 /* 兼容旧名 —— 外部 OAM call_commands.c 还在用 VAD_DEFAULT_THRESHOLD */
 #define VAD_DEFAULT_THRESHOLD VAD_ACTIVE_VOLUME_THRESHOLD

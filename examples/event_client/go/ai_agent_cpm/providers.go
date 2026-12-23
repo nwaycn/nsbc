@@ -54,6 +54,9 @@ type voiceLLM interface {
 	ChatAudioStream(ctx context.Context, callID string, pcm16_8k []byte, history []DialogTurn,
 		onAudio func(pcm16_8k []byte), onText func(delta string)) (*LLMReply, error)
 	Describe() string
+	// CloseSession — 挂机时清理引擎侧 session（KV cache / 多轮上下文）。
+	// Ollama 无 session 概念，空实现；Bridge 转发到 Rust 桥 /v1/session/close。
+	CloseSession(callID string)
 }
 
 // ========== PCM16 ↔ float32 ↔ 重采样 ==========
@@ -443,9 +446,44 @@ func (p *CPMBridgeProvider) Describe() string {
 	return fmt.Sprintf("bridge endpoint=%s（llama.cpp-omni /v1/turn）", p.Endpoint)
 }
 
+// CloseSession — 挂机时通知 Rust 桥清理引擎侧 session（KV cache / 多轮上下文）。
+// 失败只打日志，不阻断通话清理流程。
+func (p *CPMBridgeProvider) CloseSession(callID string) {
+	endpoint := strings.TrimRight(p.Endpoint, "/") + "/v1/session/close"
+	body, _ := json.Marshal(map[string]string{"call_id": callID})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+	if err != nil {
+		fmt.Fprintf(stderr, "[bridge] CloseSession 构造请求失败: %v\n", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := p.Client
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(stderr, "[bridge] CloseSession 调用失败 call=%s: %v\n", callID, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		fmt.Fprintf(stderr, "[bridge] CloseSession 返回 %s call=%s\n", resp.Status, callID)
+		return
+	}
+	fmt.Printf("[bridge] ✅ session 已清理 call=%s\n", callID)
+}
+
 // Describe — 日志用的一行描述
 func (p *CPMOllamaProvider) Describe() string {
 	return fmt.Sprintf("Ollama endpoint=%s model=%s", p.Endpoint, p.Model)
+}
+
+// CloseSession — Ollama 无 session 概念，空实现
+func (p *CPMOllamaProvider) CloseSession(callID string) {
+	// no-op
 }
 
 // ChatAudioStream — 一轮：8k PCM16 → 桥 → 文本 + 8k PCM16

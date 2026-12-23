@@ -238,6 +238,10 @@ func (a *WhisperASR) Transcribe(pcm16 []byte) string {
 const defaultOllamaSystemPrompt = `你是一个电话客服 AI。所有回复必须是严格 JSON，不包含任何其他文字。JSON schema：{"action":"say|transfer|hangup|silence", "text":"...", "dest":"...", "reason":"..."} action=transfer 时 dest 必须填写目标分机号（如 1001）。action=say 时 text 必须是自然语言回复。action=silence 时不要 text。如果用户说'转人工'、'人工'、'找客服'，action=transfer。如果用户说'挂断'、'再见'、'bye'，action=hangup。`
 
 type OllamaLLM struct {
+	// Driver：ollama = /api/chat（Ollama 原生）；openai_chat/deepseek = OpenAI 兼容
+	// /v1/chat/completions（豆包/通义/DeepSeek/one-api 等）。请求体与回包解析都要区分，
+	// 否则 OpenAI 兼容端不认 "format":"json"、回包也没有 message.content。
+	Driver           string
 	Model            string
 	Endpoint         string
 	APIKey           string
@@ -256,15 +260,29 @@ func (l *OllamaLLM) Chat(transcript string) LLMReply {
 	sysPrompt := defaultStr(l.SystemPrompt, defaultOllamaSystemPrompt)
 	model := defaultStr(l.Model, "llama3.1:8b")
 
-	body, _ := json.Marshal(map[string]interface{}{
-		"model":  model,
-		"stream": false,
-		"format": "json",
-		"messages": []map[string]string{
-			{"role": "system", "content": sysPrompt},
-			{"role": "user", "content": transcript},
-		},
-	})
+	openaiCompat := l.Driver == "openai_chat" || l.Driver == "deepseek"
+	var body []byte
+	if openaiCompat {
+		body, _ = json.Marshal(map[string]interface{}{
+			"model":       model,
+			"stream":      false,
+			"temperature": 0.2,
+			"messages": []map[string]string{
+				{"role": "system", "content": sysPrompt},
+				{"role": "user", "content": transcript},
+			},
+		})
+	} else {
+		body, _ = json.Marshal(map[string]interface{}{
+			"model":  model,
+			"stream": false,
+			"format": "json",
+			"messages": []map[string]string{
+				{"role": "system", "content": sysPrompt},
+				{"role": "user", "content": transcript},
+			},
+		})
+	}
 
 	hc := &http.Client{Timeout: time.Duration(defaultInt(l.TimeoutS, 30)) * time.Second}
 	req, _ := http.NewRequest("POST", ep, strings.NewReader(string(body)))
@@ -289,8 +307,20 @@ func (l *OllamaLLM) Chat(transcript string) LLMReply {
 	if err := json.Unmarshal(data, &blob); err != nil {
 		return l.keywordFallback(transcript)
 	}
-	msg, _ := blob["message"].(map[string]interface{})
-	content, _ := msg["content"].(string)
+	var content string
+	if openaiCompat {
+		// {"choices":[{"message":{"content":"..."}}]}
+		if choices, ok := blob["choices"].([]interface{}); ok && len(choices) > 0 {
+			if c0, ok := choices[0].(map[string]interface{}); ok {
+				if m, ok := c0["message"].(map[string]interface{}); ok {
+					content, _ = m["content"].(string)
+				}
+			}
+		}
+	} else {
+		msg, _ := blob["message"].(map[string]interface{})
+		content, _ = msg["content"].(string)
+	}
 	return l.parseContent(content, transcript)
 }
 

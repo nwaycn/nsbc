@@ -343,7 +343,9 @@ static void act_enter_speech(vad_call_state_t *cs, int leg, const fsm_input_t *i
 
 static void act_enter_hesitation(vad_call_state_t *cs, int leg, uint16_t rms) {
     cs->silence_count[leg] = 0;
-    cs->threshold[leg] = VAD_ACTIVE_VOLUME_THRESHOLD / 2;  /* 中间歇气时降低阈值 —— 更快重新进入 SPEECH */
+    /* 间歇气阈值：原为 /2（200），呼吸/环境音的 RMS 极易越过 → 频繁误判 SPEECH。
+     * 改为 8 折（360）既保留"停顿后继续说"的快速恢复能力，又把呼吸挡在门外。 */
+    cs->threshold[leg] = (uint16_t)(VAD_ACTIVE_VOLUME_THRESHOLD * 8 / 10);
     act_push_event(cs, leg, VAD_STATE_HESITATION, rms, cs->threshold[leg], 0);
 }
 

@@ -4716,6 +4716,33 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
                           : NULL);
     if (!dst) return -ENODEV;
 
+    /* 诊断：前 10 次打印发送方向 + 真实目标地址，确认 AI 注入发往哪里 */
+    {
+        static unsigned dbg = 0;
+        if (dbg++ % 25 == 0) {
+            char dipa[INET6_ADDRSTRLEN] = {0};
+            uint16_t dport = 0;
+            if (dst->ss.ss_family == AF_INET) {
+                inet_ntop(AF_INET, &((struct sockaddr_in *)&dst->ss)->sin_addr,
+                          dipa, sizeof(dipa));
+                dport = ntohs(((struct sockaddr_in *)&dst->ss)->sin_port);
+            } else if (dst->ss.ss_family == AF_INET6) {
+                inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&dst->ss)->sin6_addr,
+                          dipa, sizeof(dipa));
+                dport = ntohs(((struct sockaddr_in6 *)&dst->ss)->sin6_port);
+            }
+            llog(LOG_INFO, "mb",
+                 "send_raw leg=%d dst_side=%d dst=%s:%u local_media=%d "
+                 "latched[0]=%d latched[1]=%d have_peer[0]=%d have_peer[1]=%d "
+                 "srtp[0]=%d srtp[1]=%d fd=%d len=%zu",
+                 leg, dst_side, dipa, (unsigned)dport,
+                 (r->node && r->node->local_media) ? 1 : 0,
+                 r->latched[0], r->latched[1], r->have_peer[0], r->have_peer[1],
+                 r->srtp[0] ? 1 : 0, r->srtp[1] ? 1 : 0,
+                 r->fd_rtp[dst_side], len);
+        }
+    }
+
     if (len + 12 > 2048) return -EMSGSIZE; /* 大帧安全兜底 */
 
     /* 构造 RTP 头 + payload —— 栈上 2KB，不分配 */

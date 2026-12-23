@@ -524,6 +524,37 @@ static int cmd_ai_get_rx(cmd_ctx_t *c, int argc, char **argv, void *ud)
     return NSBC_OK;
 }
 
+/* ---- ai-tx-ready <call-id> — 查 A 腿是否已 latch（收到过对端 RTP） ----
+ * NAT 场景下 SDP 声明的媒体地址可能不可达 / NAT 映射未建立，此时推
+ * 开场白会发到无效地址。agent 轮询本命令，等 latched=1 再推。 */
+static int cmd_ai_tx_ready(cmd_ctx_t *c, int argc, char **argv, void *ud)
+{
+    if (!c || !c->io_printf) return NSBC_INVAL;
+    char *callid = NULL;
+    if (!pick_callid(c, argv, argc, &callid)) return NSBC_INVAL;
+
+    nsbc_ctx_t *xc = ctx_from_ud(ud);
+    if (!xc || !xc->bridge) {
+        c->io_printf(c->io_ud, "ERR media bridge not available\n");
+        return NSBC_ERR;
+    }
+    b2b_core_t *b = b2b_from_ctx(xc);
+    if (!b) { c->io_printf(c->io_ud, "ERR b2b not available\n"); return NSBC_ERR; }
+
+    B2B_CALL_GUARD(_cg, b, callid, strlen(callid));
+    b2b_call_t *call = _cg.c;
+    if (!call) { c->io_printf(c->io_ud, "ERR notfound\n"); return NSBC_NOENT; }
+
+    rtp_relay_t *r = NULL;
+    nsbc_sa_t peer[2];
+    bridge_mgr_t *m = (bridge_mgr_t *)xc->bridge;
+    int latched = 0;
+    if (bridge_lookup_relay(m, call, &r, peer) == NSBC_OK && r)
+        latched = rtp_relay_latched(r, 0);
+    c->io_printf(c->io_ud, "OK latched=%d\n", latched);
+    return NSBC_OK;
+}
+
 /* ---- ai-send-tx <call-id> <format> <base64> — format=0 PCMU / 1 PCM16 ---- */
 static int cmd_ai_send_tx(cmd_ctx_t *c, int argc, char **argv, void *ud)
 {
@@ -545,10 +576,12 @@ static int cmd_ai_send_tx(cmd_ctx_t *c, int argc, char **argv, void *ud)
     if (n < 0) { free(buf); c->io_printf(c->io_ud, "ERR bad-base64\n"); return NSBC_INVAL; }
     b2b_core_t *b = b2b_from_ctx(ctx_from_ud(ud));
     if (!b) { free(buf); c->io_printf(c->io_ud, "ERR b2b not available\n"); return NSBC_ERR; }
+    llog(LOG_INFO, "cmd", "ai-send-tx ENTER callid=%s format=%d b64len=%zu", callid, format, b64_len);
     B2B_CALL_GUARD(_cg, b, callid, strlen(callid));
     b2b_call_t *call = _cg.c;
     if (!call) { free(buf); c->io_printf(c->io_ud, "ERR notfound\n"); return NSBC_NOENT; }
     int rc = ai_send_tx_audio(call, buf, (size_t)n, format);
+    llog(LOG_INFO, "cmd", "ai-send-tx DONE callid=%s rc=%d n=%d", callid, rc, n);
     free(buf);
     if (rc == NSBC_OK) {
         c->io_printf(c->io_ud, "OK tx_bytes=%d format=%d call=%s\n", n, format, callid);
@@ -2409,6 +2442,8 @@ void call_commands_register(cmd_reg_t *reg, nsbc_ctx_t *ctx)
           "ai", CMD_L1_MONITOR, cmd_ai_get_rx, ctx },
         { "ai-send-tx",         "推 AI 回复音频（base64） <call-id> <0|1> <base64>（L2）",
           "ai", CMD_L2_ADMIN, cmd_ai_send_tx, ctx },
+        { "ai-tx-ready",       "查 A 腿是否已 latch（收到对端 RTP），NAT 场景等待后再推开场白（L1 读）",
+          "ai", CMD_L1_MONITOR, cmd_ai_tx_ready, ctx },
         { "ai-vad-state",       "REQ-AI-BARGEIN-001 查询 VAD A/B 腿状态（SPEECH/SILENCE + RMS） <call-id>（L1 读）",
           "ai", CMD_L1_MONITOR, cmd_ai_vad_state, ctx },
 

@@ -41,6 +41,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,6 +62,15 @@ var stderr = os.Stderr
 const welcomeText = "你好，我是 sbc 智能客服，请问有什么能为您服务！"
 
 var cachedGreeting []byte
+
+// greetingPCM — 预生成的开场白音频（8kHz mono PCM16 LE，来自 greeting.pcm）。
+// MiniCPM-o 对静音/机械合成音的回复不稳定（"嗯"/"你说什么"/"好的"），
+// 因此在模型侧预生成一次固定问候语，之后每通直接播，音色与模型一致；
+// 想换音色/文案时，替换 greeting.pcm 即可（8kHz mono s16le）。
+var greetingPCM []byte
+
+// greetingWav — greeting.wav 的绝对路径；存在时优先让 C 侧 uuid_playback 播放。
+var greetingWav string
 
 // ★ 全局共享 http.Transport —— 复用 TCP 连接，避免 TIME_WAIT 爆炸
 var (
@@ -122,6 +132,45 @@ type vadResp struct {
 	aRms, bRms     int
 }
 
+// parseVADThreshold — 页面 vad_threshold 解析。
+//
+// 页面是下拉（low/default/high），这里映射成 C 侧 VAD 的能量阈值
+// （PCMA 8k 幅度范围 ±2048，正常说话 RMS 约 600+）：
+//
+//	low     → 350  更灵敏：小声也触发，适合安静环境
+//	default → 480  与 C 侧编译期默认值一致
+//	high    → 700  更严格：需要较响才触发，适合嘈杂环境防呼吸/空调误触发
+//
+// 也接受 100..30000 的直接数字（与 uuid_vad_start 校验范围一致）。
+// 返回 ok=false 表示保持 C 侧默认，不下发。
+func parseVADThreshold(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	switch strings.ToLower(s) {
+	case "":
+		return 0, false
+	case "low":
+		return 350, true
+	case "default":
+		return 480, true
+	case "high":
+		return 700, true
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 100 || n > 30000 {
+		return 0, false
+	}
+	return n, true
+}
+
+// aiSetVadThreshold — 下发页面配置的 VAD 阈值。
+// 必须在 ai-set-producer 1 之后调用：producer=1 会先以默认阈值拉起 VAD，
+// 这里再带上页面阈值重启一次（vad_start_for_call 对同一通话是幂等的）。
+func aiSetVadThreshold(apiBase, apiToken, callID string, threshold int) bool {
+	rc, out := cmd(apiBase, apiToken, fmt.Sprintf("uuid_vad_start %s %d", callID, threshold), 10*time.Second)
+	fmt.Printf("[ai] set_vad_threshold call=%s threshold=%d → %s\n", callID, threshold, truncate(out, 120))
+	return checkOK(rc, out)
+}
+
 func aiVadState(apiBase, apiToken, callID string) vadResp {
 	rc, out := cmd(apiBase, apiToken, fmt.Sprintf("ai-vad-state %s", callID), 5*time.Second)
 	if rc != 0 {
@@ -157,6 +206,33 @@ func aiVadState(apiBase, apiToken, callID string) vadResp {
 // -EMSGSIZE 拒绝，ai_send_tx_audio 再归为 NSBC_NOENT（rc=-6）。
 // 每片 640B（40ms PCM16_LE @8kHz：320 samples × 16bit）以降低 HTTPS+UDS 单次往返开销；
 // C 侧 ai_send_tx_audio(format=1) 会直接用 G.711 encoder.encode() 一次编码到对端 codec。
+// waitTxReady — 轮询 ai-tx-ready，等待 A 腿 latch 到对端真实 RTP 地址。
+// NAT/公网话机场景：接通初期 latched=0，此时 SDP 声明的媒体地址可能不可达
+// 或 NAT 映射尚未建立，推开场白会直接丢掉（表现为"用户不说话就没声音"）。
+func waitTxReady(apiBase, apiToken, callID string, cs *callSession, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cs != nil {
+			select {
+			case <-cs.done:
+				return false
+			case <-cs.stopped:
+				return false
+			default:
+			}
+		}
+		rc, out := cmd(apiBase, apiToken, "ai-tx-ready "+callID, 5*time.Second)
+		if checkOK(rc, out) && strings.Contains(out, "latched=1") {
+			fmt.Printf("[ai_agent] ✅ A 腿已 latch 对端地址，开始推开场白\n")
+			return true
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+	fmt.Printf("[ai_agent] ⚠ 等待 A 腿 latch 超时（%v），仍推开场白\n", timeout)
+	return false
+}
+
+// sendAudioPaced — 整段 PCM16 按 40ms 帧推送（节奏与 player.play 一致）
 func sendAudioPaced(apiBase, apiToken, callID string, pcm16 []byte,
 	ws *wsTransport, cs *callSession, bargeIn bool, bargeRMS int) bool {
 	const frameBytes = 640 // 40ms PCM16_LE @8kHz (320 samples × 2 bytes)
@@ -208,8 +284,56 @@ func aiRequestTransfer(apiBase, apiToken, callID, dest string) bool {
 }
 
 func aiHangup(apiBase, apiToken, callID string) bool {
-	rc, out := cmd(apiBase, apiToken, fmt.Sprintf("uuid-kill %s", callID), 10*time.Second)
+	// C 侧命令名是下划线风格：uuid_kill（用横杠会返回 unknown command）
+	rc, out := cmd(apiBase, apiToken, fmt.Sprintf("uuid_kill %s", callID), 10*time.Second)
 	fmt.Printf("[ai] ★ hangup call=%s → %s\n", callID, truncate(out, 120))
+	return checkOK(rc, out)
+}
+
+// bridgeSay — 调桥 /v1/say 让 CPM 生成语音（纯文本驱动，引擎无独立 TTS 接口，
+// 桥内部用「静音 + prefill.text」实现）。返回 8kHz PCM16 LE 与模型实际说出的文本。
+func bridgeSay(endpoint, text string) ([]byte, string, error) {
+	url := strings.TrimRight(endpoint, "/") + "/v1/say"
+	body, _ := json.Marshal(map[string]string{"text": text})
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := globalHTTPClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	var j struct {
+		Text     string `json:"text"`
+		PCM16B64 string `json:"pcm16_b64"`
+		Error    string `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&j); err != nil {
+		return nil, "", err
+	}
+	if j.Error != "" {
+		return nil, j.Text, fmt.Errorf("say: %s", j.Error)
+	}
+	if j.PCM16B64 == "" {
+		return nil, j.Text, fmt.Errorf("say: 无音频")
+	}
+	pcm, err := base64.StdEncoding.DecodeString(j.PCM16B64)
+	if err != nil {
+		return nil, j.Text, err
+	}
+	return pcm, j.Text, nil
+}
+
+// aiPlayback — 让 C 侧自己播 wav 文件。
+// 开场白用它在接通瞬间播报：绕开 agent→C 的 tx 时序（producer=1 刚生效时
+// tx 通道可能还没就绪，直接推 PCM 会静默丢弃）。
+func aiPlayback(apiBase, apiToken, callID, wavPath string) bool {
+	rc, out := cmd(apiBase, apiToken, fmt.Sprintf("uuid_playback %s %s", callID, wavPath), 10*time.Second)
+	fmt.Printf("[ai] ★ playback call=%s file=%s → %s\n", callID, wavPath, truncate(out, 120))
 	return checkOK(rc, out)
 }
 
@@ -524,6 +648,11 @@ type agentConfig struct {
 	Transport    string
 	RecordDir    string
 	VADMode      string
+	// VADThreshold — 页面 ai_backends.vad_threshold 原样带入：
+	// 数字（100..30000）= 下发给 C 侧 VAD；"default"/空 = 用 C 侧编译期默认值
+	VADThreshold string
+	// GreetingText — 开场白触发语；启动时交给 CPM /v1/say 生成问候语音
+	GreetingText string
 
 	HistoryTurns      int // 历史总轮数上限（0 → 默认 6）
 	HistoryAudioTurns int // 保留原始音频的 user 轮数
@@ -674,11 +803,22 @@ func handleCall(
 			cs.markDone()
 			return
 		}
+		// ★ 页面 vad_threshold 下发：producer=1 已用默认阈值拉起 VAD，
+		//   这里带页面阈值重启一次，让「AI Backends」页面的配置真正生效。
+		if n, ok := parseVADThreshold(cfg.VADThreshold); ok {
+			aiSetVadThreshold(cfg.APIBase, cfg.APIToken, callID, n)
+		} else if cfg.VADThreshold != "" {
+			fmt.Printf("[ai_agent] ⚠ 页面 vad_threshold=%q 无法识别（支持 low/default/high 或 100..30000），沿用默认\n",
+				cfg.VADThreshold)
+		}
 	}
 
-	// cleanup：退出时 producer=0 + 关闭 WS
+	// cleanup：退出时 producer=0 + 关闭 WS + 清理引擎 session
 	defer func() {
 		fmt.Printf("[ai_agent] ★ cleanup call=%s producer=0\n", callID)
+		// ★ 挂机清理：通知引擎销毁该 call_id 的 session（KV cache / 多轮上下文），
+		//   避免下一通同号来电复用上一通的脏上下文
+		cpm.CloseSession(callID)
 		if ws != nil {
 			ws.close()
 		} else {
@@ -699,19 +839,9 @@ func handleCall(
 		close(audioCh)
 	}()
 
-	// --- welcome greeting ---
-	// 如果有预合成的 PCM16 欢迎语就异步播；没有则跳过（用户说第一句 MiniCPM-o 自动回复）
-	if len(cachedGreeting) > 0 {
-		fmt.Printf("[ai_agent_cpm] → TTS 欢迎语 (%d bytes, 异步)\n", len(cachedGreeting))
-		welcome := cachedGreeting
-		go func() {
-			ttsPlaying.Store(true)
-			sendAudioPaced(cfg.APIBase, cfg.APIToken, callID, welcome, ws, cs, cfg.BargeIn, cfg.BargeInRMS)
-			ttsPlaying.Store(false)
-		}()
-	} else {
-		fmt.Printf("[ai_agent_cpm] (无预合成欢迎语，等用户先说)\n")
-	}
+	// --- 开场白：预生成音频直接播；没有文件时退回静音触发（异步，不阻塞拉帧）---
+	// 真正的播放/推理在 hist 初始化之后启动（需要 ctx/hist），这里只声明完成信号。
+	greetDone := make(chan struct{})
 
 	fmt.Printf("[ai_agent] 循环开始 — 等待用户说话 ...\n")
 
@@ -728,7 +858,8 @@ func handleCall(
 	defer vadTicker.Stop()
 
 	const (
-		vadGraceMs     = 400   // SILENCE 后 400ms 才真正 flush
+		vadGraceMs     = 700   // SILENCE 后 700ms 才真正 flush（原 400ms：呼吸间隙即被切句）
+		asrBufMinBytes = 6400  // 400ms PCM16 @ 8kHz 最短有效语音 —— 低于此判为呼吸/噪声，丢弃不送模型
 		asrBufMaxBytes = 80000 // 5000ms PCM16 @ 8kHz safety limit（16000 B/s）
 	)
 
@@ -742,14 +873,88 @@ func handleCall(
 		// --- 异步状态 ---
 		needFlush   bool // ticker 检测到 grace DONE → 主循环尾部处理
 		flushReason string
+
+		// transferred — 已发起转接后置位：停止后续切句/推理，
+		// 否则同一条"帮您转接人工"会被重复请求 N 次（实测 4 次，
+		// 每次都走一遍 b2b attach_b，失败时还会反复对用户重播）。
+		transferred bool
 	)
 
 	// 每通电话独立的多轮上下文（user 轮存原始音频，assistant 轮存文本）
 	hist := newDialogHistory(cfg.HistoryTurns, cfg.HistoryAudioTurns, cfg.HistoryAudioSec)
 
+	// --- 开场白 ---
+	go func() {
+		defer close(greetDone)
+
+		// 优先：agent 侧整段推 PCM。
+		// 与 AI 回复走同一条 tx 通道，不会像 uuid_playback 那样另起一路 RTP
+		// 注入、和 AI 的 tx 抢媒体导致混音成"乱音"。
+		if len(greetingPCM) > 0 {
+			// NAT 场景：等 A 腿 latch 到对端真实地址后再推，否则开场白会发往
+			// SDP 声明但不可达的地址（"不说话就没声音"的根因）。
+			waitTxReady(cfg.APIBase, cfg.APIToken, callID, cs, 3*time.Second)
+			fmt.Printf("[ai_agent_cpm] → 开场白（player 通道 %d bytes / %.2fs）\n",
+				len(greetingPCM), float64(len(greetingPCM))/16000.0)
+			// 走与 ChatAudioStream 回复完全相同的播放路径（player.enqueue），
+			// 保证音质/采样率一致。之前走 ai-send-tx 推送会变声。
+			// 按 640B(40ms) 分块入队，与 player.play 的帧推进节奏一致。
+			ttsPlaying.Store(true)
+			const gFrame = 640
+			for off := 0; off < len(greetingPCM); off += gFrame {
+				end := off + gFrame
+				if end > len(greetingPCM) {
+					end = len(greetingPCM)
+				}
+				player.enqueue(audioCh, greetingPCM[off:end])
+			}
+			time.Sleep(time.Duration(len(greetingPCM)/16) * time.Millisecond) // 16 bytes/ms @8k PCM16
+			ttsPlaying.Store(false)
+			fmt.Printf("[ai_agent_cpm] 开场白播放完成\n")
+			return
+		}
+
+		// 兜底：C 侧 uuid_playback
+		if greetingWav != "" && aiPlayback(cfg.APIBase, cfg.APIToken, callID, greetingWav) {
+			return
+		}
+
+		// 兜底：静音触发模型（回复内容不稳定，仅当 greeting.pcm 缺失时使用）
+		gctx, gcancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer gcancel()
+		silence := make([]byte, 16000) // 1s PCM16 LE 8kHz
+		greetAudio := 0
+		fmt.Printf("[ai_agent_cpm] → 开场白（无 greeting.pcm，静音触发模型）\n")
+		gReply, gErr := cpm.ChatAudioStream(gctx, callID, silence, nil,
+			func(pcm []byte) {
+				greetAudio += len(pcm)
+				player.enqueue(audioCh, pcm)
+			}, nil)
+		if gErr != nil {
+			fmt.Printf("[ai_agent_cpm] 开场白失败: %v\n", gErr)
+			return
+		}
+		if gReply.Text != "" {
+			hist.AppendAssistant(gReply.Text)
+		}
+		fmt.Printf("[ai_agent_cpm] 开场白 text=%q audio=%d bytes\n", gReply.Text, greetAudio)
+	}()
+
 	// --- flushSentence：MiniCPM-o 一体化 ChatAudio（流式 + 多轮） ---
 	flushSentence := func(reason string) {
 		if len(sentenceBuf) == 0 {
+			return
+		}
+
+		// ★ 最短语音门控：呼吸/环境噪声也能让 C 侧 VAD 短暂判 SPEECH，
+		// 但持续时间远小于一句正常话。低于 400ms 的片段直接丢弃，不送模型
+		// （原实现 660ms 的气声片段都会被推理并回复，用户感知为"呼吸也触发"）。
+		if len(sentenceBuf) < asrBufMinBytes {
+			fmt.Printf("[ai_agent_cpm] (丢弃过短片段 %d bytes = %d ms，判为呼吸/噪声)\n",
+				len(sentenceBuf), len(sentenceBuf)/320*20)
+			sentenceBuf = sentenceBuf[:0]
+			sentenceActive = false
+			sentenceSilenceStart = time.Time{}
 			return
 		}
 
@@ -808,6 +1013,7 @@ func handleCall(
 				dest = cfg.TransferDest
 			}
 			fmt.Printf("[ai_agent_cpm] ★ → transfer dest=%s\n", dest)
+			transferred = true // 停止后续切句，避免重复请求转接
 			aiRequestTransfer(cfg.APIBase, cfg.APIToken, callID, dest)
 			return
 
@@ -917,8 +1123,11 @@ func handleCall(
 
 		// ★ flush 在主循环尾部串行执行，推理期间主循环不拉帧；
 		//   推理产出的音频块由播放器 goroutine 实时推给内核
-		if needFlush {
+		if needFlush && !transferred {
 			needFlush = false
+			// 等开场白推理结束再进第一次 flush：两者共用同一个 call 的轮次计数，
+			// 并发会撞轮次。开场通常 2~3s，此时用户还在听问候语。
+			<-greetDone
 			flushSentence(flushReason) // 推理同步、播放异步
 		}
 
@@ -945,7 +1154,8 @@ func handleCall(
 		// external 模式：C 侧 VAD SPEECH 期间才累积（sentenceActive 门控）
 		// passthrough 模式：Provider 自带 VAD（MiniCPM-o 内置 Whisper-medium），
 		// Go 端全量 stream 无条件累积，避免 C 侧 VAD 门控丢音频前导
-		if cfg.VADMode == "passthrough" || sentenceActive {
+		// transferred 后不再累积：转接已发起，继续累积只会触发重复推理
+		if !transferred && (cfg.VADMode == "passthrough" || sentenceActive) {
 			sentenceBuf = append(sentenceBuf, rx...)
 		}
 
@@ -957,8 +1167,16 @@ func handleCall(
 
 		// safety limit（两种模式都检查）
 		if len(sentenceBuf) >= asrBufMaxBytes {
-			needFlush = true
-			flushReason = "max-len"
+			if sentenceActive {
+				needFlush = true
+				flushReason = "max-len"
+			} else {
+				// ★ passthrough 下全量累积，持续环境噪声（空调/风扇）也会攒满 5s
+				// 走 max-len 兜底送模型。C 侧 VAD 没判 SPEECH 就说明没人说话，直接丢弃。
+				fmt.Printf("[ai_agent_cpm] (丢弃 5s 环境噪声 %d bytes，当前无语音活动)\n",
+					len(sentenceBuf))
+				sentenceBuf = sentenceBuf[:0]
+			}
 		}
 	}
 
@@ -976,6 +1194,10 @@ func main() {
 	callID := flag.String("call-id", "", "单通模式：手动指定 call_id（不启 daemon）")
 	sseURL := flag.String("sse-url", "", "SSE stream URL（默认 {api_base}/ext/v1/events/stream）")
 	transferDest := flag.String("transfer-dest", "1001", "transfer 默认目标")
+	// greeting-text — 开场白触发语：启动时发给 CPM 的 /v1/say，由模型生成问候语音。
+	// 注意不是"原样朗读"：模型受 assistant_prompt 约束，实测传"喂，你好"会得到
+	// "您好，有什么可以帮您的吗"（模型原声，自然）。留空则用 greeting.pcm/wav 文件。
+	greetingText := flag.String("greeting-text", "", "开场白触发语（CPM /v1/say 生成），留空则用 greeting.pcm 文件")
 	bargeInEnabled := flag.Bool("vad-barge-in", true, "启用 barge-in")
 	bargeInRMS := flag.Int("barge-in-rms", 800, "barge-in VAD RMS 阈值")
 	chunkBytes := flag.Int("chunk-bytes", 320, "ai-get-rx 每次拉多少字节（PCM16 20ms = 320B）")
@@ -999,6 +1221,10 @@ func main() {
 	// ★ Rust 桥（MiniCPM/rust/minicpm-omni-bridge）：非空则优先走 llama.cpp-omni，绕开 Ollama
 	bridgeEndpoint := flag.String("bridge-endpoint", "",
 		"MiniCPM-o Rust 桥地址（如 http://127.0.0.1:11435；空=直连 Ollama）")
+
+	// ★ 页面「AI Backends」记录名（模型 / 端点 / 转人工等从这里覆盖）
+	backendName := flag.String("backend", "default",
+		"AI Backends 名称（页面配置；启动时与每通来电各解析一次）")
 
 	// ★ 配置：config.ini 的值先写回 flag 默认值，命令行显式参数仍优先
 	ini := loadINI(preScanConfigPath(*configPath))
@@ -1040,6 +1266,7 @@ func main() {
 		HistoryTurns:      *historyTurns,
 		HistoryAudioTurns: *historyAudioTurns,
 		HistoryAudioSec:   *historyAudioSec,
+		GreetingText:      *greetingText,
 	}
 
 	// --- MiniCPM-o Provider（一体化：ASR+LLM+TTS）---
@@ -1050,16 +1277,24 @@ func main() {
 	}
 	tts := newNwayTTS(*ttsAddr)
 
+	// ★ 页面「AI Backends」运行期配置：启动时按 -backend 解析一次，
+	//   之后每通来电按 AI_SESSION_OPENED 下发（local:ai:<name>）再解析一次，
+	//   拉取失败 / 行不存在 / 已停用 都自动回落 config.ini。
+	resolver := newBackendResolver(*apiBase, *apiToken, cfg, cpm, tts,
+		*ollamaEndpoint, *ollamaModel, *bridgeEndpoint)
+	cfg, cpm, tts = resolver.resolve(*backendName)
+	pendings := newBackendNotes()
+
 	// ============================================================
 	// 单通模式：--call-id 已指定 → 直接跑，不启 daemon
 	// ============================================================
 	if *callID != "" {
 		fmt.Printf("\n%s\n", strings.Repeat("=", 70))
-		fmt.Printf("[ai_agent_cpm] 单通模式 call=%s transfer_dest=%s\n", *callID, *transferDest)
-		fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, *bargeInEnabled, *chunkBytes)
+		fmt.Printf("[ai_agent_cpm] 单通模式 call=%s transfer_dest=%s\n", *callID, cfg.TransferDest)
+		fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", cfg.Transport, cfg.BargeIn, cfg.ChunkBytes)
 		fmt.Printf("  %s\n", cpm.Describe())
 		fmt.Printf("  history=%d 轮（音频 %d 轮 × %ds）  tts_fallback=%s\n",
-			*historyTurns, *historyAudioTurns, *historyAudioSec, *ttsAddr)
+			cfg.HistoryTurns, cfg.HistoryAudioTurns, cfg.HistoryAudioSec, ttsAddrOf(tts))
 		fmt.Printf("%s\n\n", strings.Repeat("=", 70))
 
 		cs := newCallSession(*callID, "?", "?")
@@ -1073,16 +1308,65 @@ func main() {
 	fmt.Printf("\n%s\n", strings.Repeat("=", 70))
 	fmt.Printf("[ai_agent_cpm] ★ DAEMON 模式 — 常驻监听\n")
 	fmt.Printf("  api_base=%s\n", *apiBase)
-	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", *transport, *bargeInEnabled, *chunkBytes)
+	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d\n", cfg.Transport, cfg.BargeIn, cfg.ChunkBytes)
 	fmt.Printf("  %s\n", cpm.Describe())
 	fmt.Printf("  history=%d 轮（音频 %d 轮 × %ds）  tts_fallback=%s\n",
-		*historyTurns, *historyAudioTurns, *historyAudioSec, *ttsAddr)
+		cfg.HistoryTurns, cfg.HistoryAudioTurns, cfg.HistoryAudioSec, ttsAddrOf(tts))
 	fmt.Printf("  等待新来电 ... (Ctrl+C 退出)\n")
 	fmt.Printf("%s\n\n", strings.Repeat("=", 70))
 
-	// MiniCPM-o 版：不预合成欢迎语（让用户先说第一句，MiniCPM-o 自动回复）
+	// MiniCPM-o 版：开场白改用预生成音频（greeting.pcm），不再依赖 nway TTS 预合成
 	cachedGreeting = nil
-	fmt.Printf("[daemon] (无预合成欢迎语，等用户先说)\n")
+	greetingPCM = nil
+	greetingWav = ""
+	// 优先：配置了 greeting_text → 启动时让 CPM 生成问候语音（模型原声）
+	if cfg.GreetingText != "" && *bridgeEndpoint != "" {
+		fmt.Printf("[daemon] 开场白生成中（CPM /v1/say ← %q）...\n", cfg.GreetingText)
+		// 模型输出有随机性（实测同一句触发语可能得到"谢谢关心"这类无关回复），
+		// 最多试 3 次，优先采用含问候语关键词的结果；都不合格则回退 greeting.pcm。
+		var bestPCM []byte
+		var bestText string
+		for attempt := 1; attempt <= 3; attempt++ {
+			pcm, said, serr := bridgeSay(*bridgeEndpoint, cfg.GreetingText)
+			if serr != nil || len(pcm) == 0 {
+				fmt.Printf("[daemon] ⚠ 第 %d 次生成失败: %v\n", attempt, serr)
+				continue
+			}
+			good := strings.Contains(said, "您好") || strings.Contains(said, "你好") ||
+				strings.Contains(said, "帮您") || strings.Contains(said, "为您")
+			fmt.Printf("[daemon] 第 %d 次: %q%s\n", attempt, said, map[bool]string{true: " ✅", false: "（不含问候语，继续试）"}[good])
+			if bestPCM == nil {
+				bestPCM, bestText = pcm, said
+			}
+			if good {
+				bestPCM, bestText = pcm, said
+				break
+			}
+		}
+		if bestPCM != nil {
+			greetingPCM = bestPCM
+			fmt.Printf("[daemon] ✅ 开场白由 CPM 生成: %q → %d bytes (%.2fs)\n",
+				bestText, len(bestPCM), float64(len(bestPCM))/16000.0)
+		} else {
+			fmt.Printf("[daemon] ⚠ CPM 生成开场白全部失败，回退 greeting.pcm/wav\n")
+		}
+	}
+	// 次选：本地 greeting.pcm 文件
+	if len(greetingPCM) == 0 {
+		if b, rerr := os.ReadFile("greeting.pcm"); rerr == nil && len(b) > 0 {
+			greetingPCM = b
+			fmt.Printf("[daemon] 开场白 greeting.pcm %d bytes (%.2fs)\n",
+				len(b), float64(len(b))/16000.0)
+		} else {
+			fmt.Printf("[daemon] 未找到 greeting.pcm，开场白将退回静音触发模型\n")
+		}
+	}
+	if wd, werr := os.Getwd(); werr == nil {
+		cand := wd + string(os.PathSeparator) + "greeting.wav"
+		if _, serr := os.Stat(cand); serr == nil {
+			greetingWav = cand
+		}
+	}
 
 	// 组装 SSE URL：/ext/v1/events/stream（ext API Key 鉴权；
 	// /api/v1/calls/stream 走 JWT RBAC，外部 agent 不适用）
@@ -1159,6 +1443,17 @@ func main() {
 			to := strField(frame.Fields, "to")
 
 			switch frame.Domain {
+			case "AI_SESSION_OPENED":
+				/* 拨号规则 target=local:ai:<name>（或 app data）下发的后端名。
+				 * 必须早于 CALL_ANSWERED 记住，起通话时才能用对应模型。 */
+				if bk := strField(frame.Fields, "backend"); bk != "" && bk != "?" {
+					pendings.set(callID, bk)
+					fmt.Printf("[sse] 🤖 AI_SESSION_OPENED call=%s backend=%s\n", callID, bk)
+				}
+
+			case "AI_SESSION_CLOSED":
+				pendings.drop(callID)
+
 			case "CALL_ANSWERED":
 				if orig == "" {
 					fmt.Printf("[sse] ⚠ CALL_ANSWERED 缺少主叫字段，raw=%s\n", frame.Raw)
@@ -1166,9 +1461,13 @@ func main() {
 				fmt.Printf("[sse] ✅ CALL_ANSWERED call=%s %s→%s\n", callID, orig, to)
 				cs := newCallSession(callID, orig, to)
 				if tracker.add(cs) {
+					backendForCall := pendings.take(callID)
 					go func() {
 						defer tracker.remove(callID)
-						handleCall(cs, cfg, cpm, tts)
+						/* 每通按 backend 名解析（15s 缓存）：页面改完下一通即生效；
+						 * 放在 goroutine 里，HTTP 再慢也不堵 SSE 事件循环。 */
+						callCfg, callLLM, callTTS := resolver.resolve(backendForCall)
+						handleCall(cs, callCfg, callLLM, callTTS)
 					}()
 				} else {
 					fmt.Printf("[sse] ⚠ 该通话已在处理中，跳过\n")
@@ -1181,6 +1480,7 @@ func main() {
 				}
 				fmt.Printf("[sse] ❌ CALL_END call=%s %s→%s disp=%s\n",
 					callID, orig, to, disp)
+				pendings.drop(callID)
 				tracker.stopCall(callID)
 
 			case "CALL_INCOMING":

@@ -13,7 +13,7 @@
 
 use axum::{
     body::Body,
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -46,6 +46,8 @@ where
         .route("/calls", get(list_calls::<C>))
         .route("/system/status", get(system_status::<C>))
         .route("/system/version", get(system_version::<C>))
+        // === AI backend 运行参数（ai_agent / ai_agent_cpm 读取页面配置）===
+        .route("/ai-backends", get(ai_backend::<C>))
         // === 事件流 ===
         .route("/events/stream", get(events_stream::<C>))
 }
@@ -292,6 +294,65 @@ where
 }
 
 // ======================================================================
+// GET /ext/v1/ai-backends?name=default —— AI 后端运行参数
+// ======================================================================
+//
+// 页面「AI Backends」配置的运行期出口：ai_agent / ai_agent_cpm 用 ext Key
+// 拉取本条记录，把模型 / 端点 / 转人工 / barge-in / 录音目录 / TTS 兜底地址
+// 真正作用到通话上（/api/v1/ai-backends 走 JWT RBAC，外部 agent 拿不到）。
+// 只回传运行参数 + llm_api_key（agent 调云端模型必需）；nsb_web_token 不回传。
+
+#[derive(Debug, Deserialize)]
+pub struct AiBackendQuery {
+    pub name: Option<String>,
+}
+
+async fn ai_backend<C>(
+    State(st): State<Arc<AppState<C>>>,
+    Extension(claims): Extension<ExtKeyClaims>,
+    Query(q): Query<AiBackendQuery>,
+) -> Result<impl IntoResponse, ApiError>
+where
+    C: CoreApi + Clone + 'static,
+{
+    require_scope(&claims, ApiKeyScope::Readonly)?;
+    st.db.require_available().ok_or(ApiError::DbUnavailable)?;
+
+    let name = q
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    let row = st.db
+        .get_ai_backend_by_name(name)
+        .await
+        .map_err(|e| ApiError::Db(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound(format!("ai backend '{name}' not found")))?;
+
+    // 注意：AiBackend 的 bool_i64::serialize 只在整结构体序列化时生效，
+    // 单字段取出来是 i64，这里显式转 bool，agent 侧才能直接反序列化成 bool。
+    Ok((StatusCode::OK, Json(serde_json::json!({
+        "name":           row.name,
+        "enabled":        row.enabled != 0,
+        "llm_provider":   row.llm_provider,
+        "llm_model":      row.llm_model,
+        "llm_endpoint":   row.llm_endpoint,
+        "llm_api_key":    row.llm_api_key,
+        "asr_provider":   row.asr_provider,
+        "asr_addr":       row.asr_addr,
+        "tts_provider":   row.tts_provider,
+        "tts_addr":       row.tts_addr,
+        "transfer_dest":  row.transfer_dest,
+        "barge_in":       row.barge_in != 0,
+        "vad_mode":       row.vad_mode,
+        "vad_threshold":  row.vad_threshold,
+        "record_dir":     row.record_dir,
+    }))))
+}
+
+// ======================================================================
 // GET /ext/v1/events/stream  —— SSE 实时事件流
 // ======================================================================
 
@@ -364,6 +425,7 @@ pub const ENDPOINTS: &[EndpointDesc] = &[
     EndpointDesc { method: "GET",  path: "/calls",                min_scope: "readonly",  desc: "活动呼叫列表（show channels 的 JSON 化）" },
     EndpointDesc { method: "GET",  path: "/system/status",        min_scope: "readonly",  desc: "系统状态快照（stats / show calls / show registrations 综合）" },
     EndpointDesc { method: "GET",  path: "/system/version",       min_scope: "readonly",  desc: "Web + Core 版本" },
+    EndpointDesc { method: "GET",  path: "/ai-backends",          min_scope: "readonly",  desc: "AI 后端运行参数（llm_provider/model/endpoint、transfer_dest、barge_in、tts_addr 等），ai_agent 启动与每通来电读取；?name= 缺省 default" },
     EndpointDesc { method: "GET",  path: "/events/stream",        min_scope: "readwrite", desc: "SSE 实时事件流（CALL_INCOMING / CALL_ANSWERED / CALL_END / CDR）" },
 ];
 

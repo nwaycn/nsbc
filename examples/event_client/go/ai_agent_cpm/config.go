@@ -75,6 +75,7 @@ var iniFlagMap = map[string][2]string{
 	"ollama-endpoint":     {"provider", "ollama_endpoint"},
 	"ollama-model":        {"provider", "ollama_model"},
 	"bridge-endpoint":     {"provider", "bridge_endpoint"},
+	"backend":             {"provider", "backend"},
 	"transport":           {"call", "transport"},
 	"vad-mode":            {"call", "vad_mode"},
 	"chunk-bytes":         {"call", "chunk_bytes"},
@@ -87,6 +88,7 @@ var iniFlagMap = map[string][2]string{
 	"history-audio-turns": {"history", "audio_turns"},
 	"history-audio-sec":   {"history", "audio_sec"},
 	"record-dir":          {"record", "dir"},
+	"greeting-text":       {"call", "greeting_text"},
 }
 
 func applyINIToFlags(f *iniFile) {

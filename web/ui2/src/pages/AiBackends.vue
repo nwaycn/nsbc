@@ -115,6 +115,7 @@
                   <el-option value="openai" :label="t('OpenAI / compatible (gpt-4o-mini and similar)')"></el-option>
                   <el-option value="doubao" label="豆包 / 火山方舟"></el-option>
                   <el-option value="ollama" :label="t('Ollama (self-hosted)')"></el-option>
+                  <el-option value="bridge" :label="t('MiniCPM-o bridge (llama.cpp-omni)')"></el-option>
                   <el-option value="qwen" label="通义千问"></el-option>
                 </el-select>
               </el-form-item>
@@ -196,9 +197,9 @@
               </el-form-item>
               <el-form-item label="VAD 静音阈值">
                 <el-select v-model="form.vad_threshold" style="width:100%" clearable>
-                  <el-option value="low" :label="t('low (lenient silence detection, for noisy environments)')"></el-option>
+                  <el-option value="low" :label="t('low (most sensitive — soft speech triggers AI)')"></el-option>
                   <el-option value="default" :label="t('default (balanced)')"></el-option>
-                  <el-option value="high" :label="t('high (strict silence detection, for quiet environments)')"></el-option>
+                  <el-option value="high" :label="t('high (strict — blocks breathing / AC noise)')"></el-option>
                 </el-select>
               </el-form-item>
             </div>

@@ -285,7 +285,8 @@ static void ai_store_unlink_locked(ai_store_t *st, ai_session_t *s)
 }
 
 static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
-                                               int pt_in, const char *src)
+                                               int pt_in, const char *src,
+                                               const char *backend)
 {
     pthread_mutex_lock(&st->lock);
     ai_session_t *s = ai_store_find_locked(st, call_key);
@@ -295,7 +296,15 @@ static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
         s->call_key = call_key;
         s->b_leg = 1;
         s->pt_in = pt_in;
-        s->in_codec = CODEC_PCMA;  /* 默认 PCMA；首帧 RX 到达后动态修正为实际 codec */
+        /* 用 A 腿协商 PT 直接确定 codec。
+         * 原来硬编码 PCMA：开场白在首帧 RX 之前发送，此时 in_codec 仍是默认 PCMA，
+         * 于是 RTP 以 pt=8 发出；若对端 SDP 协商的是 PCMU(pt=0)，
+         * 话机会因未知 payload type 直接丢弃 → "AI 不说话"。 */
+        s->in_codec = CODEC_PCMA;
+        if (pt_in >= 0) {
+            const codec_ops_t *cops0 = codec_registry_find_pt((int)pt_in, 8000);
+            if (cops0) s->in_codec = cops0->id;
+        }
         s->ssrc = 0x4E534243 ^ ((uintptr_t)call_key & 0xFFFFFFFFu);
         s->seq = (uint16_t)(rand() & 0xFFFF);
         s->ts = 0;
@@ -336,11 +345,19 @@ static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
              * 会在 AI_SESSION_OPENED 阶段把 PCMA 误判成 PCMU。 */
             const codec_ops_t *opsc = (pt_in > 0) ? codec_registry_find_pt(pt_in, 8000) : NULL;
             int in_codec_report = opsc ? (int)opsc->id : (int)s->in_codec;
-            char sess[384];
-            snprintf(sess, sizeof(sess),
-                "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
-                "\"pt_in\":%d,\"in_codec\":%d}",
-                cid, pt_in, in_codec_report);
+            char sess[448];
+            /* backend：拨号规则指定的 ai_backends.name（可空）。
+             * Go agent 收到后按名拉取页面配置；为空时用 agent 自己的默认值。 */
+            if (backend && backend[0])
+                snprintf(sess, sizeof(sess),
+                    "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
+                    "\"pt_in\":%d,\"in_codec\":%d,\"backend\":\"%s\"}",
+                    cid, pt_in, in_codec_report, backend);
+            else
+                snprintf(sess, sizeof(sess),
+                    "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
+                    "\"pt_in\":%d,\"in_codec\":%d}",
+                    cid, pt_in, in_codec_report);
             uds_send_session(sess);
         }
         s->running = 1;
@@ -933,6 +950,14 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
     if (!s->running || s->suspended) { pthread_mutex_unlock(&s->lock); return NSBC_NOENT; }
 
     codec_id_t in_codec = s->in_codec;
+    {
+        static unsigned enter_dbg = 0;
+        if (enter_dbg++ % 50 == 0) {
+            llog(LOG_INFO, "ai",
+                 "TX enter len=%zu format=%d in_codec=%d pt_in=%d tx_tc=%p",
+                 len, format, (int)in_codec, (int)s->pt_in, (void *)s->tx_tc);
+        }
+    }
     uint8_t   pt       = 8;  /* 默认 PCMA */
     if (in_codec != CODEC_PCMA && in_codec != CODEC_NONE) {
         const codec_ops_t *cops = codec_registry_find(in_codec);
@@ -1044,10 +1069,42 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
             };
             size_t out_len = 0;
             int rc = enc_ops->encode(enc, &mf, tc_buf, sizeof(tc_buf), &out_len);
-            if (rc != NSBC_OK || out_len == 0) continue;
+            if (rc != NSBC_OK || out_len == 0) {
+                /* 诊断：encode 失败原来静默 continue，导致整段音频零包发出但仍返回 OK。
+                 * 真实话机 PCMA(pt=8) 场景实测走到这里。 */
+                static int enc_dbg = 0;
+                if (enc_dbg < 6) {
+                    llog(LOG_WARN, "ai",
+                         "TX encode SKIP rc=%d out_len=%zu codec=%s enc=%p "
+                         "samples=%zu frame_bytes=%zu codec_rate=%d in_codec=%d pt=%u",
+                         rc, out_len, enc_ops->name, (void *)enc,
+                         (size_t)samples_per_frame, bytes_per_frame, codec_rate,
+                         (int)in_codec, pt);
+                    enc_dbg++;
+                }
+                continue;
+            }
 
-            int n = bridge_send_raw(g_ai.bridge, call_key, 0,
+            /* leg=1 → bridge_send_raw 内部 dst_side = 1-leg = 0，即发回 A 腿（主叫）。
+             * 原来传 leg=0 → dst_side=1，AI 音频被送到 B 腿，主叫听不到。
+             * 单腿本地媒体（local_media）时 bridge_send_raw 会强制 dst_side=0，
+             * 因此 1-leg 场景下 leg 取 0 或 1 结果相同，此改动无副作用。 */
+            int n = bridge_send_raw(g_ai.bridge, call_key, 1,
                                     tc_buf, out_len, pt, ssrc, seq_ptr, ts_ptr, ts_inc);
+            /* 诊断：原来 n<0 且非 -ENODEV 时静默忽略，导致"命令返回 OK 但没有 RTP 发出"。
+             * 重启后前 6 帧打 INFO（含 rc），之后只在失败时打 WARN。 */
+            {
+                static unsigned ai_tx_dbg = 0;
+                if (n < 0) {
+                    llog(LOG_WARN, "ai",
+                         "TX bridge_send_raw FAIL rc=%d leg=1 codec=%s out_len=%zu pt=%u ts_inc=%u",
+                         n, enc_ops->name, out_len, pt, ts_inc);
+                } else if (ai_tx_dbg++ % 50 == 0) {
+                    llog(LOG_INFO, "ai",
+                         "TX#%u ok rc=%d leg=1 codec=%s out_len=%zu pt=%u ssrc=%u seq=%u ts=%u ts_inc=%u",
+                         ai_tx_dbg, n, enc_ops->name, out_len, pt, ssrc, *seq_ptr, *ts_ptr, ts_inc);
+                }
+            }
             if (n < 0 && n == -ENODEV) return NSBC_AGAIN;
         }
         return NSBC_OK;
@@ -1086,6 +1143,13 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
      * 返回实际 send 字节数（含 RTP 头），<0 表示失败 */
     int n = bridge_send_raw(g_ai.bridge, call_key, 0,
                             tx_data, tx_len, pt, ssrc, seq_ptr, ts_ptr, 160);
+    {
+        static int f0_dbg = 0;
+        if (f0_dbg < 6) {
+            llog(LOG_INFO, "ai", "TX fmt0 send rc=%d len=%zu pt=%u", n, tx_len, pt);
+            f0_dbg++;
+        }
+    }
     if (n < 0) {
         if (n == -ENODEV) return NSBC_AGAIN;
         return NSBC_NOENT;
@@ -1415,16 +1479,51 @@ int ai_request_transfer(void *call_key, const char *dest)
 }
 
 /* ================================================================== */
+/* ai_dp_backend_name — 从拨号规则解析 ai_backends.name
+ *
+ * 优先级：app_chain data（{"app":"ai","data":"sales_bot"}）> target 后缀
+ * （target="local:ai:sales_bot"）。只放行 [A-Za-z0-9._-]，其余字符丢弃，
+ * 避免任意字符串被拼进 AI_SESSION_OPENED 的 JSON；结果为空 = 用 agent 默认后端。
+ */
+static void ai_dp_backend_name(const char *data, const char *target,
+                               char *out, size_t outsz)
+{
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+
+    const char *src = NULL;
+    if (data && data[0]) {
+        src = data;
+    } else if (target) {
+        static const char pfx[] = "local:ai:";
+        if (strncmp(target, pfx, sizeof(pfx) - 1) == 0 && target[sizeof(pfx) - 1])
+            src = target + sizeof(pfx) - 1;
+    }
+    if (!src) return;
+
+    size_t o = 0;
+    for (const char *p = src; *p && o + 1 < outsz; p++) {
+        char ch = *p;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.')
+            out[o++] = ch;
+    }
+    out[o] = '\0';
+}
+
 /* P0-2: dp app "ai" 执行 —— 在 INVITE resolve 命中 dialplan ai app_chain 时调
  * 创建 per-call ai_session（早于 ai_rec_feed 全局 hook 创建的时间点）。
  * 立即返回 APP_RC_OK（per-call 线程异步处理媒体桥接：抓流/转码/注入/转人工，
  * 不阻塞 dialplan 执行器）。session 由 dp "ai" app 创建即启用。*/
 static app_rc_t ai_app_exec(app_ctx_t *c, const char *data, void *ud)
 {
-    (void)data;
     ai_store_t *st = (ai_store_t *)ud;
     if (!st || !st->cfg.enabled || !c || !c->call_key)
         return APP_RC_FAILED;
+
+    /* 页面「AI Backends」里的后端名：app data > target 后缀 local:ai:<name> */
+    char backend[64];
+    ai_dp_backend_name(data, c->dp_target, backend, sizeof(backend));
 
     pthread_mutex_lock(&st->lock);
     ai_session_t *s = ai_store_find_locked(st, c->call_key);
@@ -1434,9 +1533,9 @@ static app_rc_t ai_app_exec(app_ctx_t *c, const char *data, void *ud)
          * 从 A 腿 SDP offer 解析真实 codec PT（microsip 配 PCMA 时 = 8），
          * AI_SESSION_OPENED 事件带正确的 pt_in/in_codec，Go agent 才能正确编码 TX 音频。 */
         int real_pt = ai_first_audio_pt((b2b_call_t *)c->call_key);
-        llog(LOG_INFO, "ai", "ai_app_exec: A-leg offer first audio pt=%d (was hardcoded 0)",
-             real_pt);
-        s = ai_session_find_or_create(st, c->call_key, real_pt, "dp_ai");
+        llog(LOG_INFO, "ai", "ai_app_exec: A-leg offer first audio pt=%d backend='%s'",
+             real_pt, backend);
+        s = ai_session_find_or_create(st, c->call_key, real_pt, "dp_ai", backend);
         if (!s) {
             llog(LOG_WARN, "ai", "ai_app_exec: session create failed");
             return APP_RC_FAILED;
@@ -1445,8 +1544,8 @@ static app_rc_t ai_app_exec(app_ctx_t *c, const char *data, void *ud)
     }
     pthread_mutex_unlock(&st->lock);
 
-    llog(LOG_INFO, "ai", "dp ai app fired call=%p target=%s",
-         c->call_key, c->dp_target ? c->dp_target : "");
+    llog(LOG_INFO, "ai", "dp ai app fired call=%p target=%s backend='%s'",
+         c->call_key, c->dp_target ? c->dp_target : "", backend);
     return APP_RC_OK;
 }
 

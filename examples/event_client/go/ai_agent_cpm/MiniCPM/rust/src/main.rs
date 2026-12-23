@@ -474,6 +474,12 @@ async fn async_main_serve(
         .await?;
     tracing::info!("引擎就绪");
 
+    // ★ 预热 T2W：引擎刚启动时首轮 decode 的 vocoder 冷启动，
+    // tts_wav 目录迟迟不出现（实测干等 30s 才失败，导致第一通电话
+    // "45 秒才听到声音"）。这里在开始监听前先跑一轮静音推理把 vocoder
+    // 拉起来；超时/失败都不影响启动，只是退化成首轮无音频。
+    warmup_t2w(&client).await;
+
     let st = AppState {
         client,
         root: root.clone(),
@@ -481,6 +487,8 @@ async fn async_main_serve(
     let app = Router::new()
         .route("/health", get(handler_health))
         .route("/v1/turn", post(handler_turn))
+        .route("/v1/say", post(handler_say))
+        .route("/v1/session/close", post(handler_session_close))
         .with_state(st);
 
     let addr: SocketAddr = listen.parse().context("--listen 不是合法地址")?;
@@ -496,8 +504,85 @@ async fn async_main_serve(
     Ok(())
 }
 
-async fn wait_health(client: &omni::OmniClient, timeout: Duration) -> Result<()> {
-    let deadline = std::time::Instant::now() + timeout;
+/// 启动期预热 T2W vocoder。
+///
+/// 引擎首次 decode 时 vocoder 尚未就绪，tts_wav 目录不出现；桥侧只会等 8s
+/// 就放弃音频。预热先跑一轮 1s 静音，把首次初始化代价（实测 30s 量级）
+/// 挪到启动阶段，真实来电即可正常出声。
+/// 整体 90s 上限；失败只告警，不影响 serve 启动。
+async fn warmup_t2w(client: &omni::OmniClient) {
+    const WARM_ID: &str = "__warmup__";
+    tracing::info!("T2W 预热开始（首次可能 30s 量级）");
+    let t0 = std::time::Instant::now();
+    // 1s 静音 PCM16 LE 8kHz
+    let silence = vec![0u8; 16000];
+    let fut = async {
+        let f32_16k = audio::pcm16le_8k_to_f32_16k(&silence);
+        client.prefill(WARM_ID, &f32_16k).await?;
+        client.decode(WARM_ID).await
+    };
+    match tokio::time::timeout(Duration::from_secs(90), fut).await {
+        Ok(Ok(out)) => tracing::info!(
+            "T2W 预热完成：{}ms，text {} chars，audio {} bytes",
+            t0.elapsed().as_millis(),
+            out.text.chars().count(),
+            out.pcm16le_8k.len()
+        ),
+        Ok(Err(e)) => tracing::warn!("T2W 预热失败（不影响启动）: {e}"),
+        Err(_) => tracing::warn!("T2W 预热超时 90s（不影响启动）"),
+    }
+    // 清掉预热产物，避免污染 round 编号
+    let _ = std::fs::remove_dir_all(
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join("tools").join("omni").join("output").join("round_000"),
+    );
+}
+
+/// POST /v1/say — 按指定文字生成语音（纯文本 TTS）。
+/// 引擎没有独立的 TTS 接口，这里用「1s 静音 + prefill.text 指令」让模型说出该句。
+/// 请求体：{"text": "您好，请问有什么可以帮您"}
+async fn handler_say(State(st): State<AppState>, Json(req): Json<SayReq>) -> Json<SayResp> {
+    const SAY_ID: &str = "__say__";
+    // 复位该 id 的轮次计数，保证从 round_000 开始
+    let _ = st.client.close_session(SAY_ID).await;
+    let silence = vec![0.0f32; 16_000]; // 1s @ 16kHz f32
+    // 直接把触发语作为 user 文本传给模型。不要加"请原样说出"这类指令前缀——
+    // 实测会破坏 assistant_prompt 的对话规则，导致模型回"谢谢关心"等无关内容。
+    let text = req.text.clone();
+    let fut = async {
+        st.client.prefill_ext(SAY_ID, &silence, Some(&text)).await?;
+        st.client.decode(SAY_ID).await
+    };
+    match tokio::time::timeout(Duration::from_secs(120), fut).await {
+        Ok(Ok(out)) => Json(SayResp {
+            text: out.text.clone(),
+            pcm16_b64: Some(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &out.pcm16le_8k,
+            )),
+            error: None,
+        }),
+        Ok(Err(e)) => Json(SayResp { text: String::new(), pcm16_b64: None, error: Some(e.to_string()) }),
+        Err(_) => Json(SayResp { text: String::new(), pcm16_b64: None, error: Some("say 超时 120s".into()) }),
+    }
+}
+
+#[derive(Deserialize)]
+struct SayReq {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct SayResp {
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pcm16_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+async fn wait_health(client: &omni::OmniClient, timeout: Duration) -> Result<()> {    let deadline = std::time::Instant::now() + timeout;
     loop {
         if client.health().await.is_ok() {
             tracing::info!("引擎 /health 可达");
@@ -594,4 +679,26 @@ async fn handler_turn(State(st): State<AppState>, Json(req): Json<TurnReq>) -> J
             error: Some(format!("decode: {e}")),
         }),
     }
+}
+
+/// POST /v1/session/close — 挂机时调用，清理引擎侧 session 的 KV cache / 多轮上下文。
+/// 请求体：{"call_id": "xxx"}
+/// 转发到引擎 DELETE /sessions/:session_id/close，失败只告警不阻断（引擎可能不支持）。
+async fn handler_session_close(State(st): State<AppState>, Json(req): Json<CloseSessionReq>) -> Json<CloseSessionResp> {
+    match st.client.close_session(&req.call_id).await {
+        Ok(()) => Json(CloseSessionResp { ok: true, error: None }),
+        Err(e) => Json(CloseSessionResp { ok: false, error: Some(e.to_string()) }),
+    }
+}
+
+#[derive(Deserialize)]
+struct CloseSessionReq {
+    call_id: String,
+}
+
+#[derive(Serialize)]
+struct CloseSessionResp {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }

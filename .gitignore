@@ -80,6 +80,10 @@ nsbc-web-db-write-optimization.md
 /na_stream
 ai_agent
 ai_agent_cpm
+# 例外：ai_agent 的运行期源码（*.go）需入库；二进制/配置/日志继续忽略
+!examples/event_client/go/ai_agent/
+examples/event_client/go/ai_agent/*
+!examples/event_client/go/ai_agent/*.go
 ai_agent_daemon.exe
 binaries/
 dist/
