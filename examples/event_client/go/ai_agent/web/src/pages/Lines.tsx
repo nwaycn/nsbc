@@ -11,14 +11,18 @@ import {
   Form,
   Input,
   InputNumber,
+  Modal,
+  Popconfirm,
   Row,
+  Select,
   Space,
+  Switch,
   Table,
   Tag,
   Typography,
 } from 'antd'
 import type { TableColumnsType } from 'antd'
-import { DeleteOutlined, PlusOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
+import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { api, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
@@ -264,6 +268,11 @@ export default function Lines() {
   const [trunks, setTrunks] = useState<AvailableTrunk[]>([])
   const [trunkLoading, setTrunkLoading] = useState(false)
   const [trunkErr, setTrunkErr] = useState('')
+  // 中继表单 Modal
+  const [trunkFormOpen, setTrunkFormOpen] = useState(false)
+  const [trunkSaving, setTrunkSaving] = useState(false)
+  const [editingTrunk, setEditingTrunk] = useState<AvailableTrunk | null>(null)
+  const [trunkForm] = Form.useForm()
 
   // ---------------------------------------------------------------- 加载函数
 
@@ -362,6 +371,90 @@ export default function Lines() {
       setTrunkLoading(false)
     }
   }, [tenantId])
+
+  /** 打开新建中继弹窗 */
+  const openCreateTrunk = useCallback(() => {
+    setEditingTrunk(null)
+    trunkForm.setFieldsValue({
+      name: '',
+      gatewayName: '',
+      kind: 'sip',
+      host: '',
+      port: 5060,
+      weight: 10,
+      priority: 5,
+      maxChannels: 30,
+      enabled: true,
+    })
+    setTrunkFormOpen(true)
+  }, [trunkForm])
+
+  /** 打开编辑中继弹窗 */
+  const openEditTrunk = useCallback(
+    (row: AvailableTrunk) => {
+      setEditingTrunk(row)
+      trunkForm.setFieldsValue({
+        name: row.name,
+        gatewayName: row.gatewayName ?? '',
+        kind: row.kind ?? 'sip',
+        host: row.host ?? '',
+        port: row.port ?? 5060,
+        weight: row.weight ?? 10,
+        priority: row.priority ?? 5,
+        maxChannels: row.maxChannels ?? 30,
+        enabled: row.enabled ?? true,
+      })
+      setTrunkFormOpen(true)
+    },
+    [trunkForm],
+  )
+
+  /** 提交新建/编辑 */
+  const submitTrunk = useCallback(async () => {
+    if (!tenantId) return
+    const vals = await trunkForm.validateFields()
+    setTrunkSaving(true)
+    try {
+      const payload = {
+        name: vals.name,
+        gateway_name: vals.gatewayName,
+        kind: vals.kind,
+        host: vals.host,
+        port: vals.port,
+        weight: vals.weight,
+        priority: vals.priority,
+        max_channels: vals.maxChannels,
+        enabled: vals.enabled,
+      }
+      if (editingTrunk?.id) {
+        // 编辑：PUT
+        await api.put(`${tenantBase(tenantId)}/line/trunks/${editingTrunk.id}`, payload)
+      } else {
+        // 新建：POST
+        await api.post(`${tenantBase(tenantId)}/line/trunks`, payload)
+      }
+      setTrunkFormOpen(false)
+      void loadTrunks()
+    } catch (e) {
+      console.error('保存中继失败', e)
+    } finally {
+      setTrunkSaving(false)
+    }
+  }, [tenantId, trunkForm, editingTrunk, loadTrunks])
+
+  /** 删除中继 */
+  const deleteTrunk = useCallback(
+    async (row: AvailableTrunk) => {
+      if (!tenantId || !row.id) return
+      try {
+        await api.del(`${tenantBase(tenantId)}/line/trunks/${row.id}`)
+        void loadTrunks()
+      } catch (e) {
+        console.error('删除中继失败', e)
+      }
+    },
+    [tenantId, loadTrunks],
+  )
 
   const reloadAll = useCallback(() => {
     void loadOverview()
@@ -739,6 +832,36 @@ export default function Lines() {
           <Tag color={v ? 'green' : 'default'}>{v ? '启用' : '停用'}</Tag>
         ),
     },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 140,
+      align: 'center',
+      render: (_: unknown, row) => (
+        <Space size={4}>
+          <Button
+            size="small"
+            type="link"
+            icon={<EditOutlined />}
+            onClick={() => openEditTrunk(row)}
+          >
+            编辑
+          </Button>
+          <Popconfirm
+            title="删除中继"
+            description={`确定删除「${row.name}」吗？`}
+            onConfirm={() => void deleteTrunk(row)}
+            okText="删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+          >
+            <Button size="small" type="link" danger icon={<DeleteOutlined />}>
+              删除
+            </Button>
+          </Popconfirm>
+        </Space>
+      ),
+    },
   ]
 
   // 线路状态展示字段：后端目前是占位实现，缺什么就显示「未提供」
@@ -1110,9 +1233,19 @@ export default function Lines() {
         size="small"
         title="可用中继（GET /line/available-trunks，源 NSBC /ext/v1/trunks）"
         extra={
-          <Button size="small" icon={<ReloadOutlined />} loading={trunkLoading} onClick={() => void loadTrunks()}>
-            刷新
-          </Button>
+          <Space size={4}>
+            <Button
+              size="small"
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={openCreateTrunk}
+            >
+              新建中继
+            </Button>
+            <Button size="small" icon={<ReloadOutlined />} loading={trunkLoading} onClick={() => void loadTrunks()}>
+              刷新
+            </Button>
+          </Space>
         }
       >
         <Space direction="vertical" size={8} style={{ width: '100%' }}>
@@ -1143,11 +1276,80 @@ export default function Lines() {
             dataSource={trunks}
             loading={trunkLoading}
             pagination={false}
-            scroll={{ x: 1000 }}
+            scroll={{ x: 1140 }}
             locale={{ emptyText: trunkErr ? '中继不可用（见上方错误）' : 'NSBC 中暂无中继' }}
           />
         </Space>
       </Card>
+
+      {/* 中继新建/编辑 Modal */}
+      <Modal
+        title={editingTrunk ? `编辑中继「${editingTrunk.name}」` : '新建中继'}
+        open={trunkFormOpen}
+        onOk={() => void submitTrunk()}
+        onCancel={() => setTrunkFormOpen(false)}
+        confirmLoading={trunkSaving}
+        width={560}
+        destroyOnClose
+      >
+        <Form form={trunkForm} layout="vertical" size="small">
+          <Form.Item
+            name="name"
+            label="中继名称"
+            rules={[{ required: true, message: '请输入中继名称' }]}
+          >
+            <Input placeholder="如：gw-shanghai-01" />
+          </Form.Item>
+          <Form.Item name="gatewayName" label="网关名称">
+            <Input placeholder="如：gw-shanghai-01（可空）" />
+          </Form.Item>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="kind" label="类型">
+                <Select
+                  options={[
+                    { value: 'sip', label: 'SIP' },
+                    { value: 'iax', label: 'IAX' },
+                    { value: 'gateway', label: 'Gateway' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="host" label="对端地址">
+                <Input placeholder="如：192.168.1.100" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="port" label="端口">
+                <InputNumber min={1} max={65535} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="maxChannels" label="最大并发">
+                <InputNumber min={1} max={1000} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="weight" label="权重">
+                <InputNumber min={1} max={100} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="priority" label="优先级">
+                <InputNumber min={1} max={100} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="enabled" label="启用" valuePropName="checked">
+            <Switch checkedChildren="启用" unCheckedChildren="停用" />
+          </Form.Item>
+        </Form>
+      </Modal>
     </Space>
   )
 }
