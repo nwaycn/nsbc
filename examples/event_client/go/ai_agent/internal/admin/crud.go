@@ -30,6 +30,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"event_client/ai_agent/internal/auth"
 	"event_client/ai_agent/internal/pg"
 )
 
@@ -359,4 +360,17 @@ func NewDBRoutes(protected *gin.RouterGroup, pool *pgxpool.Pool) {
 	registerDBRoutes[pg.Webhook](tenantGroup, pool, allMetas["webhooks"], "webhooks", ":id")
 	registerDBRoutes[pg.FeatureFlag](globalGroup, pool, allMetas["feature_flags"], "feature-flags", ":id")
 	registerDBRoutes[pg.Config](globalGroup, pool, allMetas["configs"], "configs", ":id")
+
+	// ===== MODULE 11: 话术编排（M1）=====
+	// 模板走租户组（含 tenant_id）；子表（节点/内容/key）无 tenant_id 列，
+	// 通过 template_id 关联，走全局组仅 super_admin 兜底管理，
+	// 租户级操作走专用 API（admin/flow.go: NewFlowRoutes）。
+	registerDBRoutes[pg.FlowTemplate](tenantGroup, pool, allMetas["flow_templates"], "flow-templates", ":id")
+	registerDBRoutes[pg.FlowNode](globalGroup, pool, allMetas["flow_nodes"], "flow-nodes", ":id")
+	registerDBRoutes[pg.FlowNodeContent](globalGroup, pool, allMetas["flow_node_contents"], "flow-node-contents", ":id")
+	registerDBRoutes[pg.FlowNodeKey](globalGroup, pool, allMetas["flow_node_keys"], "flow-node-keys", ":id")
+	// 呼入路由：含 tenant_id，走租户组（专用同步 API 见 admin/route.go）
+	registerDBRoutes[pg.RouteRule](tenantGroup, pool, allMetas["route_rules"], "route-rules-db", ":id")
+	// 号码组：专用 API 见 admin/number.go（通用 CRUD 兜底）
+	registerDBRoutes[pg.NumberGroup](tenantGroup, pool, allMetas["number_groups"], "number-groups-db", ":id")
 }

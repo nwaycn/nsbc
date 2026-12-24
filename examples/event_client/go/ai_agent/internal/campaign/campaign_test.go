@@ -84,6 +84,49 @@ func TestCampaignScheduler_StartIDOverwrite(t *testing.T) {
 	}
 }
 
+func TestInTimeWindow(t *testing.T) {
+	at := func(h, m int) time.Time { return time.Date(2026, 12, 24, h, m, 0, 0, time.Local) }
+
+	// 未配置 → 全天可拨
+	if !InTimeWindow("", "", at(3, 0)) || !InTimeWindow("09:00", "", at(3, 0)) {
+		t.Fatal("empty window should allow any time")
+	}
+	// 普通窗口
+	if !InTimeWindow("09:00", "18:00", at(9, 0)) {
+		t.Fatal("09:00 should be inside")
+	}
+	if InTimeWindow("09:00", "18:00", at(18, 0)) {
+		t.Fatal("18:00 is exclusive")
+	}
+	if InTimeWindow("09:00", "18:00", at(8, 59)) {
+		t.Fatal("08:59 should be outside")
+	}
+	// 跨夜窗口
+	if !InTimeWindow("22:00", "06:00", at(23, 30)) || !InTimeWindow("22:00", "06:00", at(5, 0)) {
+		t.Fatal("cross-midnight window should allow 23:30 and 05:00")
+	}
+	if InTimeWindow("22:00", "06:00", at(12, 0)) {
+		t.Fatal("12:00 should be outside cross-midnight window")
+	}
+	// 非法格式 → 视为不限
+	if !InTimeWindow("9点", "18:00", at(3, 0)) {
+		t.Fatal("invalid format should fall back to allow-all")
+	}
+}
+
+func TestRetryInterval(t *testing.T) {
+	iv := []int{5, 30, 120}
+	if retryInterval(iv, 1) != 5 || retryInterval(iv, 2) != 30 || retryInterval(iv, 3) != 120 {
+		t.Fatal("index mapping wrong")
+	}
+	if retryInterval(iv, 9) != 120 {
+		t.Fatal("overflow should reuse last interval")
+	}
+	if retryInterval(nil, 1) != 5 {
+		t.Fatal("empty intervals should default to 5")
+	}
+}
+
 func TestCampaignScheduler_StopNonexistent(t *testing.T) {
 	s := NewCampaignScheduler("t1", nil, nil, nil, nil)
 	// stop 一个不存在的 campaign 不应 panic

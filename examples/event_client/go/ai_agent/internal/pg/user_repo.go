@@ -37,6 +37,20 @@ func (r *UserRepo) GetUserByUsername(ctx context.Context, username string) (*aut
 	return &u, err
 }
 
+// GetUserByTenantUsername — 租户账号登录：必须 tenant_id 匹配（防越权）
+func (r *UserRepo) GetUserByTenantUsername(ctx context.Context, tenantID, username string) (*auth.AdminUser, error) {
+	var u auth.AdminUser
+	err := r.pool.QueryRow(ctx, `
+		SELECT user_id, username, password, role, COALESCE(tenant_id, ''), status
+		FROM admin_users
+		WHERE username = $1 AND tenant_id = $2`, username, tenantID,
+	).Scan(&u.UserID, &u.Username, &u.Password, &u.Role, &u.TenantID, &u.Status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("user not found: %s/%s", tenantID, username)
+	}
+	return &u, err
+}
+
 // CreateSession — 写 user_sessions 表
 func (r *UserRepo) CreateSession(ctx context.Context, s *auth.UserSession) error {
 	_, err := r.pool.Exec(ctx, `

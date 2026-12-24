@@ -682,13 +682,23 @@ func handleCall(
 	recordDir string,
 	vadMode string,
 	asr ASRProvider, llm LLMProvider, tts TTSProvider,
+	flowCfg *FlowConfig,
 ) {
 	callID := cs.callID
 	fmt.Printf("\n%s\n", strings.Repeat("═", 70))
 	fmt.Printf("[ai_agent] ★ 接管通话 call=%s  %s → %s\n", callID, cs.orig, cs.to)
 	fmt.Printf("  transport=%s  barge_in=%v  chunk=%d  vad_mode=%s\n", transport, bargeInEnabled, chunkBytes, vadMode)
-	fmt.Printf("  ASR=%T  LLM=%T  TTS=%T\n", asr, llm, tts)
+	fmt.Printf("  ASR=%T  LLM=%T  TTS=%T  flow=%v\n", asr, llm, tts, flowCfg != nil)
 	fmt.Printf("%s\n\n", strings.Repeat("═", 70))
+
+	// 话术引擎：每通来电一个独立运行时实例（互不干扰）
+	var flow *FlowRuntime
+	if flowCfg != nil {
+		flow = NewFlowRuntime(flowCfg)
+		if flow != nil {
+			fmt.Printf("[ai_agent] ★ 话术引擎启动 entry=%s\n", flow.CurrentID())
+		}
+	}
 
 	// --- record audio to disk (PCM16 LE 8kHz mono, ring buffer stores this format) ---
 	var recPCM16 *os.File
@@ -835,7 +845,39 @@ func handleCall(
 		}
 		fmt.Printf("[ai_agent] ASR: %s\n", transcript)
 
-		// 4. MockLLM keyword match
+		// 4a. 话术引擎：关键词路由 → 节点内容放音 → 节点动作
+		if flow != nil {
+			act := flow.OnTranscript(transcript)
+			pcm := buildNodeAudio(flow, tts)
+			action := flow.CurrentAction() // 进入的新节点自带动作（挂断/转人工）
+			fmt.Printf("[ai_agent] ★ flow %s → node=%s intent=%s pcm=%d bytes\n",
+				act.Type, flow.CurrentID(), act.Intent, len(pcm))
+			go func() {
+				if len(pcm) > 0 {
+					ttsPlayingCh <- true
+					sendAudioPaced(apiBase, apiToken, callID, pcm, ws, cs, bargeInEnabled, bargeInRMS)
+					ttsPlayingCh <- false
+				}
+				// 放音结束后再执行终止动作，保证时序（先说完再挂断/转接）
+				if action != nil {
+					switch action.Type {
+					case "hangup":
+						fmt.Printf("[ai_agent] ★ flow → hangup\n")
+						aiHangup(apiBase, apiToken, callID)
+					case "transfer", "seat_group":
+						dest := action.Dest
+						if dest == "" {
+							dest = transferDest
+						}
+						fmt.Printf("[ai_agent] ★ flow → transfer dest=%s\n", dest)
+						aiRequestTransfer(apiBase, apiToken, callID, dest)
+					}
+				}
+			}()
+			return
+		}
+
+		// 4b. LLM 对话（未接入话术引擎时）
 		reply := llm.Chat(transcript)
 		switch reply.Action {
 		case "transfer":
@@ -1027,6 +1069,7 @@ func main() {
 	nasrClient := flag.String("nasr-client", "/home/lihao/nway_asr/nasr-client", "nasr-client 可执行文件路径")
 	recordDir := flag.String("record-dir", "records", "录音落盘目录（每通 call 一个 .pcmu + .wav）")
 	backendName := flag.String("backend", "default", "AI Backends 名称（页面配置；启动时与每通来电各解析一次）")
+	flowPath := flag.String("flow", "", "话术模板 YAML 路径（留空=走 LLM 对话模式；none=显式关闭话术引擎）")
 
 	flag.Parse()
 
@@ -1042,6 +1085,23 @@ func main() {
 		globalTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 		nsbc_sdk.SetSSLVerify(false)
 		fmt.Fprintln(stderr, "[warn] --insecure 已开启：TLS 证书校验被跳过，仅限测试环境")
+	}
+
+	// --- 话术引擎：--flow 指定 YAML 时启用（编辑器导出的 YAML 可直接加载）---
+	var flowCfg *FlowConfig
+	switch *flowPath {
+	case "":
+		// 留空 → 走 LLM 对话模式（向后兼容）
+	case "none":
+		fmt.Printf("[flow] 话术引擎显式关闭（--flow none）\n")
+	default:
+		cfg, err := LoadFlowConfig(*flowPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "[flow] ❌ 加载话术失败: %v（回退 LLM 对话模式）\n", err)
+		} else {
+			flowCfg = cfg
+			fmt.Printf("[flow] 已加载话术 %s\n%s", *flowPath, FlowSummary(flowCfg))
+		}
 	}
 
 	// --- providers ---
@@ -1090,7 +1150,7 @@ func main() {
 		cs := newCallSession(*callID, "?", "?")
 		handleCall(cs, *apiBase, *apiToken, profile.transferDest, *chunkBytes,
 			profile.bargeIn, profile.bargeInRMS, *transport, profile.recordDir, profile.vadMode,
-			profile.asr, profile.llm, profile.tts)
+			profile.asr, profile.llm, profile.tts, flowCfg)
 		return
 	}
 
@@ -1234,7 +1294,7 @@ func main() {
 						p := resolver.resolve(backendForCall)
 						handleCall(cs, *apiBase, *apiToken, p.transferDest, *chunkBytes,
 							p.bargeIn, p.bargeInRMS, *transport, p.recordDir, p.vadMode,
-							p.asr, p.llm, p.tts)
+							p.asr, p.llm, p.tts, flowCfg)
 					}()
 				} else {
 					fmt.Printf("[sse] ⚠ 该通话已在处理中，跳过\n")

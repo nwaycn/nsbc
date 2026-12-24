@@ -62,8 +62,11 @@ type AuthClaims struct {
 }
 
 type LoginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username  string `json:"username"`
+	Password  string `json:"password"`
+	TenantID  string `json:"tenant_id"`   // 新增：租户编码（租户管理员必填，super_admin 留空）
+	CaptchaID string `json:"captcha_id"`
+	Captcha   string `json:"captcha"`
 }
 
 type LoginResponse struct {
@@ -133,7 +136,10 @@ func (j *JWTManager) Parse(raw string) (*AuthClaims, error) {
 // =============================================================================
 
 type UserRepo interface {
+	// GetUserByUsername — super_admin 登录用（tenant_id 为空时）
 	GetUserByUsername(ctx context.Context, username string) (*AdminUser, error)
+	// GetUserByTenantUsername — 租户账号登录用（tenant_id 非空时）
+	GetUserByTenantUsername(ctx context.Context, tenantID, username string) (*AdminUser, error)
 	CreateSession(ctx context.Context, s *UserSession) error
 	RevokeSession(ctx context.Context, sessionID, reason string) error
 	IsSessionActive(ctx context.Context, sessionID string) (bool, *UserSession, error)
@@ -154,8 +160,15 @@ func NewAuthService(jwt *JWTManager, repo UserRepo) *AuthService {
 }
 
 // Login — 登录完整流程
-func (s *AuthService) Login(ctx context.Context, username, password string) (*LoginResponse, error) {
-	user, err := s.repo.GetUserByUsername(ctx, username)
+// tenantID 为空 = super_admin 登录（跨租户）；非空 = 租户账号登录（锁定本租户）
+func (s *AuthService) Login(ctx context.Context, tenantID, username, password string) (*LoginResponse, error) {
+	var user *AdminUser
+	var err error
+	if tenantID != "" {
+		user, err = s.repo.GetUserByTenantUsername(ctx, tenantID, username)
+	} else {
+		user, err = s.repo.GetUserByUsername(ctx, username)
+	}
 	if err != nil {
 		return nil, ErrInvalidCredentials
 	}

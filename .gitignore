@@ -84,6 +84,36 @@ ai_agent_cpm
 !examples/event_client/go/ai_agent/
 examples/event_client/go/ai_agent/*
 !examples/event_client/go/ai_agent/*.go
+
+# 例外：ai_agent 的 React 前端（Vite 工程）源码需入库。
+# 只放行工程根配置 + src/ + public/，node_modules 与本地缓存继续忽略。
+!examples/event_client/go/ai_agent/web/
+examples/event_client/go/ai_agent/web/*
+!examples/event_client/go/ai_agent/web/.gitignore
+!examples/event_client/go/ai_agent/web/.oxlintrc.json
+!examples/event_client/go/ai_agent/web/index.html
+!examples/event_client/go/ai_agent/web/package.json
+!examples/event_client/go/ai_agent/web/package-lock.json
+!examples/event_client/go/ai_agent/web/vite.config.ts
+!examples/event_client/go/ai_agent/web/tsconfig.json
+!examples/event_client/go/ai_agent/web/tsconfig.app.json
+!examples/event_client/go/ai_agent/web/tsconfig.node.json
+!examples/event_client/go/ai_agent/web/README.md
+!examples/event_client/go/ai_agent/web/public/
+!examples/event_client/go/ai_agent/web/src/
+examples/event_client/go/ai_agent/web/node_modules/
+examples/event_client/go/ai_agent/web/dist/
+examples/event_client/go/ai_agent/web/*.tsbuildinfo
+
+# 例外：前端构建产物必须入库 —— admin 包用 go:embed 在编译期读取 crud-ui，
+# 目录为空会直接导致 `go build` 失败（npm run build 会输出到这里）。
+!examples/event_client/go/ai_agent/internal/
+examples/event_client/go/ai_agent/internal/*
+!examples/event_client/go/ai_agent/internal/admin/
+examples/event_client/go/ai_agent/internal/admin/*
+!examples/event_client/go/ai_agent/internal/admin/crud-ui/
+!examples/event_client/go/ai_agent/internal/admin/crud-ui/**
+
 ai_agent_daemon.exe
 binaries/
 dist/

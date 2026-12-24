@@ -31,10 +31,11 @@ import (
 	"context"
 	"embed"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -48,7 +49,7 @@ import (
 	"event_client/ai_agent/internal/tenant"
 )
 
-//go:embed crud-ui
+//go:embed all:crud-ui
 var crudUIFS embed.FS
 
 // =============================================================================
@@ -140,18 +141,77 @@ func NewRouter(svc *Services) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 
-	// --- 公开 ---
+	// --- 安全响应头 ---
+	r.Use(func(c *gin.Context) {
+		h := c.Header
+		h("X-Frame-Options", "DENY")           // 防嵌套 iframe 点击劫持
+		h("X-Content-Type-Options", "nosniff") // 防 MIME 嗅探
+		h("Referrer-Policy", "no-referrer")
+		h("X-XSS-Protection", "1; mode=block")
+		// CSP：仅允许同源脚本/样式，杜绝内联脚本注入
+		h("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'")
+		c.Next()
+	})
+
+	// --- 公开：图形验证码 ---
+	r.GET("/admin/v1/auth/captcha", func(c *gin.Context) {
+		ip := clientIP(c)
+		if !allowCaptchaRequest(ip) {
+			c.JSON(429, gin.H{"error": "too_many_captcha_requests"})
+			return
+		}
+		id, svg, _ := generateCaptcha()
+		// 注意：Header 必须在 Data 之前设置，否则已 flush 无效
+		c.Header("X-Captcha-Id", id)
+		c.Data(200, "image/svg+xml; charset=utf-8", []byte(svg))
+	})
+
+	// --- 公开：登录（带验证码 + 失败限流）---
 	r.POST("/admin/v1/auth/login", func(c *gin.Context) {
 		var req auth.LoginRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(400, gin.H{"error": err.Error()})
+			c.JSON(400, gin.H{"error": "bad_request"})
 			return
 		}
-		resp, err := svc.Auth.Login(c.Request.Context(), req.Username, req.Password)
+
+		ip := clientIP(c)
+		key := loginKey(ip, req.Username)
+
+		// 1) 是否已被锁
+		if locked, remain := isLocked(key); locked {
+			c.JSON(429, gin.H{
+				"error":       "account_locked",
+				"remain_sec":  remain,
+				"retry_after": remain,
+			})
+			return
+		}
+
+		// 2) 先校验验证码（一次性消费）
+		if !verifyCaptcha(req.CaptchaID, req.Captcha) {
+			recordFailure(key)
+			c.JSON(400, gin.H{"error": "invalid_captcha"})
+			return
+		}
+
+		// 3) 走正常登录（传 tenant_id 区分超管/租户账号）
+		resp, err := svc.Auth.Login(c.Request.Context(), req.TenantID, req.Username, req.Password)
 		if err != nil {
-			c.JSON(401, gin.H{"error": err.Error()})
+			// 4) 统一错误信息：不区分「用户不存在」vs「密码错」（防用户名枚举）
+			if locked, remain := recordFailure(key); locked {
+				c.JSON(429, gin.H{
+					"error":       "account_locked",
+					"remain_sec":  remain,
+					"retry_after": remain,
+				})
+				return
+			}
+			c.JSON(401, gin.H{"error": "invalid_credentials"})
 			return
 		}
+
+		// 5) 登录成功：清失败计数
+		resetFailures(key)
 		c.JSON(200, resp)
 	})
 
@@ -174,6 +234,21 @@ func NewRouter(svc *Services) *gin.Engine {
 		// ===== PostgreSQL CRUD — 51 张表自动注册 RESTful 路由 =====
 		if svc.PgPool != nil {
 			NewDBRoutes(protected, svc.PgPool)
+			// 话术模板专用 API（整棵树读写 / 发布 / 校验 / YAML 导入导出）
+			NewFlowRoutes(protected, svc.PgPool)
+			// 呼入路由专用 API（CRUD + NSBC dialplan 自动同步）
+			NewRouteRoutes(protected, svc.PgPool)
+			// 线路组辅助 API（从 NSBC 拉可用中继）
+			NewLineGroupRoutes(protected)
+			// 号码组与号码导入 API
+			NewNumberRoutes(protected, svc.PgPool)
+
+			// 外呼任务：向导 + 调度 + 监控（M6）
+			// 调度器在本函数内自建并回填到 svc.CampaignSched，
+			// 旧 /tenants/:tid/campaigns 端点随即可用（请求期读取，无初始化顺序问题）。
+			campMgr := NewCampaignRoutes(protected, svc.PgPool)
+			svc.CampaignSched = campMgr.Scheduler()
+			go campMgr.RunDispatcher(context.Background())
 
 			// DB 元数据 — 供前端动态渲染表选择器 + 列头
 			protected.GET("/admin/v1/db/schema", func(c *gin.Context) {
@@ -464,7 +539,8 @@ func NewRouter(svc *Services) *gin.Engine {
 					CallerID:        req.CallerID,
 					Status:          "running",
 				}
-				if err := svc.CampaignSched.Start(c.Request.Context(), cfg); err != nil {
+				// 调度循环生命周期长于请求：不能用 c.Request.Context()（handler 返回即被取消）
+				if err := svc.CampaignSched.Start(context.Background(), cfg); err != nil {
 					c.JSON(500, gin.H{"error": err.Error()})
 					return
 				}
@@ -641,24 +717,38 @@ func NewRouter(svc *Services) *gin.Engine {
 		}
 	}
 
-	// --- 静态文件: Admin UI (embed 到二进制) ---
+	// --- 静态文件: React SPA（Vite 构建产物，embed 到二进制） ---
+	// 构建：cd web && npm run build；产物同步到 internal/admin/crud-ui（index.html + assets/）。
+	// 路由由 React Router 接管（history 模式），因此除 /assets 与 API 外一律回落 index.html。
 	if uiFS, err := fs.Sub(crudUIFS, "crud-ui"); err == nil {
-		indexHTML, _ := uiFS.Open("index.html")
-		if indexHTML != nil {
-			indexBytes, _ := io.ReadAll(indexHTML)
-			indexHTML.Close()
-			// 只注册根路径，避免 /*filepath wildcard 与 RESTful 路由冲突
-			r.GET("/", func(c *gin.Context) {
-				c.Data(200, "text/html; charset=utf-8", indexBytes)
-			})
-			// SPA fallback: 非 API 路径返回 index.html
+		if indexBytes, rerr := fs.ReadFile(uiFS, "index.html"); rerr == nil {
+			// Vite 产物：crud-ui/assets/* → /assets/*
+			if assetsFS, aerr := fs.Sub(crudUIFS, "crud-ui/assets"); aerr == nil {
+				r.StaticFS("/assets", http.FS(assetsFS))
+			}
+			serveIndex := func(c *gin.Context) {
+				c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
+			}
+			r.GET("/", serveIndex)
+			// SPA fallback：非 API 路径返回 index.html；
+			// 根目录静态文件（favicon.svg / icons.svg 等）存在则按 MIME 直出。
 			r.NoRoute(func(c *gin.Context) {
 				p := c.Request.URL.Path
 				if strings.HasPrefix(p, "/admin/") || strings.HasPrefix(p, "/health") {
-					c.JSON(404, gin.H{"error": "not found"})
+					c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 					return
 				}
-				c.Data(200, "text/html; charset=utf-8", indexBytes)
+				if rel := strings.TrimPrefix(p, "/"); rel != "" && !strings.Contains(rel, "..") {
+					if data, ferr := fs.ReadFile(uiFS, rel); ferr == nil {
+						if ct := mime.TypeByExtension(path.Ext(rel)); ct != "" {
+							c.Data(http.StatusOK, ct, data)
+						} else {
+							c.Data(http.StatusOK, "application/octet-stream", data)
+						}
+						return
+					}
+				}
+				serveIndex(c)
 			})
 		}
 	}

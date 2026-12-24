@@ -39,7 +39,6 @@ import (
 	"event_client/ai_agent/internal/admin"
 	"event_client/ai_agent/internal/auth"
 	"event_client/ai_agent/internal/boundary"
-	"event_client/ai_agent/internal/campaign"
 	"event_client/ai_agent/internal/daemon"
 	"event_client/ai_agent/internal/intent"
 	"event_client/ai_agent/internal/linegroup"
@@ -683,59 +682,17 @@ func main() {
 		}()
 
 		// =================================================================
-		// 8b. CampaignScheduler 组装 — 外呼批量调度
+		// 8b. CampaignScheduler — 由 admin.NewRouter 内部创建（M6）
+		//
+		// 调度器需要 dialFn（nsbc /ext/v1/originate）+ 号码池 + DNC，三者都在 admin 包内，
+		// 因此统一由 admin.NewCampaignRoutes 构造，再回填到 svcs.CampaignSched。
+		// 这里只做可用性检查，避免出现「两个调度器各跑一套」的双写风险。
 		// =================================================================
-		numberRepo := pg.NewNumberRepo(pool)
-		dncRepo := pg.NewDNCRepo(pool)
-
-		// 真实 dialFn: 拼 nsbc originate call_url → POST /ext/v1/originate
-		// call_url 格式: {origination_caller_id_number=XXX}<route_group>/user/<phone> &ai
-		// route_group 由 lineMgr.PickRouteGroup() 从 carrier 正则 + trunk 权重决定
-		campaignScheduler := campaign.NewCampaignScheduler(
-			"default-tenant",
-			lineMgr, // LineGroupAcquirer 接口
-			// dialFn: campaign.DialFn
-			func(ctx context.Context, cfg *campaign.CampaignConfig, record *campaign.NumberRecord) error {
-				// Step 1: 选 route_group（lineMgr.PickRouteGroup 或 cfg.LineGroup 直接用）
-				routeGroup := cfg.LineGroup
-				if lineMgr != nil {
-					if rg, err := lineMgr.PickRouteGroup(record.Phone, cfg.LineGroup); err == nil && rg != "" {
-						routeGroup = rg
-					}
-				}
-
-				// Step 2: 拼 call_url
-				// {origination_caller_id_number=...}route_group/user/<phone> &ai
-				var callURL string
-				if cfg.CallerID != "" {
-					callURL = fmt.Sprintf("{origination_caller_id_number=%s}", cfg.CallerID)
-				}
-				callURL += fmt.Sprintf("%s/user/%s &ai", routeGroup, record.Phone)
-
-				slog.Info("campaign dial",
-					"campaign", cfg.CampaignID,
-					"phone", record.Phone,
-					"route_group", routeGroup,
-					"caller_id", cfg.CallerID,
-					"attempt", record.Attempt,
-					"call_url", callURL,
-				)
-
-				// Step 3: 调 nsbc-web /ext/v1/originate
-				result, err := apiClient.Originate(ctx, callURL)
-				if err != nil {
-					slog.Error("campaign originate failed",
-						"campaign", cfg.CampaignID, "phone", record.Phone, "err", err)
-					return fmt.Errorf("originate: %w", err)
-				}
-				slog.Debug("campaign originate OK", "result", result)
-				return nil
-			},
-			numberRepo, // campaign.NumberSource
-			dncRepo,    // campaign.DNCNumberSource
-		)
-		svcs.CampaignSched = campaignScheduler // Admin API start/stop campaign 时用
-		slog.Info("campaign scheduler ready", "tenant", "default-tenant")
+		if svcs.CampaignSched == nil {
+			slog.Warn("campaign scheduler unavailable — PgPool 未初始化，外呼任务不可用")
+		} else {
+			slog.Info("campaign scheduler ready", "active", svcs.CampaignSched.ActiveCount())
+		}
 	} else {
 		slog.Warn("nsbc-api-token not set — SSE daemon disabled, Admin API only")
 	}

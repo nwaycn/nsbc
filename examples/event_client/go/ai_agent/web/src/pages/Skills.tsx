@@ -1,0 +1,563 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Alert,
+  App,
+  Button,
+  Card,
+  Col,
+  Divider,
+  Drawer,
+  Empty,
+  Form,
+  Input,
+  InputNumber,
+  Row,
+  Select,
+  Slider,
+  Space,
+  Switch,
+  Table,
+  Tag,
+} from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import {
+  DeleteOutlined,
+  EditOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SaveOutlined,
+  SearchOutlined,
+} from '@ant-design/icons'
+import { api, dbBase, qs } from '../lib/api'
+import { useTenantId } from '../lib/auth'
+import type { PageResult } from '../lib/types'
+
+/** 技能行（后端 skills 表：主键 skill_id，租户级） */
+interface SkillRow {
+  skill_id: string
+  tenant_id?: string | null
+  name: string
+  display_name?: string | null
+  version?: number | null
+  description?: string | null
+  category?: string | null
+  system_prompt?: string | null
+  /** TEXT[] 列 */
+  trigger_words?: string[] | null
+  trigger_pattern?: string | null
+  overflow_check_llm?: boolean | null
+  transfer_to?: string | null
+  transfer_to_skill_id?: string | null
+  confidence_threshold?: number | null
+  priority?: number | null
+  max_duration_sec?: number | null
+  enabled?: boolean | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+interface SkillForm {
+  name: string
+  display_name?: string
+  description?: string
+  category: string
+  priority: number
+  enabled: boolean
+  system_prompt: string
+  trigger_words?: string[]
+  trigger_pattern?: string
+  confidence_threshold: number
+  transfer_to_skill_id?: string
+  transfer_to?: string
+  max_duration_sec: number
+  overflow_check_llm: boolean
+  version: number
+}
+
+interface Option {
+  value: string
+  label: string
+}
+
+const CATEGORY_OPTIONS: Option[] = [
+  { value: 'general', label: '通用对话' },
+  { value: 'greeting', label: '开场问候' },
+  { value: 'faq', label: '常见问题' },
+  { value: 'order', label: '订单/物流' },
+  { value: 'refund', label: '退款售后' },
+  { value: 'transfer', label: '转人工' },
+  { value: 'farewell', label: '结束告别' },
+  { value: 'emergency', label: '应急兜底' },
+]
+
+const TRANSFER_OPTIONS: Option[] = [
+  { value: 'agent', label: '真人客服' },
+  { value: 'supervisor', label: '主管' },
+  { value: 'voicemail', label: '语音信箱' },
+  { value: 'hangup', label: '直接挂断' },
+]
+
+const DEFAULT_PROMPT = `你是一个专业的客服助手，热情、礼貌、高效。
+
+## 角色
+...
+
+## 回答风格
+...`
+
+function labelOf(options: Option[], value?: string | null): string {
+  if (!value) return '—'
+  return options.find((o) => o.value === value)?.label || value
+}
+
+function fmtTime(value?: string | null): string {
+  if (!value) return '—'
+  const d = new Date(value)
+  return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('zh-CN', { hour12: false })
+}
+
+export default function Skills() {
+  const tenantId = useTenantId()
+  const { message, modal } = App.useApp()
+  const [form] = Form.useForm<SkillForm>()
+
+  const base = tenantId ? dbBase(tenantId) : ''
+
+  const [rows, setRows] = useState<SkillRow[]>([])
+  const [total, setTotal] = useState(0)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+  const [loading, setLoading] = useState(false)
+  const [err, setErr] = useState('')
+  const [search, setSearch] = useState('')
+  const [category, setCategory] = useState<string | undefined>(undefined)
+
+  const [open, setOpen] = useState(false)
+  const [editing, setEditing] = useState<SkillRow | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  // ===== 列表：服务端分页 =====
+  const load = useCallback(async () => {
+    if (!base) return
+    setLoading(true)
+    setErr('')
+    try {
+      const res = await api.get<PageResult<SkillRow>>(
+        `${base}/skills${qs({ page, page_size: pageSize, order_by: 'created_at DESC' })}`,
+      )
+      setRows(res.items || [])
+      setTotal(res.total || 0)
+    } catch (e) {
+      setRows([])
+      setTotal(0)
+      setErr((e as Error).message || '加载技能列表失败')
+    } finally {
+      setLoading(false)
+    }
+  }, [base, page, pageSize])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return rows.filter((r) => {
+      if (category && r.category !== category) return false
+      if (!q) return true
+      return `${r.display_name || ''} ${r.name || ''} ${r.description || ''} ${r.skill_id}`.toLowerCase().includes(q)
+    })
+  }, [rows, search, category])
+
+  /** 溢出去向的技能候选：排除自己 */
+  const otherSkillOptions = useMemo(
+    () =>
+      rows
+        .filter((r) => r.skill_id !== editing?.skill_id)
+        .map((r) => ({ value: r.skill_id, label: r.display_name || r.name || r.skill_id })),
+    [rows, editing],
+  )
+
+  const openCreate = () => {
+    setEditing(null)
+    form.resetFields()
+    form.setFieldsValue({
+      name: `skill_${Date.now().toString(36)}`,
+      display_name: '新建话术技能',
+      description: '',
+      category: 'general',
+      priority: 50,
+      enabled: true,
+      system_prompt: DEFAULT_PROMPT,
+      trigger_words: [],
+      trigger_pattern: '',
+      confidence_threshold: 0.7,
+      transfer_to_skill_id: undefined,
+      transfer_to: undefined,
+      max_duration_sec: 120,
+      overflow_check_llm: false,
+      version: 1,
+    })
+    setOpen(true)
+  }
+
+  const openEdit = (row: SkillRow) => {
+    setEditing(row)
+    form.resetFields()
+    form.setFieldsValue({
+      name: row.name || '',
+      display_name: row.display_name || '',
+      description: row.description || '',
+      category: row.category || 'general',
+      priority: row.priority ?? 50,
+      enabled: row.enabled !== false,
+      system_prompt: row.system_prompt || '',
+      trigger_words: row.trigger_words || [],
+      trigger_pattern: row.trigger_pattern || '',
+      confidence_threshold: row.confidence_threshold ?? 0.7,
+      transfer_to_skill_id: row.transfer_to_skill_id || undefined,
+      transfer_to: row.transfer_to || undefined,
+      max_duration_sec: row.max_duration_sec ?? 120,
+      overflow_check_llm: row.overflow_check_llm === true,
+      version: row.version ?? 1,
+    })
+    setOpen(true)
+  }
+
+  // ===== 保存：新建走 POST /db/skills，编辑走 PUT /db/skills/{id} =====
+  const submit = async () => {
+    if (!base) return
+    let values: SkillForm
+    try {
+      values = await form.validateFields()
+    } catch {
+      return
+    }
+
+    const payload = (id: string, version: number) => ({
+      skill_id: id,
+      // skills.tenant_id 是 *string，后端 injectTenantID 只处理值类型字段，这里显式带上
+      tenant_id: tenantId || null,
+      name: (values.name || '').trim(),
+      display_name: (values.display_name || '').trim() || (values.name || '').trim(),
+      version,
+      description: values.description || '',
+      category: values.category,
+      system_prompt: values.system_prompt || '',
+      trigger_words: values.trigger_words || [],
+      trigger_pattern: values.trigger_pattern || null,
+      overflow_check_llm: !!values.overflow_check_llm,
+      transfer_to: values.transfer_to || null,
+      transfer_to_skill_id: values.transfer_to_skill_id || null,
+      confidence_threshold: values.confidence_threshold ?? 0.7,
+      priority: values.priority ?? 50,
+      max_duration_sec: values.max_duration_sec ?? 120,
+      enabled: !!values.enabled,
+    })
+
+    setSaving(true)
+    try {
+      if (editing) {
+        const nextVersion = (editing.version ?? 1) + 1
+        await api.put(`${base}/skills/${encodeURIComponent(editing.skill_id)}`, payload(editing.skill_id, nextVersion))
+        message.success(`技能已保存（v${nextVersion}）`)
+      } else {
+        const id = `skill-${Date.now().toString(36)}`
+        await api.post(`${base}/skills`, payload(id, 1))
+        message.success('技能已创建')
+      }
+      setOpen(false)
+      setEditing(null)
+      await load()
+    } catch (e) {
+      message.error((e as Error).message || '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const remove = (row: SkillRow) => {
+    modal.confirm({
+      title: `删除技能「${row.display_name || row.name}」？`,
+      content: `删除后不可恢复（skill_id: ${row.skill_id}）。若已被场景引用，请先调整场景绑定。`,
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await api.del(`${base}/skills/${encodeURIComponent(row.skill_id)}`)
+          message.success('已删除')
+          if (editing?.skill_id === row.skill_id) {
+            setOpen(false)
+            setEditing(null)
+          }
+          await load()
+        } catch (e) {
+          message.error((e as Error).message || '删除失败')
+        }
+      },
+    })
+  }
+
+  const columns: ColumnsType<SkillRow> = [
+    {
+      title: '技能',
+      dataIndex: 'display_name',
+      render: (_: unknown, row) => (
+        <div>
+          <div style={{ fontWeight: 600 }}>{row.display_name || row.name}</div>
+          <div className="muted">{row.description || '—'}</div>
+        </div>
+      ),
+    },
+    {
+      title: '技能 ID',
+      dataIndex: 'skill_id',
+      width: 160,
+      render: (_: unknown, row) => <span className="mono">{row.skill_id}</span>,
+    },
+    {
+      title: '分类',
+      dataIndex: 'category',
+      width: 110,
+      render: (_: unknown, row) => <Tag color="purple">{labelOf(CATEGORY_OPTIONS, row.category)}</Tag>,
+    },
+    {
+      title: '触发词',
+      dataIndex: 'trigger_words',
+      width: 200,
+      render: (_: unknown, row) => {
+        const words = row.trigger_words || []
+        if (!words.length) return <span className="muted">—</span>
+        return (
+          <Space size={4} wrap>
+            {words.slice(0, 3).map((w) => (
+              <Tag key={w}>{w}</Tag>
+            ))}
+            {words.length > 3 && <span className="muted">+{words.length - 3}</span>}
+          </Space>
+        )
+      },
+    },
+    {
+      title: '置信阈值',
+      dataIndex: 'confidence_threshold',
+      width: 100,
+      render: (_: unknown, row) => `${Math.round((row.confidence_threshold ?? 0.7) * 100)}%`,
+    },
+    {
+      title: '优先级',
+      dataIndex: 'priority',
+      width: 80,
+      render: (_: unknown, row) => row.priority ?? 50,
+    },
+    {
+      title: '版本',
+      dataIndex: 'version',
+      width: 80,
+      render: (_: unknown, row) => <Tag>v{row.version ?? 1}</Tag>,
+    },
+    {
+      title: '状态',
+      dataIndex: 'enabled',
+      width: 90,
+      render: (_: unknown, row) =>
+        row.enabled === false ? <Tag>停用</Tag> : <Tag color="green">启用</Tag>,
+    },
+    {
+      title: '更新时间',
+      dataIndex: 'updated_at',
+      width: 170,
+      render: (_: unknown, row) => <span className="muted">{fmtTime(row.updated_at)}</span>,
+    },
+    {
+      title: '操作',
+      width: 150,
+      render: (_: unknown, row) => (
+        <Space size={0}>
+          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
+            编辑
+          </Button>
+          <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(row)}>
+            删除
+          </Button>
+        </Space>
+      ),
+    },
+  ]
+
+  return (
+    <Card size="small" bordered={false}>
+      <Space wrap size={8} style={{ marginBottom: 12 }}>
+        <Input
+          allowClear
+          prefix={<SearchOutlined />}
+          placeholder="搜索当前页（名称 / 描述 / ID）"
+          style={{ width: 240 }}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <Select
+          allowClear
+          style={{ width: 150 }}
+          placeholder="全部分类"
+          value={category}
+          onChange={(v: string | undefined) => setCategory(v)}
+          options={CATEGORY_OPTIONS}
+        />
+        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
+          刷新
+        </Button>
+        <Button type="primary" icon={<PlusOutlined />} disabled={!base} onClick={openCreate}>
+          新建技能
+        </Button>
+        <span className="muted">分页与排序走服务端；分类与搜索只过滤当前页。</span>
+      </Space>
+
+      {!base && <Alert type="warning" showIcon message="当前没有可用租户，请先在右上角选择租户" style={{ marginBottom: 12 }} />}
+      {err && <Alert type="error" showIcon message={`加载失败：${err}`} style={{ marginBottom: 12 }} />}
+
+      <Table<SkillRow>
+        size="small"
+        rowKey="skill_id"
+        loading={loading}
+        columns={columns}
+        dataSource={filtered}
+        locale={{
+          emptyText: <Empty description={search || category ? '当前页没有匹配的技能' : '暂无技能，点击「新建技能」创建'} />,
+        }}
+        pagination={{
+          current: page,
+          pageSize,
+          total,
+          showSizeChanger: true,
+          pageSizeOptions: [10, 20, 50, 100],
+          showTotal: (t) => `共 ${t} 条技能`,
+          onChange: (p, ps) => {
+            setPage(ps === pageSize ? p : 1)
+            setPageSize(ps)
+          },
+        }}
+      />
+
+      <Drawer
+        open={open}
+        width={720}
+        forceRender
+        title={editing ? `编辑技能 · ${editing.display_name || editing.name}` : '新建技能'}
+        onClose={() => setOpen(false)}
+        extra={
+          <Space>
+            <Button onClick={() => setOpen(false)}>取消</Button>
+            <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={() => void submit()}>
+              保存
+            </Button>
+          </Space>
+        }
+      >
+        <Form form={form} layout="vertical" size="small">
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="display_name" label="技能名称" rules={[{ required: true, message: '请输入技能名称' }]}>
+                <Input maxLength={128} placeholder="例如：退款售后" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item
+                name="name"
+                label="技能标识 (name)"
+                rules={[{ required: true, message: '请输入技能标识' }]}
+                extra="英文唯一标识"
+              >
+                <Input maxLength={128} placeholder="refund_skill" />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Form.Item name="description" label="技能描述">
+            <Input.TextArea rows={2} maxLength={512} placeholder="这个技能做什么" />
+          </Form.Item>
+
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="category" label="技能分类" rules={[{ required: true, message: '请选择分类' }]}>
+                <Select options={CATEGORY_OPTIONS} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="priority" label="优先级" extra="数值越大越优先被匹配">
+                <InputNumber min={0} max={100} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Divider orientation="left" plain>
+            角色设定
+          </Divider>
+
+          <Form.Item
+            name="system_prompt"
+            label="System Prompt · AI 角色设定与行为指令"
+            rules={[{ required: true, message: '请输入 System Prompt' }]}
+            extra="用 Markdown 组织：角色 / 职责 / 风格 / 禁区；支持 {customer_name} 等模板变量"
+          >
+            <Input.TextArea rows={10} className="mono" placeholder={DEFAULT_PROMPT} />
+          </Form.Item>
+
+          <Divider orientation="left" plain>
+            触发词库
+          </Divider>
+
+          <Form.Item name="trigger_words" label="关键词触发" extra="输入后回车添加；客户说到任一关键词即激活此技能（OR 匹配）">
+            <Select mode="tags" tokenSeparators={[',', '，']} placeholder="添加触发词" notFoundContent={null} />
+          </Form.Item>
+
+          <Form.Item name="trigger_pattern" label="正则触发 (trigger_pattern)" extra="高级模式：PREG 正则，匹配客户原始转写文本">
+            <Input className="mono" placeholder="例如：我.{0,3}退.{0,3}款|我.{0,3}要.{0,3}投诉" />
+          </Form.Item>
+
+          <Divider orientation="left" plain>
+            对话控制
+          </Divider>
+
+          <Form.Item name="confidence_threshold" label="置信度阈值" extra="AI 意图识别置信度低于此值时不切换到此技能">
+            <Slider min={0} max={1} step={0.05} tooltip={{ formatter: (v) => `${Math.round((v ?? 0) * 100)}%` }} />
+          </Form.Item>
+
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="transfer_to_skill_id" label="溢出转技能" extra="本技能连续多轮无法回答时溢出到该技能">
+                <Select allowClear showSearch optionFilterProp="label" placeholder="不溢出" options={otherSkillOptions} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="transfer_to" label="溢出转人工" extra="触发溢出时的最终去向">
+                <Select allowClear placeholder="不转人工" options={TRANSFER_OPTIONS} />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Form.Item name="max_duration_sec" label="最大持续时长（秒）" extra="技能最长执行时间，超时自动转入下一节点">
+            <InputNumber min={10} max={1800} style={{ width: '100%' }} />
+          </Form.Item>
+
+          <Divider orientation="left" plain>
+            高级参数
+          </Divider>
+
+          <Form.Item name="overflow_check_llm" label="AI 溢出检测" valuePropName="checked" extra="开启后由 AI 判断当前对话是否应离开此技能">
+            <Switch checkedChildren="开" unCheckedChildren="关" />
+          </Form.Item>
+
+          <Form.Item name="enabled" label="启用此技能" valuePropName="checked">
+            <Switch checkedChildren="启用" unCheckedChildren="停用" />
+          </Form.Item>
+
+          <Form.Item name="version" label="版本号" extra="保存时自动 +1">
+            <InputNumber min={1} style={{ width: '100%' }} disabled />
+          </Form.Item>
+        </Form>
+      </Drawer>
+    </Card>
+  )
+}

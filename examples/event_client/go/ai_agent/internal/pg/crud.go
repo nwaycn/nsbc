@@ -709,16 +709,18 @@ func AllTableMetas() map[string]TableMeta {
 		// ===== MODULE 5: 外呼任务/调度 =====
 		"campaigns": {
 			TableName: "campaigns", DisplayName: "呼叫任务", Module: "外呼任务", PKColumn: "campaign_id", IDKind: IDKindString, TenantColumn: "tenant_id",
-			SelectCols: []string{"campaign_id", "tenant_id", "name", "display_name", "scenario_id", "line_group",
-				"concurrent_limit", "caller_id", "caller_id_pool", "status", "priority", "total_count", "dialed_count",
-				"connected_count", "success_count", "failure_count", "answer_rate", "intent_a", "intent_b", "intent_c",
-				"intent_d", "intent_e", "time_window_start", "time_window_end", "voicemail_strategy", "scheduled_at",
+			SelectCols: []string{"campaign_id", "tenant_id", "name", "display_name", "scenario_id", "flow_template_id",
+				"number_group_id", "line_group", "concurrent_limit", "caller_id", "caller_id_pool", "status", "priority",
+				"total_count", "dialed_count", "connected_count", "success_count", "failure_count", "answer_rate",
+				"intent_a", "intent_b", "intent_c", "intent_d", "intent_e", "time_window_start", "time_window_end",
+				"voicemail_strategy", "dnc_enabled", "retry_max_attempts", "retry_intervals_min", "scheduled_at",
 				"started_at", "finished_at", "created_by_user_id", "created_at", "updated_at"},
-			WriteCols: []string{"tenant_id", "name", "display_name", "scenario_id", "line_group", "concurrent_limit",
-				"caller_id", "caller_id_pool", "status", "priority", "total_count", "dialed_count", "connected_count",
-				"success_count", "failure_count", "answer_rate", "intent_a", "intent_b", "intent_c", "intent_d",
-				"intent_e", "time_window_start", "time_window_end", "voicemail_strategy", "scheduled_at", "started_at",
-				"finished_at", "created_by_user_id"},
+			WriteCols: []string{"tenant_id", "name", "display_name", "scenario_id", "flow_template_id", "number_group_id",
+				"line_group", "concurrent_limit", "caller_id", "caller_id_pool", "status", "priority", "total_count",
+				"dialed_count", "connected_count", "success_count", "failure_count", "answer_rate", "intent_a",
+				"intent_b", "intent_c", "intent_d", "intent_e", "time_window_start", "time_window_end",
+				"voicemail_strategy", "dnc_enabled", "retry_max_attempts", "retry_intervals_min", "scheduled_at",
+				"started_at", "finished_at", "created_by_user_id"},
 		},
 		"campaign_schedules": {
 			TableName: "campaign_schedules", DisplayName: "任务调度", Module: "外呼任务", PKColumn: "schedule_id", IDKind: IDKindString, TenantColumn: "",
@@ -906,6 +908,50 @@ func AllTableMetas() map[string]TableMeta {
 			TableName: "configs", DisplayName: "系统配置", Module: "系统配置", PKColumn: "config_key", IDKind: IDKindString, TenantColumn: "",
 			SelectCols: []string{"config_key", "config_value", "description", "category", "sensitive", "updated_at"},
 			WriteCols:  []string{"config_value", "description", "category", "sensitive"},
+		},
+
+		// ===== MODULE 11: 话术编排（M1）=====
+		"flow_templates": {
+			TableName: "flow_templates", DisplayName: "话术模板", Module: "话术编排", PKColumn: "template_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			SelectCols: []string{"template_id", "tenant_id", "name", "description", "entry_node", "root_id",
+				"status", "version", "globals_json", "node_count", "created_at", "updated_at", "deleted_at"},
+			WriteCols: []string{"tenant_id", "name", "description", "entry_node", "root_id",
+				"status", "version", "globals_json", "node_count"},
+		},
+		"flow_nodes": {
+			TableName: "flow_nodes", DisplayName: "话术节点", Module: "话术编排", PKColumn: "node_id", IDKind: IDKindInt64, TenantColumn: "",
+			SelectCols: []string{"node_id", "template_id", "node_key", "node_seq", "name", "description",
+				"node_type", "scene", "mode", "b_interrupt", "adjust_keyword", "min_speak_ms", "min_pause_ms",
+				"max_waiting_ms", "max_recording_ms", "gain", "retry", "action_json", "fallback_json",
+				"position_x", "position_y", "disabled", "created_at", "updated_at"},
+			WriteCols: []string{"template_id", "node_key", "node_seq", "name", "description",
+				"node_type", "scene", "mode", "b_interrupt", "adjust_keyword", "min_speak_ms", "min_pause_ms",
+				"max_waiting_ms", "max_recording_ms", "gain", "retry", "action_json", "fallback_json",
+				"position_x", "position_y", "disabled"},
+		},
+		"flow_node_contents": {
+			TableName: "flow_node_contents", DisplayName: "节点内容段", Module: "话术编排", PKColumn: "content_id", IDKind: IDKindInt64, TenantColumn: "",
+			SelectCols: []string{"content_id", "node_id", "seq", "ctype", "text", "audio_path", "speech_rate", "created_at"},
+			WriteCols:  []string{"node_id", "seq", "ctype", "text", "audio_path", "speech_rate"},
+		},
+		"flow_node_keys": {
+			TableName: "flow_node_keys", DisplayName: "节点关键词", Module: "话术编排", PKColumn: "key_id", IDKind: IDKindInt64, TenantColumn: "",
+			SelectCols: []string{"key_id", "node_id", "match_re", "goto_key", "weight", "created_at"},
+			WriteCols:  []string{"node_id", "match_re", "goto_key", "weight"},
+		},
+		"route_rules": {
+			TableName: "route_rules", DisplayName: "呼入路由", Module: "话术编排", PKColumn: "route_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
+			SelectCols: []string{"route_id", "tenant_id", "match_re", "detail_name", "route_name", "template_id",
+				"backend_name", "priority", "enabled", "nsbc_tenant_id", "nsbc_rule_id", "sync_status",
+				"last_error", "created_at", "updated_at"},
+			WriteCols: []string{"tenant_id", "match_re", "detail_name", "route_name", "template_id",
+				"backend_name", "priority", "enabled", "nsbc_tenant_id", "nsbc_rule_id", "sync_status",
+				"last_error"},
+		},
+		"number_groups": {
+			TableName: "number_groups", DisplayName: "号码组", Module: "号码管理", PKColumn: "group_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			SelectCols: []string{"group_id", "tenant_id", "name", "description", "created_at", "updated_at"},
+			WriteCols:  []string{"tenant_id", "name", "description"},
 		},
 	}
 }
