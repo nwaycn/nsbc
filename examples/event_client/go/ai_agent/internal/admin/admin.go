@@ -36,6 +36,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +71,30 @@ type Services struct {
 	BadcaseAggregate func(ctx context.Context, tenantID string, since time.Duration) ([]map[string]any, error)
 	LLMChat         func(ctx context.Context, systemPrompt, userText string) (string, error)
 	PgPool          *pgxpool.Pool // 供 NewDBRoutes 注册 51 张表的 PG CRUD 路由
+	// NSBC — 中继管理代理（nil 表示未配置 NSBC_BASE / NSBC_EXT_KEY）
+	NSBC interface {
+		ListTrunks(ctx context.Context, tenantID int64) ([]TrunkLite, error)
+		CreateTrunk(ctx context.Context, t *TrunkLite) (*TrunkLite, error)
+		UpdateTrunk(ctx context.Context, id int64, t *TrunkLite) (*TrunkLite, error)
+		DeleteTrunk(ctx context.Context, id int64) error
+		ReloadTrunks(ctx context.Context) error
+	}
+}
+
+// TrunkLite — admin 层用的中继结构（避免直接 import nsbc 包）
+type TrunkLite struct {
+	ID          int64  `json:"id"`
+	TenantID    int64  `json:"tenant_id"`
+	Name        string `json:"name"`
+	GatewayName string `json:"gateway_name"`
+	ProfileName string `json:"profile_name"`
+	Kind        string `json:"kind"`
+	Host        string `json:"host"`
+	Port        int64  `json:"port"`
+	Weight      int64  `json:"weight"`
+	Priority    int64  `json:"priority"`
+	MaxChannels int64  `json:"max_channels"`
+	Enabled     bool   `json:"enabled"`
 }
 
 // =============================================================================
@@ -594,6 +619,97 @@ func NewRouter(svc *Services) *gin.Engine {
 			// 线路状态（占位，真实实现需要 linegroup.Manager）
 			tenants.GET("/line-status", func(c *gin.Context) {
 				c.JSON(200, gin.H{"tenant_id": c.Param("tenant_id")})
+			})
+
+			// =================================================================
+			// NSBC 中继管理代理（透传 NSBC web 的 trunk CRUD API）
+			//   GET    /line/trunks           — 拉列表
+			//   POST   /line/trunks           — 新建
+			//   PUT    /line/trunks/:id       — 更新
+			//   DELETE /line/trunks/:id       — 删除
+			//   POST   /line/trunks/reload    — 触发 NSBC 重载
+			// =================================================================
+			tenants.GET("/line/trunks", func(c *gin.Context) {
+				if svc.NSBC == nil {
+					c.JSON(503, gin.H{"error": "nsbc_not_configured", "hint": "请配置 NSBC_BASE / NSBC_EXT_KEY 环境变量"})
+					return
+				}
+				tidStr := c.Param("tenant_id")
+				tid, err := strconv.ParseInt(tidStr, 10, 64)
+				if err != nil {
+					c.JSON(400, gin.H{"error": "invalid_tenant_id"})
+					return
+				}
+				items, err := svc.NSBC.ListTrunks(c.Request.Context(), tid)
+				if err != nil {
+					c.JSON(502, gin.H{"error": "list_trunks_failed", "detail": err.Error()})
+					return
+				}
+				c.JSON(200, gin.H{"items": items, "total": len(items)})
+			})
+
+			tenants.POST("/line/trunks", func(c *gin.Context) {
+				if svc.NSBC == nil {
+					c.JSON(503, gin.H{"error": "nsbc_not_configured"})
+					return
+				}
+				var body TrunkLite
+				if err := c.ShouldBindJSON(&body); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				tid, _ := strconv.ParseInt(c.Param("tenant_id"), 10, 64)
+				body.TenantID = tid
+				out, err := svc.NSBC.CreateTrunk(c.Request.Context(), &body)
+				if err != nil {
+					c.JSON(502, gin.H{"error": "create_trunk_failed", "detail": err.Error()})
+					return
+				}
+				c.JSON(200, out)
+			})
+
+			tenants.PUT("/line/trunks/:id", func(c *gin.Context) {
+				if svc.NSBC == nil {
+					c.JSON(503, gin.H{"error": "nsbc_not_configured"})
+					return
+				}
+				id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+				var body TrunkLite
+				if err := c.ShouldBindJSON(&body); err != nil {
+					c.JSON(400, gin.H{"error": err.Error()})
+					return
+				}
+				out, err := svc.NSBC.UpdateTrunk(c.Request.Context(), id, &body)
+				if err != nil {
+					c.JSON(502, gin.H{"error": "update_trunk_failed", "detail": err.Error()})
+					return
+				}
+				c.JSON(200, out)
+			})
+
+			tenants.DELETE("/line/trunks/:id", func(c *gin.Context) {
+				if svc.NSBC == nil {
+					c.JSON(503, gin.H{"error": "nsbc_not_configured"})
+					return
+				}
+				id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+				if err := svc.NSBC.DeleteTrunk(c.Request.Context(), id); err != nil {
+					c.JSON(502, gin.H{"error": "delete_trunk_failed", "detail": err.Error()})
+					return
+				}
+				c.JSON(200, gin.H{"deleted": id})
+			})
+
+			tenants.POST("/line/trunks/reload", func(c *gin.Context) {
+				if svc.NSBC == nil {
+					c.JSON(503, gin.H{"error": "nsbc_not_configured"})
+					return
+				}
+				if err := svc.NSBC.ReloadTrunks(c.Request.Context()); err != nil {
+					c.JSON(502, gin.H{"error": "reload_failed", "detail": err.Error()})
+					return
+				}
+				c.JSON(200, gin.H{"reloaded": true})
 			})
 
 			// =================================================================

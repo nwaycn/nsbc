@@ -353,7 +353,7 @@ export default function Lines() {
     setTrunkLoading(true)
     setTrunkErr('')
     try {
-      const res = await api.get<unknown>(`${tenantBase(tenantId)}/line/available-trunks`)
+      const res = await api.get<unknown>(`${tenantBase(tenantId)}/line/trunks`)
       setTrunks(normAvailableTrunks(res))
     } catch (e) {
       setTrunks([])
