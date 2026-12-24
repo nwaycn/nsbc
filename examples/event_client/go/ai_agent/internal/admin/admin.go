@@ -82,8 +82,9 @@ type Services struct {
 }
 
 // TrunkLite — admin 层用的中继结构（避免直接 import nsbc 包）
+// ID 用指针：POST 创建时不传 id（让 DB 自增）
 type TrunkLite struct {
-	ID          int64  `json:"id"`
+	ID          *int64 `json:"id,omitempty"`
 	TenantID    int64  `json:"tenant_id"`
 	Name        string `json:"name"`
 	GatewayName string `json:"gateway_name"`
@@ -95,6 +96,32 @@ type TrunkLite struct {
 	Priority    int64  `json:"priority"`
 	MaxChannels int64  `json:"max_channels"`
 	Enabled     bool   `json:"enabled"`
+}
+
+// TrunkAdapter — 把 nsbc.Client 适配成 Services.NSBC interface
+// 避免 admin 包直接 import nsbc（循环依赖）
+type TrunkAdapter struct {
+	ListFn   func(ctx context.Context, tenantID int64) ([]TrunkLite, error)
+	CreateFn func(ctx context.Context, t *TrunkLite) (*TrunkLite, error)
+	UpdateFn func(ctx context.Context, id int64, t *TrunkLite) (*TrunkLite, error)
+	DeleteFn func(ctx context.Context, id int64) error
+	ReloadFn func(ctx context.Context) error
+}
+
+func (a *TrunkAdapter) ListTrunks(ctx context.Context, tenantID int64) ([]TrunkLite, error) {
+	return a.ListFn(ctx, tenantID)
+}
+func (a *TrunkAdapter) CreateTrunk(ctx context.Context, t *TrunkLite) (*TrunkLite, error) {
+	return a.CreateFn(ctx, t)
+}
+func (a *TrunkAdapter) UpdateTrunk(ctx context.Context, id int64, t *TrunkLite) (*TrunkLite, error) {
+	return a.UpdateFn(ctx, id, t)
+}
+func (a *TrunkAdapter) DeleteTrunk(ctx context.Context, id int64) error {
+	return a.DeleteFn(ctx, id)
+}
+func (a *TrunkAdapter) ReloadTrunks(ctx context.Context) error {
+	return a.ReloadFn(ctx)
 }
 
 // =============================================================================
@@ -634,11 +661,11 @@ func NewRouter(svc *Services) *gin.Engine {
 					c.JSON(503, gin.H{"error": "nsbc_not_configured", "hint": "请配置 NSBC_BASE / NSBC_EXT_KEY 环境变量"})
 					return
 				}
-				tidStr := c.Param("tenant_id")
-				tid, err := strconv.ParseInt(tidStr, 10, 64)
-				if err != nil {
-					c.JSON(400, gin.H{"error": "invalid_tenant_id"})
-					return
+				// ai_agent 的 tenant_id 是字符串（acme），NSBC 的 tenant_id 是数字（1）
+				// 简单映射：默认用 1（NSBC 目前只有一个租户）
+				tid := int64(1)
+				if v, err := strconv.ParseInt(c.Param("tenant_id"), 10, 64); err == nil {
+					tid = v
 				}
 				items, err := svc.NSBC.ListTrunks(c.Request.Context(), tid)
 				if err != nil {
@@ -658,7 +685,10 @@ func NewRouter(svc *Services) *gin.Engine {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
-				tid, _ := strconv.ParseInt(c.Param("tenant_id"), 10, 64)
+				tid := int64(1)
+				if v, err := strconv.ParseInt(c.Param("tenant_id"), 10, 64); err == nil {
+					tid = v
+				}
 				body.TenantID = tid
 				out, err := svc.NSBC.CreateTrunk(c.Request.Context(), &body)
 				if err != nil {

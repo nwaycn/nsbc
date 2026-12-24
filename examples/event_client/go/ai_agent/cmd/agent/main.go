@@ -42,6 +42,7 @@ import (
 	"event_client/ai_agent/internal/daemon"
 	"event_client/ai_agent/internal/intent"
 	"event_client/ai_agent/internal/linegroup"
+	"event_client/ai_agent/internal/nsbc"
 	"event_client/ai_agent/internal/pg"
 	"event_client/ai_agent/internal/provider"
 	"event_client/ai_agent/internal/session"
@@ -72,8 +73,8 @@ func main() {
 	jwtSecret := flag.String("jwt-secret", os.Getenv("AGENT_JWT_SECRET"), "JWT signing secret (>=32 bytes)")
 	configDir := flag.String("config-dir", "./config/tenants", "tenant yaml config dir")
 	httpListen := flag.String("http-listen", ":8080", "Admin API listen address")
-	nsbcAPIBase := flag.String("nsbc-api-base", "https://127.0.0.1:443", "nsbc-web API base")
-	nsbcAPIToken := flag.String("nsbc-api-token", "", "nsbc-web API key (external)")
+	nsbcAPIBase := flag.String("nsbc-api-base", env("NSBC_BASE", "https://127.0.0.1:443"), "nsbc-web API base")
+	nsbcAPIToken := flag.String("nsbc-api-token", os.Getenv("NSBC_EXT_KEY"), "nsbc-web API key (external)")
 	asrDriver := flag.String("asr", "mock", "ASR driver: mock|nway|ollama")
 	asrAddr := flag.String("asr-addr", "localhost:8888", "ASR TCP/HTTP addr")
 	llmDriver := flag.String("llm", "mock", "LLM driver: mock|ollama|openai")
@@ -386,6 +387,48 @@ func main() {
 				"tenants":   tm.ListTenantIDs(),
 			}
 		},
+	}
+
+	// === 注入 NSBC 中继管理代理（配了 NSBC_BASE + NSBC_EXT_KEY 才启用）===
+	if *nsbcAPIBase != "" && *nsbcAPIToken != "" {
+		nsbcClient := nsbc.NewClient(*nsbcAPIBase, *nsbcAPIToken)
+		// adapter：nsbc.Trunk → admin.TrunkLite（类型转换）
+		svcs.NSBC = &admin.TrunkAdapter{
+			ListFn: func(ctx context.Context, tid int64) ([]admin.TrunkLite, error) {
+				items, err := nsbcClient.ListTrunks(ctx, tid)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]admin.TrunkLite, 0, len(items))
+				for _, t := range items {
+					out = append(out, admin.TrunkLite(t))
+				}
+				return out, nil
+			},
+			CreateFn: func(ctx context.Context, t *admin.TrunkLite) (*admin.TrunkLite, error) {
+				created, err := nsbcClient.CreateTrunk(ctx, (*nsbc.Trunk)(t))
+				if err != nil {
+					return nil, err
+				}
+				out := admin.TrunkLite(*created)
+				return &out, nil
+			},
+			UpdateFn: func(ctx context.Context, id int64, t *admin.TrunkLite) (*admin.TrunkLite, error) {
+				updated, err := nsbcClient.UpdateTrunk(ctx, id, (*nsbc.Trunk)(t))
+				if err != nil {
+					return nil, err
+				}
+				out := admin.TrunkLite(*updated)
+				return &out, nil
+			},
+			DeleteFn: func(ctx context.Context, id int64) error {
+				return nsbcClient.DeleteTrunk(ctx, id)
+			},
+			ReloadFn: func(ctx context.Context) error {
+				return nsbcClient.ReloadTrunks(ctx)
+			},
+		}
+		slog.Info("NSBC trunk proxy enabled", "base", *nsbcAPIBase)
 	}
 
 	// === 对话观察台 SSE 实时数据源 ===

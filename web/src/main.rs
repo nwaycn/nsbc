@@ -215,6 +215,12 @@ fn ext_router<C: CoreApi + Clone + 'static>(st: Arc<AppState<C>>) -> Router {
     // 函数签名 -> Router（默认 Router<()>）靠隐式转换匹配 api_router 同模式
     Router::new()
         .merge(routes::ext::router::<C>())
+        // REQ-AI-ROUTE-001: 同一套 dialplan handler 以 ext_key 鉴权暴露给 AI Agent，
+        // 使其无需 Web UI JWT（登录强制验证码）即可自动同步呼入路由规则。
+        // handler 不依赖 JWT claims，仅复用 State/body，逻辑零改动。
+        .merge(routes::dialplan_rules::router::<C>())
+        // REQ-AI-LINE-001: 中继列表以 ext_key 暴露，供 AI Agent 线路组页面勾选绑定。
+        .merge(routes::trunks::router::<C>())
         .layer(axmw::from_fn_with_state(st.clone(), middleware::ext_key::require_ext_key::<C>))
         .layer(axmw::from_fn_with_state(st.clone(), middleware::ratelimit::enforce::<C>))
         .with_state(st)
