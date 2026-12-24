@@ -27,7 +27,9 @@ import {
   ReloadOutlined,
   SaveOutlined,
   SearchOutlined,
+  ApartmentOutlined,
 } from '@ant-design/icons'
+import { Link } from 'react-router-dom'
 import { api, dbBase, qs } from '../lib/api'
 import { useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
@@ -392,6 +394,18 @@ export default function Scenes() {
       render: (_: unknown, row) => <Tag color="blue">{labelOf(KIND_OPTIONS, row.kind)}</Tag>,
     },
     {
+      title: '业务分类',
+      key: 'biz',
+      width: 140,
+      render: (_: unknown, row) => (
+        <span>
+          {row.biz_category ? <Tag color="geekblue">{row.biz_category}</Tag> : null}
+          {row.biz_grade ? <Tag color="purple">{row.biz_grade}</Tag> : null}
+          {!row.biz_category && !row.biz_grade ? <span className="muted">未分类</span> : null}
+        </span>
+      ),
+    },
+    {
       title: '通话模式',
       dataIndex: 'mode',
       width: 130,
@@ -418,12 +432,17 @@ export default function Scenes() {
     },
     {
       title: '操作',
-      width: 150,
+      width: 220,
       render: (_: unknown, row) => (
         <Space size={0}>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
             编辑
           </Button>
+          <Link to={`/flow-editor?scenario=${row.scenario_id}`}>
+            <Button type="link" size="small" icon={<ApartmentOutlined />}>
+              编排
+            </Button>
+          </Link>
           <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(row)}>
             删除
           </Button>
