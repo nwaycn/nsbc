@@ -28,6 +28,8 @@ import {
   SaveOutlined,
   SearchOutlined,
   ApartmentOutlined,
+  BookOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { api, dbBase, qs } from '../lib/api'
@@ -60,6 +62,8 @@ interface ScenarioRow {
   biz_category?: string | null
   /** 业务细分（小学二年级/初中三年级...） */
   biz_grade?: string | null
+  /** 绑定的流程图模板 ID（FlowEditor 自动创建后回填） */
+  flow_template_id?: number | null
   enabled?: boolean | null
   created_at?: string | null
   updated_at?: string | null
@@ -169,6 +173,9 @@ export default function Scenes() {
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
   const [search, setSearch] = useState('')
+  const [kindFilter, setKindFilter] = useState<string | undefined>(undefined)
+  const [bizFilter, setBizFilter] = useState<string | undefined>(undefined)
+  const [statusFilter, setStatusFilter] = useState<'enabled' | 'disabled' | undefined>(undefined)
 
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<ScenarioRow | null>(null)
@@ -226,11 +233,26 @@ export default function Scenes() {
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
-    if (!q) return rows
-    return rows.filter((r) =>
-      `${r.display_name || ''} ${r.name || ''} ${r.description || ''} ${r.scenario_id}`.toLowerCase().includes(q),
-    )
-  }, [rows, search])
+    return rows.filter((r) => {
+      if (kindFilter && r.kind !== kindFilter) return false
+      if (bizFilter && r.biz_category !== bizFilter) return false
+      if (statusFilter === 'enabled' && r.enabled === false) return false
+      if (statusFilter === 'disabled' && r.enabled !== false) return false
+      if (!q) return true
+      return `${r.display_name || ''} ${r.name || ''} ${r.description || ''} ${r.scenario_id} ${r.biz_category || ''} ${r.biz_grade || ''}`
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [rows, search, kindFilter, bizFilter, statusFilter])
+
+  /** 业务大类候选（当前页去重） */
+  const bizCategoryOptions = useMemo(() => {
+    const set = new Set<string>()
+    rows.forEach((r) => {
+      if (r.biz_category) set.add(r.biz_category)
+    })
+    return Array.from(set).map((v) => ({ value: v, label: v }))
+  }, [rows])
 
   // ===== 打开设计器 =====
   const openCreate = () => {
@@ -265,6 +287,8 @@ export default function Scenes() {
       mode: row.mode || 'outbound',
       default_line_group: row.default_line_group || undefined,
       knowledge_base_id: row.knowledge_base_id || undefined,
+      biz_category: row.biz_category || undefined,
+      biz_grade: row.biz_grade || undefined,
       greeting: row.greeting || '',
       enabled: row.enabled !== false,
       default_skill_id: row.default_skill_id || undefined,
@@ -319,6 +343,8 @@ export default function Scenes() {
       fallback_skill_id: values.fallback_skill_id || null,
       default_line_group: values.default_line_group || null,
       knowledge_base_id: values.knowledge_base_id || null,
+      biz_category: values.biz_category || null,
+      biz_grade: values.biz_grade || null,
       safety_config: safety,
       silence_timeout_sec: values.silence_timeout_sec ?? 30,
       max_turns: values.max_turns ?? 30,
@@ -412,6 +438,23 @@ export default function Scenes() {
       render: (_: unknown, row) => <Tag>{labelOf(MODE_OPTIONS, row.mode)}</Tag>,
     },
     {
+      title: '技能 / 知识库',
+      key: 'binds',
+      width: 170,
+      render: (_: unknown, row) => {
+        const bound = parseSkillBranches(row.skills)
+        const kbName = row.knowledge_base_id
+          ? kbOptions.find((o) => o.value === row.knowledge_base_id)?.label || row.knowledge_base_id
+          : ''
+        return (
+          <Space size={4} wrap>
+            <Tag color={bound.length ? 'orange' : 'default'}>技能 {bound.length}</Tag>
+            {kbName ? <Tag color="cyan">{kbName}</Tag> : <Tag>无知识库</Tag>}
+          </Space>
+        )
+      },
+    },
+    {
       title: '版本',
       dataIndex: 'version',
       width: 80,
@@ -432,12 +475,22 @@ export default function Scenes() {
     },
     {
       title: '操作',
-      width: 220,
+      width: 330,
       render: (_: unknown, row) => (
-        <Space size={0}>
+        <Space size={0} wrap>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
             编辑
           </Button>
+          <Link to={`/skills?scenario=${row.scenario_id}`}>
+            <Button type="link" size="small" icon={<ThunderboltOutlined />}>
+              技能
+            </Button>
+          </Link>
+          <Link to={`/knowledge?scenario=${row.scenario_id}`}>
+            <Button type="link" size="small" icon={<BookOutlined />}>
+              知识库
+            </Button>
+          </Link>
           <Link to={`/flow-editor?scenario=${row.scenario_id}`}>
             <Button type="link" size="small" icon={<ApartmentOutlined />}>
               编排
@@ -467,10 +520,37 @@ export default function Scenes() {
         <Input
           allowClear
           prefix={<SearchOutlined />}
-          placeholder="搜索当前页（名称 / 描述 / ID）"
+          placeholder="搜索当前页（名称 / 描述 / ID / 业务分类）"
           style={{ width: 260 }}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
+        />
+        <Select
+          allowClear
+          placeholder="业务类型"
+          style={{ width: 140 }}
+          value={kindFilter}
+          onChange={(v: string | undefined) => setKindFilter(v)}
+          options={KIND_OPTIONS}
+        />
+        <Select
+          allowClear
+          placeholder="业务大类"
+          style={{ width: 140 }}
+          value={bizFilter}
+          onChange={(v: string | undefined) => setBizFilter(v)}
+          options={bizCategoryOptions}
+        />
+        <Select
+          allowClear
+          placeholder="状态"
+          style={{ width: 110 }}
+          value={statusFilter}
+          onChange={(v: 'enabled' | 'disabled' | undefined) => setStatusFilter(v)}
+          options={[
+            { value: 'enabled', label: '启用' },
+            { value: 'disabled', label: '停用' },
+          ]}
         />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
           刷新
@@ -509,7 +589,7 @@ export default function Scenes() {
 
       <Drawer
         open={open}
-        width={760}
+        width="100%"
         forceRender
         title={editing ? `编辑场景 · ${editing.display_name || editing.name}` : '新建场景'}
         onClose={() => setOpen(false)}
@@ -522,6 +602,7 @@ export default function Scenes() {
           </Space>
         }
       >
+        <div style={{ maxWidth: 960, margin: '0 auto' }}>
         <Form form={form} layout="vertical" size="small">
           <Tabs
             activeKey={activeTab}
@@ -604,6 +685,35 @@ export default function Scenes() {
                       </Col>
                     </Row>
 
+                    {/* 技能绑定：紧跟基本设置，方便几百个话术各自配技能 */}
+                    <Row gutter={12}>
+                      <Col span={12}>
+                        <Form.Item name="default_skill_id" label="默认技能" extra="新对话默认激活的技能，可被意图识别覆盖">
+                          {skillSelect('由 AI 自主决策')}
+                        </Form.Item>
+                      </Col>
+                      <Col span={12}>
+                        <Form.Item name="fallback_skill_id" label="兜底技能" extra="AI 无法回答或触发安全事件时使用">
+                          {skillSelect('默认安全兜底')}
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                    <Form.Item
+                      name="skill_branches"
+                      label="意图分支技能"
+                      extra="识别到对应意图时切换到该技能处理（最多 5 个）"
+                      rules={[{ max: 5, message: '最多绑定 5 个分支技能' }]}
+                    >
+                      <Select
+                        mode="multiple"
+                        allowClear
+                        optionFilterProp="label"
+                        placeholder="选择分支技能（最多 5 个）"
+                        options={skillOptions}
+                        maxTagCount={5}
+                      />
+                    </Form.Item>
+
                     <Form.Item
                       name="greeting"
                       label="开场问候"
@@ -615,44 +725,31 @@ export default function Scenes() {
                     <Form.Item name="enabled" label="启用此场景" valuePropName="checked">
                       <Switch checkedChildren="启用" unCheckedChildren="停用" />
                     </Form.Item>
-                  </>
-                ),
-              },
-              {
-                key: 'flow',
-                label: '话术流程',
-                forceRender: true,
-                children: (
-                  <>
-                    <Alert
-                      type="info"
-                      showIcon
-                      style={{ marginBottom: 12 }}
-                      message="流程：开场问候 → 默认技能 → 意图路由 → 安全兜底 → 结束技能"
-                      description="本页只做场景级技能绑定；节点级可视化编排请到「话术编排」页。"
-                    />
-                    <Form.Item name="default_skill_id" label="默认技能" extra="新对话默认激活的技能，可被意图识别覆盖">
-                      {skillSelect('由 AI 自主决策')}
-                    </Form.Item>
-                    <Form.Item name="fallback_skill_id" label="兜底技能" extra="AI 无法回答或触发安全事件时使用">
-                      {skillSelect('默认安全兜底')}
-                    </Form.Item>
-                    <Form.Item
-                      name="skill_branches"
-                      label="意图分支技能"
-                      extra="识别到对应意图时切换到该技能处理，按 skill_id 绑定"
-                    >
-                      <Select
-                        mode="multiple"
-                        allowClear
-                        optionFilterProp="label"
-                        placeholder="选择分支技能"
-                        options={skillOptions}
+
+                    {/* 编排入口：仅编辑已有场景时显示 */}
+                    {editing && (
+                      <Alert
+                        type="info"
+                        showIcon
+                        style={{ marginTop: 8 }}
+                        message="节点级流程图编排"
+                        description={
+                          <Space direction="vertical" size={4} style={{ marginTop: 4 }}>
+                            <span>开场白 → 每个节点说什么、客户说什么后跳到哪个节点，在拖拽画布完成。</span>
+                            <Link to={`/flow-editor?scenario=${editing.scenario_id}`}>
+                              <Button type="primary" ghost icon={<ApartmentOutlined />} size="small">
+                                打开流程图编排（{editing.flow_template_id ? '已绑定模板 #' + editing.flow_template_id : '自动创建'}）
+                              </Button>
+                            </Link>
+                          </Space>
+                        }
                       />
-                    </Form.Item>
+                    )}
+
                     <Alert
                       type="warning"
                       showIcon
+                      style={{ marginTop: 8 }}
                       message="安全约束"
                       description="敏感词拦截 / 涉政辱骂检测 / 转人工触发的详细规则配置在「质量监控」（boundary_events 表），此处仅做场景级引用。"
                     />
@@ -725,6 +822,7 @@ export default function Scenes() {
             ]}
           />
         </Form>
+        </div>
       </Drawer>
     </Card>
   )

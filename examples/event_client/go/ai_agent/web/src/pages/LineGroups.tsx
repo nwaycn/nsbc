@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Alert,
   App,
@@ -17,7 +17,7 @@ import {
   Typography,
 } from 'antd'
 import type { TableColumnsType } from 'antd'
-import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
+import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import { api, dbBase, qs, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
@@ -104,6 +104,8 @@ export default function LineGroups() {
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editing, setEditing] = useState<LineGroupRow | null>(null)
   const [saving, setSaving] = useState(false)
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'enabled' | 'disabled' | undefined>(undefined)
 
   /** 列表：服务端分页 */
   const loadGroups = useCallback(
@@ -151,6 +153,18 @@ export default function LineGroups() {
   useEffect(() => {
     void loadTrunks()
   }, [loadTrunks])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return rows.filter((r) => {
+      if (statusFilter === 'enabled' && r.enabled === false) return false
+      if (statusFilter === 'disabled' && r.enabled !== false) return false
+      if (!q) return true
+      return `${r.group_id} ${r.name || ''} ${r.route_group || ''} ${(r.trunk_ids || []).join(' ')}`
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [rows, search, statusFilter])
 
   const openCreate = () => {
     setEditing(null)
@@ -328,6 +342,27 @@ export default function LineGroups() {
         }
       >
         <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Space wrap size={8}>
+            <Input
+              allowClear
+              prefix={<SearchOutlined />}
+              placeholder="搜索线路组（名称 / 路由组 / 中继）"
+              style={{ width: 260 }}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <Select
+              allowClear
+              placeholder="状态"
+              style={{ width: 110 }}
+              value={statusFilter}
+              onChange={(v: 'enabled' | 'disabled' | undefined) => setStatusFilter(v)}
+              options={[
+                { value: 'enabled', label: '启用' },
+                { value: 'disabled', label: '停用' },
+              ]}
+            />
+          </Space>
           <Alert
             type="info"
             showIcon
@@ -346,7 +381,7 @@ export default function LineGroups() {
             size="small"
             rowKey="group_id"
             columns={columns}
-            dataSource={rows}
+            dataSource={filtered}
             loading={loading}
             scroll={{ x: 980 }}
             locale={{ emptyText: '暂无线路组，点击右上角「新建线路组」开始' }}

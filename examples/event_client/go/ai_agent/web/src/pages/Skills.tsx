@@ -4,6 +4,7 @@ import {
   App,
   Button,
   Card,
+  Checkbox,
   Col,
   Divider,
   Drawer,
@@ -21,13 +22,16 @@ import {
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
+  ArrowLeftOutlined,
   DeleteOutlined,
   EditOutlined,
+  LinkOutlined,
   PlusOutlined,
   ReloadOutlined,
   SaveOutlined,
   SearchOutlined,
 } from '@ant-design/icons'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api, dbBase, qs } from '../lib/api'
 import { useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
@@ -110,6 +114,27 @@ function labelOf(options: Option[], value?: string | null): string {
   return options.find((o) => o.value === value)?.label || value
 }
 
+/** scenarios.skills 是 JSONB：可能是字符串数组，也可能是 {skill_id} 对象数组 */
+function parseSkillIds(raw: unknown): string[] {
+  let arr: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw)
+    } catch {
+      arr = []
+    }
+  }
+  if (!Array.isArray(arr)) return []
+  const out: string[] = []
+  arr.forEach((item) => {
+    if (typeof item === 'string' && item) out.push(item)
+    else if (item && typeof item === 'object' && typeof (item as { skill_id?: unknown }).skill_id === 'string') {
+      out.push((item as { skill_id: string }).skill_id)
+    }
+  })
+  return out
+}
+
 function fmtTime(value?: string | null): string {
   if (!value) return '—'
   const d = new Date(value)
@@ -120,8 +145,11 @@ export default function Skills() {
   const tenantId = useTenantId()
   const { message, modal } = App.useApp()
   const [form] = Form.useForm<SkillForm>()
+  const [searchParams] = useSearchParams()
 
   const base = tenantId ? dbBase(tenantId) : ''
+  /** 场景上下文：从「场景管理」行的「技能」按钮进入时带 ?scenario=xxx */
+  const scenarioId = searchParams.get('scenario') || ''
 
   const [rows, setRows] = useState<SkillRow[]>([])
   const [total, setTotal] = useState(0)
@@ -131,6 +159,12 @@ export default function Skills() {
   const [err, setErr] = useState('')
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState<string | undefined>(undefined)
+  const [statusFilter, setStatusFilter] = useState<'enabled' | 'disabled' | undefined>(undefined)
+
+  /** 场景信息 + 已绑定技能集合（scenarios.skills JSONB） */
+  const [scenarioName, setScenarioName] = useState('')
+  const [boundIds, setBoundIds] = useState<string[]>([])
+  const [onlyBound, setOnlyBound] = useState(false)
 
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<SkillRow | null>(null)
@@ -160,14 +194,55 @@ export default function Skills() {
     void load()
   }, [load])
 
+  // ===== 场景上下文：读场景详情拿到已绑定技能 =====
+  useEffect(() => {
+    if (!base || !scenarioId) {
+      setScenarioName('')
+      setBoundIds([])
+      return
+    }
+    api
+      .get<{ scenario_id: string; name?: string | null; display_name?: string | null; skills?: unknown }>(
+        `${base}/scenarios/${encodeURIComponent(scenarioId)}`,
+      )
+      .then((sc) => {
+        setScenarioName(sc.display_name || sc.name || sc.scenario_id)
+        setBoundIds(parseSkillIds(sc.skills))
+      })
+      .catch(() => {
+        setScenarioName(scenarioId)
+        setBoundIds([])
+      })
+  }, [base, scenarioId])
+
+  /** 绑定/解绑：PATCH scenarios.skills */
+  const toggleBind = async (row: SkillRow) => {
+    if (!scenarioId) return
+    const next = boundIds.includes(row.skill_id)
+      ? boundIds.filter((id) => id !== row.skill_id)
+      : [...boundIds, row.skill_id]
+    try {
+      await api.patch(`${base}/scenarios/${encodeURIComponent(scenarioId)}`, { skills: next })
+      setBoundIds(next)
+      message.success(boundIds.includes(row.skill_id) ? '已解绑' : '已绑定到当前场景')
+    } catch (e) {
+      message.error((e as Error).message || '绑定失败')
+    }
+  }
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return rows.filter((r) => {
       if (category && r.category !== category) return false
+      if (statusFilter === 'enabled' && r.enabled === false) return false
+      if (statusFilter === 'disabled' && r.enabled !== false) return false
+      if (scenarioId && onlyBound && !boundIds.includes(r.skill_id)) return false
       if (!q) return true
-      return `${r.display_name || ''} ${r.name || ''} ${r.description || ''} ${r.skill_id}`.toLowerCase().includes(q)
+      return `${r.display_name || ''} ${r.name || ''} ${r.description || ''} ${r.skill_id} ${(r.trigger_words || []).join(' ')}`
+        .toLowerCase()
+        .includes(q)
     })
-  }, [rows, search, category])
+  }, [rows, search, category, statusFilter, scenarioId, onlyBound, boundIds])
 
   /** 溢出去向的技能候选：排除自己 */
   const otherSkillOptions = useMemo(
@@ -264,6 +339,16 @@ export default function Skills() {
       } else {
         const id = `skill-${Date.now().toString(36)}`
         await api.post(`${base}/skills`, payload(id, 1))
+        // 场景上下文中新建技能 → 自动绑定到该场景（上限 5）
+        if (scenarioId && boundIds.length < 5) {
+          try {
+            const next = [...boundIds, id]
+            await api.patch(`${base}/scenarios/${encodeURIComponent(scenarioId)}`, { skills: next })
+            setBoundIds(next)
+          } catch {
+            message.warning('技能已创建，但自动绑定到场景失败，请在列表里手动绑定')
+          }
+        }
         message.success('技能已创建')
       }
       setOpen(false)
@@ -372,27 +457,62 @@ export default function Skills() {
     },
     {
       title: '操作',
-      width: 150,
-      render: (_: unknown, row) => (
-        <Space size={0}>
-          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
-            编辑
-          </Button>
-          <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(row)}>
-            删除
-          </Button>
-        </Space>
-      ),
+      width: scenarioId ? 230 : 150,
+      render: (_: unknown, row) =>
+        scenarioId ? (
+          <Space size={0}>
+            {boundIds.includes(row.skill_id) ? (
+              <Button type="link" size="small" danger onClick={() => void toggleBind(row)}>
+                解绑
+              </Button>
+            ) : (
+              <Button type="link" size="small" icon={<LinkOutlined />} onClick={() => void toggleBind(row)}>
+                绑定
+              </Button>
+            )}
+            <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
+              编辑
+            </Button>
+            <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(row)}>
+              删除
+            </Button>
+          </Space>
+        ) : (
+          <Space size={0}>
+            <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
+              编辑
+            </Button>
+            <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(row)}>
+              删除
+            </Button>
+          </Space>
+        ),
     },
   ]
 
   return (
     <Card size="small" bordered={false}>
+      {scenarioId && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={
+            <span>
+              当前场景：<b>{scenarioName}</b>
+              <Link to="/scenes" style={{ marginLeft: 12 }}>
+                <ArrowLeftOutlined /> 返回场景管理
+              </Link>
+            </span>
+          }
+          description="话术技能随场景走：在这里绑定的技能会写入该场景的 skills 列表（最多 5 个）。默认技能/兜底技能请在场景编辑页设置。"
+        />
+      )}
       <Space wrap size={8} style={{ marginBottom: 12 }}>
         <Input
           allowClear
           prefix={<SearchOutlined />}
-          placeholder="搜索当前页（名称 / 描述 / ID）"
+          placeholder="搜索当前页（名称 / 描述 / ID / 触发词）"
           style={{ width: 240 }}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
@@ -405,13 +525,34 @@ export default function Skills() {
           onChange={(v: string | undefined) => setCategory(v)}
           options={CATEGORY_OPTIONS}
         />
+        <Select
+          allowClear
+          style={{ width: 110 }}
+          placeholder="状态"
+          value={statusFilter}
+          onChange={(v: 'enabled' | 'disabled' | undefined) => setStatusFilter(v)}
+          options={[
+            { value: 'enabled', label: '启用' },
+            { value: 'disabled', label: '停用' },
+          ]}
+        />
+        {scenarioId && (
+          <Checkbox checked={onlyBound} onChange={(e) => setOnlyBound(e.target.checked)}>
+            只看已绑定（{boundIds.length}）
+          </Checkbox>
+        )}
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
           刷新
         </Button>
-        <Button type="primary" icon={<PlusOutlined />} disabled={!base} onClick={openCreate}>
+        <Button
+          type="primary"
+          icon={<PlusOutlined />}
+          disabled={!base || (!!scenarioId && boundIds.length >= 5)}
+          onClick={openCreate}
+        >
           新建技能
         </Button>
-        <span className="muted">分页与排序走服务端；分类与搜索只过滤当前页。</span>
+        <span className="muted">分页与排序走服务端；其他条件只过滤当前页。</span>
       </Space>
 
       {!base && <Alert type="warning" showIcon message="当前没有可用租户，请先在右上角选择租户" style={{ marginBottom: 12 }} />}

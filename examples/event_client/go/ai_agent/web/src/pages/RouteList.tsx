@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Alert,
   App,
@@ -23,6 +23,7 @@ import {
   EditOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SearchOutlined,
   SyncOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons'
@@ -130,6 +131,8 @@ export default function RouteList() {
   const [editing, setEditing] = useState<RouteRule | null>(null)
   const [saving, setSaving] = useState(false)
   const [resyncingId, setResyncingId] = useState<number | null>(null)
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'enabled' | 'disabled' | undefined>(undefined)
 
   const [testOpen, setTestOpen] = useState(false)
   const [testInput, setTestInput] = useState('1001')
@@ -161,6 +164,19 @@ export default function RouteList() {
     },
     [tenantId],
   )
+
+  /** 本地过滤：关键词 + 启停状态 */
+  const filteredRules = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return rules.filter((r) => {
+      if (statusFilter === 'enabled' && r.enabled === false) return false
+      if (statusFilter === 'disabled' && r.enabled !== false) return false
+      if (!q) return true
+      return `${r.match_re || ''} ${r.detail_name || ''} ${r.route_name || ''} ${r.backend_name || ''} ${r.template_id}`
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [rules, search, statusFilter])
 
   /** 话术模板（下拉选项 + 列表展示模板名） */
   const loadTemplates = useCallback(async () => {
@@ -522,6 +538,27 @@ export default function RouteList() {
         }
       >
         <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Space wrap size={8}>
+            <Input
+              allowClear
+              prefix={<SearchOutlined />}
+              placeholder="搜索路由（号码 / 名称 / 后端 / 模板）"
+              style={{ width: 280 }}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <Select
+              allowClear
+              placeholder="状态"
+              style={{ width: 110 }}
+              value={statusFilter}
+              onChange={(v: 'enabled' | 'disabled' | undefined) => setStatusFilter(v)}
+              options={[
+                { value: 'enabled', label: '启用' },
+                { value: 'disabled', label: '停用' },
+              ]}
+            />
+          </Space>
           <Alert
             type="info"
             showIcon
@@ -533,7 +570,7 @@ export default function RouteList() {
             size="small"
             rowKey="route_id"
             columns={columns}
-            dataSource={rules}
+            dataSource={filteredRules}
             loading={loading}
             scroll={{ x: 1280 }}
             locale={{ emptyText: '暂无呼入路由，点击右上角「新增规则」开始' }}

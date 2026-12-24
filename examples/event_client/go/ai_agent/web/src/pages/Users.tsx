@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Alert,
   App,
   Button,
   Card,
   Drawer,
+  Empty,
   Form,
   Input,
   Select,
@@ -13,7 +14,14 @@ import {
   Tag,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
-import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
+import {
+  DeleteOutlined,
+  EditOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SaveOutlined,
+  SearchOutlined,
+} from '@ant-design/icons'
 import { api, qs } from '../lib/api'
 import { useAuth, useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
@@ -83,6 +91,9 @@ export default function Users() {
   const [rows, setRows] = useState<UserRow[]>([])
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
+  const [search, setSearch] = useState('')
+  const [roleFilter, setRoleFilter] = useState<string | undefined>(undefined)
+  const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined)
 
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<UserRow | null>(null)
@@ -108,6 +119,18 @@ export default function Users() {
   useEffect(() => {
     void load()
   }, [load])
+
+  const filteredUsers = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return rows.filter((r) => {
+      if (roleFilter && r.role !== roleFilter) return false
+      if (statusFilter && (r.status || 'active') !== statusFilter) return false
+      if (!q) return true
+      return `${r.username || ''} ${r.display_name || ''} ${r.email || ''} ${r.phone || ''} ${r.tenant_id || ''}`
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [rows, search, roleFilter, statusFilter])
 
   const openCreate = () => {
     setEditing(null)
@@ -256,6 +279,33 @@ export default function Users() {
   return (
     <Card size="small" bordered={false}>
       <Space wrap size={8} style={{ marginBottom: 12 }}>
+        <Input
+          allowClear
+          prefix={<SearchOutlined />}
+          placeholder="搜索用户（账号 / 姓名 / 邮箱 / 手机）"
+          style={{ width: 260 }}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <Select
+          allowClear
+          placeholder="角色"
+          style={{ width: 140 }}
+          value={roleFilter}
+          onChange={(v: string | undefined) => setRoleFilter(v)}
+          options={ROLE_OPTIONS}
+        />
+        <Select
+          allowClear
+          placeholder="状态"
+          style={{ width: 110 }}
+          value={statusFilter}
+          onChange={(v: string | undefined) => setStatusFilter(v)}
+          options={[
+            { value: 'active', label: '活跃' },
+            { value: 'disabled', label: '停用' },
+          ]}
+        />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
           刷新
         </Button>
@@ -274,7 +324,8 @@ export default function Users() {
         rowKey="user_id"
         loading={loading}
         columns={columns}
-        dataSource={rows}
+        dataSource={filteredUsers}
+        locale={{ emptyText: <Empty description={search ? '当前没有匹配的用户' : '暂无用户'} /> }}
         pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 个用户` }}
       />
 

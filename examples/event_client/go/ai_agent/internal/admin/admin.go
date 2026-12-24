@@ -35,6 +35,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -372,23 +373,45 @@ func NewRouter(svc *Services) *gin.Engine {
 				c.JSON(200, cfg)
 			})
 
-			// ============== Scenarios ==============
+			// ============== Scenarios (方案 A：统一走 PG scenarios 表，不再读 YAML) ==============
 			tenants.GET("/scenarios", func(c *gin.Context) {
-				cfg, ok := getTenantConfig(c, svc)
-				if !ok {
+				if svc.PgPool == nil {
+					c.JSON(503, gin.H{"error": "pg pool not configured"})
 					return
 				}
-				c.JSON(200, cfg.Scenarios)
+				tid := c.Param("tenant_id")
+				repo := pg.NewRepo[pg.Scenario](svc.PgPool, pg.AllTableMetas()["scenarios"])
+				page, err := repo.List(c.Request.Context(), pg.ListOptions{
+					TenantID: tid,
+					Page:     1,
+					PageSize:  200,
+					OrderBy:   "updated_at DESC",
+				})
+				if err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				// 兼容旧调用 shape: 同时返回 items 数组和 by_id map
+				items := make([]pg.Scenario, 0, len(page.Items))
+				m := make(map[string]pg.Scenario, len(page.Items))
+				for i := range page.Items {
+					it := page.Items[i]
+					items = append(items, it)
+					m[it.ScenarioID] = it
+				}
+				c.JSON(200, gin.H{"items": items, "total": page.Total, "by_id": m})
 			})
 
 			tenants.GET("/scenarios/:scenario_id", func(c *gin.Context) {
-				cfg, ok := getTenantConfig(c, svc)
-				if !ok {
+				if svc.PgPool == nil {
+					c.JSON(503, gin.H{"error": "pg pool not configured"})
 					return
 				}
+				tid := c.Param("tenant_id")
 				sid := c.Param("scenario_id")
-				sc, exists := cfg.Scenarios[sid]
-				if !exists {
+				repo := pg.NewRepo[pg.Scenario](svc.PgPool, pg.AllTableMetas()["scenarios"])
+				sc, err := repo.Get(c.Request.Context(), sid, tid)
+				if err != nil {
 					c.JSON(404, gin.H{"error": "scenario not found"})
 					return
 				}
@@ -396,40 +419,46 @@ func NewRouter(svc *Services) *gin.Engine {
 			})
 
 			tenants.PUT("/scenarios/:scenario_id", func(c *gin.Context) {
-				cfg, ok := getTenantConfig(c, svc)
-				if !ok {
+				if svc.PgPool == nil {
+					c.JSON(503, gin.H{"error": "pg pool not configured"})
 					return
 				}
+				tid := c.Param("tenant_id")
 				sid := c.Param("scenario_id")
-				var sc tenant.ScenarioConfig
-				if err := c.ShouldBindJSON(&sc); err != nil {
+				// PATCH 语义：允许只传部分字段（例如 FlowEditor 只 PUT flow_template_id）
+				var patches map[string]any
+				if err := c.ShouldBindJSON(&patches); err != nil {
 					c.JSON(400, gin.H{"error": err.Error()})
 					return
 				}
-				if sc.ScenarioID == "" {
-					sc.ScenarioID = sid
+				if patches == nil {
+					patches = map[string]any{}
 				}
-				cfg.Scenarios[sid] = sc
-				if err := saveTenantConfig(c, svc, cfg); err != nil {
+				patches["scenario_id"] = sid
+				patches["tenant_id"] = tid
+				repo := pg.NewRepo[pg.Scenario](svc.PgPool, pg.AllTableMetas()["scenarios"])
+				if err := repo.Patch(c.Request.Context(), sid, patches, tid); err != nil {
 					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				sc, err := repo.Get(c.Request.Context(), sid, tid)
+				if err != nil {
+					c.JSON(200, gin.H{"status": "updated"})
 					return
 				}
 				c.JSON(200, sc)
 			})
 
 			tenants.DELETE("/scenarios/:scenario_id", func(c *gin.Context) {
-				cfg, ok := getTenantConfig(c, svc)
-				if !ok {
+				if svc.PgPool == nil {
+					c.JSON(503, gin.H{"error": "pg pool not configured"})
 					return
 				}
+				tid := c.Param("tenant_id")
 				sid := c.Param("scenario_id")
-				if _, exists := cfg.Scenarios[sid]; !exists {
+				repo := pg.NewRepo[pg.Scenario](svc.PgPool, pg.AllTableMetas()["scenarios"])
+				if err := repo.Delete(c.Request.Context(), sid, tid); err != nil {
 					c.JSON(404, gin.H{"error": "scenario not found"})
-					return
-				}
-				delete(cfg.Scenarios, sid)
-				if err := saveTenantConfig(c, svc, cfg); err != nil {
-					c.JSON(500, gin.H{"error": err.Error()})
 					return
 				}
 				c.JSON(200, gin.H{"status": "deleted", "scenario_id": sid})
@@ -866,6 +895,20 @@ func NewRouter(svc *Services) *gin.Engine {
 	// --- 静态文件: React SPA（Vite 构建产物，embed 到二进制） ---
 	// 构建：cd web && npm run build；产物同步到 internal/admin/crud-ui（index.html + assets/）。
 	// 路由由 React Router 接管（history 模式），因此除 /assets 与 API 外一律回落 index.html。
+	// --- 录音文件公网静态目录：/sounds/* → SOUNDS_DIR（默认 ./sounds） ---
+	// 话术编排页用 <audio src="/sounds/x.wav"> 试听，浏览器无法带 Authorization 头，故独立于鉴权。
+	{
+		soundsDir := os.Getenv("SOUNDS_DIR")
+		if soundsDir == "" {
+			soundsDir = "sounds"
+		}
+		if err := os.MkdirAll(soundsDir, 0o755); err == nil {
+			r.Static("/sounds", soundsDir)
+			slog.Info("sounds static route registered", "dir", soundsDir)
+		} else {
+			slog.Warn("sounds dir unavailable, audio preview disabled", "dir", soundsDir, "err", err)
+		}
+	}
 	if uiFS, err := fs.Sub(crudUIFS, "crud-ui"); err == nil {
 		if indexBytes, rerr := fs.ReadFile(uiFS, "index.html"); rerr == nil {
 			// Vite 产物：crud-ui/assets/* → /assets/*

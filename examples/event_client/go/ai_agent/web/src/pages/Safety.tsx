@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   Alert,
   App,
@@ -28,6 +28,7 @@ import {
   ReloadOutlined,
   RobotOutlined,
   SaveOutlined,
+  SearchOutlined,
 } from '@ant-design/icons'
 import { api, dbBase, qs, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
@@ -349,6 +350,8 @@ export default function Safety() {
   const [boundaryEditing, setBoundaryEditing] = useState<BoundaryRow | null>(null)
   const [boundarySaving, setBoundarySaving] = useState(false)
   const [boundaryForm] = Form.useForm<BoundaryForm>()
+  /** 边界事件关键词过滤（类型 / 会话 / 文本 / 规则） */
+  const [boundarySearch, setBoundarySearch] = useState('')
 
   /* ---------------- 坏例 ---------------- */
   const [since, setSince] = useState('24h')
@@ -1299,12 +1302,32 @@ export default function Safety() {
     </Space>
   )
 
+  /** 边界事件：本地关键词过滤 */
+  const filteredBoundaries = useMemo(() => {
+    const q = boundarySearch.trim().toLowerCase()
+    if (!q) return boundaries
+    return boundaries.filter((b) =>
+      `${b.boundary_type || ''} ${b.session_id || ''} ${b.call_id || ''} ${b.rule_id || ''} ${b.original_text || ''} ${b.safe_text || ''} ${b.action || ''}`
+        .toLowerCase()
+        .includes(q),
+    )
+  }, [boundaries, boundarySearch])
+
   const boundaryTab = (
     <Card
       size="small"
       title="边界事件（boundary_events）"
       extra={
         <Space>
+          <Input
+            allowClear
+            size="small"
+            prefix={<SearchOutlined />}
+            placeholder="搜索类型 / 会话 / 文本"
+            style={{ width: 200 }}
+            value={boundarySearch}
+            onChange={(e) => setBoundarySearch(e.target.value)}
+          />
           <Button size="small" icon={<ReloadOutlined />} loading={boundaryLoading} onClick={() => void loadBoundaries()}>
             刷新
           </Button>
@@ -1330,7 +1353,7 @@ export default function Safety() {
         rowKey="event_id"
         loading={boundaryLoading}
         columns={boundaryColumns}
-        dataSource={boundaries}
+        dataSource={filteredBoundaries}
         scroll={{ x: 1400 }}
         locale={{
           emptyText: (

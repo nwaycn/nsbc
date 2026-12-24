@@ -5,7 +5,6 @@ import {
   AppstoreOutlined,
   AudioOutlined,
   BarChartOutlined,
-  BookOutlined,
   ClusterOutlined,
   DashboardOutlined,
   DeploymentUnitOutlined,
@@ -15,7 +14,6 @@ import {
   ProfileOutlined,
   SafetyOutlined,
   TeamOutlined,
-  ThunderboltOutlined,
   WalletOutlined,
 } from '@ant-design/icons'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
@@ -61,9 +59,8 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     title: '运营',
     items: [
       { key: '/', label: '工作台', icon: <DashboardOutlined />, minRole: 'viewer' },
+      // 话术技能 / 知识库随场景走：入口在「场景管理」每行的技能/知识库按钮，不再单独占菜单
       { key: '/scenes', label: '场景管理', icon: <AppstoreOutlined />, minRole: 'operator' },
-      { key: '/skills', label: '话术技能', icon: <ThunderboltOutlined />, minRole: 'operator' },
-      { key: '/knowledge', label: '知识库', icon: <BookOutlined />, minRole: 'operator' },
       { key: '/contacts', label: '联系人', icon: <TeamOutlined />, minRole: 'operator' },
       { key: '/tenants', label: '租户管理', icon: <WalletOutlined />, adminOnly: true },
       { key: '/users', label: '用户管理', icon: <TeamOutlined />, minRole: 'tenant_admin' },

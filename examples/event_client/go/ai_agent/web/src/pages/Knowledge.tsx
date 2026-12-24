@@ -20,6 +20,7 @@ import {
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
+  ArrowLeftOutlined,
   DeleteOutlined,
   EditOutlined,
   FileSearchOutlined,
@@ -29,6 +30,7 @@ import {
   SearchOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api, dbBase, qs } from '../lib/api'
 import { useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
@@ -130,8 +132,11 @@ export default function Knowledge() {
   const tenantId = useTenantId()
   const { message, modal } = App.useApp()
   const [form] = Form.useForm<KbForm>()
+  const [searchParams] = useSearchParams()
 
   const base = tenantId ? dbBase(tenantId) : ''
+  /** 场景上下文：从「场景管理」行的「知识库」按钮进入时带 ?scenario=xxx */
+  const scenarioParam = searchParams.get('scenario') || ''
 
   const [rows, setRows] = useState<KbRow[]>([])
   const [total, setTotal] = useState(0)
@@ -140,8 +145,14 @@ export default function Knowledge() {
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
   const [search, setSearch] = useState('')
-  const [scenarioFilter, setScenarioFilter] = useState<string | undefined>(undefined)
+  const [scenarioFilter, setScenarioFilter] = useState<string | undefined>(scenarioParam || undefined)
+  const [statusFilter, setStatusFilter] = useState<'enabled' | 'disabled' | undefined>(undefined)
   const [scenarios, setScenarios] = useState<ScenarioOption[]>([])
+
+  // URL 上的场景参数变化时同步筛选
+  useEffect(() => {
+    if (scenarioParam) setScenarioFilter(scenarioParam)
+  }, [scenarioParam])
 
   // 拉话术列表（用于归属下拉 + 列表筛选）
   useEffect(() => {
@@ -197,10 +208,12 @@ export default function Knowledge() {
   const filtered = useMemo(() => {
     let list = rows
     if (scenarioFilter) list = list.filter((r) => r.scenario_id === scenarioFilter)
+    if (statusFilter === 'enabled') list = list.filter((r) => r.enabled !== false)
+    if (statusFilter === 'disabled') list = list.filter((r) => r.enabled === false)
     const q = search.trim().toLowerCase()
     if (!q) return list
     return list.filter((r) => `${r.name || ''} ${r.description || ''} ${r.kb_id}`.toLowerCase().includes(q))
-  }, [rows, search, scenarioFilter])
+  }, [rows, search, scenarioFilter, statusFilter])
 
   // ===== 文档列表：knowledge_documents 无 tenant_id 列，属全局表，按 kb_id 过滤 =====
   const loadDocs = useCallback(async (kb: KbRow) => {
@@ -461,6 +474,22 @@ export default function Knowledge() {
 
   return (
     <Card size="small" bordered={false}>
+      {scenarioParam && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={
+            <span>
+              当前场景：<b>{scenarioLabel(scenarioParam)}</b>
+              <Link to="/scenes" style={{ marginLeft: 12 }}>
+                <ArrowLeftOutlined /> 返回场景管理
+              </Link>
+            </span>
+          }
+          description="知识库随场景走：新建时会自动归属到该场景。一个场景只使用「关联知识库」里指定的那一个库，多库请在该场景编辑页切换。"
+        />
+      )}
       <Space wrap size={8} style={{ marginBottom: 12 }}>
         <Input
           allowClear
@@ -481,13 +510,24 @@ export default function Knowledge() {
             label: s.display_name || s.name || s.scenario_id,
           }))}
         />
+        <Select
+          allowClear
+          style={{ width: 110 }}
+          placeholder="状态"
+          value={statusFilter}
+          onChange={(v: 'enabled' | 'disabled' | undefined) => setStatusFilter(v)}
+          options={[
+            { value: 'enabled', label: '启用' },
+            { value: 'disabled', label: '停用' },
+          ]}
+        />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
           刷新
         </Button>
         <Button type="primary" icon={<PlusOutlined />} disabled={!base} onClick={openCreate}>
           新建知识库
         </Button>
-        <span className="muted">分页走服务端；搜索只过滤当前页。</span>
+        <span className="muted">分页走服务端；搜索与筛选只过滤当前页。</span>
       </Space>
 
       {!base && <Alert type="warning" showIcon message="当前没有可用租户，请先在右上角选择租户" style={{ marginBottom: 12 }} />}

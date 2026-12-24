@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
+import type { ChangeEvent as ReactChangeEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import {
   Alert,
   App,
@@ -7,13 +7,16 @@ import {
   Card,
   Checkbox,
   Drawer,
+  Dropdown,
   Empty,
   Input,
   InputNumber,
   Modal,
+  Radio,
   Select,
   Slider,
   Space,
+  Switch,
   Spin,
   Table,
   Tag,
@@ -73,7 +76,10 @@ interface FlowAction {
 /** 不匹配兜底 */
 interface FlowFallback {
   repeat_max?: number
+  /** 重复超限后跳转（不匹配） */
   after?: string
+  /** 静音超时后跳转（每节点独立指定，优先于模板级 globals.silence） */
+  silence?: string
 }
 
 /** 话术节点（后端 flow_nodes） */
@@ -104,11 +110,17 @@ interface FlowNode {
   inherited?: boolean
 }
 
-/** 全局跳转节点配置 */
+/** 全局跳转节点配置 + 逻辑收敛（意图分类服务）配置 */
 interface FlowGlobals {
   mismatch?: string
   silence?: string
   public?: string
+  /** 是否启用逻辑收敛（调用意图分类服务做关键词之外的语义判定） */
+  logic_converge_enabled?: boolean
+  /** 逻辑收敛服务地址，如 http://127.0.0.1:18880/classify */
+  logic_converge_endpoint?: string
+  /** 超时（毫秒），缺省 300 */
+  logic_converge_timeout_ms?: number
 }
 
 /** 话术模板（后端 flow_templates） */
@@ -242,6 +254,64 @@ function nodePreview(n: FlowNode): string {
   const audio = n.contents.find((c) => c.ctype === 'audio_file' && c.audio_path)
   if (audio) return `🔊 ${audio.audio_path}`
   return '（无内容）'
+}
+
+/** 录音路径 → 可播放 URL（后端把 SOUNDS_DIR 挂在 /sounds 下，无需鉴权） */
+function audioSrc(path?: string): string {
+  const p = (path || '').trim()
+  if (!p) return ''
+  if (/^https?:\/\//i.test(p)) return p
+  const name = p.startsWith('sounds/') ? p.slice('sounds/'.length) : p.split('/').pop() || p
+  return `/sounds/${name}`
+}
+
+/**
+ * 批量关键词解析：支持几万条粘贴。
+ * - 每行一个词；`#` 开头视为注释
+ * - 行内可写 `词=>node_key` 或 `词<TAB>node_key` 单独指定目标节点
+ * - splitMore 为真时，同一行再按 , ， ; ； 、 | 拆成多个词（正则里的 | 会被拆成并列词，语义等价）
+ */
+function parseKeywordText(
+  raw: string,
+  defaultTarget: string,
+  splitMore: boolean,
+): { rows: { re: string; target: string }[]; dup: number; invalid: number } {
+  const out: { re: string; target: string }[] = []
+  let invalid = 0
+  raw.split(/\r?\n/).forEach((line) => {
+    let s = line.trim()
+    if (!s || s.startsWith('#')) return
+    let target = defaultTarget
+    const m = s.match(/^(.*?)(?:\s*=>\s*|\t+)\s*([A-Za-z0-9_]+)\s*$/)
+    if (m) {
+      s = m[1].trim()
+      target = m[2].trim()
+    }
+    if (!s) return
+    const parts = splitMore ? s.split(/[,，;；、|]+/) : [s]
+    parts.forEach((p) => {
+      const t = p.trim()
+      if (!t) return
+      if (!target) {
+        invalid++
+        return
+      }
+      out.push({ re: t, target })
+    })
+  })
+  const seen = new Set<string>()
+  const rows: { re: string; target: string }[] = []
+  let dup = 0
+  out.forEach((o) => {
+    const k = `${o.re}|${o.target}`
+    if (seen.has(k)) {
+      dup++
+      return
+    }
+    seen.add(k)
+    rows.push(o)
+  })
+  return { rows, dup, invalid }
 }
 
 /** 新建节点（默认值对齐旧页面） */
@@ -403,6 +473,37 @@ export default function FlowEditor() {
   const canvasRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<{ index: number; dx: number; dy: number } | null>(null)
 
+  // 画布视图：缩放与列表模式（节点多到 50~100 时用列表更快）
+  const [zoom, setZoom] = useState(1)
+  const zoomRef = useRef(1)
+  zoomRef.current = zoom
+  const [viewMode, setViewMode] = useState<'canvas' | 'list'>('canvas')
+
+  /** 自动排列：按 node_seq 蛇形网格铺开，一行 5 个，相邻序号左右相连便于阅读 */
+  const autoLayout = () => {
+    const sorted = [...tree.nodes].sort((a, b) => a.node_seq - b.node_seq)
+    const perRow = 5
+    const dx = 230
+    const dy = 170
+    const pos = new Map<string, { x: number; y: number }>()
+    sorted.forEach((n, i) => {
+      const row = Math.floor(i / perRow)
+      const col = i % perRow
+      const x = (row % 2 === 0 ? col : perRow - 1 - col) * dx + 20
+      pos.set(n.node_key, { x, y: row * dy + 20 })
+    })
+    setTree((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => ({
+        ...n,
+        position_x: pos.get(n.node_key)?.x ?? n.position_x,
+        position_y: pos.get(n.node_key)?.y ?? n.position_y,
+      })),
+    }))
+    setDirty(true)
+    message.success('已自动排列（按节点序号蛇形铺开）')
+  }
+
   // ===== 模板列表加载 =====
   useEffect(() => {
     if (!flow) return
@@ -452,9 +553,9 @@ export default function FlowEditor() {
   useEffect(() => {
     if (!tid || !scenarioId) return
     let alive = true
-    // 查询话术模板的 flow_template_id
+    // 查询话术模板的 flow_template_id（走 PG CRUD 路径 /db/scenarios）
     api
-      .get<{ flow_template_id?: number | null; name?: string }>(`${tenantBase(tid)}/scenarios/${scenarioId}`)
+      .get<{ flow_template_id?: number | null; name?: string; greeting?: string }>(`${tenantBase(tid)}/db/scenarios/${scenarioId}`)
       .then((sc) => {
         if (!alive) return
         const ftid = sc?.flow_template_id
@@ -462,26 +563,57 @@ export default function FlowEditor() {
           // 已有流程图 → 直接打开
           void openEditor(ftid)
         } else {
-          // 没有 → 自动创建一个流程图并关联
+          // 没有 → 自动创建一个最小合法流程图（1 个开场白节点）并关联
           message.info(`话术模板「${sc?.name || scenarioId}」还没有流程图，正在自动创建...`)
-          const body = {
-            name: `flow-${scenarioId}`,
-            description: `话术模板 ${scenarioId} 的流程图`,
-            entry_node: 'node_0',
-            root_id: 0,
-            status: 'draft',
-            version: 1,
-            globals_json: {},
+          const greetingText = sc?.greeting || '您好，请问有什么可以帮您？'
+          const tree = {
+            template: {
+              name: `flow-${scenarioId}`,
+              description: `话术模板 ${scenarioId} 的流程图`,
+              entry_node: 'node_0',
+              root_id: 0,
+              status: 'draft',
+              version: 1,
+              globals_json: {},
+            },
+            nodes: [
+              {
+                node_key: 'node_0',
+                node_seq: 0,
+                name: '开场白',
+                description: '客户接通后 AI 说的第一句话',
+                node_type: 'tts_text',
+                scene: 'unknown',
+                mode: 'barge_in',
+                b_interrupt: true,
+                adjust_keyword: '',
+                min_speak_ms: 0,
+                min_pause_ms: 0,
+                max_waiting_ms: 8000,
+                max_recording_ms: 15000,
+                gain: 1.0,
+                retry: 1,
+                action_json: { type: 'next' },
+                fallback_json: {},
+                position_x: 200,
+                position_y: 200,
+                disabled: false,
+                contents: [
+                  { seq: 0, ctype: 'tts_text', text: greetingText, audio_path: '', speech_rate: 1.0 },
+                ],
+                keys: [],
+              },
+            ],
           }
           api
-            .post<FlowTree>(`${flow}/templates`, body)
+            .post<FlowTree>(`${flow}/templates`, tree)
             .then((created) => {
               if (!alive) return
               const newId = created?.template?.template_id
               if (!newId) return
-              // 把 flow_template_id 写回 scenarios
+              // 把 flow_template_id 写回 scenarios（用 PATCH 避免全量覆盖清掉其他字段）
               api
-                .put(`${tenantBase(tid)}/scenarios/${scenarioId}`, { flow_template_id: newId })
+                .patch(`${tenantBase(tid)}/db/scenarios/${scenarioId}`, { flow_template_id: newId })
                 .then(() => {
                   if (alive) void openEditor(newId)
                 })
@@ -737,8 +869,14 @@ export default function FlowEditor() {
       if (!ok) return
     }
     try {
-      await api.post(`${flow}/templates/${id}/publish`)
-      message.success('已发布')
+      const res = await api.post<{ warnings?: { code: string; message: string }[] }>(
+        `${flow}/templates/${id}/publish`,
+      )
+      if (res?.warnings?.length) {
+        message.warning(`已发布，但有 ${res.warnings.length} 条提醒：${res.warnings[0].message}`)
+      } else {
+        message.success('已发布')
+      }
       await openEditor(id)
     } catch (e: unknown) {
       message.error(`发布失败：${errText(e)}`)
@@ -748,8 +886,14 @@ export default function FlowEditor() {
   const publishFromList = async (t: FlowTemplate) => {
     if (!flow || !t.template_id) return
     try {
-      await api.post(`${flow}/templates/${t.template_id}/publish`)
-      message.success('已发布')
+      const res = await api.post<{ warnings?: { code: string; message: string }[] }>(
+        `${flow}/templates/${t.template_id}/publish`,
+      )
+      if (res?.warnings?.length) {
+        message.warning(`已发布，但有 ${res.warnings.length} 条提醒：${res.warnings[0].message}`)
+      } else {
+        message.success('已发布')
+      }
       reloadList()
     } catch (e: unknown) {
       message.error(`发布失败：${errText(e)}`)
@@ -906,6 +1050,37 @@ export default function FlowEditor() {
     setDirty(true)
   }
 
+  /** 复制节点：生成同层级（node_seq 相同）的兄弟节点，位置右移，便于「差不多的话术」快速铺开 */
+  const copyNode = (index: number) => {
+    const src = tree.nodes[index]
+    if (!src) return
+    let suffix = 2
+    let key = `${src.node_key}_copy`
+    const existing = new Set(tree.nodes.map((n) => n.node_key))
+    while (existing.has(key)) {
+      key = `${src.node_key}_copy${suffix++}`
+    }
+    const copy: FlowNode = {
+      ...src,
+      node_key: key,
+      name: `${src.name || src.node_key} 副本`,
+      // 紧挨原节点插入（同一父节点下的兄弟节点）
+      node_seq: src.node_seq + 1,
+      position_x: src.position_x + 240,
+      position_y: src.position_y + 20,
+      inherited: false,
+      contents: src.contents.map((c, i) => ({ ...c, seq: i + 1 })),
+      keys: src.keys.map((k) => ({ ...k })),
+      action_json: { ...src.action_json },
+      fallback_json: { ...src.fallback_json },
+    }
+    const nodes = tree.nodes.map((n) => (n.node_seq > src.node_seq ? { ...n, node_seq: n.node_seq + 1 } : n))
+    setTree((prev) => ({ ...prev, nodes: [...nodes, copy] }))
+    setSelected(nodes.length)
+    setDirty(true)
+    message.success(`已复制为 ${key}（同级节点）`)
+  }
+
   const delNode = (index: number) => {
     const node = tree.nodes[index]
     if (!node) return
@@ -945,6 +1120,64 @@ export default function FlowEditor() {
   }
 
   // ===== 画布拖拽 =====
+  // ===== 拉线建立关系（状态需先于画布事件处理器声明）=====
+  /** 正在拉线的源节点 key；null 表示未在拉线 */
+  const [linkFrom, setLinkFrom] = useState<string | null>(null)
+  const linkFromRef = useRef<string | null>(null)
+  /** 拉线光标位置（画布坐标） */
+  const [linkPos, setLinkPos] = useState<{ x: number; y: number } | null>(null)
+  /** 落点确认弹窗 */
+  const [linkPick, setLinkPick] = useState<{ from: string; to: string } | null>(null)
+  const [linkType, setLinkType] = useState<'goto' | 'fallback' | 'silence' | 'key'>('goto')
+  const [linkKeyRe, setLinkKeyRe] = useState('')
+
+  // ===== 关键词批量配置 =====
+  const [kwOpen, setKwOpen] = useState(false)
+  const [kwText, setKwText] = useState('')
+  const [kwTarget, setKwTarget] = useState('')
+  const [kwMode, setKwMode] = useState<'append' | 'replace'>('append')
+  const [kwSplit, setKwSplit] = useState(true)
+  const [kwExpanded, setKwExpanded] = useState(false)
+  const kwParsed = useMemo(() => parseKeywordText(kwText, kwTarget, kwSplit), [kwText, kwTarget, kwSplit])
+
+  const openBulk = () => {
+    const first = tree.nodes.find((n) => n.node_key !== tree.nodes[selected]?.node_key)
+    setKwTarget(first?.node_key || '')
+    setKwText('')
+    setKwMode('append')
+    setKwOpen(true)
+  }
+
+  const handleKwFile = (e: ReactChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0]
+    if (!f) return
+    const reader = new FileReader()
+    reader.onload = () => setKwText(String(reader.result || ''))
+    reader.readAsText(f)
+    e.target.value = ''
+  }
+
+  const applyBulk = () => {
+    if (!cur) return
+    if (!kwParsed.rows.length) {
+      message.warning('没有解析到有效关键词，请检查格式')
+      return
+    }
+    const base = kwMode === 'replace' ? [] : cur.keys
+    const seen = new Set(base.map((k) => `${k.match_re}|${k.goto_key}`))
+    const merged = [...base]
+    kwParsed.rows.forEach((r) => {
+      const k = `${r.re}|${r.target}`
+      if (seen.has(k)) return
+      seen.add(k)
+      merged.push({ match_re: r.re, goto_key: r.target, weight: 0 })
+    })
+    patchNode({ keys: merged })
+    message.success(`已写入 ${merged.length - base.length} 条，当前该节点共 ${merged.length} 条关键词`)
+    setKwOpen(false)
+    setKwText('')
+  }
+
   const onCardMouseDown = (e: ReactMouseEvent<HTMLDivElement>, index: number) => {
     const node = tree.nodes[index]
     const el = canvasRef.current
@@ -952,23 +1185,28 @@ export default function FlowEditor() {
     e.preventDefault()
     setSelected(index)
     const rect = el.getBoundingClientRect()
-    const cx = e.clientX - rect.left + el.scrollLeft
-    const cy = e.clientY - rect.top + el.scrollTop
+    const cx = (e.clientX - rect.left + el.scrollLeft) / zoomRef.current
+    const cy = (e.clientY - rect.top + el.scrollTop) / zoomRef.current
     dragRef.current = { index, dx: cx - node.position_x, dy: cy - node.position_y }
   }
 
   const onCanvasMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
-    const drag = dragRef.current
     const el = canvasRef.current
-    if (!drag || !el) return
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const cx = (e.clientX - rect.left + el.scrollLeft) / zoomRef.current
+    const cy = (e.clientY - rect.top + el.scrollTop) / zoomRef.current
+    // 拉线中：实时更新虚线终点
+    if (linkFromRef.current) {
+      setLinkPos({ x: cx, y: cy })
+    }
+    const drag = dragRef.current
+    if (!drag) return
     const node = tree.nodes[drag.index]
     if (!node) {
       dragRef.current = null
       return
     }
-    const rect = el.getBoundingClientRect()
-    const cx = e.clientX - rect.left + el.scrollLeft
-    const cy = e.clientY - rect.top + el.scrollTop
     patchNodeAt(drag.index, {
       position_x: Math.max(0, Math.round(cx - drag.dx)),
       position_y: Math.max(0, Math.round(cy - drag.dy)),
@@ -979,32 +1217,218 @@ export default function FlowEditor() {
     dragRef.current = null
   }
 
+  // ===== 拉线建立关系 =====
+  const beginLink = (e: ReactMouseEvent<HTMLElement>, nodeKey: string) => {
+    e.stopPropagation()
+    e.preventDefault()
+    setLinkFrom(nodeKey)
+    linkFromRef.current = nodeKey
+    setLinkPos(null)
+  }
+
+  const finishLink = (e: ReactMouseEvent, toKey: string) => {
+    e.stopPropagation()
+    const from = linkFromRef.current
+    if (from && from !== toKey) {
+      setLinkPick({ from, to: toKey })
+    }
+    setLinkFrom(null)
+    linkFromRef.current = null
+    setLinkPos(null)
+  }
+
+  const cancelLink = () => {
+    setLinkFrom(null)
+    linkFromRef.current = null
+    setLinkPos(null)
+  }
+
+  /** 写回关系：goto / 不匹配 / 静音 / 关键词 */
+  const applyLink = () => {
+    if (!linkPick) return
+    const { from, to } = linkPick
+    setTree((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => {
+        if (n.node_key !== from) return n
+        if (linkType === 'goto') return { ...n, action_json: { ...n.action_json, type: 'goto', target: to } }
+        if (linkType === 'fallback') return { ...n, fallback_json: { ...n.fallback_json, after: to } }
+        if (linkType === 'silence') return { ...n, fallback_json: { ...n.fallback_json, silence: to } }
+        return { ...n, keys: [...n.keys, { match_re: linkKeyRe || '', goto_key: to, weight: 0 }] }
+      }),
+    }))
+    setDirty(true)
+    message.success('已建立节点关系')
+    setLinkPick(null)
+    setLinkKeyRe('')
+    setLinkType('goto')
+  }
+
+  /** 在指定节点后插入新节点（seq 顺延），返回新节点 key */
+  const insertAfter = (index: number, opts: { name: string; below: boolean }) => {
+    const src = tree.nodes[index]
+    if (!src) return ''
+    const key = nextNodeKey()
+    const node = makeNode(key, src.node_seq + 1, opts.name, '', 'next')
+    node.position_x = opts.below ? src.position_x : src.position_x + 240
+    node.position_y = opts.below ? src.position_y + 150 : src.position_y + 20
+    const nodes = tree.nodes.map((n) => (n.node_seq > src.node_seq ? { ...n, node_seq: n.node_seq + 1 } : n))
+    setTree((prev) => ({ ...prev, nodes: [...nodes, node] }))
+    setSelected(nodes.length)
+    setDirty(true)
+    return key
+  }
+
+  /** 添加下级节点：插在其后，并把当前节点动作设为跳转到新节点 */
+  const addChildNode = (index: number) => {
+    const src = tree.nodes[index]
+    if (!src) return
+    const key = insertAfter(index, { name: `${src.name || src.node_key} 下级`, below: true })
+    if (!key) return
+    setTree((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) =>
+        n.node_key === src.node_key ? { ...n, action_json: { ...n.action_json, type: 'goto', target: key } } : n,
+      ),
+    }))
+    message.success(`已添加下级节点 ${key}`)
+  }
+
+  /** 添加同级节点：插在其后但不改变当前节点动作 */
+  const addSiblingNode = (index: number) => {
+    const src = tree.nodes[index]
+    if (!src) return
+    const key = insertAfter(index, { name: `${src.name || src.node_key} 同级`, below: false })
+    if (key) message.success(`已添加同级节点 ${key}`)
+  }
+
+  /** 节点悬浮/右键菜单 */
+  const nodeMenuItems = (n: FlowNode) => {
+    const others = tree.nodes.filter((x) => x.node_key !== n.node_key)
+    const mk = (prefix: string) =>
+      others.map((x) => ({ key: `${prefix}:${x.node_key}`, label: `${x.node_key} · ${x.name || ''}` }))
+    return [
+      { key: 'add-child', label: '添加下级节点' },
+      { key: 'add-sibling', label: '添加同级节点' },
+      { key: 'copy', label: '复制节点' },
+      { type: 'divider' as const },
+      { key: 'goto', label: '设为跳转目标', children: mk('goto'), disabled: !others.length },
+      { key: 'silence', label: '设为静音去向', children: mk('silence'), disabled: !others.length },
+      { key: 'mismatch', label: '设为不匹配去向', children: mk('mismatch'), disabled: !others.length },
+      { type: 'divider' as const },
+      { key: 'delete', label: '删除节点', danger: true },
+    ]
+  }
+
+  const onNodeMenuClick = (key: string, n: FlowNode) => {
+    const idx = tree.nodes.findIndex((x) => x.node_key === n.node_key)
+    if (idx < 0) return
+    if (key === 'add-child') return addChildNode(idx)
+    if (key === 'add-sibling') return addSiblingNode(idx)
+    if (key === 'copy') return copyNode(idx)
+    if (key === 'delete') return delNode(idx)
+    // 形如 goto:t:node_2 —— 取最后一段为目标节点
+    const parts = key.split(':')
+    const target = parts[parts.length - 1]
+    if (!target) return
+    setTree((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((x) => {
+        if (x.node_key !== n.node_key) return x
+        if (parts[0] === 'goto') return { ...x, action_json: { ...x.action_json, type: 'goto', target } }
+        if (parts[0] === 'silence') return { ...x, fallback_json: { ...x.fallback_json, silence: target } }
+        if (parts[0] === 'mismatch') return { ...x, fallback_json: { ...x.fallback_json, after: target } }
+        return x
+      }),
+    }))
+    setDirty(true)
+  }
+
   // 画布尺寸与连线
   const canvasW = useMemo(() => tree.nodes.reduce((w, n) => Math.max(w, n.position_x + 240), 900), [tree.nodes])
   const canvasH = useMemo(() => tree.nodes.reduce((h, n) => Math.max(h, n.position_y + 160), 600), [tree.nodes])
   const links = useMemo(() => {
-    const out: { key: string; d: string; mx: number; my: number; label: string }[] = []
     const byKey = new Map<string, FlowNode>()
     tree.nodes.forEach((n) => byKey.set(n.node_key, n))
-    tree.nodes.forEach((n, i) => {
-      n.keys.forEach((k, j) => {
-        const to = byKey.get(k.goto_key)
-        if (!to) return
-        const x1 = n.position_x + 95
-        const y1 = n.position_y + 70
-        const x2 = to.position_x + 95
-        const y2 = to.position_y
-        const my = (y1 + y2) / 2
-        out.push({
-          key: `${i}-${j}`,
-          d: `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`,
-          mx: (x1 + x2) / 2,
-          my: my - 3,
-          label: k.match_re || '',
-        })
+    type Edge = { from: FlowNode; to: FlowNode; label: string; kind: 'key' | 'action' | 'fallback' | 'silence' }
+    const edges: Edge[] = []
+    const seen = new Set<string>()
+    const addEdge = (from: FlowNode, to: FlowNode, label: string, kind: Edge['kind']) => {
+      if (!from || !to || from.node_key === to.node_key) return
+      const sig = `${from.node_key}>${to.node_key}|${kind}|${label}`
+      if (seen.has(sig)) return
+      seen.add(sig)
+      edges.push({ from, to, label, kind })
+    }
+    tree.nodes.forEach((n) => {
+      // 1) 关键词路由边（实线）：同一目标只画一条线，标注匹配条数，避免几万关键词把 SVG 撑爆
+      const grouped = new Map<string, string[]>()
+      n.keys.forEach((k) => {
+        if (!byKey.get(k.goto_key)) return
+        const arr = grouped.get(k.goto_key) || []
+        arr.push(k.match_re || '')
+        grouped.set(k.goto_key, arr)
       })
+      grouped.forEach((res, target) => {
+        const to = byKey.get(target)
+        if (!to) return
+        addEdge(n, to, res.length > 1 ? `匹配 ${res.length} 条` : res[0] || '', 'key')
+      })
+      // 2) 默认动作边（虚线）：next = 按 node_seq 顺序的下一节点；goto = 显式目标
+      const at = n.action_json?.type
+      let actionTarget = ''
+      if (at === 'next') {
+        const nextNode = tree.nodes
+          .filter((x) => x.node_seq > n.node_seq)
+          .sort((a, b) => a.node_seq - b.node_seq)[0]
+        actionTarget = nextNode?.node_key || ''
+      } else if (at === 'goto') {
+        actionTarget = n.action_json?.target || ''
+      }
+      if (actionTarget) {
+        const to = byKey.get(actionTarget)
+        if (to) addEdge(n, to, at === 'next' ? '顺序' : '跳转', 'action')
+      }
+      // 3) 兜底边（虚线）：多次未命中后去 fallback.after
+      const after = n.fallback_json?.after
+      if (after) {
+        const to = byKey.get(after)
+        if (to) addEdge(n, to, '不匹配', 'fallback')
+      }
+      // 4) 静音边（紫色虚线）：客户长时间不说话时去 fallback.silence
+      const sil = n.fallback_json?.silence
+      if (sil) {
+        const to = byKey.get(sil)
+        if (to) addEdge(n, to, '静音', 'silence')
+      }
     })
-    return out
+    // 同一对节点存在多条关系（如「跳转 + 关键词」或去回双向）时，左右错开 36px，避免完全重叠
+    const pairCount = new Map<string, number>()
+    edges.forEach((e) => {
+      const k = `${e.from.node_key}>${e.to.node_key}`
+      pairCount.set(k, (pairCount.get(k) || 0) + 1)
+    })
+    const pairIdx = new Map<string, number>()
+    return edges.map((e, i) => {
+      const k = `${e.from.node_key}>${e.to.node_key}`
+      const total = pairCount.get(k) || 1
+      const idx = pairIdx.get(k) || 0
+      pairIdx.set(k, idx + 1)
+      const offset = total > 1 ? (idx - (total - 1) / 2) * 36 : 0
+      const x1 = e.from.position_x + 95 + offset
+      const y1 = e.from.position_y + 70
+      const x2 = e.to.position_x + 95 + offset
+      const y2 = e.to.position_y
+      const my = (y1 + y2) / 2
+      return {
+        key: `${i}-${e.kind}`,
+        d: `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`,
+        mx: (x1 + x2) / 2,
+        my: my - 3,
+        label: e.label,
+        kind: e.kind,
+      }
+    })
   }, [tree.nodes])
 
   const nodeOptions = tree.nodes.map((n) => ({ value: n.node_key, label: `${n.node_key} · ${n.name || ''}` }))
@@ -1443,6 +1867,62 @@ export default function FlowEditor() {
               <div style={{ fontSize: 10, color: '#94a3b8' }}>
                 不匹配：所有节点未命中且无 fallback 时进入；静音：barge-in 时播放；公共：任意节点可跳转
               </div>
+
+              {/* 逻辑收敛（意图分类服务） */}
+              <div style={{ borderTop: '1px solid #f0f0f0', marginTop: 8, paddingTop: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
+                    逻辑收敛
+                  </Text>
+                  <Switch
+                    size="small"
+                    checked={!!tree.template.globals_json.logic_converge_enabled}
+                    onChange={(v) =>
+                      patchTemplate({
+                        globals_json: {
+                          ...tree.template.globals_json,
+                          logic_converge_enabled: v,
+                          logic_converge_endpoint:
+                            tree.template.globals_json.logic_converge_endpoint || 'http://127.0.0.1:18880/classify',
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <Field label="服务地址">
+                  <Input
+                    size="small"
+                    disabled={!tree.template.globals_json.logic_converge_enabled}
+                    placeholder="http://127.0.0.1:18880/classify"
+                    value={tree.template.globals_json.logic_converge_endpoint || ''}
+                    onChange={(e) =>
+                      patchTemplate({
+                        globals_json: { ...tree.template.globals_json, logic_converge_endpoint: e.target.value },
+                      })
+                    }
+                  />
+                </Field>
+                <Field label="超时(ms)">
+                  <InputNumber
+                    size="small"
+                    style={{ width: '100%' }}
+                    min={50}
+                    max={5000}
+                    disabled={!tree.template.globals_json.logic_converge_enabled}
+                    placeholder="300"
+                    value={tree.template.globals_json.logic_converge_timeout_ms}
+                    onChange={(v) =>
+                      patchTemplate({
+                        globals_json: { ...tree.template.globals_json, logic_converge_timeout_ms: v ?? undefined },
+                      })
+                    }
+                  />
+                </Field>
+                <div style={{ fontSize: 10, color: '#94a3b8' }}>
+                  开启后，关键词都没命中时调用该服务做语义判定；服务返回 status=matched 且 confidence 达标才跳转，
+                  超时或未命中则走「不匹配」兜底。请求体带当前节点子意图（id/label/priority）与 global_nodes。
+                </div>
+              </div>
             </div>
           </div>
         </Card>
@@ -1453,18 +1933,109 @@ export default function FlowEditor() {
           style={{ flex: 1, minWidth: 0, height: '100%', overflow: 'hidden' }}
           styles={{ body: { padding: 0, height: '100%', overflow: 'hidden' } }}
         >
+          <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+            {/* 画布工具条：视图切换 / 缩放 / 自动排列 */}
+            <div
+              style={{
+                display: 'flex',
+                gap: 8,
+                alignItems: 'center',
+                padding: '4px 8px',
+                borderBottom: '1px solid #f0f0f0',
+                background: '#fff',
+                flexWrap: 'wrap',
+              }}
+            >
+              <Radio.Group size="small" value={viewMode} onChange={(e) => setViewMode(e.target.value)}>
+                <Radio.Button value="canvas">画布</Radio.Button>
+                <Radio.Button value="list">列表</Radio.Button>
+              </Radio.Group>
+              <span style={{ fontSize: 12, color: '#64748b' }}>缩放</span>
+              <Slider
+                min={0.3}
+                max={1.6}
+                step={0.1}
+                value={zoom}
+                onChange={(v: number) => setZoom(v)}
+                style={{ width: 110 }}
+              />
+              <Button size="small" onClick={() => setZoom(1)}>
+                100%
+              </Button>
+              <Button size="small" disabled={!tree.nodes.length} onClick={autoLayout}>
+                自动排列
+              </Button>
+              <span style={{ fontSize: 11, color: '#94a3b8' }}>
+                {tree.nodes.length} 节点
+                {tree.nodes.length > 40 ? ' · 节点较多，建议用「列表」或缩放到 40% 以下' : ''}
+              </span>
+            </div>
+
+            {viewMode === 'list' ? (
+              <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 8 }}>
+                <Table<FlowNode>
+                  size="small"
+                  rowKey="node_key"
+                  dataSource={[...tree.nodes].sort((a, b) => a.node_seq - b.node_seq)}
+                  pagination={{ pageSize: 50, showSizeChanger: false, showTotal: (t) => `共 ${t} 个节点` }}
+                  onRow={(rec) => ({
+                    onClick: () => setSelected(tree.nodes.findIndex((x) => x.node_key === rec.node_key)),
+                    style: {
+                      cursor: 'pointer',
+                      background:
+                        tree.nodes[selected]?.node_key === rec.node_key ? '#e6f4ff' : undefined,
+                    },
+                  })}
+                  columns={[
+                    { title: '序号', dataIndex: 'node_seq', width: 56 },
+                    {
+                      title: '节点',
+                      width: 170,
+                      render: (_: unknown, n: FlowNode) => (
+                        <span>
+                          <span style={{ fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 11 }}>{n.node_key}</span>
+                          <div style={{ fontSize: 12 }}>{n.name || '—'}</div>
+                        </span>
+                      ),
+                    },
+                    { title: '播放内容', render: (_: unknown, n: FlowNode) => nodePreview(n) },
+                    { title: '关键词', width: 76, render: (_: unknown, n: FlowNode) => n.keys.length },
+                    {
+                      title: '动作 / 出边',
+                      width: 190,
+                      render: (_: unknown, n: FlowNode) => (
+                        <Space size={2} wrap>
+                          <Tag style={tagStyle}>{n.action_json.type || 'next'}</Tag>
+                          {n.action_json.target ? <Tag style={tagStyle}>→ {n.action_json.target}</Tag> : null}
+                          {n.fallback_json?.after ? <Tag color="orange" style={tagStyle}>不匹配→{n.fallback_json.after}</Tag> : null}
+                          {n.fallback_json?.silence ? <Tag color="purple" style={tagStyle}>静音→{n.fallback_json.silence}</Tag> : null}
+                        </Space>
+                      ),
+                    },
+                  ]}
+                />
+              </div>
+            ) : (
           <div
             ref={canvasRef}
             onMouseMove={onCanvasMouseMove}
-            onMouseUp={endDrag}
+            onMouseUp={() => {
+              endDrag()
+              if (linkFromRef.current) cancelLink()
+            }}
             onMouseLeave={endDrag}
-            style={{ width: '100%', height: '100%', overflow: 'auto' }}
+            style={{ flex: 1, minHeight: 0, width: '100%', overflow: 'auto' }}
           >
+            <div style={{ position: 'relative', width: canvasW * zoom, height: canvasH * zoom }}>
             <div
               style={{
-                position: 'relative',
+                position: 'absolute',
+                left: 0,
+                top: 0,
                 width: canvasW,
                 height: canvasH,
+                transform: `scale(${zoom})`,
+                transformOrigin: '0 0',
                 backgroundImage: 'radial-gradient(#e2e8f0 1px, transparent 1px)',
                 backgroundSize: '18px 18px',
               }}
@@ -1477,7 +2048,22 @@ export default function FlowEditor() {
                 </defs>
                 {links.map((l) => (
                   <g key={l.key}>
-                    <path d={l.d} fill="none" stroke="#94a3b8" strokeWidth={1.5} markerEnd="url(#flow-arrow)" />
+                    <path
+                      d={l.d}
+                      fill="none"
+                      stroke={
+                        l.kind === 'key'
+                          ? '#94a3b8'
+                          : l.kind === 'action'
+                            ? '#1677ff'
+                            : l.kind === 'fallback'
+                              ? '#d46b08'
+                              : '#722ed1'
+                      }
+                      strokeWidth={1.5}
+                      strokeDasharray={l.kind === 'key' ? undefined : '5 4'}
+                      markerEnd="url(#flow-arrow)"
+                    />
                     {l.label ? (
                       <text x={l.mx} y={l.my} fontSize={10} fill="#64748b" textAnchor="middle">
                         {l.label}
@@ -1485,7 +2071,55 @@ export default function FlowEditor() {
                     ) : null}
                   </g>
                 ))}
+                {/* 拉线中的临时虚线 */}
+                {linkFrom && linkPos
+                  ? (() => {
+                      const src = tree.nodes.find((x) => x.node_key === linkFrom)
+                      if (!src) return null
+                      const x1 = src.position_x + 95
+                      const y1 = src.position_y + 70
+                      const my = (y1 + linkPos.y) / 2
+                      return (
+                        <path
+                          d={`M${x1},${y1} C${x1},${my} ${linkPos.x},${my} ${linkPos.x},${linkPos.y}`}
+                          fill="none"
+                          stroke="#1677ff"
+                          strokeWidth={2}
+                          strokeDasharray="6 4"
+                        />
+                      )
+                    })()
+                  : null}
               </svg>
+              {/* 连线图例：节点之间靠「节点动作 / 关键词」建立关系，不是自由连线 */}
+              <div
+                style={{
+                  position: 'absolute',
+                  right: 12,
+                  top: 8,
+                  display: 'flex',
+                  gap: 12,
+                  fontSize: 11,
+                  color: '#64748b',
+                  background: 'rgba(255,255,255,0.9)',
+                  padding: '3px 8px',
+                  borderRadius: 4,
+                  pointerEvents: 'none',
+                }}
+              >
+                <span>
+                  <span style={{ color: '#94a3b8' }}>——</span> 关键词跳转
+                </span>
+                <span>
+                  <span style={{ color: '#1677ff' }}>----</span> 顺序 / 跳转动作
+                </span>
+                <span>
+                  <span style={{ color: '#d46b08' }}>----</span> 不匹配
+                </span>
+                <span>
+                  <span style={{ color: '#722ed1' }}>----</span> 静音
+                </span>
+              </div>
               {tree.nodes.length === 0 ? (
                 <div style={{ position: 'absolute', left: 24, top: 24 }}>
                   <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="左侧点击「+ 节点」开始编排" />
@@ -1500,25 +2134,33 @@ export default function FlowEditor() {
                 </div>
               ) : null}
               {tree.nodes.map((n, i) => (
-                <Card
+                <Dropdown
                   key={`${n.node_key}-${i}`}
-                  size="small"
-                  onMouseDown={(e) => onCardMouseDown(e, i)}
-                  onClick={() => setSelected(i)}
-                  style={{
-                    position: 'absolute',
-                    left: n.position_x,
-                    top: n.position_y,
-                    width: 190,
-                    cursor: 'move',
-                    userSelect: 'none',
-                    opacity: n.inherited ? 0.65 : 1,
-                    borderStyle: n.inherited ? 'dashed' : 'solid',
-                    borderColor: selected === i ? '#1677ff' : undefined,
-                    boxShadow: selected === i ? '0 0 0 2px rgba(22,119,255,.35)' : '0 1px 2px rgba(0,0,0,.06)',
-                  }}
-                  styles={{ body: { padding: 8 } }}
+                  trigger={['contextMenu', 'hover']}
+                  mouseEnterDelay={0.25}
+                  menu={{ items: nodeMenuItems(n), onClick: ({ key }) => onNodeMenuClick(key, n) }}
                 >
+                  <Card
+                    size="small"
+                    onMouseDown={(e) => onCardMouseDown(e, i)}
+                    onClick={() => setSelected(i)}
+                    onMouseUp={(e) => {
+                      if (linkFromRef.current) finishLink(e, n.node_key)
+                    }}
+                    style={{
+                      position: 'absolute',
+                      left: n.position_x,
+                      top: n.position_y,
+                      width: 190,
+                      cursor: 'move',
+                      userSelect: 'none',
+                      opacity: n.inherited ? 0.65 : 1,
+                      borderStyle: n.inherited ? 'dashed' : 'solid',
+                      borderColor: selected === i ? '#1677ff' : undefined,
+                      boxShadow: selected === i ? '0 0 0 2px rgba(22,119,255,.35)' : '0 1px 2px rgba(0,0,0,.06)',
+                    }}
+                    styles={{ body: { padding: 8 } }}
+                  >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <span style={{ fontSize: 10, color: '#94a3b8' }}>{n.node_seq}</span>
                     <span
@@ -1536,6 +2178,11 @@ export default function FlowEditor() {
                     <Tag color={NODE_TYPE_COLOR[n.node_type] || 'blue'} style={tagStyle}>
                       {NODE_TYPE_LABEL[n.node_type] || 'TTS'}
                     </Tag>
+                    {tree.template.entry_node === n.node_key ? (
+                      <Tag color="green" style={tagStyle}>
+                        入口
+                      </Tag>
+                    ) : null}
                   </div>
                   <div style={{ fontSize: 11, color: '#64748b', marginTop: 4, maxHeight: 28, overflow: 'hidden' }}>
                     {nodePreview(n)}
@@ -1554,10 +2201,45 @@ export default function FlowEditor() {
                         {ACTION_LABEL[n.action_json.type] || n.action_json.type}
                       </Tag>
                     ) : null}
+                    {n.fallback_json?.after ? (
+                      <Tag color="orange" style={tagStyle}>
+                        不匹配
+                      </Tag>
+                    ) : null}
+                    {n.fallback_json?.silence ? (
+                      <Tag color="purple" style={tagStyle}>
+                        静音
+                      </Tag>
+                    ) : null}
                   </div>
-                </Card>
+                  {/* 连线手柄：拖到目标节点建立关系 */}
+                  <div
+                    title="拖到目标节点建立关系（跳转 / 静音 / 不匹配 / 关键词）"
+                    onMouseDown={(e) => beginLink(e, n.node_key)}
+                    onMouseUp={(e) => {
+                      e.stopPropagation()
+                      cancelLink()
+                    }}
+                    style={{
+                      position: 'absolute',
+                      right: -7,
+                      bottom: -7,
+                      width: 14,
+                      height: 14,
+                      borderRadius: '50%',
+                      background: '#1677ff',
+                      border: '2px solid #fff',
+                      boxShadow: '0 1px 3px rgba(0,0,0,.25)',
+                      cursor: 'crosshair',
+                    }}
+                  />
+                  </Card>
+                </Dropdown>
               ))}
             </div>
+            </div>
+          </div>
+            )}
           </div>
         </Card>
 
@@ -1586,9 +2268,20 @@ export default function FlowEditor() {
                 <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
                   节点详情
                 </Text>
-                <Button size="small" danger type="link" icon={<DeleteOutlined />} disabled={ro} onClick={() => delNode(selected)}>
-                  删除节点
-                </Button>
+                <Space size={0}>
+                  <Button
+                    size="small"
+                    type="link"
+                    icon={<CopyOutlined />}
+                    disabled={ro}
+                    onClick={() => copyNode(selected)}
+                  >
+                    复制节点
+                  </Button>
+                  <Button size="small" danger type="link" icon={<DeleteOutlined />} disabled={ro} onClick={() => delNode(selected)}>
+                    删除节点
+                  </Button>
+                </Space>
               </div>
               <Field label="节点 ID（只读）">
                 <Input
@@ -1717,7 +2410,12 @@ export default function FlowEditor() {
                             <Tooltip title="试听录音">
                               <AudioOutlined style={{ color: '#1677ff' }} />
                             </Tooltip>
-                            <audio controls src={c.audio_path} style={{ height: 28, flex: 1, maxWidth: '100%' }} />
+                            <audio
+                              controls
+                              preload="none"
+                              src={audioSrc(c.audio_path)}
+                              style={{ height: 28, flex: 1, maxWidth: '100%' }}
+                            />
                           </div>
                         ) : null}
                       </>
@@ -1846,13 +2544,18 @@ export default function FlowEditor() {
               <div style={{ borderTop: '1px solid #f0f0f0', marginTop: 4, paddingTop: 8 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                   <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
-                    关键词路由
+                    关键词路由（{cur.keys.length} 条）
                   </Text>
-                  <Button type="link" size="small" icon={<PlusOutlined />} disabled={ro} onClick={addKey}>
-                    添加
-                  </Button>
+                  <Space size={0}>
+                    <Button type="link" size="small" icon={<ImportOutlined />} disabled={ro} onClick={openBulk}>
+                      批量配置
+                    </Button>
+                    <Button type="link" size="small" icon={<PlusOutlined />} disabled={ro} onClick={addKey}>
+                      单条
+                    </Button>
+                  </Space>
                 </div>
-                {cur.keys.map((k, j) => (
+                {(kwExpanded ? cur.keys : cur.keys.slice(0, 20)).map((k, j) => (
                   <div key={j} style={{ border: '1px solid #f0f0f0', borderRadius: 6, padding: 8, marginBottom: 8 }}>
                     <div style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
                       <Input
@@ -1893,9 +2596,16 @@ export default function FlowEditor() {
                     </div>
                   </div>
                 ))}
+                {cur.keys.length > 20 ? (
+                  <div style={{ textAlign: 'center', marginBottom: 8 }}>
+                    <Button size="small" type="link" onClick={() => setKwExpanded((v) => !v)}>
+                      {kwExpanded ? '收起（只显示前 20 条）' : `还有 ${cur.keys.length - 20} 条，展开全部（可能卡顿）`}
+                    </Button>
+                  </div>
+                ) : null}
                 {cur.keys.length === 0 ? (
                   <Text type="secondary" style={{ fontSize: 12 }}>
-                    无关键词（该节点只能顺序流转）
+                    无关键词（该节点只能顺序流转）。关键词多时用「批量配置」粘贴或导入 txt。
                   </Text>
                 ) : null}
               </div>
@@ -1969,10 +2679,10 @@ export default function FlowEditor() {
                 </div>
               </div>
 
-              {/* 不匹配兜底 */}
+              {/* 不匹配 / 静音 兜底 */}
               <div style={{ borderTop: '1px solid #f0f0f0', marginTop: 4, paddingTop: 8, paddingBottom: 12 }}>
                 <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
-                  不匹配兜底
+                  不匹配 / 静音 跳转
                 </Text>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 6 }}>
                   <Field label="重复次数">
@@ -1984,7 +2694,7 @@ export default function FlowEditor() {
                       onChange={(v) => patchFallback({ repeat_max: v ?? 0 })}
                     />
                   </Field>
-                  <Field label="超限后跳转">
+                  <Field label="不匹配跳转">
                     <Select
                       size="small"
                       style={{ width: '100%' }}
@@ -1993,15 +2703,137 @@ export default function FlowEditor() {
                       value={cur.fallback_json.after || undefined}
                       disabled={ro}
                       onChange={(v?: string) => patchFallback({ after: v || '' })}
-                      options={tree.nodes.map((n) => ({ value: n.node_key, label: n.node_key }))}
+                      options={tree.nodes.filter((n) => n.node_key !== cur.node_key).map((n) => ({ value: n.node_key, label: `${n.node_key} · ${n.name || ''}` }))}
                     />
                   </Field>
+                  <Field label="静音跳转">
+                    <Select
+                      size="small"
+                      style={{ width: '100%' }}
+                      allowClear
+                      placeholder="（用模板全局静音节点）"
+                      value={cur.fallback_json.silence || undefined}
+                      disabled={ro}
+                      onChange={(v?: string) => patchFallback({ silence: v || '' })}
+                      options={tree.nodes.filter((n) => n.node_key !== cur.node_key).map((n) => ({ value: n.node_key, label: `${n.node_key} · ${n.name || ''}` }))}
+                    />
+                  </Field>
+                </div>
+                <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 4 }}>
+                  不匹配：客户说的话匹配不到任何关键词时；静音：客户长时间不说话时。留空则用模板级全局节点。
                 </div>
               </div>
             </>
           )}
         </Card>
       </div>
+
+      {/* 关键词批量配置 */}
+      <Modal
+        open={kwOpen}
+        title={`批量配置关键词${cur ? ` · ${cur.name || cur.node_key}` : ''}`}
+        width={720}
+        okText={`写入（${kwParsed.rows.length} 条）`}
+        cancelText="取消"
+        onOk={applyBulk}
+        onCancel={() => setKwOpen(false)}
+      >
+        <div style={{ display: 'flex', gap: 12, marginBottom: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <span style={{ fontSize: 12, color: '#64748b' }}>默认目标节点</span>
+          <Select
+            size="small"
+            style={{ width: 220 }}
+            value={kwTarget || undefined}
+            placeholder="选择目标节点"
+            onChange={(v: string) => setKwTarget(v)}
+            options={tree.nodes
+              .filter((n) => n.node_key !== cur?.node_key)
+              .map((n) => ({ value: n.node_key, label: `${n.node_key} · ${n.name || ''}` }))}
+          />
+          <Radio.Group size="small" value={kwMode} onChange={(e) => setKwMode(e.target.value)}>
+            <Radio.Button value="append">追加</Radio.Button>
+            <Radio.Button value="replace">替换全部</Radio.Button>
+          </Radio.Group>
+          <Checkbox checked={kwSplit} onChange={(e) => setKwSplit(e.target.checked)}>
+            按逗号/分号/顿号/竖线再拆分
+          </Checkbox>
+          <label
+            style={{
+              fontSize: 12,
+              color: '#1677ff',
+              cursor: 'pointer',
+              border: '1px solid #d6e4ff',
+              borderRadius: 4,
+              padding: '2px 8px',
+            }}
+          >
+            导入 txt / csv
+            <input type="file" accept=".txt,.csv" style={{ display: 'none' }} onChange={handleKwFile} />
+          </label>
+        </div>
+        <textarea
+          value={kwText}
+          onChange={(e) => setKwText(e.target.value)}
+          placeholder={`每行一个关键词，可粘贴几万条，例如：\n你好\n我是家长\n怎么收费\n人工客服 => node_1\n# 井号开头是注释`}
+          spellCheck={false}
+          style={{
+            width: '100%',
+            height: 260,
+            fontSize: 12,
+            fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
+            padding: 8,
+            border: '1px solid #d9d9d9',
+            borderRadius: 6,
+            resize: 'vertical',
+            outline: 'none',
+          }}
+        />
+        <div style={{ marginTop: 8, fontSize: 12, color: '#64748b' }}>
+          解析结果：<b>{kwParsed.rows.length}</b> 条有效
+          {kwParsed.dup ? `，去重 ${kwParsed.dup} 条` : ''}
+          {kwParsed.invalid ? `，${kwParsed.invalid} 条缺少目标节点被跳过` : ''}
+          {kwParsed.rows.length ? `　示例：${kwParsed.rows.slice(0, 5).map((r) => r.re).join('、')}` : ''}
+        </div>
+        <div style={{ marginTop: 4, fontSize: 11, color: '#94a3b8' }}>
+          保存后画布每个目标节点只画一条线并标注「匹配 N 条」，不会因关键词多而卡顿。关键词存于该节点的 keys（JSONB）。
+        </div>
+      </Modal>
+
+      {/* 拉线落点：选择关系类型 */}
+      <Modal
+        open={!!linkPick}
+        title={linkPick ? `建立关系：${linkPick.from} → ${linkPick.to}` : '建立关系'}
+        okText="确认"
+        cancelText="取消"
+        width={420}
+        onOk={applyLink}
+        onCancel={() => {
+          setLinkPick(null)
+          setLinkKeyRe('')
+        }}
+      >
+        <div style={{ fontSize: 12, color: '#64748b', marginBottom: 8 }}>
+          选择这条线代表的含义：目标节点将成为该节点的「下一级」或兜底去向。
+        </div>
+        <Radio.Group value={linkType} onChange={(e) => setLinkType(e.target.value)}>
+          <Space direction="vertical" size={6}>
+            <Radio value="goto">跳转动作（goto，无条件去这个节点）</Radio>
+            <Radio value="fallback">不匹配去向（客户说的话匹配不上时）</Radio>
+            <Radio value="silence">静音去向（客户长时间不说话时）</Radio>
+            <Radio value="key">关键词跳转（客户说到指定内容时）</Radio>
+          </Space>
+        </Radio.Group>
+        {linkType === 'key' ? (
+          <div style={{ marginTop: 10 }}>
+            <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>匹配词 / 正则</div>
+            <Input
+              placeholder="例如：再见|拜拜|不需要"
+              value={linkKeyRe}
+              onChange={(e) => setLinkKeyRe(e.target.value)}
+            />
+          </div>
+        ) : null}
+      </Modal>
 
       {/* 对话模拟器 */}
       <Drawer

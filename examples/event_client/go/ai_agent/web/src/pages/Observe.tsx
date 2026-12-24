@@ -7,6 +7,7 @@ import {
   Col,
   Descriptions,
   Empty,
+  Input,
   Row,
   Select,
   Space,
@@ -15,7 +16,7 @@ import {
   Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
-import { ReloadOutlined } from '@ant-design/icons'
+import { ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import { api, dbBase, getToken, qs, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
@@ -186,6 +187,7 @@ export default function Observe() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
   const [statusFilter, setStatusFilter] = useState('')
+  const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
 
@@ -404,9 +406,15 @@ export default function Observe() {
   /* ---------------------------- 渲染数据 ---------------------------- */
 
   const visibleSessions = useMemo(() => {
-    if (!statusFilter) return sessions
-    return sessions.filter((s) => s.status === statusFilter)
-  }, [sessions, statusFilter])
+    const q = search.trim().toLowerCase()
+    return sessions.filter((s) => {
+      if (statusFilter && s.status !== statusFilter) return false
+      if (!q) return true
+      return `${s.session_id} ${s.call_id || ''} ${s.scenario_id || ''} ${s.origin_number || ''} ${s.destination || ''} ${s.trunk_id || ''} ${s.final_intent || ''}`
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [sessions, statusFilter, search])
 
   const userTurns = useMemo(
     () => events.filter((ev) => ev.event_type === 'user_turn' || ev.event_type === 'asr_done').length,
@@ -625,6 +633,15 @@ export default function Observe() {
             }
             extra={
               <Space wrap size={8}>
+                <Input
+                  allowClear
+                  size="small"
+                  prefix={<SearchOutlined />}
+                  placeholder="搜索会话 / 号码 / 场景"
+                  style={{ width: 200 }}
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
                 <Select
                   allowClear
                   size="small"

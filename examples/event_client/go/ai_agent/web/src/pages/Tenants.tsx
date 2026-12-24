@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Alert,
   App,
   Button,
   Card,
   Drawer,
+  Empty,
   Form,
   Input,
   InputNumber,
@@ -15,7 +16,14 @@ import {
   Tag,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
-import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
+import {
+  DeleteOutlined,
+  EditOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SaveOutlined,
+  SearchOutlined,
+} from '@ant-design/icons'
 import { api, qs } from '../lib/api'
 import type { PageResult } from '../lib/types'
 
@@ -79,6 +87,9 @@ export default function Tenants() {
   const [rows, setRows] = useState<TenantRow[]>([])
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
+  const [search, setSearch] = useState('')
+  const [planFilter, setPlanFilter] = useState<string | undefined>(undefined)
+  const [statusFilter, setStatusFilter] = useState<'enabled' | 'disabled' | undefined>(undefined)
 
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<TenantRow | null>(null)
@@ -103,6 +114,19 @@ export default function Tenants() {
   useEffect(() => {
     void load()
   }, [load])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return rows.filter((r) => {
+      if (planFilter && r.plan !== planFilter) return false
+      if (statusFilter === 'enabled' && r.enabled === false) return false
+      if (statusFilter === 'disabled' && r.enabled !== false) return false
+      if (!q) return true
+      return `${r.tenant_id} ${r.name || ''} ${r.display_name || ''} ${r.contact || ''} ${r.phone || ''} ${r.email || ''} ${r.industry || ''}`
+        .toLowerCase()
+        .includes(q)
+    })
+  }, [rows, search, planFilter, statusFilter])
 
   const openCreate = () => {
     setEditing(null)
@@ -279,6 +303,33 @@ export default function Tenants() {
   return (
     <Card size="small" bordered={false}>
       <Space wrap size={8} style={{ marginBottom: 12 }}>
+        <Input
+          allowClear
+          prefix={<SearchOutlined />}
+          placeholder="搜索租户（ID / 名称 / 联系人 / 电话）"
+          style={{ width: 260 }}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <Select
+          allowClear
+          placeholder="套餐"
+          style={{ width: 130 }}
+          value={planFilter}
+          onChange={(v: string | undefined) => setPlanFilter(v)}
+          options={PLAN_OPTIONS}
+        />
+        <Select
+          allowClear
+          placeholder="状态"
+          style={{ width: 110 }}
+          value={statusFilter}
+          onChange={(v: 'enabled' | 'disabled' | undefined) => setStatusFilter(v)}
+          options={[
+            { value: 'enabled', label: '启用' },
+            { value: 'disabled', label: '停用' },
+          ]}
+        />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
           刷新
         </Button>
@@ -295,7 +346,8 @@ export default function Tenants() {
         rowKey="tenant_id"
         loading={loading}
         columns={columns}
-        dataSource={rows}
+        dataSource={filtered}
+        locale={{ emptyText: <Empty description={search ? '当前没有匹配的租户' : '暂无租户'} /> }}
         pagination={{
           pageSize: 50,
           showTotal: (t) => `共 ${t} 个租户`,

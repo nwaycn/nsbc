@@ -22,7 +22,14 @@ import {
   Typography,
 } from 'antd'
 import type { TableColumnsType } from 'antd'
-import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons'
+import {
+  DeleteOutlined,
+  EditOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SaveOutlined,
+  SearchOutlined,
+} from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { api, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
@@ -241,6 +248,8 @@ export default function Lines() {
 
   // 线路配置概览
   const [overview, setOverview] = useState<LineOverview | null>(null)
+  /** 只读列表的关键词过滤（路由组概览 / 中继绑定 / YAML 线路组 / NSBC 中继）。运营商路由是行内编辑表，不参与过滤以免保存丢行 */
+  const [search, setSearch] = useState('')
   const [cfgLoading, setCfgLoading] = useState(false)
   const [cfgErr, setCfgErr] = useState('')
 
@@ -517,6 +526,30 @@ export default function Lines() {
       })),
     )
   }, [overview])
+
+  /** 关键词过滤后的只读列表 */
+  const q = search.trim().toLowerCase()
+  const match = (s: string) => !q || s.toLowerCase().includes(q)
+  const filteredOverviewGroups = useMemo(
+    () => (overview ? overview.groups.filter((g) => match(`${g.groupName} ${g.trunks.map((t) => t.trunkName).join(' ')}`)) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [overview, q],
+  )
+  const filteredTrunkBindings = useMemo(
+    () => trunkBindingRows.filter((r) => match(`${r.groupName} ${r.trunkName}`)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [trunkBindingRows, q],
+  )
+  const filteredYamlGroups = useMemo(
+    () => yamlGroups.filter((g) => match(g.groupName)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [yamlGroups, q],
+  )
+  const filteredTrunks = useMemo(
+    () => trunks.filter((t) => match(`${t.name} ${t.gatewayName || ''} ${t.host || ''}`)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [trunks, q],
+  )
 
   /** 中继名候选：输错也能手填，所以用 AutoComplete 而不是 Select */
   const trunkNameOptions = useMemo(
@@ -907,9 +940,20 @@ export default function Lines() {
         size="small"
         title="线路中心"
         extra={
-          <Button size="small" icon={<ReloadOutlined />} loading={anyLoading} onClick={reloadAll}>
-            刷新全部
-          </Button>
+          <Space>
+            <Input
+              allowClear
+              size="small"
+              prefix={<SearchOutlined />}
+              placeholder="搜索线路组 / 中继"
+              style={{ width: 220 }}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <Button size="small" icon={<ReloadOutlined />} loading={anyLoading} onClick={reloadAll}>
+              刷新全部
+            </Button>
+          </Space>
         }
       >
         <Space direction="vertical" size={8} style={{ width: '100%' }}>
@@ -969,7 +1013,7 @@ export default function Lines() {
                 size="small"
                 rowKey="groupName"
                 columns={routeGroupColumns}
-                dataSource={overview.groups}
+                dataSource={filteredOverviewGroups}
                 pagination={false}
                 scroll={{ x: 760 }}
                 locale={{ emptyText: '租户 YAML 中暂无 line_groups 配置' }}
@@ -981,7 +1025,7 @@ export default function Lines() {
                 size="small"
                 rowKey="key"
                 columns={trunkBindingColumns}
-                dataSource={trunkBindingRows}
+                dataSource={filteredTrunkBindings}
                 pagination={false}
                 scroll={{ x: 620 }}
                 locale={{ emptyText: '线路组下暂无中继绑定' }}
@@ -1075,7 +1119,7 @@ export default function Lines() {
                 size="small"
                 rowKey="groupName"
                 columns={yamlGroupColumns}
-                dataSource={yamlGroups}
+                dataSource={filteredYamlGroups}
                 loading={yamlLoading}
                 pagination={false}
                 onRow={(row) => ({
@@ -1273,7 +1317,7 @@ export default function Lines() {
             size="small"
             rowKey={(row) => String(row.id ?? row.name)}
             columns={trunkColumns}
-            dataSource={trunks}
+            dataSource={filteredTrunks}
             loading={trunkLoading}
             pagination={false}
             scroll={{ x: 1140 }}

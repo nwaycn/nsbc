@@ -26,6 +26,7 @@ import {
   PlayCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SearchOutlined,
   StopOutlined,
 } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
@@ -212,6 +213,7 @@ export default function CallTasks() {
 
   /* ---------------- 列表 ---------------- */
   const [rows, setRows] = useState<CampaignRow[]>([])
+  const [search, setSearch] = useState('')
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
@@ -447,9 +449,13 @@ export default function CallTasks() {
   /* ---------------------------- 统计 ---------------------------- */
 
   const visible = useMemo(() => {
-    if (!statusFilter) return rows
-    return rows.filter((r) => (r.status || 'draft') === statusFilter)
-  }, [rows, statusFilter])
+    const q = search.trim().toLowerCase()
+    return rows.filter((r) => {
+      if (statusFilter && (r.status || 'draft') !== statusFilter) return false
+      if (!q) return true
+      return `${r.display_name || ''} ${r.name || ''} ${r.campaign_id || ''}`.toLowerCase().includes(q)
+    })
+  }, [rows, statusFilter, search])
 
   const stats = useMemo(() => {
     const sum = (pick: (r: CampaignRow) => number) =>
@@ -758,6 +764,15 @@ export default function CallTasks() {
         title="呼叫任务列表"
         extra={
           <Space wrap size={8}>
+            <Input
+              allowClear
+              size="small"
+              prefix={<SearchOutlined />}
+              placeholder="搜索任务（名称 / ID）"
+              style={{ width: 220 }}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
             <Select
               allowClear
               size="small"
