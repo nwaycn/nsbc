@@ -54,6 +54,10 @@ interface ScenarioRow {
   silence_timeout_sec?: number | null
   max_turns?: number | null
   end_skill_id?: string | null
+  /** 业务大类（教育/金融/医疗...） */
+  biz_category?: string | null
+  /** 业务细分（小学二年级/初中三年级...） */
+  biz_grade?: string | null
   enabled?: boolean | null
   created_at?: string | null
   updated_at?: string | null
@@ -82,6 +86,8 @@ interface ScenarioForm {
   description?: string
   kind: string
   mode: string
+  biz_category?: string
+  biz_grade?: string
   default_line_group?: string
   knowledge_base_id?: string
   greeting?: string
@@ -543,6 +549,16 @@ export default function Scenes() {
                       <Col span={12}>
                         <Form.Item name="mode" label="通话模式" rules={[{ required: true, message: '请选择通话模式' }]}>
                           <Select options={MODE_OPTIONS} />
+                        </Form.Item>
+                      </Col>
+                      <Col span={12}>
+                        <Form.Item name="biz_category" label="业务大类" extra="如：教育 / 金融 / 医疗（同一类场景不同客户话术不同）">
+                          <Input placeholder="如：教育" />
+                        </Form.Item>
+                      </Col>
+                      <Col span={12}>
+                        <Form.Item name="biz_grade" label="业务细分" extra="如：小学二年级 / 初中三年级">
+                          <Input placeholder="如：小学二年级" />
                         </Form.Item>
                       </Col>
                       <Col span={12}>
