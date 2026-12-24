@@ -41,6 +41,7 @@ import {
 import { api, getToken, qs, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
+import { useSearchParams } from 'react-router-dom'
 
 const { Text } = Typography
 
@@ -358,6 +359,10 @@ export default function FlowEditor() {
   const tid = useTenantId()
   const flow = useMemo(() => (tid ? `${tenantBase(tid)}/flow` : ''), [tid])
 
+  // ===== 从 URL 读 scenario 参数（话术模板编排入口） =====
+  const [searchParams] = useSearchParams()
+  const scenarioId = searchParams.get('scenario') || ''
+
   // ===== 列表状态 =====
   const [view, setView] = useState<'list' | 'editor'>('list')
   const [templates, setTemplates] = useState<FlowTemplate[]>([])
@@ -442,6 +447,61 @@ export default function FlowEditor() {
     setDirty(false)
     setValErrors([])
   }, [tid])
+
+  // ===== 从话术模板（scenario）进入：自动加载/创建对应流程图 =====
+  useEffect(() => {
+    if (!tid || !scenarioId) return
+    let alive = true
+    // 查询话术模板的 flow_template_id
+    api
+      .get<{ flow_template_id?: number | null; name?: string }>(`${tenantBase(tid)}/scenarios/${scenarioId}`)
+      .then((sc) => {
+        if (!alive) return
+        const ftid = sc?.flow_template_id
+        if (ftid) {
+          // 已有流程图 → 直接打开
+          void openEditor(ftid)
+        } else {
+          // 没有 → 自动创建一个流程图并关联
+          message.info(`话术模板「${sc?.name || scenarioId}」还没有流程图，正在自动创建...`)
+          const body = {
+            name: `flow-${scenarioId}`,
+            description: `话术模板 ${scenarioId} 的流程图`,
+            entry_node: 'node_0',
+            root_id: 0,
+            status: 'draft',
+            version: 1,
+            globals_json: {},
+          }
+          api
+            .post<FlowTree>(`${flow}/templates`, body)
+            .then((created) => {
+              if (!alive) return
+              const newId = created?.template?.template_id
+              if (!newId) return
+              // 把 flow_template_id 写回 scenarios
+              api
+                .put(`${tenantBase(tid)}/scenarios/${scenarioId}`, { flow_template_id: newId })
+                .then(() => {
+                  if (alive) void openEditor(newId)
+                })
+                .catch(() => {
+                  if (alive) message.warning('流程图已创建，但关联话术模板失败，请手动绑定')
+                })
+            })
+            .catch((e: unknown) => {
+              if (alive) message.error(`自动创建流程图失败：${errText(e)}`)
+            })
+        }
+      })
+      .catch((e: unknown) => {
+        if (alive) message.error(`查询话术模板失败：${errText(e)}`)
+      })
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tid, scenarioId])
 
   const reloadList = () => setReloadKey((k) => k + 1)
 
