@@ -28,7 +28,11 @@
 //! be whitelist-validated (IPv4 dotted / IPv6 colon + hex), forbidding space/newline
 //! and other token separators from entering the command line.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Path, Query, State},
@@ -68,6 +72,8 @@ where
             "/security/config",
             get(get_config::<C>).put(put_config::<C>),
         )
+        // 来访 IP 归属地：服务端代查（国内免费接口不开 CORS，浏览器直连必失败）
+        .route("/security/geo", get(ip_geo::<C>))
 }
 
 // ====================== Dynamic bans ======================
@@ -612,4 +618,142 @@ async fn fw_del<C: CoreApi + Clone + Send + Sync + 'static>(
         ApiError::ServiceUnavailable("firewall delete failed".into())
     })?;
     Ok(axum::Json(json!({ "ok": true, "ip": body.ip.trim() })))
+}
+
+// ====================== IP geolocation (server-side proxy) ======================
+//
+// 前端不能直连国内 IP 归属地接口：免费可用的那几个（百度 opendata 等）都不返回
+// Access-Control-Allow-Origin，浏览器跨域会被 CORS 拦；而 CSP 也不该为此放宽到
+// 允许脚本/连接任意第三方域。因此由 nsbc-web 代查（服务器在国内，出网正常），
+// 同源返回给前端。
+//
+// 依赖约束：web/ 用 vendor/ 离线构建，不能引入 reqwest 等 HTTP 客户端，
+// 这里直接用 std::net::TcpStream 走明文 HTTP（opendata.baidu.com 支持 :80），
+// 放进 spawn_blocking 执行，不阻塞 tokio reactor。
+
+#[derive(Deserialize)]
+pub struct GeoQueryParams {
+    /// 缺省为空串（axum 的 Query 默认会因缺字段 400，这里宽容处理）
+    #[serde(default)]
+    pub ip: String,
+}
+
+/// 归属地缓存：ip -> (归属地, 写入时刻)。归属地几乎不变，
+/// TTL 6 小时可把外网请求压到最低（同时满足"最小化传输"要求）。
+static GEO_CACHE: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
+const GEO_TTL: Duration = Duration::from_secs(6 * 3600);
+const GEO_CACHE_MAX: usize = 4096;
+
+fn geo_cache_get(ip: &str) -> Option<String> {
+    let guard = GEO_CACHE.lock().ok()?;
+    let map = guard.as_ref()?;
+    let (val, at) = map.get(ip)?;
+    if at.elapsed() < GEO_TTL {
+        Some(val.clone())
+    } else {
+        None
+    }
+}
+
+fn geo_cache_put(ip: &str, val: &str) {
+    if let Ok(mut guard) = GEO_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= GEO_CACHE_MAX {
+            map.clear(); // 简单上限，归属地数据可随时重新获取
+        }
+        map.insert(ip.to_string(), (val.to_string(), Instant::now()));
+    }
+}
+
+fn is_private_addr(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+    }
+}
+
+/// 百度 data[0].location 形如 "上海市上海市 联通" / "法国斯特拉斯堡"：
+/// 去掉空格起的运营商后缀，并折叠直辖市重复的"省+市"。
+fn clean_location(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let base = match s.find(' ') {
+        Some(i) => s[..i].trim(),
+        None => s,
+    };
+    let chars: Vec<char> = base.chars().collect();
+    if !chars.is_empty() && chars.len() % 2 == 0 {
+        let half = chars.len() / 2;
+        let (a, b) = chars.split_at(half);
+        if a == b {
+            return a.iter().collect();
+        }
+    }
+    base.to_string()
+}
+
+/// 阻塞式查询百度 IP 归属地（明文 HTTP）。
+/// 返回 None 表示查询失败或该 IP 查不到归属地（如 IPv6）。
+fn fetch_geo_blocking(ip: &str) -> Option<String> {
+    const HOST: &str = "opendata.baidu.com";
+    let path = format!("/api.php?query={}&co=&resource_id=6006&oe=utf8", ip);
+    let addr = (HOST, 80u16).to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(6))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    // HTTP/1.0 + Connection: close ⇒ 服务端返回后关闭连接，读到 EOF 即可
+    let req = format!(
+        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: nsbc-web\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        path, HOST
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(2048);
+    stream.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let body = match text.find("\r\n\r\n") {
+        Some(i) => &text[i + 4..],
+        None => return None,
+    };
+    let v: Value = serde_json::from_str(body).ok()?;
+    let raw = v.get("data")?.get(0)?.get("location")?.as_str()?.to_string();
+    let cleaned = clean_location(&raw);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// GET /security/geo?ip=1.2.3.4 → { "ip": "...", "location": "上海市" }
+/// 非法/内网 IP 不发起外网请求，直接返回空或"内网/本机"。
+async fn ip_geo<C: CoreApi + Clone>(
+    State(_st): State<Arc<AppState<C>>>,
+    Query(q): Query<GeoQueryParams>,
+) -> ApiResult<Json<Value>> {
+    let ip = q.ip.trim().to_string();
+    let parsed: IpAddr = match ip.parse() {
+        Ok(v) => v,
+        // 非法输入不回显进外网请求 URL，直接给空结果
+        Err(_) => return Ok(Json(json!({ "ip": ip, "location": "" }))),
+    };
+    if is_private_addr(&parsed) {
+        return Ok(Json(json!({ "ip": ip, "location": "内网/本机" })));
+    }
+    if let Some(hit) = geo_cache_get(&ip) {
+        return Ok(Json(json!({ "ip": ip, "location": hit })));
+    }
+    let ip2 = ip.clone();
+    let found = tokio::task::spawn_blocking(move || fetch_geo_blocking(&ip2))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if !found.is_empty() {
+        geo_cache_put(&ip, &found);
+    }
+    Ok(Json(json!({ "ip": ip, "location": found })))
 }
