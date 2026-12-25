@@ -24,6 +24,167 @@
 #include <strings.h>
 #include <unistd.h>
 
+/* ==================================================================
+ * originate 后置 app —— 事件驱动执行（TimerThread）
+ *
+ * 为什么要异步：cmd_originate 在 SIP 收包 reactor 线程上同步执行，
+ * 原实现在这里 while + usleep 忙等 B 腿 answer（最长 60s），把收包线程
+ * 冻死 → INVITE 客户端事务 Timer B(32s) 超时 → 即使 B 腿早已回 200 OK
+ * 也处理不了（现场：originate user/1004 &echo 一直"正在创建连接"）。
+ *
+ * 现在：B 腿 200 OK 在 b2bua.c cli_tu（持 call 锁）只挂 post_app_node，
+ * 到期由 TimerThread 调 b2b__originate_post_app 执行实际动作。
+ * b2b_hold_call / b2b_terminate 自身加锁，所以本函数不能在持 call 锁时调用。
+ * ==================================================================*/
+void b2b__originate_post_app(b2b_call_t *c)
+{
+    if (!c)
+        return;
+    b2b_core_t *co = c->core;
+    b2b_leg_t *b = &c->leg[1];
+    int app;
+
+    pthread_mutex_lock(&c->lock);
+    if (c->dead) {
+        pthread_mutex_unlock(&c->lock);
+        return;
+    }
+    app = c->post_app;
+    c->post_app = B2B_APP_NONE;   /* 只执行一次 */
+    pthread_mutex_unlock(&c->lock);
+    if (app == B2B_APP_NONE)
+        return;
+
+    if (app == B2B_APP_PARK) {
+        int hrc = b2b_hold_call(c, -1, 1, NULL, 0);
+        llog(LOG_INFO, "b2b", "originate &park applied rc=%d callid=%s",
+             hrc, b->callid);
+    } else if (app == B2B_APP_HANGUP) {
+        llog(LOG_INFO, "b2b", "originate &hangup terminating callid=%s", b->callid);
+        b2b_terminate(c, 0);
+    } else if (app == B2B_APP_CONFERENCE) {
+        /* 外呼入会：等 relay 建好后把该腿直接接入会议（单腿，不桥接）。
+         * 失败必须挂断这通外呼，并释放房间的 dial 并发计数。 */
+        nsbc_ctx_t *ctx = nsbc_get_ctx();
+        bridge_mgr_t *m = (ctx && ctx->bridge)
+                          ? (bridge_mgr_t *)ctx->bridge : NULL;
+        rtp_relay_t *relay = NULL;
+        nsbc_sa_t peer_unused[2];
+        char err[128] = "";
+        int lrc = NSBC_NOENT, arc = NSBC_ERR;
+        long wait_ms = 2000;
+
+        if (ctx)
+            cfg_get_int(ctx->cfg, "b2b.relay_wait_ms", &wait_ms, NULL);
+        if (wait_ms < 100)
+            wait_ms = 2000;
+        for (long w = 0; m && !co->stopping && w < wait_ms; w += 50) {
+            lrc = bridge_lookup_relay(m, c, &relay, peer_unused);
+            if (lrc == NSBC_OK && relay)
+                break;
+            usleep(50000);
+        }
+        if (!m || lrc != NSBC_OK || !relay) {
+            snprintf(err, sizeof(err), "relay not ready");
+        } else if (!c->post_conf_room[0]) {
+            snprintf(err, sizeof(err), "conf_room missing");
+        } else {
+            arc = conf_engine_attach(m, c, NULL, c->post_conf_room,
+                                     c->post_conf_ext[0] ? c->post_conf_ext : NULL,
+                                     NULL,
+                                     b->answer, b->answer_len, 1,
+                                     err, sizeof(err));
+            if (arc == NSBC_OK && c->post_conf_role)
+                (void)conf_room_set_moderator(conf_global(), NULL,
+                                              c->post_conf_room, c);
+        }
+        if (arc != NSBC_OK) {
+            char extra[256];
+            snprintf(extra, sizeof(extra),
+                     "\"ok\":false,\"cause\":\"%s\"",
+                     err[0] ? err : "attach-failed");
+            conf_event_emit("CONF_DIAL_RESULT", NULL, c->post_conf_room,
+                            c->post_to_uri, extra);
+            llog(LOG_WARN, "b2b",
+                 "originate &conference attach failed: %s callid=%s",
+                 err, b->callid);
+            b2b_terminate(c, 0);
+            return;
+        }
+        {
+            char extra[192];
+            snprintf(extra, sizeof(extra),
+                     "\"ok\":true,\"role\":\"%s\"",
+                     c->post_conf_role ? "moderator" : "guest");
+            conf_event_emit("CONF_DIAL_RESULT", NULL, c->post_conf_room,
+                            c->post_to_uri, extra);
+        }
+        llog(LOG_INFO, "b2b",
+             "originate &conference attached room=%s ext=%s callid=%s",
+             c->post_conf_room,
+             c->post_conf_ext[0] ? c->post_conf_ext : "-", b->callid);
+    } else if (app == B2B_APP_AI) {
+        /* 外呼转 AI：被叫已接通（leg[1]），把 AI 会话挂到这通呼叫上。
+         * ai_dialog 是动态模块，走 ai_backend_registry 的 wrapper 调用；
+         * 单腿场景 AI 注入方向由 ai_dialog 内部按 tx_leg=0 处理。
+         * attach 失败（模块未加载/会话创建失败）→ 挂断，避免被叫听到死寂。 */
+        int arc = ai_attach_call(c, c->post_ai_backend[0] ? c->post_ai_backend : NULL);
+        if (arc != NSBC_OK) {
+            llog(LOG_WARN, "b2b",
+                 "originate &ai attach failed rc=%d (mod_ai_dialog 未加载?) callid=%s",
+                 arc, b->callid);
+            b2b_terminate(c, 0);
+            return;
+        }
+        llog(LOG_INFO, "b2b", "originate &ai applied backend='%s' callid=%s",
+             c->post_ai_backend, b->callid);
+    } else { /* B2B_APP_ECHO */
+        nsbc_ctx_t *ctx = nsbc_get_ctx();
+        if (ctx && ctx->bridge) {
+            bridge_mgr_t *m = (bridge_mgr_t *)ctx->bridge;
+            rtp_relay_t *relay = NULL;
+            nsbc_sa_t peer_unused[2];
+            /* REQ-ORIGINATE-003 race 修复：WebRTC/DTLS 呼叫 LEG_CONFIRMED
+             * 到了但 relay 还没建好（async setup），加重试循环。
+             * 每 50ms 一次，总等待 b2b.relay_wait_ms（默认 2000ms）。 */
+            int lrc = NSBC_NOENT;
+            {
+                long relay_wait_ms = 2000, poll_us = 50000;
+                if (ctx) cfg_get_int(ctx->cfg, "b2b.relay_wait_ms", &relay_wait_ms, NULL);
+                if (relay_wait_ms < 100) relay_wait_ms = 2000;
+                int max_retry = (int)(relay_wait_ms * 1000 / poll_us);
+                for (int retry = 0; retry < max_retry; retry++) {
+                    lrc = bridge_lookup_relay(m, c, &relay, peer_unused);
+                    if (lrc == NSBC_OK && relay) break;
+                    if (co->stopping) break;
+                    usleep(poll_us);
+                }
+            }
+            if (lrc == NSBC_OK && relay) {
+                rtp_relay_set_echo(relay, 1);
+                llog(LOG_INFO, "b2b",
+                     "originate &echo loopback ON callid=%s", b->callid);
+            } else {
+                llog(LOG_WARN, "b2b",
+                     "originate &echo bridge_lookup_relay failed rc=%d "
+                     "(relay not yet built or bypass mode), callid=%s",
+                     lrc, b->callid);
+            }
+        } else {
+            llog(LOG_WARN, "b2b",
+                 "originate &echo no bridge_mgr (media bridge not loaded) callid=%s",
+                 b->callid);
+        }
+        /* echo 模式：保持呼叫在线，不 park/hangup */
+    }
+}
+
+void b2b__originate_post_app_cb(uint64_t now_ms, void *arg)
+{
+    (void)now_ms;
+    b2b__originate_post_app((b2b_call_t *)arg);
+}
+
 int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
 {
     if (!co || !o || !o->to_uri || !o->to_uri[0])
@@ -118,6 +279,20 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
         c->originate_call_timeout_ms_override = o->originate_call_timeout_s * 1000;
     /* REQ-ORIGINATE-003 待补：携带尾随 app（&park/&hangup/&echo）到呼叫上下文 */
     c->post_app = o->post_app;
+    /* ★ 事件驱动：o 里指向的字符串都在 cmd_originate 栈缓冲上，本函数返回后
+     * 即失效 —— 后置 app 的载荷必须当场拷进 call，供 B 腿 200 OK 时的
+     * TimerThread 回调使用。 */
+    if (o->post_app != B2B_APP_NONE) {
+        snprintf(c->post_conf_room, sizeof(c->post_conf_room), "%s",
+                 (o->conf_room && o->conf_room[0]) ? o->conf_room : "");
+        snprintf(c->post_conf_ext, sizeof(c->post_conf_ext), "%s",
+                 (o->conf_ext && o->conf_ext[0]) ? o->conf_ext : "");
+        c->post_conf_role = o->conf_role;
+        snprintf(c->post_ai_backend, sizeof(c->post_ai_backend), "%s",
+                 (o->ai_backend && o->ai_backend[0]) ? o->ai_backend : "");
+        snprintf(c->post_to_uri, sizeof(c->post_to_uri), "%s",
+                 o->to_uri ? o->to_uri : "");
+    }
 
     /* REQ-ORIGINATE-001：orig_caller_id 覆盖 from_user（主叫号）
      * orig_caller_id_name → From 显示名（Caller-Id name） */
@@ -171,8 +346,6 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
             if (o->resolve_meta.service_route[0])
                 snprintf(b->service_route, sizeof(b->service_route), "%s",
                          o->resolve_meta.service_route);
-            if (o->resolve_meta.b_key[0])
-                snprintf(c->b_key, sizeof(c->b_key), "%s", o->resolve_meta.b_key);
             llog(LOG_INFO, "b2b", "originate: leg[1] meta from resolve: proto=%d reliable=%d nat=%d",
                  (int)b->proto, b->reliable, b->nat_detected);
         } else if (b->proto == 0) {
@@ -184,6 +357,13 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
             llog(LOG_INFO, "b2b", "originate: leg[1] proto from legacy ss_family guess (%d)",
                  (int)b->proto);
         }
+        /* ★ REQ-ORIGINATE-BUSY-001：b_key 必须无条件拷贝（不受 proto 条件限制）
+         * 因为 UDP 分机的 transport_proto=0=SIP_TR_UDP，proto=0 是正常值而非
+         * "未 resolve" 的标志。之前 if (proto != 0) 把 UDP 分机的 b_key 也跳过了。 */
+        if (o->resolve_meta.b_key[0])
+            snprintf(c->b_key, sizeof(c->b_key), "%s", o->resolve_meta.b_key);
+        llog(LOG_INFO, "b2b", "originate: b_key='%s' (len=%zu)",
+             c->b_key, strlen(c->b_key));
         /* REQ-NAT-003：从 auto-linked profile 填 leg[1].ext_rtp_ip
          *
          * 之前 ext_rtp_ip 全靠 resolve_cb 从 loc_binding 传，
@@ -350,9 +530,19 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                 if (left <= 0 || (size_t)left >= cap) goto _sdp_too_long;
                 p += left; cap -= (size_t)left;
 
-                /* m=audio 行：codec PT 列表 */
+                /* m=audio 行：codec PT 列表
+                 * ★ REQ-AUDIO-PORT-001（与 REQ-VIDEO-PORT-001 对称）：
+                 * port 硬编码 0 会导致 bridge_rewrite_sdp 里 orig_port==0 分支
+                 * 判 "RFC 3264 rejected" → 保持 port=0 不替换为 relay 真实端口
+                 * → B 腿收到 m=audio 0 RTP/AVP 0（port=0 = rejected）→ 不回
+                 * 200 → noanswer timeout → originate post-app: B leg failed
+                 * state=5（b2b_originate.c:564）。
+                 * 这里用 port=1 作 placeholder（非零，表示"有 audio"但还没分配
+                 * relay 端口），rewrite 看到 orig_port!=0 就走正常 relay 端口替换
+                 * 分支，用 b_rtp 真实端口替换。BYPASS 早退路径不会走到 rewrite，
+                 * 所以 1 不会泄漏给对端。 */
                 {
-                    left = snprintf(p, cap, "m=audio 0 RTP/AVP");
+                    left = snprintf(p, cap, "m=audio 1 RTP/AVP");
                     if (left <= 0 || (size_t)left >= cap) goto _sdp_too_long;
                     p += left; cap -= (size_t)left;
                     for (int i = 0; i < audio_n && cap > 8; i++) {
@@ -524,6 +714,28 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                 b->offer_len = 0;
             }
 
+            /* ★ REQ-ORIGINATE-BUSY-001：originate 路径必须做 per-key 并发检查
+             *
+             * 之前入呼路径（b2bua.c:6465 b2b_start_b_leg）有 perkey_try_inc，
+             * 但 originate 路径完全没有 → 目标分机已在通话时，originate 直接
+             * 向该分机发新 INVITE，JsSIP 客户端收到第二个 INVITE 会打断当前通话。
+             *
+             * 修复：发 B 腿 INVITE 之前检查 b_key 是否已被占用（同 AoR 已有活跃
+             * 通话）。超限 → 直接清理并返回 BUSY，不发 INVITE。
+             * 成功占槽 → call_destroy 时由 key_held 路径释放（和入呼路径对称）。 */
+            if (c->b_key[0]) {
+                llog(LOG_INFO, "b2b", "originate: perkey check b_key='%s'", c->b_key);
+                if (!b2b__perkey_try_inc(co, c->b_key)) {
+                    llog(LOG_WARN, "b2b",
+                         "originate: target %s already in call (perkey_limit), BUSY",
+                         c->b_key);
+                    b2b__call_destroy(c);
+                    return NSBC_BUSY;
+                }
+                c->key_held = 1;
+                llog(LOG_INFO, "b2b", "originate: perkey slot acquired for '%s'", c->b_key);
+            }
+
             b2b__leg_txn_store(&b->inv_txn, b2b__send_invite_b(c, 1, out_sdp, out_sdp_len, 0, NULL));
         }
         if (!b->inv_txn) {
@@ -547,154 +759,13 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
             uds_send_session(sess);
         }
 
-        /* REQ-ORIGINATE-003 &park / &hangup / &echo 后置 app —— 等 B 腿 answer 后执行。
-         * 在 OAM 线程执行（b2b_hold_call/b2b_terminate 自身加锁，安全）。
-         * &echo 现在有环回媒体实现：设置 relay->echo_mode=1，让两侧各自
-         * 环回自己的 RTP peer（side→side），通话方听到自己回声。 */
-        if (o->post_app == B2B_APP_PARK || o->post_app == B2B_APP_HANGUP
-            || o->post_app == B2B_APP_ECHO
-            || o->post_app == B2B_APP_CONFERENCE
-            || o->post_app == B2B_APP_AI) {
-            int wait_ms = (o->timeout_ms > 0) ? o->timeout_ms : 60000;
-            int waited = 0;
-            while (waited < wait_ms) {
-                if (co->stopping) { b2b__call_destroy(c); return NSBC_ERR; }
-                if (b->state == LEG_CONFIRMED) break;
-                if (b->state == LEG_TERMINATED || b->state == LEG_TERMINATING) {
-                    llog(LOG_INFO, "b2b", "originate post-app: B leg failed state=%d",
-                         b->state);
-                    b2b__call_destroy(c);
-                    return NSBC_ERR;
-                }
-                usleep(20000); waited += 20;
-            }
-            if (b->state != LEG_CONFIRMED) {
-                llog(LOG_WARN, "b2b", "originate post-app timeout waited=%dms", waited);
-                b2b__call_destroy(c);
-                return NSBC_TIMEOUT;
-            }
-            if (o->post_app == B2B_APP_PARK) {
-                int hrc = b2b_hold_call(c, -1, 1, NULL, 0);
-                llog(LOG_INFO, "b2b", "originate &park applied rc=%d callid=%s",
-                     hrc, b->callid);
-            } else if (o->post_app == B2B_APP_HANGUP) {
-                llog(LOG_INFO, "b2b", "originate &hangup terminating callid=%s", b->callid);
-                b2b_terminate(c, 0);
-            } else if (o->post_app == B2B_APP_CONFERENCE) {
-                /* 外呼入会：等 relay 建好后把该腿直接接入会议（单腿，不桥接）。
-                 * 失败必须挂断这通外呼，并释放房间的 dial 并发计数。 */
-                nsbc_ctx_t *ctx = nsbc_get_ctx();
-                bridge_mgr_t *m = (ctx && ctx->bridge)
-                                  ? (bridge_mgr_t *)ctx->bridge : NULL;
-                rtp_relay_t *relay = NULL;
-                nsbc_sa_t peer_unused[2];
-                char err[128] = "";
-                int lrc = NSBC_NOENT, arc = NSBC_ERR;
-                long wait_ms = 2000;
-
-                if (ctx)
-                    cfg_get_int(ctx->cfg, "b2b.relay_wait_ms", &wait_ms, NULL);
-                if (wait_ms < 100)
-                    wait_ms = 2000;
-                for (long w = 0; m && !co->stopping && w < wait_ms; w += 50) {
-                    lrc = bridge_lookup_relay(m, c, &relay, peer_unused);
-                    if (lrc == NSBC_OK && relay)
-                        break;
-                    usleep(50000);
-                }
-                if (!m || lrc != NSBC_OK || !relay) {
-                    snprintf(err, sizeof(err), "relay not ready");
-                } else if (!o->conf_room || !o->conf_room[0]) {
-                    snprintf(err, sizeof(err), "conf_room missing");
-                } else {
-                    arc = conf_engine_attach(m, c, NULL, o->conf_room,
-                                             o->conf_ext, NULL,
-                                             b->answer, b->answer_len, 1,
-                                             err, sizeof(err));
-                    if (arc == NSBC_OK && o->conf_role)
-                        (void)conf_room_set_moderator(conf_global(), NULL,
-                                                      o->conf_room, c);
-                }
-                if (arc != NSBC_OK) {
-                    char extra[256];
-                    snprintf(extra, sizeof(extra),
-                             "\"ok\":false,\"cause\":\"%s\"",
-                             err[0] ? err : "attach-failed");
-                    conf_event_emit("CONF_DIAL_RESULT", NULL, o->conf_room,
-                                    o->to_uri, extra);
-                    llog(LOG_WARN, "b2b",
-                         "originate &conference attach failed: %s callid=%s",
-                         err, b->callid);
-                    b2b_terminate(c, 0);
-                    return NSBC_ERR;
-                }
-                {
-                    char extra[192];
-                    snprintf(extra, sizeof(extra),
-                             "\"ok\":true,\"role\":\"%s\"",
-                             o->conf_role ? "moderator" : "guest");
-                    conf_event_emit("CONF_DIAL_RESULT", NULL, o->conf_room,
-                                    o->to_uri, extra);
-                }
-                llog(LOG_INFO, "b2b",
-                     "originate &conference attached room=%s ext=%s callid=%s",
-                     o->conf_room, o->conf_ext ? o->conf_ext : "-", b->callid);
-            } else if (o->post_app == B2B_APP_AI) {
-                /* 外呼转 AI：被叫已接通（leg[1]），把 AI 会话挂到这通呼叫上。
-                 * ai_dialog 是动态模块，走 ai_backend_registry 的 wrapper 调用；
-                 * 单腿场景 AI 注入方向由 ai_dialog 内部按 tx_leg=0 处理。
-                 * attach 失败（模块未加载/会话创建失败）→ 挂断，避免被叫听到死寂。 */
-                int arc = ai_attach_call(c, o->ai_backend);
-                if (arc != NSBC_OK) {
-                    llog(LOG_WARN, "b2b",
-                         "originate &ai attach failed rc=%d (mod_ai_dialog 未加载?) callid=%s",
-                         arc, b->callid);
-                    b2b_terminate(c, 0);
-                    return NSBC_ERR;
-                }
-                llog(LOG_INFO, "b2b", "originate &ai applied backend='%s' callid=%s",
-                     (o->ai_backend && o->ai_backend[0]) ? o->ai_backend : "", b->callid);
-            } else { /* B2B_APP_ECHO */
-                nsbc_ctx_t *ctx = nsbc_get_ctx();
-                if (ctx && ctx->bridge) {
-                    bridge_mgr_t *m = (bridge_mgr_t *)ctx->bridge;
-                    rtp_relay_t *relay = NULL;
-                    nsbc_sa_t peer_unused[2];
-                    /* REQ-ORIGINATE-003 race 修复：WebRTC/DTLS 呼叫 LEG_CONFIRMED
-                     * 到了但 relay 还没建好（async setup），加重试循环。
-                     * 每 50ms 一次，总等待 b2b.relay_wait_ms（默认 2000ms）。 */
-                    int lrc = NSBC_NOENT;
-                    {
-                        long wait_ms = 2000, poll_us = 50000;
-                        if (ctx) cfg_get_int(ctx->cfg, "b2b.relay_wait_ms", &wait_ms, NULL);
-                        if (wait_ms < 100) wait_ms = 2000;
-                        int max_retry = (int)(wait_ms * 1000 / poll_us);
-                        for (int retry = 0; retry < max_retry; retry++) {
-                            lrc = bridge_lookup_relay(m, c, &relay, peer_unused);
-                            if (lrc == NSBC_OK && relay) break;
-                            if (co->stopping) break;
-                            usleep(poll_us);
-                        }
-                    }
-                    if (lrc == NSBC_OK && relay) {
-                        rtp_relay_set_echo(relay, 1);
-                        llog(LOG_INFO, "b2b",
-                             "originate &echo loopback ON callid=%s", b->callid);
-                    } else {
-                        llog(LOG_WARN, "b2b",
-                             "originate &echo bridge_lookup_relay failed rc=%d "
-                             "(relay not yet built or bypass mode), callid=%s",
-                             lrc, b->callid);
-                    }
-                } else {
-                    llog(LOG_WARN, "b2b",
-                         "originate &echo no bridge_mgr (media bridge not loaded) callid=%s",
-                         b->callid);
-                }
-                /* echo 模式：保持呼叫在线，不 park/hangup */
-            }
-        }
-
+        /* ★ REQ-ORIGINATE-003 后置 app 改成事件驱动：这里只发 INVITE 并返回。
+         * B 腿 200 OK 到达时（b2bua.c cli_tu，持 call 锁）挂 post_app_node，
+         * 由 TimerThread 调 b2b__originate_post_app 执行 park/hangup/echo/
+         * conference/ai（内部自行加锁）。
+         * 绝对禁止在此忙等 answer：cmd_originate 跑在 SIP 收包 reactor 线程，
+         * 忙等会冻结收包 → INVITE 客户端事务 Timer B(32s) 超时 → B 腿早已
+         * 200 OK 也处理不了（现场现象：originate &echo 永远"正在创建连接"）。 */
         if (out)
             *out = c;
         return NSBC_OK;

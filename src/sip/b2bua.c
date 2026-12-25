@@ -322,7 +322,7 @@ static uint32_t perkey_hash(const char *s)
     return h & (B2B_PERKEY_N - 1);
 }
 
-static int perkey_try_inc(b2b_core_t *co, const char *key)
+int b2b__perkey_try_inc(b2b_core_t *co, const char *key)
 {
     if (!key || !key[0]) return 1; /* 无 key 不限制 */
     uint32_t lim = co->cfg.max_inflight_per_aor;
@@ -361,7 +361,7 @@ static int perkey_try_inc(b2b_core_t *co, const char *key)
     return ok;
 }
 
-static void perkey_dec(b2b_core_t *co, const char *key)
+void b2b__perkey_dec(b2b_core_t *co, const char *key)
 {
     if (!key || !key[0]) return;
     uint32_t idx = perkey_hash(key);
@@ -897,17 +897,20 @@ static void call_destroy(b2b_call_t *c)
         tw_del(c->core->cfg.tw, &c->leg[0].expire_node);
         tw_del(c->core->cfg.tw, &c->leg[1].refresh_node);
         tw_del(c->core->cfg.tw, &c->leg[1].expire_node);
+        /* originate 后置 app：B 腿 answer 后 20ms 才执行，期间可能被挂断，
+         * 必须在归还 slab 前撤销，避免回调拿到已回收的 call 指针。 */
+        tw_del(c->core->cfg.tw, &c->post_app_node);
     }
     tbl_unlink(co, c, 0);
     tbl_unlink(co, c, 1);
     concurrent_dec(co); /* REQ-ARCH-015：call 生命周期结束，归还全局并发槽 */
     /* REQ-ARCH-015：per-key 并发槽释放
-     * key_held=1 表示 resolve 成功后 perkey_try_inc 通过（占了槽）；
+     * key_held=1 表示 resolve 成功后 b2b__perkey_try_inc 通过（占了槽）；
      * key_held=0 可能是：resolve 失败（404 路径直接走 call_destroy），
      *   或 perkey 超限返回 486（try_inc 失败所以没占槽）。
-     * perkey_dec 带空 key/key 不匹配保护，安全可多次调用。 */
+     * b2b__perkey_dec 带空 key/key 不匹配保护，安全可多次调用。 */
     if (c->key_held) {
-        perkey_dec(co, c->b_key);
+        b2b__perkey_dec(co, c->b_key);
         c->key_held = 0;
     }
     for (int i = 0; i < 2; ++i) {
@@ -3067,7 +3070,7 @@ static void b2b_queue_requeue(b2b_call_t *c, int cause)
     b->peer_tag[0] = '\0';
     /* 释放本次派发占用的 per-key 并发槽（AoR/trunk），否则重试会重复累加 */
     if (c->key_held) {
-        perkey_dec(c->core, c->b_key);
+        b2b__perkey_dec(c->core, c->b_key);
         c->key_held = 0;
     }
     if (mgr)
@@ -3575,7 +3578,7 @@ static int uac_invite_follow_redirect(b2b_call_t *c, int lg,
     b->rem_tag[0] = '\0';
     b->peer_tag[0] = '\0';
     if (c->key_held) {
-        perkey_dec(co, c->b_key);
+        b2b__perkey_dec(co, c->b_key);
         c->key_held = 0;
         c->b_key[0] = '\0';
     }
@@ -3588,7 +3591,7 @@ static int uac_invite_follow_redirect(b2b_call_t *c, int lg,
             snprintf(b->target, sizeof(b->target), "%s", new_target);
             snprintf(b->ruri, sizeof(b->ruri), "%s", new_target);
             snprintf(b->to, sizeof(b->to), "%s", new_target);
-        } else if (c->b_key[0] && !perkey_try_inc(co, c->b_key)) {
+        } else if (c->b_key[0] && !b2b__perkey_try_inc(co, c->b_key)) {
             llog(LOG_WARN, "b2b", "bridge A 302 perkey_limit for %s, 486",
                  c->b_key);
             return -1;
@@ -4424,6 +4427,20 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     c->leg[1].answer_len = abl;
                 }
                 c->leg[1].state = LEG_CONFIRMED;
+                /* ★ originate 后置 app（&park/&hangup/&echo/&conference/&ai）
+                 * 事件驱动执行：此处仍持 call 锁，只挂一次性 timer，到期由
+                 * TimerThread 调 b2b__originate_post_app（内部自行加锁）。
+                 * 原实现在 SIP 收包线程忙等 answer，最长 60s 冻死收包 →
+                 * INVITE Timer B(32s) 超时（originate &echo 永远"连接中"）。 */
+                if (c->post_app != B2B_APP_NONE && !reinv && co->cfg.tw) {
+                    tw_del(co->cfg.tw, &c->post_app_node);
+                    if (tw_add(co->cfg.tw, &c->post_app_node,
+                               now_ms() + 20, b2b__originate_post_app_cb,
+                               c) != NSBC_OK)
+                        llog(LOG_WARN, "b2b",
+                             "post_app timer arm FAILED callid=%s",
+                             c->leg[1].callid);
+                }
                 media_bug_notify_answer(c);   /* ops.on_answer 生命周期接通 */
                 /* 主叫 IP 有成功通话 → security 进入信任窗口，高话务/偶发
                  * 认证失败不再触发 auto-ban（防止办公 NAT 被频率阈值误封） */
@@ -4915,7 +4932,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     /* REQ-ARCH-015：302 follow 先释放旧 key 并发槽
                      * （resolve_cb 会预填新 b_key，之后再 try_inc） */
                     if (c->key_held) {
-                        perkey_dec(co, c->b_key);
+                        b2b__perkey_dec(co, c->b_key);
                         c->key_held = 0;
                         c->b_key[0] = '\0'; /* 清空前值，防止 try_inc 失败后残留 */
                     }
@@ -4933,7 +4950,7 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                             snprintf(b->to, sizeof(b->to), "%s", new_target);
                         } else {
                             /* resolve 成功 → 新 key 已由 resolve_cb 预填，try_inc */
-                            if (c->b_key[0] && !perkey_try_inc(co, c->b_key)) {
+                            if (c->b_key[0] && !b2b__perkey_try_inc(co, c->b_key)) {
                                 /* REQ-ARCH-015：302 follow per-key 超限 → 硬拒绝 486
                                  * Advisor 2026-10-01i 审计：不能 fallback Contact 直连——
                                  * 攻击者可构造 302 redirect 绕过 per-AoR 并发限制。
@@ -6462,7 +6479,7 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
     /* REQ-ARCH-015 per-key 并发硬限制：b_key 由 resolve_cb（signaling.c）预填
      * EXT 层 → AoR，OUT 层 → trunk_name；空 b_key 不限制。
      * 超限返回 486 Busy Here（SIP 标准，语义比 503 更准确）。 */
-    if (c->b_key[0] && !perkey_try_inc(co, c->b_key)) {
+    if (c->b_key[0] && !b2b__perkey_try_inc(co, c->b_key)) {
         llog(LOG_WARN, "b2b", "perkey_concurrent_limit reached (%u) for %s, 486",
              co->cfg.max_inflight_per_aor, c->b_key);
         c->a_final = 486;
@@ -10444,7 +10461,7 @@ static void b2b_ai_resume_after_agent_bye(b2b_call_t *c)
     b->session_expires[0] = '\0';
     /* 座席腿消失 → 释放转人工时占的 per-key 并发槽，下一次转人工才能重新占 */
     if (c->key_held) {
-        perkey_dec(co, c->b_key);
+        b2b__perkey_dec(co, c->b_key);
         c->key_held = 0;
         c->b_key[0] = '\0';
     }

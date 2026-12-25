@@ -467,6 +467,18 @@ struct b2b_call {
     /* REQ-ORIGINATE-003 待补：originate 尾随 app（&park/&hangup/&echo）。
      * 取值 B2B_APP_*；B2B_APP_NONE 表示普通外呼（无后置动作）。 */
     int post_app;
+    /* ★ 事件驱动后置 app 载荷：originate 时从 b2b_orig_t 拷入 call（orig 的
+     * 字符串活在 cmd_originate 栈上，b2b_originate 返回即失效）。
+     * B 腿 200 OK 在 SIP 收包线程持 call 锁只挂 post_app_node，真正动作由
+     * TimerThread 解锁后执行 —— 原实现直接在收包线程忙等 answer（最长 60s），
+     * 导致 INVITE 客户端事务 Timer B(32s) 超时、200 OK 在队列积压到超时后
+     * 才被处理（现象：originate &echo 一直"正在创建连接"、网络里 B 腿已 200）。 */
+    char post_conf_room[32];
+    char post_conf_ext[192];   /* 会议外呼时可能是完整 sip: URI（见 conf_dial_job） */
+    int  post_conf_role;
+    char post_ai_backend[64];
+    char post_to_uri[192];
+    tw_node_t post_app_node;
     /* REQ-MEDIA-MUTE-001：per-leg mute 标志（uuid_mute）。
      * muted[0]=1 → A 腿侧收的音频被静音（发往 B 腿时清零）；
      * muted[1]=1 → B 腿侧收的音频被静音（发往 A 腿时清零）。

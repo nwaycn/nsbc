@@ -163,6 +163,10 @@ sdp_dir_t b2b__sdp_answer_dir(sdp_dir_t offer);
 void        b2b__add_atomic(uint64_t *p, int64_t v);
 int         b2b__concurrent_try_inc(b2b_core_t *co);
 void        b2b__concurrent_dec(b2b_core_t *co);
+/* per-key 并发槽（originate 路径也需检查目标分机是否已在通话，
+ * 避免向已忙分机发新 INVITE 打断现有通话） */
+int         b2b__perkey_try_inc(b2b_core_t *co, const char *key);
+void        b2b__perkey_dec(b2b_core_t *co, const char *key);
 size_t      b2b__nat_sdp_rewrite(char *sdp, size_t sdp_len, size_t cap,
                                  const char *new_rtp_ip, const char *new_sip_ip);
 int         b2b__arm_noanswer_timer(b2b_call_t *c);
@@ -201,5 +205,10 @@ void        b2b__maybe_restart_media(b2b_call_t *c,
 void        b2b__cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                         void *ud);
 void        b2b__send_bye_leg(b2b_call_t *c, int leg);
+/* originate 后置 app（&park/&hangup/&echo/&conference/&ai）事件驱动执行：
+ * B 腿 200 OK 时（b2bua.c cli_tu，持 call 锁）只挂 post_app_node，
+ * TimerThread 到期后调用本函数执行实际动作（内部自行加锁）。 */
+void        b2b__originate_post_app(b2b_call_t *c);
+void        b2b__originate_post_app_cb(uint64_t now_ms, void *arg);
 
 #endif /* NSBC_B2B_INTERNAL_H */

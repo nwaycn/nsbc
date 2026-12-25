@@ -1562,8 +1562,9 @@ static int cmd_originate(cmd_ctx_t *c, int argc, char **argv, void *ud)
     /* REQ-ORIGINATE-003 待补：尾随 app（&park/&hangup/&echo），bridge 模式此值为 NONE */
     o.post_app = post_app;
     /* 外呼转 AI：&ai(<backend>) 指定的后端名（空=Go agent 默认后端）。
-     * ai_backend_buf 是 cmd_originate 的栈缓冲 —— b2b_originate 在本函数内
-     * 同步执行（含 post-app 等待），生命周期覆盖 attach 调用。 */
+     * ai_backend_buf 是 cmd_originate 的栈缓冲 —— b2b_originate 入口已把它
+     * 拷进 call（post_ai_backend），后置 app 由 TimerThread 在 B 腿接通后
+     * 执行，不再依赖本栈缓冲的生命周期。 */
     o.ai_backend = ai_backend_buf[0] ? ai_backend_buf : NULL;
 
     /* REQ-ORIGINATE-004：auto SDP codec 控制 */
