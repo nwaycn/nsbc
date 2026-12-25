@@ -460,6 +460,7 @@ export default {
   "B-RTP": "B-RTP",
   "Ban Now": "立即封禁",
   "Ban this IP": "封禁此 IP",
+  "e.g. 40.124.187.47": "例如 40.124.187.47",
   "Ban failed": "封禁失败",
   "Banned": "已封禁",
   "Billsec": "计费时长",

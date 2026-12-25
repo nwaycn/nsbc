@@ -101,7 +101,7 @@
           <td class="px-3 py-2 font-mono text-xs whitespace-nowrap"
               :class="row.is_malicious ? 'text-red-600 font-semibold' : 'text-blue-600'">
             <span>{{ srcIp(row) || '-' }}</span>
-            <button v-if="srcIp(row)" @click="banIp(srcIp(row))"
+            <button v-if="srcIp(row)" @click="openBan(srcIp(row))"
               :title="t('Ban this IP')"
               class="ml-2 px-1.5 py-0.5 text-[10px] leading-none border border-red-300 text-red-600 rounded hover:bg-red-50 align-middle">
               <i class="fa-solid fa-ban"></i>
@@ -166,12 +166,40 @@
         <button @click="goPage(totalPages)" :disabled="currentPage === totalPages" class="px-2 py-1 border rounded disabled:opacity-30">»</button>
       </div>
     </div>
+
+    <!-- 封禁来源 IP：支持子网掩码，永久生效（与安全中心一致） -->
+    <el-dialog v-model="banDlg.visible" :title="t('Ban this IP')" width="420px">
+      <div class="space-y-3">
+        <div>
+          <label class="block text-xs text-gray-500 mb-1">{{ t('IP Address') }}</label>
+          <el-input v-model="banDlg.ip" size="small" :placeholder="t('e.g. 40.124.187.47')" />
+        </div>
+        <div>
+          <label class="block text-xs text-gray-500 mb-1">{{ t('Mask (CIDR)') }}</label>
+          <el-select v-model="banDlg.mask" size="small" style="width:100%">
+            <el-option :label="t('/32 single host')" value="32"></el-option>
+            <el-option :label="t('/24 256 hosts')" value="24"></el-option>
+            <el-option :label="t('/16 65536 hosts')" value="16"></el-option>
+            <el-option :label="t('/8 16.7M hosts')" value="8"></el-option>
+          </el-select>
+        </div>
+        <div class="text-xs text-gray-500">
+          {{ t('Target') }}：<span class="font-mono text-red-600">{{ banTarget }}</span>
+          <span class="ml-1 text-gray-400">· {{ t('permanent until unban') }}</span>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="banDlg.visible = false">{{ t('Cancel') }}</el-button>
+        <el-button type="danger" :loading="banDlg.sending" :disabled="!banDlg.ip"
+          @click="submitBan">{{ t('Ban Forever') }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue';
-import { ElMessage, ElMessageBox } from 'element-plus';
+import { ElMessage } from 'element-plus';
 import { useStorage } from '@vueuse/core';
 import API from '@/api/client.js';
 import { t } from '@/stores/i18n.js';
@@ -240,21 +268,55 @@ function srcIp(row) {
   return row.from_ip || getMeta(row, 'from_ip') || '';
 }
 
-// 直接封禁来源 IP：POST /security/bans → core ban 表 + nftables 同步生效。
-// 该端点是 L2，API 客户端会在 403 step-up 时自动弹密码框并重放。
-async function banIp(ip) {
-  if (!ip) return;
+// 封禁来源 IP：写 blacklist（kind=deny / ip_cidr），永久生效。
+// 支持子网掩码：默认 /32，可改 /24 /16 /8，IPv4 自动归零到网络地址。
+// 与安全中心的手工永久封禁同一链路：C 侧 fence 立即生效 + 随 60s 同步入 nftables。
+const banDlg = reactive({ visible: false, ip: '', mask: '32', sending: false });
+
+function cidrOf(ip, mask) {
+  const s = String(ip || '').trim();
+  if (!s) return '';
+  if (s.includes('/') || s.includes(':')) return s; // 已是 CIDR / IPv6
+  const parts = s.split('.');
+  if (parts.length !== 4) return s;
+  const oct = parts.map((p) => Number(p));
+  if (oct.some((v) => !Number.isInteger(v) || v < 0 || v > 255)) return s;
+  const m = Number(mask);
+  if (!Number.isInteger(m) || m < 0 || m > 32) return s;
+  const bits = ((oct[0] << 24) | (oct[1] << 16) | (oct[2] << 8) | oct[3]) >>> 0;
+  const mm = m === 0 ? 0 : (0xffffffff << (32 - m)) >>> 0;
+  const net = (bits & mm) >>> 0;
+  return [(net >>> 24) & 255, (net >>> 16) & 255, (net >>> 8) & 255, net & 255].join('.') + '/' + m;
+}
+
+const banTarget = computed(() => {
+  const ip = (banDlg.ip || '').trim();
+  if (!ip) return '';
+  if (ip.includes('/') || ip.includes(':')) return ip;
+  return cidrOf(ip, banDlg.mask);
+});
+
+function openBan(ip) {
+  banDlg.ip = ip || '';
+  banDlg.mask = '32';
+  banDlg.visible = true;
+}
+
+async function submitBan() {
+  const v = banTarget.value;
+  if (!v) return;
+  banDlg.sending = true;
   try {
-    await ElMessageBox.confirm(`${ip} — ${t('Ban this IP')}?`, t('Confirm'), { type: 'warning' });
-  } catch (e) {
-    return; // 用户取消
-  }
-  try {
-    await API.post('/security/bans', { ip });
-    ElMessage.success(t('Banned') + ' ' + ip);
+    await API.post('/security/blacklist', {
+      kind: 'deny', type: 'ip_cidr', value: v,
+      comment: 'ban from CDR', enabled: true,
+    });
+    ElMessage.success(t('Banned') + ' ' + v);
+    banDlg.visible = false;
   } catch (e) {
     ElMessage.error(t('Ban failed') + ': ' + (e.message || String(e)));
   }
+  banDlg.sending = false;
 }
 
 function getRecUrl(row) {

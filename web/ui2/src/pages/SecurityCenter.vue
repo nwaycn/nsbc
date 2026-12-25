@@ -246,11 +246,21 @@
             </el-table-column>
             <el-table-column :label="t('Action')" min-width="260" align="center">
               <template #default="{ row }">
-                <el-button size="small" type="danger" plain
-                  @click="manualBanFor(row.ip)">
+                <!-- 主按钮默认 /32 永久封；点右侧箭头可选子网掩码（IP 已自动带入，无需手输） -->
+                <el-dropdown split-button type="danger" size="small" trigger="click"
+                  @click="manualBanFor(row.ip, '32')"
+                  @command="(m) => manualBanFor(row.ip, m)">
                   <i class="fa-solid fa-ban"></i> {{ t('Ban Now') }}
-                </el-button>
-                <el-button size="small" type="warning" plain
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item command="32">{{ t('/32 single host') }}</el-dropdown-item>
+                      <el-dropdown-item command="24">{{ t('/24 256 hosts') }}</el-dropdown-item>
+                      <el-dropdown-item command="16">{{ t('/16 65536 hosts') }}</el-dropdown-item>
+                      <el-dropdown-item command="8">{{ t('/8 16.7M hosts') }}</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+                <el-button size="small" type="warning" plain class="ml-2"
                   @click="fwAddFor(row.ip)">
                   <i class="fa-solid fa-shield-halved"></i> {{ t('FW Only') }}
                 </el-button>
@@ -786,23 +796,30 @@ const manualBans = ref([]);
 // blacklist 的 value 形如 "40.124.187.0/24"，查归属地用网络地址部分
 const netAddr = (v) => String(v || '').split('/')[0];
 
-// 预览最终写入的 CIDR：IPv4 按掩码归零到网络地址（40.124.187.47/24 → 40.124.187.0/24），
-// 与 C 侧 fence 和 nftables interval set 的语义完全对齐；用户直接输入带 '/' 或 IPv6 时原样使用。
-const banPreview = computed(() => {
-  const raw = (banIp.value || '').trim();
-  if (!raw) return '';
-  if (raw.includes('/') || raw.includes(':')) return raw;
-  const parts = raw.split('.');
-  if (parts.length !== 4) return raw + '/' + banMask.value;
+// 把 IPv4 归零到网络地址（40.124.187.47 + /24 → 40.124.187.0/24）；
+// 已是 CIDR 或 IPv6 时原样返回（IPv6 由后端补 /128）。
+function cidrOf(ip, mask) {
+  const s = String(ip || '').trim();
+  if (!s) return '';
+  if (s.includes('/') || s.includes(':')) return s;
+  const parts = s.split('.');
+  if (parts.length !== 4) return s;
   const oct = parts.map((p) => Number(p));
-  if (oct.some((v) => !Number.isInteger(v) || v < 0 || v > 255)) {
-    return raw + '/' + banMask.value;
-  }
-  const m = Number(banMask.value);
+  if (oct.some((v) => !Number.isInteger(v) || v < 0 || v > 255)) return s;
+  const m = Number(mask);
+  if (!Number.isInteger(m) || m < 0 || m > 32) return s;
   const bits = ((oct[0] << 24) | (oct[1] << 16) | (oct[2] << 8) | oct[3]) >>> 0;
   const mm = m === 0 ? 0 : (0xffffffff << (32 - m)) >>> 0;
   const net = (bits & mm) >>> 0;
   return [(net >>> 24) & 255, (net >>> 16) & 255, (net >>> 8) & 255, net & 255].join('.') + '/' + m;
+}
+
+// 预览最终写入的 CIDR
+const banPreview = computed(() => {
+  const raw = (banIp.value || '').trim();
+  if (!raw) return '';
+  if (raw.includes('/') || raw.includes(':')) return raw;
+  return cidrOf(raw, banMask.value);
 });
 
 async function loadManualBans() {
@@ -1042,14 +1059,16 @@ function unbanTitle(row) {
   return t('Unban') + ' ' + row.ip + ' ?\n' + t('Clear core ban (not yet in nftables anyway)');
 }
 
-// Observing 行的 "Ban Now" 快捷按钮 —— 与手工封禁一致：永久（/32 单机）
-async function manualBanFor(ip) {
+// Observing 行的 "Ban Now"：主按钮默认 /32，下拉可选 /24 /16 /8（IP 自动带入）
+async function manualBanFor(ip, mask = '32') {
+  const v = cidrOf(ip, mask);
+  if (!v) return;
   try {
     await API.post('/security/blacklist', {
-      kind: 'deny', type: 'ip_cidr', value: ip,
+      kind: 'deny', type: 'ip_cidr', value: v,
       comment: 'manual permanent ban', enabled: true,
     });
-    ElMessage.success('Permanently banned ' + ip);
+    ElMessage.success('Permanently banned ' + v);
     await Promise.all([loadManualBans(), loadFw(), load()]);
   } catch (e) {
     ElMessage.error('Ban failed: ' + e.message);
