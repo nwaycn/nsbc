@@ -74,6 +74,7 @@ impl FwError {
     }
 }
 
+#[allow(dead_code)] // 保留：单测覆盖点分四段判定，生产路径已改用 parse_ban_target
 fn ipv4(s: &str) -> bool {
     // minimal: contains '.' and 4 dot-separated octets
     let parts: Vec<&str> = s.split('.').collect();
@@ -86,6 +87,55 @@ fn ipv4(s: &str) -> bool {
             && p.chars().all(|c| c.is_ascii_digit())
             && p.parse::<u16>().map(|v| v <= 255).unwrap_or(false)
     })
+}
+
+/// 解析单个 IP 或 CIDR，返回 `(是否 IPv4, 规范化后的 nft 元素)`。
+///
+/// - `40.124.187.47/24` → `40.124.187.0/24`（host 位清零：nft 的 interval set
+///   要求元素是网络地址对齐，否则 `add element` 会报错）
+/// - `1.2.3.4` → `1.2.3.4`
+/// - 含空白 / 超长 / prefix 越界 → None
+fn parse_ban_target(s: &str) -> Option<(bool, String)> {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    if s.contains(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let (addr_s, prefix) = match s.split_once('/') {
+        Some((a, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (a, Some(p.parse::<u8>().ok()?))
+        }
+        None => (s, None),
+    };
+    let ip: std::net::IpAddr = addr_s.parse().ok()?;
+    let is_v4 = ip.is_ipv4();
+    match prefix {
+        None => Some((is_v4, ip.to_string())),
+        Some(p) => {
+            let max = if is_v4 { 32 } else { 128 };
+            if p > max {
+                return None;
+            }
+            let elem = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let m = if p == 0 { 0u32 } else { u32::MAX << (32 - p as u32) };
+                    let net = std::net::Ipv4Addr::from(u32::from(v4) & m);
+                    format!("{net}/{p}")
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let m = if p == 0 { 0u128 } else { u128::MAX << (128 - p as u32) };
+                    let net = std::net::Ipv6Addr::from(u128::from(v6) & m);
+                    format!("{net}/{p}")
+                }
+            };
+            Some((is_v4, elem))
+        }
+    }
 }
 
 /// Ensure the nsbc_ban table/chain/sets exist **and exactly two drop rules**.
@@ -158,30 +208,24 @@ fn run(stmt: &str) -> Result<String, FwError> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// 严格校验单 IP 地址，防止任意字符进入 nftables 语句引发命令/语法注入。
-fn parse_valid_ip(ip: &str) -> Result<std::net::IpAddr, FwError> {
-    ip.trim()
-        .parse::<std::net::IpAddr>()
-        .map_err(|_| FwError::nft_failed("validate_ip", "invalid IP address literal".into()))
-}
-
-/// Add ONE ip to the nsbc_ban set (v4 or v6 determined by parsed IpAddr).
+/// Add ONE ip or CIDR to the nsbc_ban set (v4/v6 determined by parsed address).
+/// CIDR host bits are zeroed so nft's interval set accepts the element.
 /// No-op if already present.
 pub fn add_ip(ip: &str) -> Result<(), FwError> {
-    match parse_valid_ip(ip)? {
-        std::net::IpAddr::V4(v4) => run(&format!("add element {NFT_SET_V4} {{ {v4} }}"))?,
-        std::net::IpAddr::V6(v6) => run(&format!("add element {NFT_SET_V6} {{ {v6} }}"))?,
-    };
+    let (is_v4, elem) = parse_ban_target(ip)
+        .ok_or_else(|| FwError::nft_failed("validate_ip", "invalid IP/CIDR literal".into()))?;
+    let set = if is_v4 { NFT_SET_V4 } else { NFT_SET_V6 };
+    run(&format!("add element {set} {{ {elem} }}"))?;
     Ok(())
 }
 
-/// Remove ONE ip from the nsbc_ban set.
+/// Remove ONE ip or CIDR from the nsbc_ban set.
 /// No-op if absent.
 pub fn remove_ip(ip: &str) -> Result<(), FwError> {
-    let r = match parse_valid_ip(ip)? {
-        std::net::IpAddr::V4(v4) => run(&format!("delete element {NFT_SET_V4} {{ {v4} }}")),
-        std::net::IpAddr::V6(v6) => run(&format!("delete element {NFT_SET_V6} {{ {v6} }}")),
-    };
+    let (is_v4, elem) = parse_ban_target(ip)
+        .ok_or_else(|| FwError::nft_failed("validate_ip", "invalid IP/CIDR literal".into()))?;
+    let set = if is_v4 { NFT_SET_V4 } else { NFT_SET_V6 };
+    let r = run(&format!("delete element {set} {{ {elem} }}"));
     // "No such file" on delete means IP wasn't in set — silent.
     match r {
         Ok(_) => Ok(()),
@@ -203,8 +247,17 @@ pub fn list_ips() -> Result<Vec<String>, FwError> {
             Err(e) => return Err(e),
         };
         for tok in parse_elements(&out) {
-            if is_v4 && !ipv4(&tok) { continue; }
-            all.insert(tok);
+            // nft 会把相邻元素合并成区间（如 a-b），按所属 set 原样保留展示；
+            // 其余（单 IP 或 CIDR）按地址族过滤。
+            if tok.contains('-') {
+                all.insert(tok);
+                continue;
+            }
+            if let Some((v4, _)) = parse_ban_target(&tok) {
+                if v4 == is_v4 {
+                    all.insert(tok);
+                }
+            }
         }
     }
     Ok(all.into_iter().collect())
@@ -274,20 +327,17 @@ fn collect_tokens(frag: &str, out: &mut Vec<String>) {
 pub fn sync_all(ips: &[String]) -> Result<(usize, usize), FwError> {
     ensure_table()?;
     // 先全部校验再 flush：add 到非法 IP 时提前 return 会把封禁表清空
-    let v6_like = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 45
-            && s.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-    };
-    let mut add_v4: Vec<&str> = Vec::new();
-    let mut add_v6: Vec<&str> = Vec::new();
+    // parse_ban_target 同时接受单 IP 与 CIDR（host 位清零），非法项直接忽略。
+    let mut add_v4: Vec<String> = Vec::new();
+    let mut add_v6: Vec<String> = Vec::new();
     for ip in ips {
-        if ipv4(ip) {
-            add_v4.push(ip.as_str());
-        } else if v6_like(ip) {
-            add_v6.push(ip.as_str());
+        if let Some((is_v4, elem)) = parse_ban_target(ip) {
+            if is_v4 {
+                add_v4.push(elem);
+            } else {
+                add_v6.push(elem);
+            }
         }
-        // 非法项直接忽略，不影响其余封禁项
     }
 
     run(&format!("flush set {NFT_SET_V4}"))?;
@@ -295,11 +345,11 @@ pub fn sync_all(ips: &[String]) -> Result<(usize, usize), FwError> {
 
     let mut v4 = 0usize;
     let mut v6 = 0usize;
-    for ip in add_v4 {
+    for ip in &add_v4 {
         run(&format!("add element {NFT_SET_V4} {{ {ip} }}"))?;
         v4 += 1;
     }
-    for ip in add_v6 {
+    for ip in &add_v6 {
         run(&format!("add element {NFT_SET_V6} {{ {ip} }}"))?;
         v6 += 1;
     }
@@ -339,7 +389,7 @@ where
             interval.tick().await;
 
             // 1) pull ban list from core (remaining_s > 0 = still banned)
-            let bans: Vec<String> = match state.core.security_ban_list("").await {
+            let mut bans: Vec<String> = match state.core.security_ban_list("").await {
                 Ok(list) => list
                     .into_iter()
                     .filter(|e| e.remaining_s > 0)
@@ -354,6 +404,16 @@ where
                 }
             };
             warned_core_down = false;
+
+            // 1b) 手工永久封禁（blacklist: kind=deny & rule_type=ip_cidr）也纳入 nftables。
+            //     否则每轮 flush+replace 会把它们冲掉；fence_mode=0 时内核层是唯一生效层。
+            if let Ok(rows) = state.db.list_enabled_security_blacklist().await {
+                for r in rows {
+                    if r.kind == "deny" && r.rule_type == "ip_cidr" {
+                        bans.push(r.value);
+                    }
+                }
+            }
 
             // 2) push to nftables
             match sync_all(&bans) {

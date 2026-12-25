@@ -27,40 +27,42 @@
           </div>
         </div>
 
-        <!-- Manual ban form (ops shortcut, skips fail2ban threshold) -->
+        <!-- Manual permanent ban (supports CIDR subnet) -->
         <el-card shadow="never" class="border mb-3">
           <div class="flex items-center justify-between mb-2">
             <div class="flex items-center gap-2 font-semibold text-sm">
               <i class="fa-solid fa-user-pen text-red-500"></i>
-              {{ t('Manual Ban - ops shortcut (skips fail2ban threshold)') }}
+              {{ t('Manual Permanent Ban (supports CIDR)') }}
             </div>
             <el-tooltip placement="top" effect="dark"
-              :content="t('Two layers: core ban table (process-level immediate) + nftables kernel DROP. Use Unban in list to clear both.')">
+              :content="t('Writes a permanent deny rule: applies at core fence + nftables, never expires until you unban. Pick a mask to ban a whole subnet.')">
               <i class="fa-solid fa-circle-question text-gray-400 cursor-help"></i>
             </el-tooltip>
           </div>
           <div class="flex items-end gap-2">
             <div class="flex-1">
               <label class="text-xs text-gray-500 block mb-1">{{ t('IP Address') }}</label>
-              <el-input v-model="banIp" size="small" :placeholder="t('e.g. 45.61.144.127')" clearable />
+              <el-input v-model="banIp" size="small" :placeholder="t('e.g. 40.124.187.47')" clearable />
             </div>
-            <div style="width:160px">
-              <label class="text-xs text-gray-500 block mb-1">{{ t('Duration') }}</label>
-              <el-select v-model="banDurKey" size="small" style="width:100%">
-                <el-option :label="t('5 min (300s)')" value="300"></el-option>
-                <el-option :label="t('30 min (1800s)')" value="1800"></el-option>
-                <el-option :label="t('1 hour (3600s)')" value="3600"></el-option>
-                <el-option :label="t('2 hours (7200s)')" value="7200"></el-option>
-                <el-option :label="t('6 hours (21600s)')" value="21600"></el-option>
-                <el-option :label="t('1 day (86400s)')" value="86400"></el-option>
+            <div style="width:170px">
+              <label class="text-xs text-gray-500 block mb-1">{{ t('Mask (CIDR)') }}</label>
+              <el-select v-model="banMask" size="small" style="width:100%">
+                <el-option :label="t('/32 single host')" value="32"></el-option>
+                <el-option :label="t('/24 256 hosts')" value="24"></el-option>
+                <el-option :label="t('/16 65536 hosts')" value="16"></el-option>
+                <el-option :label="t('/8 16.7M hosts')" value="8"></el-option>
               </el-select>
             </div>
             <div>
               <el-button size="small" type="danger" :loading="banSending"
                 :disabled="!banIp" @click="manualBan">
-                <i class="fa-solid fa-ban"></i> {{ t('Ban Now') }}
+                <i class="fa-solid fa-ban"></i> {{ t('Ban Forever') }}
               </el-button>
             </div>
+          </div>
+          <div v-if="banPreview" class="text-xs text-gray-500 mt-2">
+            {{ t('Target') }}：<span class="font-mono text-red-600">{{ banPreview }}</span>
+            <span class="ml-1 text-gray-400">· {{ t('permanent until unban') }}</span>
           </div>
         </el-card>
 
@@ -72,7 +74,50 @@
              同时：有 error 时不再显示「无封禁记录」——那正是后端挂了时的误导。 -->
         <div v-if="error && !loading" class="text-red-500 py-2 mb-2 text-center">⚠ {{ error }}</div>
         <div v-if="loading" class="text-gray-400 py-8 text-center">{{ t('Loading......') }}</div>
-        <div v-else-if="!rows.length && !error" class="text-gray-400 py-8 text-center">
+
+        <!-- ============ 分组 0：手工永久封禁（blacklist deny ip_cidr） ============ -->
+        <template v-if="!loading">
+          <div class="flex items-center gap-2 mb-2 mt-1">
+            <el-tag type="danger" size="small" effect="dark">
+              <i class="fa-solid fa-user-lock"></i>
+              {{ t('Manual Permanent Ban') }} ({{ manualBans.length }})
+            </el-tag>
+            <span class="text-xs text-gray-500">{{ t('CIDR rules that never expire while enabled') }}</span>
+          </div>
+          <el-table v-if="manualBans.length" :data="manualBans" size="small" border>
+            <el-table-column :label="t('IP / CIDR')" min-width="170">
+              <template #default="{ row }">
+                <span class="font-mono">{{ row.value }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column :label="t('Geo')" min-width="140">
+              <template #default="{ row }">
+                <span class="text-gray-600">{{ geoTexts[netAddr(row.value)] || '-' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column :label="t('Created')" width="170">
+              <template #default="{ row }">{{ row.created_at }}</template>
+            </el-table-column>
+            <el-table-column :label="t('Action')" width="120" align="center">
+              <template #default="{ row }">
+                <el-popconfirm :title="t('Unban') + ' ' + row.value + ' ?'"
+                  :confirm-button-text="t('Unban')" :cancel-button-text="t('Cancel')"
+                  @confirm="unbanManual(row)">
+                  <template #reference>
+                    <el-button size="small" type="danger" plain>
+                      <i class="fa-solid fa-user-xmark"></i> {{ t('Unban') }}
+                    </el-button>
+                  </template>
+                </el-popconfirm>
+              </template>
+            </el-table-column>
+          </el-table>
+          <div v-else class="text-gray-400 text-sm py-3 text-center mb-1">
+            <i class="fa-solid fa-circle-check"></i> {{ t('No manual permanent bans') }}
+          </div>
+        </template>
+
+        <div v-if="!loading && !rows.length && !manualBans.length && !error" class="text-gray-400 py-8 text-center">
           <i class="fa-solid fa-circle-check text-2xl mb-2 block text-green-500"></i>
           {{ t('No banned or observing IPs') }}
         </div>
@@ -730,25 +775,72 @@ async function unban(ip) {
   }
 }
 
-// ---------- Tab 1: Manual Ban ----------
+// ---------- Tab 1: Manual Permanent Ban (blacklist deny ip_cidr) ----------
+// 语义：手工封禁 = 永久（blacklist 无过期字段），直到手动解封。
+// 写入后 C 侧 fence 立即生效（spawn_push），并随 60s 同步推入 nftables 内核层。
 const banIp = ref('');
-const banDurKey = ref('3600');
+const banMask = ref('32');
 const banSending = ref(false);
+const manualBans = ref([]);
+
+// blacklist 的 value 形如 "40.124.187.0/24"，查归属地用网络地址部分
+const netAddr = (v) => String(v || '').split('/')[0];
+
+// 预览最终写入的 CIDR：IPv4 按掩码归零到网络地址（40.124.187.47/24 → 40.124.187.0/24），
+// 与 C 侧 fence 和 nftables interval set 的语义完全对齐；用户直接输入带 '/' 或 IPv6 时原样使用。
+const banPreview = computed(() => {
+  const raw = (banIp.value || '').trim();
+  if (!raw) return '';
+  if (raw.includes('/') || raw.includes(':')) return raw;
+  const parts = raw.split('.');
+  if (parts.length !== 4) return raw + '/' + banMask.value;
+  const oct = parts.map((p) => Number(p));
+  if (oct.some((v) => !Number.isInteger(v) || v < 0 || v > 255)) {
+    return raw + '/' + banMask.value;
+  }
+  const m = Number(banMask.value);
+  const bits = ((oct[0] << 24) | (oct[1] << 16) | (oct[2] << 8) | oct[3]) >>> 0;
+  const mm = m === 0 ? 0 : (0xffffffff << (32 - m)) >>> 0;
+  const net = (bits & mm) >>> 0;
+  return [(net >>> 24) & 255, (net >>> 16) & 255, (net >>> 8) & 255, net & 255].join('.') + '/' + m;
+});
+
+async function loadManualBans() {
+  try {
+    const d = await API.get('/security/blacklist?kind=deny&type=ip_cidr&enabled=true&limit=200');
+    manualBans.value = (d.items || []).filter((r) => !!r.enabled);
+    resolveGeoBatch(manualBans.value.map((r) => netAddr(r.value)));
+  } catch (_) {
+    manualBans.value = [];
+  }
+}
 
 async function manualBan() {
-  const ip = (banIp.value || '').trim();
-  if (!ip) return;
+  const v = banPreview.value;
+  if (!v) return;
   banSending.value = true;
   try {
-    await API.post('/security/bans', { ip, duration_s: Number(banDurKey.value) });
-    ElMessage.success('Banned ' + ip + ' (core + nftables synced)');
+    await API.post('/security/blacklist', {
+      kind: 'deny', type: 'ip_cidr', value: v,
+      comment: 'manual permanent ban', enabled: true,
+    });
+    ElMessage.success('Permanently banned ' + v);
     banIp.value = '';
-    load();
-    loadFw();
+    await Promise.all([loadManualBans(), loadFw()]);
   } catch (e) {
     ElMessage.error('Ban failed: ' + e.message);
   }
   banSending.value = false;
+}
+
+async function unbanManual(row) {
+  try {
+    await API.del('/security/blacklist/' + row.id);
+    ElMessage.success('Unbanned ' + row.value);
+    await Promise.all([loadManualBans(), loadFw()]);
+  } catch (e) {
+    ElMessage.error('Unban failed: ' + e.message);
+  }
 }
 
 // ============ Tab 2: Fence Rules ============
@@ -950,11 +1042,18 @@ function unbanTitle(row) {
   return t('Unban') + ' ' + row.ip + ' ?\n' + t('Clear core ban (not yet in nftables anyway)');
 }
 
-// Observing 行的 "Ban Now" 快捷按钮
+// Observing 行的 "Ban Now" 快捷按钮 —— 与手工封禁一致：永久（/32 单机）
 async function manualBanFor(ip) {
-  banIp.value = ip;
-  banDurKey.value = '3600';
-  await manualBan();
+  try {
+    await API.post('/security/blacklist', {
+      kind: 'deny', type: 'ip_cidr', value: ip,
+      comment: 'manual permanent ban', enabled: true,
+    });
+    ElMessage.success('Permanently banned ' + ip);
+    await Promise.all([loadManualBans(), loadFw(), load()]);
+  } catch (e) {
+    ElMessage.error('Ban failed: ' + e.message);
+  }
 }
 
 // ---- per-row FW 快捷按钮（不进 core ban 表） ----
@@ -1033,6 +1132,12 @@ async function fwDel(ip) {
 // 轮询节奏：原来 10s 一次，bans 列表每次全量重渲，观察中 IP 多时视觉上刷屏；
 // 用户要求时间加倍 → 20s 一次。手动操作（ban/unban/sync）仍立即触发 load()，
 // 不依赖这个定时节奏，所以安全性不受影响。
-onMounted(() => { load(); loadBl(); loadCfg(); timer = setInterval(load, 20000); });
+onMounted(() => {
+  load();
+  loadManualBans();
+  loadBl();
+  loadCfg();
+  timer = setInterval(() => { load(); loadManualBans(); }, 20000);
+});
 onBeforeUnmount(() => clearInterval(timer));
 </script>
