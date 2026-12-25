@@ -40,6 +40,8 @@ interface RouteRule {
   route_name: string
   template_id: number
   backend_name: string
+  /** internal(5060 分机/内网) / external(5080 外线)：dialplan 按 profile 分区 */
+  profile_name: string
   priority: number
   enabled: boolean
   nsbc_tenant_id: number
@@ -77,6 +79,8 @@ interface RuleFormValues {
   route_name?: string
   template_id: number
   backend_name: string
+  /** internal(5060 分机/内网) / external(5080 外线)：dialplan 按 profile 分区 */
+  profile_name: string
   priority: number
   nsbc_tenant_id: number
   enabled: boolean
@@ -101,13 +105,14 @@ function errText(e: unknown): string {
 }
 
 /** 目标：local:ai:<backend> */
-function targetOf(backend: string): string {
-  return `local:ai:${backend || 'default'}`
+function targetOf(_backend: string): string {
+  // 不再拼场景名：号码→场景由 agent 按 (profile, 被叫号) 匹配
+  return 'local:ai'
 }
 
-/** app_chain：与后端 nsbc.BuildAppChain 一致 */
-function appChainOf(backend: string): string {
-  return `[{"app":"ai","data":"backend=${backend || 'default'}"}]`
+/** app_chain：data 留空（agent 靠 profile+被叫号选场景） */
+function appChainOf(_backend: string): string {
+  return '[{"app":"ai","data":""}]'
 }
 
 /** 呼入路由：规则 CRUD + NSBC dialplan 同步 + 规则测试 */
@@ -213,7 +218,8 @@ export default function RouteList() {
       detail_name: '',
       match_re: '',
       route_name: '',
-      backend_name: 'default',
+      backend_name: '',   // 留空 → 后端自动用场景 ID
+      profile_name: 'internal',
       priority: 10,
       nsbc_tenant_id: 1,
       enabled: true,
@@ -229,7 +235,8 @@ export default function RouteList() {
       match_re: row.match_re,
       route_name: row.route_name,
       template_id: row.template_id,
-      backend_name: row.backend_name || 'default',
+      backend_name: row.backend_name || '',
+      profile_name: row.profile_name || 'internal',
       priority: row.priority,
       nsbc_tenant_id: row.nsbc_tenant_id || 1,
       enabled: row.enabled,
@@ -252,7 +259,8 @@ export default function RouteList() {
         detail_name: (values.detail_name || '').trim(),
         route_name: (values.route_name || '').trim(),
         template_id: values.template_id,
-        backend_name: (values.backend_name || 'default').trim(),
+        backend_name: (values.backend_name || '').trim(),
+        profile_name: values.profile_name || 'internal',
         priority: values.priority,
         enabled: values.enabled,
         nsbc_tenant_id: values.nsbc_tenant_id || 1,
@@ -562,7 +570,7 @@ export default function RouteList() {
           <Alert
             type="info"
             showIcon
-            message="保存时自动在 NSBC 创建/更新 dialplan 规则：target=local:ai:<backend>，app_chain=[{app:ai,data:backend=<backend>}]。依赖 NSBC_BASE / NSBC_EXT_KEY 配置。"
+            message="保存时自动在 NSBC 创建/更新 dialplan 规则：target=local:ai（不带场景名），场景由 ai_agent 按「呼入入口 + 被叫号」匹配。依赖 NSBC_BASE / NSBC_EXT_KEY 配置。"
           />
           {listErr && <Alert type="error" showIcon message={`加载路由规则失败：${listErr}`} />}
           {tplErr && <Alert type="warning" showIcon message={`加载话术模板失败：${tplErr}`} />}
@@ -654,15 +662,28 @@ export default function RouteList() {
           </Form.Item>
 
           <Form.Item
+            label="呼入入口（sip profile）"
+            name="profile_name"
+            initialValue="internal"
+            tooltip="internal=5060 分机/内网，external=5080 外线。dialplan 先按 profile 分区再匹配号码，同一号码可在两个入口进不同场景"
+          >
+            <Select
+              options={[
+                { value: 'internal', label: 'internal（5060）' },
+                { value: 'external', label: 'external（5080）' },
+              ]}
+            />
+          </Form.Item>
+
+          <Form.Item
             label="AI Backend 名（决定目标）"
             name="backend_name"
             rules={[
-              { required: true, message: '请输入 AI Backend 名' },
               { pattern: BACKEND_RE, message: '只能包含字母/数字/下划线/短横线（≤64）' },
             ]}
-            tooltip="同步目标为 local:ai:<backend>，app_chain 为 [{app:ai,data:backend=<backend>}]"
+            tooltip="保存后 dialplan target=local:ai；场景由 (profile, 被叫号) 在 ai_agent 侧匹配，backend 仅作日志/兼容标记"
           >
-            <Input className="mono" placeholder="default" maxLength={64} />
+            <Input className="mono" placeholder="留空 = 场景 ID（如 scene-my16w087）" maxLength={64} />
           </Form.Item>
 
           <Alert

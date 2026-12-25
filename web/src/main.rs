@@ -826,9 +826,14 @@ async fn handle_tls_stream(
     // hyper serve_connection 要 hyper::Service trait）
     let svc = hyper_util::service::TowerToHyperService::new(inner);
 
+    /* ★ with_upgrades() 必须显式开启：/ws/ai-media/:call_id 是手写 101 握手 +
+     * hyper::upgrade::on()，未开启时 upgrade::on 立刻返回
+     * "upgrade expected but low level API in use" → 连接被 drop →
+     * Go agent 侧表现为连上即 EOF（AI 全程无输入）。 */
     let _ = hyper::server::conn::http1::Builder::new()
         .keep_alive(true)
         .serve_connection(io, svc)
+        .with_upgrades()
         .await;
 }
 

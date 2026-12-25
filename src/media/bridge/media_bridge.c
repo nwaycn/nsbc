@@ -1193,11 +1193,27 @@ packet_ready:
                 }
                 llog(LOG_WARN, "relay",
                      "PEER-MISMATCH side=%d vid=%d drop#%d have_peer=1 "
-                     "src=%s:%u peer(SDP)=%s:%u → CLEAR have_peer, "
-                     "letting next pkt comedia-learn",
+                     "src=%s:%u peer(SDP)=%s:%u → CLEAR have_peer + 立即 comedia 学习",
                      side, vid_fd, diag_mismatch[slot]++, ipa, sp, ppa, pp);
             }
             *cur_have = 0;  /*  立即清！让下次包走 comedia */
+            /*  ★ 只清 have_peer 不够：必须立刻用本包真实源做 comedia 学习。
+             *  bridge_send_raw（AI / IVR 注入方向）选 dst 的顺序是
+             *    latched[side] → have_peer[side] → NULL
+             *  清掉 have_peer 而 latched 仍为 0 时 dst=NULL → 返回 -ENODEV，
+             *  表现为"AI 放音第一帧发出后，后续整段 RTP 全部被丢弃"。
+             *  主叫侧静默（没有后续上行包）时永远学不回来 → AI 完全没声音。
+             *  音频/视频 RTP 各自 latch；RTCP 源端口是 RTP+1，禁止学习。 */
+            if (!is_rtcp) {
+                if (vid_fd) {
+                    r->vlatch[side] = src;
+                    r->vlatched[side] = 1;
+                } else {
+                    r->latch[side] = src;
+                    r->latched[side] = 1;
+                    __atomic_store_n(&r->d_latched[side], 1, __ATOMIC_RELEASE);
+                }
+            }
             ++r->drops;
             continue;
         }

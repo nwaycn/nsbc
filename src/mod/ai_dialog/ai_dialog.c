@@ -309,7 +309,8 @@ static void ai_store_unlink_locked(ai_store_t *st, ai_session_t *s)
 
 static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
                                                int pt_in, const char *src,
-                                               const char *backend)
+                                               const char *backend,
+                                               const char *profile)
 {
     pthread_mutex_lock(&st->lock);
     ai_session_t *s = ai_store_find_locked(st, call_key);
@@ -376,17 +377,19 @@ static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
             int in_codec_report = opsc ? (int)opsc->id : (int)s->in_codec;
             char sess[448];
             /* backend：拨号规则指定的 ai_backends.name（可空）。
-             * Go agent 收到后按名拉取页面配置；为空时用 agent 自己的默认值。 */
+             * Go agent 收到后按名拉取页面配置；为空时用 agent 自己的默认值。
+             * profile：命中规则的 sip_profile（internal/external）。路由目标改成
+             * local:ai（不带场景名）后，agent 靠 (profile, 被叫号) 自己选场景。 */
             if (backend && backend[0])
                 snprintf(sess, sizeof(sess),
                     "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
-                    "\"pt_in\":%d,\"in_codec\":%d,\"backend\":\"%s\"}",
-                    cid, pt_in, in_codec_report, backend);
+                    "\"pt_in\":%d,\"in_codec\":%d,\"backend\":\"%s\",\"profile\":\"%s\"}",
+                    cid, pt_in, in_codec_report, backend, profile);
             else
                 snprintf(sess, sizeof(sess),
                     "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
-                    "\"pt_in\":%d,\"in_codec\":%d}",
-                    cid, pt_in, in_codec_report);
+                    "\"pt_in\":%d,\"in_codec\":%d,\"profile\":\"%s\"}",
+                    cid, pt_in, in_codec_report, profile);
             uds_send_session(sess);
         }
         s->running = 1;
@@ -1568,7 +1571,8 @@ static app_rc_t ai_app_exec(app_ctx_t *c, const char *data, void *ud)
         int real_pt = ai_first_audio_pt((b2b_call_t *)c->call_key);
         llog(LOG_INFO, "ai", "ai_app_exec: A-leg offer first audio pt=%d backend='%s'",
              real_pt, backend);
-        s = ai_session_find_or_create(st, c->call_key, real_pt, "dp_ai", backend);
+        s = ai_session_find_or_create(st, c->call_key, real_pt, "dp_ai", backend,
+                                      c->dp_profile ? c->dp_profile : "");
         if (!s) {
             llog(LOG_WARN, "ai", "ai_app_exec: session create failed");
             return APP_RC_FAILED;
@@ -1602,7 +1606,7 @@ static int ai_attach_call_impl(void *call_key, const char *backend)
          pt, (backend && backend[0]) ? backend : "");
 
     ai_session_t *s = ai_session_find_or_create(st, call_key, pt, "originate",
-                                                backend ? backend : "");
+                                                backend ? backend : "", "");
     if (!s) {
         llog(LOG_WARN, "ai", "attach(originate): session create failed call=%p", call_key);
         return NSBC_NOMEM;

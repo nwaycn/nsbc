@@ -288,10 +288,13 @@ async fn ws_bridge_async<C: CoreApi + Clone + 'static>(
 
                 match frame.opcode {
                     Opcode::Binary => {
-                        // WS→UDS：外部 AI 推的 PCMU → base64 → ai-send-tx
+                        // WS→UDS：外部 AI 推的 PCM16_LE 8kHz → base64 → ai-send-tx
+                        // format 必须是 1（PCM16）：ai_agent / ai_agent_cpm 推的都是
+                        // 8kHz 16bit PCM16_LE（ws/ai-media 固定契约）。写 0 会被 C 侧
+                        // 当成 PCMA 8bit 直接注入 → 对端听到的是噪声/爆音。
                         let b64 = B64.encode(&frame.payload);
                         let _ = state.core.exec_cmd(
-                            &format!("ai-send-tx {} 0 {}", call_id, b64),
+                            &format!("ai-send-tx {} 1 {}", call_id, b64),
                         ).await;
                     }
                     Opcode::Ping => { let _ = ws_write(io, Opcode::Pong, &frame.payload).await; }

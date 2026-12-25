@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,13 +17,62 @@ import (
 type NWayASR struct {
 	addr    string
 	timeout time.Duration
+	// dumpDir 非空时把每段送给 ASR 的 8k PCM16 写成 WAV，便于人工试听/排查。
+	// 由环境变量 AI_ASR_DUMP_DIR 指定；不设置则关闭。
+	dumpDir string
+	dumps   int32
 }
 
 func NewNWayASR(addr string) *NWayASR {
 	if addr == "" {
 		addr = "127.0.0.1:8089"
 	}
-	return &NWayASR{addr: addr, timeout: 30 * time.Second}
+	return &NWayASR{
+		addr:    addr,
+		timeout: 30 * time.Second,
+		dumpDir: os.Getenv("AI_ASR_DUMP_DIR"),
+	}
+}
+
+// dumpWAV 把一段 8kHz/16bit/mono PCM 落成标准 WAV（44B 头）。
+// 最多写 500 段，避免长期运行把磁盘写满。
+func (a *NWayASR) dumpWAV(pcm []int16) {
+	if a.dumpDir == "" || pcm == nil {
+		return
+	}
+	if atomic.AddInt32(&a.dumps, 1) > 500 {
+		return
+	}
+	if err := os.MkdirAll(a.dumpDir, 0o755); err != nil {
+		slog.Warn("asr dump mkdir failed", "dir", a.dumpDir, "err", err)
+		return
+	}
+	data := int16ToPcm16LE(pcm)
+	path := fmt.Sprintf("%s/%d_8k.wav", a.dumpDir, time.Now().UnixNano())
+	f, err := os.Create(path)
+	if err != nil {
+		slog.Warn("asr dump create failed", "path", path, "err", err)
+		return
+	}
+	defer f.Close()
+	hdr := make([]byte, 44)
+	copy(hdr[0:], "RIFF")
+	binary.LittleEndian.PutUint32(hdr[4:], uint32(36+len(data)))
+	copy(hdr[8:], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(hdr[16:], 16)          // PCM fmt chunk size
+	binary.LittleEndian.PutUint16(hdr[20:], 1)           // PCM
+	binary.LittleEndian.PutUint16(hdr[22:], 1)           // mono
+	binary.LittleEndian.PutUint32(hdr[24:], 8000)        // sample rate
+	binary.LittleEndian.PutUint32(hdr[28:], 8000*2)      // byte rate
+	binary.LittleEndian.PutUint16(hdr[32:], 2)           // block align
+	binary.LittleEndian.PutUint16(hdr[34:], 16)          // bits
+	copy(hdr[36:], "data")
+	binary.LittleEndian.PutUint32(hdr[40:], uint32(len(data)))
+	if _, err := f.Write(hdr); err != nil {
+		return
+	}
+	_, _ = f.Write(data)
+	slog.Debug("asr dump", "path", path, "samples", len(pcm), "ms", len(pcm)*1000/8000)
 }
 
 func (a *NWayASR) Name() string { return "nway-asr" }
@@ -36,23 +87,27 @@ func (a *NWayASR) Ready(ctx context.Context) error {
 	return conn.Close()
 }
 
-// Recognize — PCM16_LE 8kHz → 重采样 16kHz → TCP 发 → 收文本
-// 输入 audio 是 C 侧 ring buffer 里的原始 PCM16_LE 8kHz mono
+// Recognize — PCM16_LE 8kHz mono → TCP 发（4B 样本数 + PCM16 8k）→ 收文本
+//
+// ★ 这里绝对不能升采样：NASR 服务端（server_asr_q.rs）把收到的 PCM 当作
+// 8kHz 输入，自己 resample_8k_to_16k 后再喂 16kHz 模型。若这里先升到 16k，
+// 服务端会再升一次（等效 32k 内容配 16k 特征），音调与共振峰整体错位，
+// 识别结果只剩"嗯/啊"这类语气词。
 func (a *NWayASR) Recognize(ctx context.Context, audio []byte) (string, error) {
 	if len(audio) < 4 {
 		return "", nil
 	}
 
-	// 1. PCM16_LE 8kHz → int16 slice
+	// 1. PCM16_LE 8kHz → int16 slice（顺带对齐偶数长度）
 	pcm8k := pcm16LEToInt16(audio)
 	if len(pcm8k) == 0 {
 		return "", nil
 	}
 
-	// 2. 重采样 8k → 16k（NASR/Whisper 服务端期望 16kHz）
-	pcm16k := upsample8kTo16k(pcm8k)
+	// 1.5 分段落盘（人工试听排查用；AI_ASR_DUMP_DIR 未设置则关闭）
+	a.dumpWAV(pcm8k)
 
-	// 3. TCP 连接
+	// 2. TCP 连接
 	dialer := net.Dialer{Timeout: a.timeout}
 	conn, err := dialer.DialContext(ctx, "tcp", a.addr)
 	if err != nil {
@@ -64,13 +119,13 @@ func (a *NWayASR) Recognize(ctx context.Context, audio []byte) (string, error) {
 		_ = tc.SetDeadline(time.Now().Add(a.timeout))
 	}
 
-	// 4. 发送: 4B_LE(sample_count) + PCM16_LE 16kHz
+	// 3. 发送: 4B_LE(sample_count) + PCM16_LE 8kHz
 	count := make([]byte, 4)
-	binary.LittleEndian.PutUint32(count, uint32(len(pcm16k)))
+	binary.LittleEndian.PutUint32(count, uint32(len(pcm8k)))
 	if _, err := conn.Write(count); err != nil {
 		return "", fmt.Errorf("write count: %w", err)
 	}
-	payload := int16ToPcm16LE(pcm16k)
+	payload := int16ToPcm16LE(pcm8k)
 	if _, err := conn.Write(payload); err != nil {
 		return "", fmt.Errorf("write payload: %w", err)
 	}
@@ -95,6 +150,6 @@ func (a *NWayASR) Recognize(ctx context.Context, audio []byte) (string, error) {
 		}
 	}
 
-	slog.Debug("nway-asr result", "input_bytes", len(audio), "samples", len(pcm16k), "text", string(text))
+	slog.Debug("nway-asr result", "input_bytes", len(audio), "samples_8k", len(pcm8k), "text", string(text))
 	return string(text), nil
 }

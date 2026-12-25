@@ -207,7 +207,7 @@ func NewRouter(svc *Services) *gin.Engine {
 		h("Referrer-Policy", "no-referrer")
 		h("X-XSS-Protection", "1; mode=block")
 		// CSP：仅允许同源脚本/样式，杜绝内联脚本注入
-		h("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'")
+		h("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; media-src 'self' blob:")
 		c.Next()
 	})
 

@@ -52,6 +52,12 @@ type DaemonDeps struct {
 	// 可选: CDR 回调 — nsbcd 通话结束话单。rec_path 非空时用于回填
 	// agent_sessions.recording_path，让「通话记录」详情能播放整通录音。
 	OnCDR func(ctx context.Context, callID, recPath string, durationSec int64, disposition string)
+
+	// BindSession — 呼入路由：C 侧 AI_SESSION_OPENED 带 backend / profile，
+	// agent 用 (profile, 被叫号) 查 route_rules → 租户/场景/话术流程，
+	// 覆盖 SessionContext 的 TenantID / ScenarioID / Greeting / Flow。
+	// nil 或无匹配时保持默认（默认租户 + LLM 对话模式）。
+	BindSession func(sessCtx *session.SessionContext, backend, profile, to string)
 }
 
 // =============================================================================
@@ -65,6 +71,11 @@ type SseGateway struct {
 	mu       sync.Mutex
 	sessions map[string]*session.Session // callID → Session
 	aiTrack  map[string]bool             // callID → true 表示 C 侧已 ai_session
+	// callID → AI_SESSION_OPENED 里的 backend 名（dialplan target local:ai:<name>）。
+	// 呼入路由靠它定位 route_rules → 租户 / 场景 / 话术模板。
+	backends map[string]string
+	// callID → 命中规则的 sip_profile（internal / external）
+	profiles map[string]string
 	// callID → 已应答呼叫（orig/to）：外呼（originate &ai）时 C 侧在 B 腿接通后
 	// 才 attach AI 会话，CALL_ANSWERED 早于 AI_SESSION_OPENED，靠这张表补接管。
 	answered map[string]aiAnswered
@@ -92,6 +103,8 @@ func NewSseGateway(deps DaemonDeps) *SseGateway {
 		deps:     deps,
 		sessions: make(map[string]*session.Session),
 		aiTrack:  make(map[string]bool),
+		backends: make(map[string]string),
+		profiles: make(map[string]string),
 		answered: make(map[string]aiAnswered),
 		stopCh:   make(chan struct{}),
 	}
@@ -189,8 +202,10 @@ func (g *SseGateway) handleFrame(ctx context.Context, frame *nsbc_sdk.Frame) {
 
 	switch frame.Domain {
 	case "AI_SESSION_OPENED":
-		g.markAIOpened(callID)
-		slog.Info("AI_SESSION_OPENED", "call", callID)
+		backend := strField(frame.Fields, "backend")
+		profile := strField(frame.Fields, "profile")
+		g.markAIOpened(callID, backend, profile)
+		slog.Info("AI_SESSION_OPENED", "call", callID, "backend", backend, "profile", profile)
 		// 外呼顺序：CALL_ANSWERED 已先到（originate 接通后才 attach AI）→ 现在接管
 		g.mu.Lock()
 		ans, answeredAlready := g.answered[callID]
@@ -251,16 +266,42 @@ func (g *SseGateway) saveRecording(ctx context.Context, callID string, fields ma
 // AI 双重事件门控
 // =============================================================================
 
-func (g *SseGateway) markAIOpened(callID string) {
+func (g *SseGateway) markAIOpened(callID, backend, profile string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.aiTrack[callID] = true
+	if backend != "" && backend != "?" {
+		g.backends[callID] = backend
+	} else {
+		delete(g.backends, callID)
+	}
+	if profile != "" && profile != "?" {
+		g.profiles[callID] = profile
+	} else {
+		delete(g.profiles, callID)
+	}
 }
 
 func (g *SseGateway) markAIClosed(callID string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.aiTrack, callID)
+	delete(g.backends, callID)
+	delete(g.profiles, callID)
+}
+
+// backendOf — 该通话在 AI_SESSION_OPENED 上报的 backend 名（可能为空）
+func (g *SseGateway) backendOf(callID string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.backends[callID]
+}
+
+// profileOf — 该通话命中规则的 sip_profile（internal / external，可能为空）
+func (g *SseGateway) profileOf(callID string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.profiles[callID]
 }
 
 // isAICall — CALL_ANSWERED 时检查: C 侧有没有 AI_SESSION_OPENED 记录？
@@ -303,6 +344,15 @@ func (g *SseGateway) onCallAnswered(ctx context.Context, callID, orig, to string
 
 	// 1. 组装 SessionContext
 	sessCtx := g.deps.BuildSessionCtx(callID, tenantID, orig, to)
+
+	// 1.5 呼入路由：backend 或 (profile, 被叫号) 命中 route_rules → 覆盖租户/场景 + 注入话术流程
+	if g.deps.BindSession != nil {
+		bk, pf := g.backendOf(callID), g.profileOf(callID)
+		if bk != "" || pf != "" {
+			g.deps.BindSession(sessCtx, bk, pf, to)
+			tenantID = sessCtx.TenantID
+		}
+	}
 
 	// 2. 组装 SessionDeps（ASR/LLM/TTS 从 ProviderPool 取，ApiClient 封装好的 control fn）
 	deps := g.deps.BuildSessionDeps(callID, tenantID)
@@ -527,6 +577,8 @@ func (g *SseGateway) onCallEnd(callID, disposition string) {
 	sess, ok := g.sessions[callID]
 	delete(g.sessions, callID)
 	delete(g.aiTrack, callID)
+	delete(g.backends, callID)
+	delete(g.profiles, callID)
 	g.mu.Unlock()
 
 	if ok {

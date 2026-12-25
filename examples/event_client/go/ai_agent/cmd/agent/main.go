@@ -85,7 +85,7 @@ func main() {
 	llmAPIKey := flag.String("llm-api-key", "", "LLM API key (openai 需要, ollama 空)")
 	ttsDriver := flag.String("tts", "mock", "TTS driver: mock|nway|elevenlabs")
 	ttsAddr := flag.String("tts-addr", "localhost:9999", "TTS TCP/HTTP addr")
-	bargeInRMS := flag.Int("barge-in-rms", 800, "barge-in VAD RMS 阈值（PCM16 幅度，800 ≈ 清晰人声）")
+	bargeInRMS := flag.Int("barge-in-rms", 2000, "barge-in VAD RMS 阈值（PCM16 幅度；800 会被 AEC 残留回声误触发，导致 AI 自我打断/重播）")
 	flag.Parse()
 
 	// 测试环境 nsbc-web 常用自签/过期证书：显式 NSBC_TLS_VERIFY=false 才关闭校验（默认严格校验）
@@ -733,12 +733,19 @@ func main() {
 			return deps
 		}
 
+		// --- 呼入路由运行期解析（backend 名 → 租户 / 场景 / 话术流程）---
+		inbound := newInboundRouter(pg.NewRouteRepo(pool), pg.NewFlowRepo(pool))
+
 		gw := daemon.NewSseGateway(daemon.DaemonDeps{
 			ApiClient:        apiClient,
 			BaseURL:          *nsbcAPIBase,
 			APIToken:         *nsbcAPIToken,
 			BuildSessionDeps: buildSessionDeps,
 			SessionMgr:       sessMgr,
+
+			// BindSession — 呼入路由：C 侧 AI_SESSION_OPENED.backend →
+			// route_rules → 租户 / 场景 / 话术模板（教育邀约等流程场景）
+			BindSession: inbound.bind,
 
 			// RouteTenant — 按主叫/被叫号正则匹配租户（遍历 tenant.CarrierRoutes）
 			// 匹配优先级: 主叫号 > 被叫号 > fallback "default-tenant"

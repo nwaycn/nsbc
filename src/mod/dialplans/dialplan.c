@@ -474,6 +474,9 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
             actx.dp_layer  = (res->layer == DP_LAYER_EXT) ? "ext" :
                              (res->layer == DP_LAYER_BIZ) ? "biz" : "out";
             actx.dp_prio   = r->prio;
+            /* AI_SESSION_OPENED 需要 profile：agent 侧按 (profile, 被叫号) 选场景，
+             * 同一号码才能在 5060/5080 进不同 AI 场景。 */
+            actx.dp_profile = r->profile_name;
             app_rc_t arc = dp_execute_app_chain(dp_sleep_app_reg(), &actx, r, NULL);
             if (arc == APP_RC_PENDING)
                 llog(LOG_INFO, "dp", "  app_chain suspended (timer pending, will resume)");

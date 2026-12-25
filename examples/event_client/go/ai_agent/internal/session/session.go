@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"event_client/ai_agent/internal/boundary"
+	"event_client/ai_agent/internal/flow"
 	"event_client/ai_agent/internal/intent"
 )
 
@@ -67,6 +68,12 @@ type SessionContext struct {
 	IntentLevel  string
 	Badcase      bool
 	TransferDest string
+
+	// --- 呼入路由 / 话术流程（route_rules → scenarios → flow_templates 解析后注入）---
+	// Greeting 非空时替代固定欢迎语；Flow 非空时整通电话走节点话术流程（不再走 LLM）。
+	// Flow 是 per-call 实例（游标状态），由 cmd/agent 的 inboundRouter 每通新建。
+	Greeting string         `json:"-"`
+	Flow     *flow.Flow     `json:"-"`
 }
 
 // Provider 依赖（由 daemon.SseGateway 组装注入）
@@ -176,6 +183,14 @@ type Session struct {
 
 	// --- DB 事件 seq 计数器（per-session，原子递增）---
 	seq atomic.Int64
+
+	// --- 话术流程播报节流（防重复播同一节点）---
+	// 未匹配时 flow 会重播当前节点；若 ASR 连续给出噪声结果，会把同一句话术
+	// 连播多次。这里限制同一节点最小间隔，超过才允许再次播报。
+	flowSayAt   time.Time
+	flowSayNode string
+	// 同一节点"没听清"提示语只播一次（避免提示语也变成复读机）
+	flowPromptNode string
 }
 
 // greetingText — 开场白（固定文本，可跨通话预合成缓存，避免每通电话阻塞等 TTS）
@@ -183,6 +198,12 @@ const greetingText = "你好，我是智能客服，请问有什么能帮您？"
 
 // greetingCache — 开场白 TTS 音频缓存（text → PCM16_LE 8kHz）
 var greetingCache sync.Map
+
+// flowReplayGap — 同一节点「未匹配重播」的最小间隔
+const flowReplayGap = 3 * time.Second
+
+// flowRepromptText — 连续未匹配、不再重播整段话术时的提示语
+const flowRepromptText = "抱歉，我没有听清，请您再说一遍好吗？"
 
 // vadGracePeriod 静音后多少 ms 真正切句 flush（简易版 400ms）
 const vadGracePeriod = 400 * time.Millisecond
@@ -316,9 +337,13 @@ func (s *Session) Run() error {
 	passthrough := s.deps.VadCheck == nil
 
 	// 强制 flush 定时器（passthrough 模式用，每 5s 自动 flush 一次防止积压）
+	// 非 passthrough 时 C 是 nil channel —— select 会永久阻塞该 case，不 panic；
+	// 直接对 nil *time.Ticker 取 .C 会在第一次 select 就 nil deref（整进程崩）。
 	var passthroughFlush *time.Ticker
+	var passthroughFlushC <-chan time.Time
 	if passthrough {
 		passthroughFlush = time.NewTicker(5 * time.Second)
+		passthroughFlushC = passthroughFlush.C
 		defer passthroughFlush.Stop()
 	}
 
@@ -334,7 +359,7 @@ func (s *Session) Run() error {
 			s.onVadTick()
 
 		// --- passthrough 模式自动 flush ---
-		case <-passthroughFlush.C:
+		case <-passthroughFlushC:
 			if len(s.sentenceBuf) > 512 { // 至少 512 bytes (32ms 8kHz) 才 flush
 				s.flushAndRecognize("passthrough-timer")
 			}
@@ -415,6 +440,16 @@ func (s *Session) flushAndRecognize(reason string) {
 	s.sentenceActive = false
 	s.sentenceSilenceStart = time.Time{}
 
+	// ★ 播放期间不送 ASR：AEC 未完全消除回声时，AI 自己的声音会被识别成用户输入
+	// （实测 transcript=" o 的我的道的"），flow 未匹配就重播当前节点 → 听感上多段
+	// 话术叠在一起。真 barge-in 由 daemon 播放器 ConsumeBargeIn 打断并 drain，
+	// 播放器 MarkPlaybackDone 之后 ttsPlaying=false，用户的下一句才放行。
+	if s.ttsPlaying.Load() {
+		slog.Debug("drop sentence during TTS playback", "call", s.Sess.CallID, "reason", reason, "bytes", len(pcm))
+		s.bargeIn.Store(false)
+		return
+	}
+
 	if s.deps.ASRRecognize == nil {
 		// mock 模式：直接把 PCM 当 transcript
 		// 生产版不应该到这里
@@ -445,7 +480,12 @@ func (s *Session) flushAndRecognize(reason string) {
 	s.Sess.State = StateThinking
 	s.mu.Unlock()
 
-	if err := s.RunTurn(text); err != nil {
+	// 话术流程场景（教育邀约等）：节点关键词路由，不走 LLM
+	if s.Sess.Flow != nil {
+		if err := s.RunFlowTurn(text); err != nil {
+			slog.Error("RunFlowTurn failed", "call", s.Sess.CallID, "err", err)
+		}
+	} else if err := s.RunTurn(text); err != nil {
 		slog.Error("RunTurn failed", "call", s.Sess.CallID, "err", err)
 	}
 
@@ -689,8 +729,101 @@ func (s *Session) executeBoundaryAction(bd boundary.BoundaryResult, originalRepl
 }
 
 // playGreeting — 播欢迎语
+//
+// 优先级：话术流程入口节点（node_0）> 场景 greeting（scenarios.greeting）> 固定欢迎语。
 func (s *Session) playGreeting() error {
-	return s.speak(greetingText)
+	if s.Sess.Flow != nil {
+		step := s.Sess.Flow.Start()
+		slog.Info("flow greeting", "call", s.Sess.CallID, "node", step.Node, "say_len", len(step.Say))
+		// say 为空也要执行节点动作（可能是纯 hangup 节点）
+		if step.Say != "" {
+			if err := s.speak(step.Say); err != nil {
+				return err
+			}
+			s.flowSayNode, s.flowSayAt = step.Node, time.Now()
+		}
+		return s.applyFlowAction(step.Action)
+	}
+	text := s.Sess.Greeting
+	if text == "" {
+		text = greetingText
+	}
+	return s.speak(text)
+}
+
+// RunFlowTurn — 话术流程一轮（ASR 结果 → 节点跳转 → 播报 → 节点动作）
+func (s *Session) RunFlowTurn(userText string) error {
+	step := s.Sess.Flow.Next(userText)
+	s.mu.Lock()
+	s.Sess.State = StateSpeaking
+	s.mu.Unlock()
+
+	slog.Info("flow turn", "call", s.Sess.CallID, "node", step.Node, "matched", step.Matched,
+		"say_len", len(step.Say), "action", step.Action.Type)
+	// llm_done 事件语义沿用：reply 字段填节点话术，观察台/通话记录可直接看到播报内容
+	s.fireEvent("llm_done", "SYS", map[string]any{
+		"skill":      "",
+		"confidence": 1.0,
+		"rag_used":   false,
+		"flow_node":  step.Node,
+		"matched":    step.Matched,
+		"reply_len":  len(step.Say),
+		"reply":      step.Say,
+	})
+
+	if step.Say == "" {
+		// flow 已停止重播（连续未匹配超过上限）：说一句提示语，只播一次
+		if s.flowPromptNode != step.Node {
+			s.flowPromptNode = step.Node
+			if err := s.speak(flowRepromptText); err != nil {
+				return err
+			}
+		}
+		return s.applyFlowAction(step.Action)
+	}
+
+	if step.Say != "" {
+		// 同一节点重播节流：未匹配时 flow 会重播当前节点，噪声 ASR 会让同一句话术
+		// 连播多次（听起来像两套话术混在一起）。短时间内只播一次。
+		if !step.Matched && step.Node == s.flowSayNode && time.Since(s.flowSayAt) < flowReplayGap {
+			slog.Info("flow replay skipped (throttle)", "call", s.Sess.CallID, "node", step.Node)
+		} else {
+			if err := s.speak(step.Say); err != nil {
+				return err
+			}
+			s.flowSayNode, s.flowSayAt = step.Node, time.Now()
+		}
+	}
+	return s.applyFlowAction(step.Action)
+}
+
+// applyFlowAction — 节点动作：hangup 等播完再挂；transfer 直接转人工
+func (s *Session) applyFlowAction(a flow.Action) error {
+	switch a.Type {
+	case "hangup":
+		slog.Info("flow → hangup", "call", s.Sess.CallID)
+		s.hangupAfterPlayback()
+		return nil
+	case "transfer":
+		slog.Info("flow → transfer", "call", s.Sess.CallID, "dest", a.Dest)
+		return s.Transfer(a.Dest)
+	}
+	return nil
+}
+
+// hangupAfterPlayback — 等 TTS 播放结束再挂断。
+// OutAudio 只是入队，立即 SignalEnd 会让 daemon 播放器中途退出，告别语被掐掉。
+func (s *Session) hangupAfterPlayback() {
+	go func() {
+		defer func() { _ = recover() }()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) && s.ttsPlaying.Load() {
+			time.Sleep(100 * time.Millisecond)
+		}
+		// 播放器已推完最后一帧，再留 200ms 给 C 侧 jitter buffer
+		time.Sleep(200 * time.Millisecond)
+		s.SignalEnd()
+	}()
 }
 
 // listenAndRecognize — Listening 态：等音频 → ASR

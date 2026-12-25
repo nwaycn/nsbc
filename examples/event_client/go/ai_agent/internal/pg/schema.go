@@ -1629,6 +1629,7 @@ CREATE TABLE IF NOT EXISTS route_rules (
     route_name     VARCHAR(64)  NOT NULL DEFAULT '',
     template_id    BIGINT       NOT NULL REFERENCES flow_templates(template_id),
     backend_name   VARCHAR(64)  NOT NULL DEFAULT 'default',
+    profile_name   VARCHAR(16)  NOT NULL DEFAULT 'internal',
     priority       INTEGER      NOT NULL DEFAULT 1,
     enabled        BOOLEAN      NOT NULL DEFAULT TRUE,
     nsbc_tenant_id BIGINT       NOT NULL DEFAULT 1,
@@ -1640,6 +1641,8 @@ CREATE TABLE IF NOT EXISTS route_rules (
 );
 CREATE INDEX IF NOT EXISTS idx_route_rules_tenant ON route_rules(tenant_id, enabled);
 CREATE INDEX IF NOT EXISTS idx_route_rules_sync   ON route_rules(sync_status);
+-- 增量迁移：老库没有 profile_name（5060 internal / 5080 external 分区路由）
+ALTER TABLE route_rules ADD COLUMN IF NOT EXISTS profile_name VARCHAR(16) NOT NULL DEFAULT 'internal';
 
 
 -- =====================================================================

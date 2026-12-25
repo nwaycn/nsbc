@@ -43,6 +43,7 @@ typedef struct app_ctx {
     const char *dp_target;  /* 规则 target 字符串（只读） */
     const char *dp_layer;   /* ext/biz/out（只读） */
     int    dp_prio;         /* 当前命中规则的 prio（排序用） */
+    const char *dp_profile; /* 命中规则的 sip_profile 名 internal/external（只读，可空） */
 } app_ctx_t;
 
 /* ---- app 入口 ---- */

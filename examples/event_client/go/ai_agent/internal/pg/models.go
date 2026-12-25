@@ -1087,6 +1087,9 @@ type RouteRule struct {
 	RouteName    string    `json:"route_name"`
 	TemplateID   int64     `json:"template_id"`
 	BackendName  string    `json:"backend_name"`
+	// ProfileName — NSBC sip_profile：internal(5060) / external(5080)。
+	// dialplan 按 profile 分区匹配，所以同一号码可以在两个入口进不同场景。
+	ProfileName  string    `json:"profile_name"`
 	Priority     int64     `json:"priority"`
 	Enabled      bool      `json:"enabled"`
 	NsbcTenantID int64     `json:"nsbc_tenant_id"`
