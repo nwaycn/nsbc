@@ -662,6 +662,12 @@ static int sig_route_queue_member(sig_runtime_t *s, b2b_call_t *call,
     if (out_to && out_to_sz)
         snprintf(out_to, out_to_sz, "<sip:%s@%s>",
                  ext_user, hit_realm ? hit_realm : s->realm);
+    /* ★ queue 成员也是注册分机，originate 路径（call=NULL）需填 out_meta->b_key
+     * 供 b2b_originate 做 per-key 忙线检查（REQ-ORIGINATE-BUSY-001） */
+    if (out_meta) {
+        snprintf(out_meta->b_key, sizeof(out_meta->b_key),
+                 "%s@%s", ext_user, hit_realm ? hit_realm : s->realm);
+    }
     llog(LOG_INFO, "sig", "resolve: queue '%s' member '%s' INTERNAL → resolved",
          qname, ext_user);
     return NSBC_OK;
@@ -1226,6 +1232,16 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
                          * external，导致从 5080 发回自己） */
                         if (call && iprof)
                             call->out_prof = iprof;
+                        /* ★ REQ-ORIGINATE-BUSY-001：originate 路径（call=NULL）
+                         * 也必须填 out_meta->b_key，否则 b2b_originate 里
+                         * c->b_key 为空、perkey 检查不生效 → 目标分机已在通话
+                         * 时仍会发新 INVITE 打断现有通话。
+                         * 只对 loc_binding 命中的注册分机填 b_key，trunk/literal
+                         * 路径不填（保持 trunk 多并发不受限）。 */
+                        if (out_meta) {
+                            snprintf(out_meta->b_key, sizeof(out_meta->b_key),
+                                     "%s@%s", ext_user, try_realms[ri]);
+                        }
                         /* 直呼分机：登记忙线，队列派发时跳过正在振铃/通话的分机 */
                         if (call && s->ctx && s->ctx->cq_mgr)
                             cq_ext_mark_busy((cc_mgr_t *)s->ctx->cq_mgr, call,
