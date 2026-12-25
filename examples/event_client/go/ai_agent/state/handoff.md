@@ -1,6 +1,8 @@
 # AI Agent 商业版 — 工程交接文档
 
 > 本文件是当前实现状态 + 后续填充指引，接手时先读。
+>
+> **最新会话交接（2026-12-25）**：[SESSION_HANDOFF_20261225.md](./SESSION_HANDOFF_20261225.md) — 三条 AI 链路接线、FlowEditor 树化、外呼媒体 relay 待修。
 
 ---
 
