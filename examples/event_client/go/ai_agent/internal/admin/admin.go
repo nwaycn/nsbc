@@ -59,19 +59,24 @@ var crudUIFS embed.FS
 // =============================================================================
 
 type Services struct {
-	Auth            *auth.AuthService
-	RoleChecker     *auth.RoleChecker
-	TenantManager   *tenant.TenantManager
-	YamlStore       *tenant.YamlStore // CRUD 写回 YAML 文件（原子写 + viper 热更新）
-	CampaignSched   *campaign.CampaignScheduler
-	SessionMgr      *session.SessionManager
-	HealthCheck     func(ctx context.Context) map[string]any
-	BadcaseRepo     interface{} // *pg.BadcaseRepo (用 interface{} 避免循环 import; 断言时再取)
+	Auth          *auth.AuthService
+	RoleChecker   *auth.RoleChecker
+	TenantManager *tenant.TenantManager
+	YamlStore     *tenant.YamlStore // CRUD 写回 YAML 文件（原子写 + viper 热更新）
+	CampaignSched *campaign.CampaignScheduler
+	// LineMgr — 线路组并发硬控 + route_group 映射（main.go 注入；nil 表示不限制）
+	LineMgr     campaign.LineGroupAcquirer
+	SessionMgr  *session.SessionManager
+	HealthCheck func(ctx context.Context) map[string]any
+	BadcaseRepo interface{} // *pg.BadcaseRepo (用 interface{} 避免循环 import; 断言时再取)
 	// BadcaseAggregate — 聚合 top N 拦截类型。由 main.go 注入（pg.BadcaseRepo.AggregateByType 包装）。
 	// 用函数签名避免 admin 依赖 pg 包（循环 import）。返回 []map 保证 JSON 直出。
 	BadcaseAggregate func(ctx context.Context, tenantID string, since time.Duration) ([]map[string]any, error)
-	LLMChat         func(ctx context.Context, systemPrompt, userText string) (string, error)
-	PgPool          *pgxpool.Pool // 供 NewDBRoutes 注册 51 张表的 PG CRUD 路由
+	LLMChat          func(ctx context.Context, systemPrompt, userText string) (string, error)
+	PgPool           *pgxpool.Pool // 供 NewDBRoutes 注册 51 张表的 PG CRUD 路由
+	// RecordingDir — nsbcd 录音根目录（recording.path）。通话记录详情靠它定位 wav。
+	// 空表示未配置：录音接口返回 404，通话记录页只展示文本。
+	RecordingDir string
 	// NSBC — 中继管理代理（nil 表示未配置 NSBC_BASE / NSBC_EXT_KEY）
 	NSBC interface {
 		ListTrunks(ctx context.Context, tenantID int64) ([]TrunkLite, error)
@@ -295,11 +300,15 @@ func NewRouter(svc *Services) *gin.Engine {
 			NewLineGroupRoutes(protected)
 			// 号码组与号码导入 API
 			NewNumberRoutes(protected, svc.PgPool)
+			// 通话记录：整通列表 + 逐轮对话 + 录音播放（微信式会话详情）
+			NewCallRecordRoutes(protected, svc.PgPool, svc.RecordingDir)
+			// 质检：评分卡 + 规则/LLM 打分 + 申诉
+			NewQualityRoutes(protected, svc.PgPool, svc.LLMChat)
 
 			// 外呼任务：向导 + 调度 + 监控（M6）
 			// 调度器在本函数内自建并回填到 svc.CampaignSched，
 			// 旧 /tenants/:tid/campaigns 端点随即可用（请求期读取，无初始化顺序问题）。
-			campMgr := NewCampaignRoutes(protected, svc.PgPool)
+			campMgr := NewCampaignRoutes(protected, svc.PgPool, svc.LineMgr)
 			svc.CampaignSched = campMgr.Scheduler()
 			go campMgr.RunDispatcher(context.Background())
 
@@ -384,8 +393,8 @@ func NewRouter(svc *Services) *gin.Engine {
 				page, err := repo.List(c.Request.Context(), pg.ListOptions{
 					TenantID: tid,
 					Page:     1,
-					PageSize:  200,
-					OrderBy:   "updated_at DESC",
+					PageSize: 200,
+					OrderBy:  "updated_at DESC",
 				})
 				if err != nil {
 					c.JSON(500, gin.H{"error": err.Error()})
@@ -471,8 +480,8 @@ func NewRouter(svc *Services) *gin.Engine {
 					return
 				}
 				type skillWithScenario struct {
-					ScenarioID string              `json:"scenario_id"`
-					Skill      tenant.SkillConfig  `json:"skill"`
+					ScenarioID string             `json:"scenario_id"`
+					Skill      tenant.SkillConfig `json:"skill"`
 				}
 				var list []skillWithScenario
 				for sid, sc := range cfg.Scenarios {
@@ -659,16 +668,16 @@ func NewRouter(svc *Services) *gin.Engine {
 					return
 				}
 				c.JSON(200, gin.H{
-					"session_id":  sess.Sess.SessionID,
-					"call_id":     sess.Sess.CallID,
-					"tenant_id":   sess.Sess.TenantID,
-					"state":       sess.Sess.State,
-					"skill":       sess.Sess.CurrentSkill,
-					"confidence":  sess.Sess.Confidence,
-					"transcript":  sess.Sess.Transcript,
-					"rag_used":    sess.Sess.RAGUsed,
-					"start_time":  sess.Sess.StartTime,
-					"chat_turns":  len(sess.Sess.ChatHistory),
+					"session_id": sess.Sess.SessionID,
+					"call_id":    sess.Sess.CallID,
+					"tenant_id":  sess.Sess.TenantID,
+					"state":      sess.Sess.State,
+					"skill":      sess.Sess.CurrentSkill,
+					"confidence": sess.Sess.Confidence,
+					"transcript": sess.Sess.Transcript,
+					"rag_used":   sess.Sess.RAGUsed,
+					"start_time": sess.Sess.StartTime,
+					"chat_turns": len(sess.Sess.ChatHistory),
 				})
 			})
 
@@ -916,6 +925,9 @@ func NewRouter(svc *Services) *gin.Engine {
 				r.StaticFS("/assets", http.FS(assetsFS))
 			}
 			serveIndex := func(c *gin.Context) {
+				// index.html 每次都要回源校验：否则重新部署后浏览器仍用旧 HTML，
+				// 引用的还是旧 assets bundle，表现为「部署了但 UI 没变」。
+				c.Header("Cache-Control", "no-cache, must-revalidate")
 				c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
 			}
 			r.GET("/", serveIndex)

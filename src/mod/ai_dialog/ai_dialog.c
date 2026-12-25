@@ -134,6 +134,10 @@ typedef struct ai_dsp {
 typedef struct ai_session {
     void     *call_key;
     int       b_leg;
+    /* AI 注入方向：bridge_send_raw(call, tx_leg, ...) 内部发往 side = 1-tx_leg。
+     * 1 = 普通 B2BUA/local:ai 呼入（AI 视为 B 腿，发回主叫 side 0）；
+     * 0 = 单腿 originate 外呼（唯一真实腿是 leg[1]=被叫，必须发往 side 1）。 */
+    int       tx_leg;
     int       pt_in;                /* 抓进来的 PT（通常 8=PCMA） */
     /* codec layer: internal baseline is PCMA. in_codec resolved from first RX frame
      * （默认 CODEC_PCMA）；rx_tc/tx_tc 是cross-codec transcode sessions, rebuilt on codec change. */
@@ -220,15 +224,13 @@ static void ai_dsp_near(ai_dsp_t *d, int16_t *buf, size_t n);
  * local:ai 模式下 A 腿自答，AI_SESSION_OPENED 事件的 pt_in 不能硬编码 0（PCMU）——
  * 否则 microsip 配 PCMA（pt=8）时，Go agent 会把 PCMA 误判成 PCMU，
  * 导致 TX 编码错乱 / ASR 精度下降。offer 里首个 audio 段的首个 codec 即真实 PT。 */
-static int ai_first_audio_pt(b2b_call_t *call)
+static int ai_sdp_first_audio_pt(const char *sdp, size_t len)
 {
-    if (!call) return 0;
-    b2b_leg_t *a = &call->leg[0];
-    if (!a->offer_len || !a->offer[0]) return 0;
+    if (!sdp || len == 0 || !sdp[0]) return 0;
 
     sdp_t s;
     memset(&s, 0, sizeof(s));
-    if (sdp_parse(&s, a->offer, a->offer_len) != NSBC_OK)
+    if (sdp_parse(&s, sdp, len) != NSBC_OK)
         return 0;
 
     for (int i = 0; i < s.nmedia; ++i) {
@@ -239,6 +241,27 @@ static int ai_first_audio_pt(b2b_call_t *call)
             return m->codecs[0].pt;
     }
     return 0;
+}
+
+static int ai_first_audio_pt(b2b_call_t *call)
+{
+    if (!call) return 0;
+    b2b_leg_t *a = &call->leg[0];
+    return ai_sdp_first_audio_pt(a->offer, a->offer_len);
+}
+
+/* 单腿 originate（外呼转 AI）：真实腿是 leg[1]（被叫），它没有 A 腿 offer。
+ * 接通后远端 SDP 在 leg[1].answer（200 OK）；未带远端 answer 时退回本地
+ * 生成的 offer（leg[1].offer），最后才回退 leg[0]。 */
+static int ai_originate_audio_pt(b2b_call_t *call)
+{
+    if (!call) return 0;
+    b2b_leg_t *b = &call->leg[1];
+    if (b->answer_len && b->answer[0])
+        return ai_sdp_first_audio_pt(b->answer, b->answer_len);
+    if (b->offer_len && b->offer[0])
+        return ai_sdp_first_audio_pt(b->offer, b->offer_len);
+    return ai_first_audio_pt(call);
 }
 
 /* P1-3：call_key 哈希桶操作。以下 *_locked 后缀表示调用方必须持 st->lock。 */
@@ -295,6 +318,7 @@ static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
         if (!s) { pthread_mutex_unlock(&st->lock); return NULL; }
         s->call_key = call_key;
         s->b_leg = 1;
+        s->tx_leg = 1;
         s->pt_in = pt_in;
         /* 用 A 腿协商 PT 直接确定 codec。
          * 原来硬编码 PCMA：开场白在首帧 RX 之前发送，此时 in_codec 仍是默认 PCMA，
@@ -338,8 +362,13 @@ static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
          * by poller.rs comment + grep for calls_tx.send = only uds_server.rs). */
         {
             b2b_call_t *b2b = (b2b_call_t *)call_key;
-            const char *cid = (b2b && b2b->leg[0].callid[0])
-                              ? b2b->leg[0].callid : "unknown";
+            /* 呼入/桥接：主叫腿 leg[0] 有 callid；单腿 originate 外呼：只有
+             * leg[1]（被叫）有 callid，必须回退到 leg[1] —— 否则事件里是
+             * "unknown"，Go agent 的 CALL_ANSWERED/AI_SESSION_OPENED 门控
+             * （按 call_id 匹配）永远配不上，外呼就接管不了 AI 对话。 */
+            const char *cid = (b2b && b2b->leg[0].callid[0]) ? b2b->leg[0].callid
+                            : (b2b && b2b->leg[1].callid[0]) ? b2b->leg[1].callid
+                            : "unknown";
             /* in_codec 字段用 pt_in 解析真实 codec_id（PCMA=8 → CODEC_PCMA），
              * 不能直接报 s->in_codec（默认 PCMA，首帧才动态修正）——否则 Go agent
              * 会在 AI_SESSION_OPENED 阶段把 PCMA 误判成 PCMU。 */
@@ -968,6 +997,7 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
     uint32_t  ssrc     = s->ssrc;
     uint16_t *seq_ptr  = &s->seq;
     uint32_t *ts_ptr   = &s->ts;
+    int       tx_leg   = s->tx_leg;   /* 1=呼入/桥接；0=单腿 originate */
     pthread_mutex_unlock(&s->lock);
 
     /* format=1 (PCM16 raw) -> one-shot encode to in_codec, no intermediate PCMA loss
@@ -1085,11 +1115,12 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
                 continue;
             }
 
-            /* leg=1 → bridge_send_raw 内部 dst_side = 1-leg = 0，即发回 A 腿（主叫）。
-             * 原来传 leg=0 → dst_side=1，AI 音频被送到 B 腿，主叫听不到。
+            /* tx_leg → bridge_send_raw 内部 dst_side = 1-tx_leg。
+             * 呼入/桥接（tx_leg=1）→ dst_side=0 发回主叫；
+             * 单腿 originate（tx_leg=0）→ dst_side=1 发往被叫。
              * 单腿本地媒体（local_media）时 bridge_send_raw 会强制 dst_side=0，
-             * 因此 1-leg 场景下 leg 取 0 或 1 结果相同，此改动无副作用。 */
-            int n = bridge_send_raw(g_ai.bridge, call_key, 1,
+             * 因此呼入场景 leg 取 0 或 1 结果相同，此改动无副作用。 */
+            int n = bridge_send_raw(g_ai.bridge, call_key, tx_leg,
                                     tc_buf, out_len, pt, ssrc, seq_ptr, ts_ptr, ts_inc);
             /* 诊断：原来 n<0 且非 -ENODEV 时静默忽略，导致"命令返回 OK 但没有 RTP 发出"。
              * 重启后前 6 帧打 INFO（含 rc），之后只在失败时打 WARN。 */
@@ -1097,12 +1128,12 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
                 static unsigned ai_tx_dbg = 0;
                 if (n < 0) {
                     llog(LOG_WARN, "ai",
-                         "TX bridge_send_raw FAIL rc=%d leg=1 codec=%s out_len=%zu pt=%u ts_inc=%u",
-                         n, enc_ops->name, out_len, pt, ts_inc);
+                         "TX bridge_send_raw FAIL rc=%d leg=%d codec=%s out_len=%zu pt=%u ts_inc=%u",
+                         n, tx_leg, enc_ops->name, out_len, pt, ts_inc);
                 } else if (ai_tx_dbg++ % 50 == 0) {
                     llog(LOG_INFO, "ai",
-                         "TX#%u ok rc=%d leg=1 codec=%s out_len=%zu pt=%u ssrc=%u seq=%u ts=%u ts_inc=%u",
-                         ai_tx_dbg, n, enc_ops->name, out_len, pt, ssrc, *seq_ptr, *ts_ptr, ts_inc);
+                         "TX#%u ok rc=%d leg=%d codec=%s out_len=%zu pt=%u ssrc=%u seq=%u ts=%u ts_inc=%u",
+                         ai_tx_dbg, n, tx_leg, enc_ops->name, out_len, pt, ssrc, *seq_ptr, *ts_ptr, ts_inc);
                 }
             }
             if (n < 0 && n == -ENODEV) return NSBC_AGAIN;
@@ -1141,7 +1172,7 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
      *                       const void *payload, size_t len, uint8_t pt,
      *                       uint32_t ssrc, uint16_t *seq, uint32_t *ts, uint32_t ts_inc);
      * 返回实际 send 字节数（含 RTP 头），<0 表示失败 */
-    int n = bridge_send_raw(g_ai.bridge, call_key, 0,
+    int n = bridge_send_raw(g_ai.bridge, call_key, tx_leg,
                             tx_data, tx_len, pt, ssrc, seq_ptr, ts_ptr, 160);
     {
         static int f0_dbg = 0;
@@ -1287,8 +1318,10 @@ static void ai_on_call_destroy(void *call_key, int a_final, void *ud)
     /* emit AI_SESSION_CLOSED via uds_send_session (same 'session' topic path as OPENED) */
     {
         b2b_call_t *b2b = (b2b_call_t *)call_key;
-        const char *cid = (b2b && b2b->leg[0].callid[0])
-                          ? b2b->leg[0].callid : "unknown";
+        /* 同 AI_SESSION_OPENED：单腿 originate 只有 leg[1] 有 callid */
+        const char *cid = (b2b && b2b->leg[0].callid[0]) ? b2b->leg[0].callid
+                        : (b2b && b2b->leg[1].callid[0]) ? b2b->leg[1].callid
+                        : "unknown";
         char sess[256];
         snprintf(sess, sizeof(sess),
             "{\"event\":\"ai_session_closed\",\"call_id\":\"%s\",\"a_final\":%d}",
@@ -1549,6 +1582,41 @@ static app_rc_t ai_app_exec(app_ctx_t *c, const char *data, void *ud)
     return APP_RC_OK;
 }
 
+/* 外呼转 AI（originate 尾部 &ai / &ai(<backend>)）：
+ * 由 b2b_originate 在 B 腿 LEG_CONFIRMED 后经 ai_backend_registry.c 的
+ * wrapper ai_attach_call() 调用（本模块是 .so，主二进制看不到本符号）。
+ *
+ * 与 dp app "ai"（ai_app_exec）的差异：
+ *   - 没有 app_ctx，也不走 dialplan；呼叫已由 originate 建好并接通；
+ *   - 真实腿是 leg[1]，没有 A 腿 → 注入方向 tx_leg=0（发往 side 1=被叫）；
+ *   - codec PT 取 leg[1].answer（200 OK）而不是 leg[0].offer。 */
+static int ai_attach_call_impl(void *call_key, const char *backend)
+{
+    if (!call_key) return NSBC_INVAL;
+    ai_store_t *st = &g_ai;
+    if (!st->cfg.enabled) return NSBC_ERR;
+
+    b2b_call_t *b2b = (b2b_call_t *)call_key;
+    int pt = ai_originate_audio_pt(b2b);
+    llog(LOG_INFO, "ai", "attach(originate): leg[1] answer audio pt=%d backend='%s'",
+         pt, (backend && backend[0]) ? backend : "");
+
+    ai_session_t *s = ai_session_find_or_create(st, call_key, pt, "originate",
+                                                backend ? backend : "");
+    if (!s) {
+        llog(LOG_WARN, "ai", "attach(originate): session create failed call=%p", call_key);
+        return NSBC_NOMEM;
+    }
+    /* 单腿外呼：AI 的语音必须发往 side=1（被叫），故 tx_leg=0。
+     * 会话线程/外部 agent 可能已开始读写，用 s->lock 保护字段更新。 */
+    pthread_mutex_lock(&s->lock);
+    s->tx_leg = 0;
+    pthread_mutex_unlock(&s->lock);
+
+    llog(LOG_INFO, "ai", "attach(originate) ok call=%p tx_leg=0", call_key);
+    return NSBC_OK;
+}
+
 /* ================================================================== */
 /* init / fini                                                          */
 /* ================================================================== */
@@ -1632,6 +1700,7 @@ static int ai_init(struct nsbc_ctx *ctx)
             .get_rx_audio     = ai_get_rx_audio,
             .send_tx_audio    = ai_send_tx_audio,
             .request_transfer = ai_request_transfer,
+            .attach           = ai_attach_call_impl,
         };
         int prc = ai_passthrough_register_fns(&fns);
         llog(prc == NSBC_OK ? LOG_INFO : LOG_WARN, "ai",

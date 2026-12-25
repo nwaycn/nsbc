@@ -695,6 +695,7 @@ typedef struct {
 #define B2B_APP_HANGUP 2   /* answer 后立即挂断 */
 #define B2B_APP_ECHO   3   /* answer 后开启 RTP 环回（两侧各自 side→side，听自己回声） */
 #define B2B_APP_CONFERENCE 4 /* answer 后把该腿接入会议（单腿直连混音，不建桥接） */
+#define B2B_APP_AI     5   /* answer 后把该通呼叫挂到 AI 会话（外呼转 AI） */
 
 /* 主动外呼（originate，REQ-SIP-012）：从 dialplan/API 触发 */
 typedef struct {
@@ -755,6 +756,9 @@ typedef struct {
     const char *conf_room;
     const char *conf_ext;
     int         conf_role;
+    /* 外呼转 AI（post_app=B2B_APP_AI）：AI 后端名（对应 ai_backends.name）。
+     * NULL/空串 = 不指定，由 Go agent 用自身默认后端。 */
+    const char *ai_backend;
     /* REQ-ORIGINATE-004：originate 自动 SDP 的 codec 控制。
      * 由 cmd_originate 从 FS brace vars {audio_codecs=PCMU,G722} /
      * {video_codecs=H264} 解析填入；空串 = 用默认（PCMU 单音频，无 video）。

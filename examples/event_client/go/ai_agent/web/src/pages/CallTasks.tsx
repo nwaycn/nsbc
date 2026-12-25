@@ -963,8 +963,11 @@ export default function CallTasks() {
               </Form.Item>
             </Col>
             <Col span={12}>
-              <Form.Item name="time_window_start" label="允许外呼开始时间" extra="HH:mm，留空为全天">
-                <Input className="mono" placeholder="09:00" />
+              <Form.Item
+                name="time_window_start"
+                label="允许外呼开始时间"
+                extra="HH:mm，留空为全天；多时段（含午休）请在任务监控页维护"
+              >                <Input className="mono" placeholder="09:00" />
               </Form.Item>
             </Col>
             <Col span={12}>

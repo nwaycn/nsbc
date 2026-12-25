@@ -48,6 +48,12 @@ export interface TenantRow {
 }
 
 /** 外呼任务（GET /campaign/tasks 里的 task） */
+/** 可拨时段（HH:mm；段间即休息时间） */
+export interface CampaignTimeWindow {
+  start: string
+  end: string
+}
+
 export interface CampaignTask {
   campaign_id: string
   tenant_id: string
@@ -70,10 +76,20 @@ export interface CampaignTask {
   answer_rate: number
   time_window_start: string
   time_window_end: string
+  time_windows: CampaignTimeWindow[]
   voicemail_strategy: string
   dnc_enabled: boolean
   retry_max_attempts: number
   retry_intervals_min: string
+  dedup_days: number
+  daily_call_limit?: number | null
+  dnc_on_refuse: boolean
+  caller_id_pool: string[]
+  intent_a: number
+  intent_b: number
+  intent_c: number
+  intent_d: number
+  intent_e: number
   scheduled_at?: string | null
   started_at?: string | null
   finished_at?: string | null
@@ -84,6 +100,9 @@ export interface CampaignTask {
   pool_success: number
   pool_failed: number
   pool_dnc: number
+  pool_skipped: number
+  pool_answered: number
+  pool_refused: number
 }
 
 /** 运行时统计（内存调度器快照） */
@@ -107,6 +126,40 @@ export interface CampaignPoolStats {
   success: number
   failed: number
   dnc: number
+  skipped: number
+  answered: number
+  avg_duration_ms: number
+  intent_a: number
+  intent_b: number
+  intent_c: number
+  intent_d: number
+  intent_e: number
+  refused: number
+}
+
+/** 租户级频次策略（任务监控页「频次设置」） */
+export interface DialSettings {
+  tenant_id: string
+  daily_call_limit: number
+  default_dedup_days: number
+}
+
+/** 客户库一行（同号码在租户内取最近一次通话记录） */
+export interface CustomerRow {
+  phone: string
+  name: string
+  campaign_id: string
+  campaign_name: string
+  customer_tag: string
+  intent_label: string
+  status: string
+  duration_ms: number
+  last_result: string
+  last_dial_at?: string | null
+}
+
+export interface CustomerPage extends PageResult<CustomerRow> {
+  summary: Record<string, number>
 }
 
 export interface CampaignNumber {
@@ -117,4 +170,7 @@ export interface CampaignNumber {
   status: string
   attempt: number
   last_result: string
+  duration_ms: number
+  call_id: string
+  customer_tag: string
 }

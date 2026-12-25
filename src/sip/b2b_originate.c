@@ -7,6 +7,7 @@
 #endif
 
 #include "b2b_internal.h"
+#include "ai_backend_registry.h"
 #include "app_ctx.h"
 #include "cfg.h"
 #include "log.h"
@@ -552,7 +553,8 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
          * 环回自己的 RTP peer（side→side），通话方听到自己回声。 */
         if (o->post_app == B2B_APP_PARK || o->post_app == B2B_APP_HANGUP
             || o->post_app == B2B_APP_ECHO
-            || o->post_app == B2B_APP_CONFERENCE) {
+            || o->post_app == B2B_APP_CONFERENCE
+            || o->post_app == B2B_APP_AI) {
             int wait_ms = (o->timeout_ms > 0) ? o->timeout_ms : 60000;
             int waited = 0;
             while (waited < wait_ms) {
@@ -637,6 +639,21 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
                 llog(LOG_INFO, "b2b",
                      "originate &conference attached room=%s ext=%s callid=%s",
                      o->conf_room, o->conf_ext ? o->conf_ext : "-", b->callid);
+            } else if (o->post_app == B2B_APP_AI) {
+                /* 外呼转 AI：被叫已接通（leg[1]），把 AI 会话挂到这通呼叫上。
+                 * ai_dialog 是动态模块，走 ai_backend_registry 的 wrapper 调用；
+                 * 单腿场景 AI 注入方向由 ai_dialog 内部按 tx_leg=0 处理。
+                 * attach 失败（模块未加载/会话创建失败）→ 挂断，避免被叫听到死寂。 */
+                int arc = ai_attach_call(c, o->ai_backend);
+                if (arc != NSBC_OK) {
+                    llog(LOG_WARN, "b2b",
+                         "originate &ai attach failed rc=%d (mod_ai_dialog 未加载?) callid=%s",
+                         arc, b->callid);
+                    b2b_terminate(c, 0);
+                    return NSBC_ERR;
+                }
+                llog(LOG_INFO, "b2b", "originate &ai applied backend='%s' callid=%s",
+                     (o->ai_backend && o->ai_backend[0]) ? o->ai_backend : "", b->callid);
             } else { /* B2B_APP_ECHO */
                 nsbc_ctx_t *ctx = nsbc_get_ctx();
                 if (ctx && ctx->bridge) {

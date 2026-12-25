@@ -1186,6 +1186,33 @@ func main() {
 	tracker := newCallTracker()
 	aiTracker := newAISessionTracker() // ★ P2: 双重事件门控
 
+	// ★ 顺序无关门控：
+	//   呼入  → AI_SESSION_OPENED（INVITE resolve 阶段）先于 CALL_ANSWERED；
+	//   外呼（originate &ai）→ AI 会话在 B 腿接通后才 attach，CALL_ANSWERED 先到。
+	// answered 记录已应答的呼叫（orig→to），任一事件后到都调 startAICall；
+	// tracker.add 本身幂等（已在处理中返回 false），不会重复接管。
+	type answeredCall struct{ orig, to string }
+	answered := make(map[string]answeredCall)
+	var answeredMu sync.Mutex
+
+	startAICall := func(callID, o, t string) {
+		cs := newCallSession(callID, o, t)
+		if !tracker.add(cs) {
+			fmt.Printf("[sse] ⚠ 该通话已在处理中，跳过\n")
+			return
+		}
+		backendForCall := pendings.take(callID)
+		go func() {
+			defer tracker.remove(callID)
+			/* 每通按 backend 名解析（15s 缓存）：页面改完下一通即生效；
+			 * 放在 goroutine 里，HTTP 再慢也不堵 SSE 事件循环。 */
+			p := resolver.resolve(backendForCall)
+			handleCall(cs, *apiBase, *apiToken, p.transferDest, *chunkBytes,
+				p.bargeIn, p.bargeInRMS, *transport, p.recordDir, p.vadMode,
+				p.asr, p.llm, p.tts, flowCfg)
+		}()
+	}
+
 	// 启动 SSE 客户端（自动重连）
 	sseClient := nsbc_sdk.NewSseClient(sseUrl, 30, headers)
 	if err := sseClient.Connect(); err != nil {
@@ -1258,8 +1285,16 @@ func main() {
 						pendings.set(cid, bk)
 						backendForCall = " backend=" + bk
 					}
-					fmt.Printf("[sse] 🤖 AI_SESSION_OPENED call_id=%s (dialplan hit 'ai' app)%s\n",
+					fmt.Printf("[sse] 🤖 AI_SESSION_OPENED call_id=%s (dialplan/&ai app)%s\n",
 						cid, backendForCall)
+					/* 外呼顺序：CALL_ANSWERED 已先到（originate 接通后才 attach）→ 现在接管 */
+					answeredMu.Lock()
+					ac, answeredAlready := answered[cid]
+					answeredMu.Unlock()
+					if answeredAlready && aiTracker.isAICall(cid) {
+						fmt.Printf("[sse] 🤖 AI_SESSION_OPENED call=%s 已接通 → 接管 AI 对话（外呼顺序）\n", cid)
+						startAICall(cid, ac.orig, ac.to)
+					}
 				}
 
 			case "AI_SESSION_CLOSED":
@@ -1276,6 +1311,11 @@ func main() {
 				}
 				fmt.Printf("[sse] ✅ CALL_ANSWERED call=%s %s→%s\n", callID, orig, to)
 
+				/* ★ 记下已应答呼叫：外呼场景 AI_SESSION_OPENED 后到，靠这张表补接管 */
+				answeredMu.Lock()
+				answered[callID] = answeredCall{orig: orig, to: to}
+				answeredMu.Unlock()
+
 				/* ★ P2: 双重事件门控 — 只有收到 AI_SESSION_OPENED 的 call 才接管
 				 * 普通通话（拨号规则没命中 ai）→ Go agent 不 goroutine 不浪费 */
 				if !aiTracker.isAICall(callID) {
@@ -1283,22 +1323,7 @@ func main() {
 					continue
 				}
 				fmt.Printf("[sse] 🤖 CALL_ANSWERED call=%s 有 AI_SESSION_OPENED → 接管 AI 对话\n", callID)
-
-				cs := newCallSession(callID, orig, to)
-				if tracker.add(cs) {
-					backendForCall := pendings.take(callID)
-					go func() {
-						defer tracker.remove(callID)
-						/* 每通按 backend 名解析（15s 缓存）：页面改完下一通即生效；
-						 * 放在 goroutine 里，HTTP 再慢也不堵 SSE 事件循环。 */
-						p := resolver.resolve(backendForCall)
-						handleCall(cs, *apiBase, *apiToken, p.transferDest, *chunkBytes,
-							p.bargeIn, p.bargeInRMS, *transport, p.recordDir, p.vadMode,
-							p.asr, p.llm, p.tts, flowCfg)
-					}()
-				} else {
-					fmt.Printf("[sse] ⚠ 该通话已在处理中，跳过\n")
-				}
+				startAICall(callID, orig, to)
 
 			case "CALL_END", "END":
 				disp := strField(frame.Fields, "disposition")
@@ -1308,6 +1333,9 @@ func main() {
 				fmt.Printf("[sse] ❌ CALL_END call=%s %s→%s disp=%s\n",
 					callID, orig, to, disp)
 				pendings.drop(callID)
+				answeredMu.Lock()
+				delete(answered, callID)
+				answeredMu.Unlock()
 				tracker.stopCall(callID)
 
 			case "CALL_INCOMING":

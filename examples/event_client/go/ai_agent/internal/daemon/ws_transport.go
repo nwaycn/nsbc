@@ -109,7 +109,21 @@ func NewWsTransport(apiBase, apiToken, callID string) (*wsTransport, error) {
 	req.Header.Set("Sec-WebSocket-Key", key)
 	req.Header.Set("Sec-WebSocket-Version", "13")
 
-	rawReq := req.Method + " " + wsURL[len(scheme)+3:] + " HTTP/1.1\r\n"
+	/* 请求行必须用 origin-form（"/path?query"）：
+	 * 旧代码 "GET " + wsURL[len(scheme)+3:] 拼出 "GET 127.0.0.1:443/ws/..."，
+	 * 既不是 origin-form 也不是合法 absolute-form（缺 scheme）→ hyper 在路由
+	 * 之前直接 400 Bad Request，表现为 "ws connect failed ... 400"，AI 全程无音频。 */
+	target := wsURL
+	if i := strings.Index(target, "://"); i >= 0 {
+		rest := target[i+3:]
+		if j := strings.Index(rest, "/"); j >= 0 {
+			target = rest[j:]
+		}
+	}
+	rawReq := req.Method + " " + target + " HTTP/1.1\r\n"
+	/* Host 头必须手写：http.NewRequest 只设置 req.Host 字段，不会进 Header，
+	 * 而 HTTP/1.1 要求 Host —— 缺了同样会被 hyper 直接 400。 */
+	rawReq += "Host: " + hostPort + "\r\n"
 	for k, v := range req.Header {
 		rawReq += k + ": " + v[0] + "\r\n"
 	}

@@ -48,6 +48,10 @@ type DaemonDeps struct {
 
 	// 可选: tenant 路由 — 从主叫号匹配租户。空则走 default-tenant
 	RouteTenant func(orig, to string) string
+
+	// 可选: CDR 回调 — nsbcd 通话结束话单。rec_path 非空时用于回填
+	// agent_sessions.recording_path，让「通话记录」详情能播放整通录音。
+	OnCDR func(ctx context.Context, callID, recPath string, durationSec int64, disposition string)
 }
 
 // =============================================================================
@@ -61,6 +65,9 @@ type SseGateway struct {
 	mu       sync.Mutex
 	sessions map[string]*session.Session // callID → Session
 	aiTrack  map[string]bool             // callID → true 表示 C 侧已 ai_session
+	// callID → 已应答呼叫（orig/to）：外呼（originate &ai）时 C 侧在 B 腿接通后
+	// 才 attach AI 会话，CALL_ANSWERED 早于 AI_SESSION_OPENED，靠这张表补接管。
+	answered map[string]aiAnswered
 
 	// 并发硬控信号（每通电话可被 Session.Run 的 End channel 触发退出）
 	stopCh chan struct{}
@@ -85,8 +92,15 @@ func NewSseGateway(deps DaemonDeps) *SseGateway {
 		deps:     deps,
 		sessions: make(map[string]*session.Session),
 		aiTrack:  make(map[string]bool),
+		answered: make(map[string]aiAnswered),
 		stopCh:   make(chan struct{}),
 	}
+}
+
+// aiAnswered — CALL_ANSWERED 时记录的呼叫信息（AI_SESSION_OPENED 后到时复用）
+type aiAnswered struct {
+	Orig string
+	To   string
 }
 
 // Run — 启动 SSE 订阅 + 主循环。阻塞直到 ctx cancel / SIGTERM / SSE 断开。
@@ -177,6 +191,14 @@ func (g *SseGateway) handleFrame(ctx context.Context, frame *nsbc_sdk.Frame) {
 	case "AI_SESSION_OPENED":
 		g.markAIOpened(callID)
 		slog.Info("AI_SESSION_OPENED", "call", callID)
+		// 外呼顺序：CALL_ANSWERED 已先到（originate 接通后才 attach AI）→ 现在接管
+		g.mu.Lock()
+		ans, answeredAlready := g.answered[callID]
+		g.mu.Unlock()
+		if answeredAlready {
+			slog.Info("AI_SESSION_OPENED after answer → 接管", "call", callID)
+			g.onCallAnswered(ctx, callID, ans.Orig, ans.To)
+		}
 
 	case "AI_SESSION_CLOSED":
 		g.markAIClosed(callID)
@@ -186,7 +208,11 @@ func (g *SseGateway) handleFrame(ctx context.Context, frame *nsbc_sdk.Frame) {
 		g.onCallAnswered(ctx, callID, orig, to)
 
 	case "CALL_END", "END":
-		g.onCallEnd(callID, strField(frame.Fields, "disposition"))
+		disposition := strField(frame.Fields, "disposition")
+		g.onCallEnd(callID, disposition)
+		// CDR END 的完整 JSON 走 session 通道复用（payload.event=END），
+		// rec_path 就在同一份 payload 里 —— 通话记录详情靠它播放录音。
+		g.saveRecording(ctx, callID, frame.Fields, disposition)
 
 	case "CALL_INCOMING":
 		slog.Debug("CALL_INCOMING", "call", callID, "from", orig, "to", to)
@@ -195,14 +221,30 @@ func (g *SseGateway) handleFrame(ctx context.Context, frame *nsbc_sdk.Frame) {
 		slog.Debug("CALL_OUTGOING", "call", callID, "from", orig, "to", to)
 
 	case "CDR":
+		disposition := strField(frame.Fields, "disposition")
 		slog.Info("CDR", "call", callID, "from", orig, "to", to,
-			"disp", strField(frame.Fields, "disposition"),
+			"disp", disposition,
 			"dur", strField(frame.Fields, "duration_s"),
-			"bill", strField(frame.Fields, "billsec"))
+			"bill", strField(frame.Fields, "billsec"),
+			"rec", strField(frame.Fields, "rec_path"))
+		g.saveRecording(ctx, callID, frame.Fields, disposition)
 
 	default:
 		slog.Debug("SSE event", "domain", frame.Domain, "call", callID)
 	}
+}
+
+// saveRecording — END/CDR 帧里取 rec_path，回填 agent_sessions.recording_path。
+func (g *SseGateway) saveRecording(ctx context.Context, callID string, fields map[string]interface{}, disposition string) {
+	if g.deps.OnCDR == nil {
+		return
+	}
+	recPath := strField(fields, "rec_path")
+	if recPath == "" || recPath == "?" {
+		return
+	}
+	durSec := int64(numField(fields, "duration_s"))
+	g.deps.OnCDR(ctx, callID, recPath, durSec, disposition)
 }
 
 // =============================================================================
@@ -235,6 +277,11 @@ func (g *SseGateway) isAICall(callID string) bool {
 
 func (g *SseGateway) onCallAnswered(ctx context.Context, callID, orig, to string) {
 	slog.Info("CALL_ANSWERED", "call", callID, "from", orig, "to", to)
+
+	// 记下已应答呼叫（orig/to）——外呼时 AI_SESSION_OPENED 后到，靠它补接管
+	g.mu.Lock()
+	g.answered[callID] = aiAnswered{Orig: orig, To: to}
+	g.mu.Unlock()
 
 	// 双重事件门控 — 只有收到 AI_SESSION_OPENED 的 call 才接管
 	if !g.isAICall(callID) {
@@ -510,4 +557,23 @@ func strField(m map[string]interface{}, key string) string {
 		return fmt.Sprintf("%v", v)
 	}
 	return "?"
+}
+
+// numField — 取数值字段（JSON 数字默认 float64）。缺失返回 0。
+func numField(m map[string]interface{}, key string) float64 {
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case string:
+		var f float64
+		_, _ = fmt.Sscanf(v, "%f", &f)
+		return f
+	}
+	return 0
 }

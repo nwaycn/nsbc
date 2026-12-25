@@ -531,12 +531,13 @@ func (s *Session) RunTurn(userText string) error {
 		return fmt.Errorf("llm chat: %w", err)
 	}
 
-	// DB: llm_done
+	// DB: llm_done（reply 全文 — 逐轮对话表 call_logs 的 bot 消息就是它）
 	s.fireEvent("llm_done", "SYS", map[string]any{
 		"skill":      skillID,
 		"confidence": confidence,
 		"rag_used":   ragUsed,
 		"reply_len":  len(reply),
+		"reply":      reply,
 	})
 
 	// --- Step 4: Boundary Check ---
@@ -731,9 +732,10 @@ func (s *Session) speak(text string) error {
 	s.Sess.State = StateSpeaking
 	s.mu.Unlock()
 
-	// DB: tts_start
+	// DB: tts_start（text = 真正播出去的话术，边界拦截后可能与 llm_done.reply 不同）
 	s.fireEvent("tts_start", "B", map[string]any{
 		"text_len": len(text),
+		"text":     text,
 	})
 
 	if s.deps.TTSSynthesize == nil {

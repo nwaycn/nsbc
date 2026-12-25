@@ -43,6 +43,9 @@ int ai_passthrough_register_fns(const ai_passthrough_fns_t *fns)
         log_err("ai_backend", "passthrough register: fn pointer missing");
         return NSBC_INVAL;
     }
+    if (!fns->attach)
+        log_warn("ai_backend", "passthrough register: attach missing "
+                               "(originate &ai 不可用)");
     pthread_mutex_lock(&g_passthrough_lock);
     g_passthrough = *fns;
     pthread_mutex_unlock(&g_passthrough_lock);
@@ -88,6 +91,12 @@ int ai_request_transfer(void *call_key, const char *dest)
 {
     if (!g_passthrough.request_transfer) return NSBC_NOENT;
     return g_passthrough.request_transfer(call_key, dest);
+}
+
+int ai_attach_call(void *call_key, const char *backend)
+{
+    if (!g_passthrough.attach) return NSBC_NOENT;
+    return g_passthrough.attach(call_key, backend);
 }
 
 /* === 注册（AI backend 允许同名覆盖，endpoint 不允许） === */

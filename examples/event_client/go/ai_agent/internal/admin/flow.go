@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,15 +47,37 @@ var (
 	reCache   = make(map[string]*regexp.Regexp, 4096)
 )
 
+// normalizeKeyRegex 把「话术里习惯写的通配」翻译成正则：
+//   - `*`        → `.*`        任意内容（公共问答节点常用）
+//   - `*客服*`   → `.*客服.*`  包含匹配
+//
+// 已经是合法正则的写法保持原样。
+func normalizeKeyRegex(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return s
+	}
+	if s == "*" {
+		return ".*"
+	}
+	if strings.Contains(s, "*") && !strings.Contains(s, ".*") {
+		if _, err := regexp.Compile("(?i)" + s); err != nil {
+			return strings.ReplaceAll(s, "*", ".*")
+		}
+	}
+	return s
+}
+
 /** cachedRegexp 编译并缓存大小写不敏感的正则（按 pattern 去重） */
 func cachedRegexp(pattern string) (*regexp.Regexp, error) {
+	norm := normalizeKeyRegex(pattern)
 	reCacheMu.RLock()
-	if re, ok := reCache[pattern]; ok {
+	if re, ok := reCache[norm]; ok {
 		reCacheMu.RUnlock()
 		return re, nil
 	}
 	reCacheMu.RUnlock()
-	re, err := regexp.Compile("(?i)" + pattern)
+	re, err := regexp.Compile("(?i)" + norm)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +86,7 @@ func cachedRegexp(pattern string) (*regexp.Regexp, error) {
 	if len(reCache) > 200000 {
 		reCache = make(map[string]*regexp.Regexp, 4096)
 	}
-	reCache[pattern] = re
+	reCache[norm] = re
 	reCacheMu.Unlock()
 	return re, nil
 }
@@ -241,10 +264,13 @@ func NewFlowRoutes(protected *gin.RouterGroup, pool *pgxpool.Pool) {
 			return
 		}
 		errs := ValidateFlowTree(tree)
+		// 发布时：草稿阶段放行的「空 TTS 台词」WARN 升级为阻断（发布前必须补台词）
 		var hard []FlowValidationError
 		for _, e := range errs {
 			if e.Level == "ERROR" {
 				hard = append(hard, e)
+			} else if e.Code == "V4" && strings.Contains(e.Message, "TTS 内容为空") {
+				hard = append(hard, FlowValidationError{Code: "V4", Level: "ERROR", NodeKey: e.NodeKey, Message: "发布前 TTS 内容不能为空: " + e.NodeKey})
 			}
 		}
 		if len(hard) > 0 {
@@ -520,7 +546,7 @@ func ValidateFlowTree(tree *pg.FlowTemplateTree) []FlowValidationError {
 			}
 		}
 
-		// V4 内容段非空
+		// V4 内容段非空（草稿允许节点先建结构、台词后补；发布时再强制）
 		if len(n.Contents) == 0 {
 			errs = append(errs, FlowValidationError{Code: "V4", Level: "ERROR", NodeKey: n.NodeKey, Message: "节点没有任何内容段"})
 		}
@@ -528,7 +554,8 @@ func ValidateFlowTree(tree *pg.FlowTemplateTree) []FlowValidationError {
 			switch ct.Ctype {
 			case "tts_text":
 				if ct.Text == "" {
-					errs = append(errs, FlowValidationError{Code: "V4", Level: "ERROR", NodeKey: n.NodeKey, Message: "TTS 内容为空"})
+					// 草稿阶段允许空台词（先存节点结构），仅 WARN 提示；发布前需补
+					errs = append(errs, FlowValidationError{Code: "V4", Level: "WARN", NodeKey: n.NodeKey, Message: "TTS 内容为空（草稿可先存结构，发布前请补台词）"})
 				}
 			case "audio_file":
 				if ct.AudioPath == "" {
@@ -810,9 +837,20 @@ type rtNode struct {
 }
 
 type rtGlobals struct {
-	Mismatch string `yaml:"mismatch,omitempty"`
-	Silence  string `yaml:"silence,omitempty"`
-	Public   string `yaml:"public,omitempty"`
+	Mismatch     string         `yaml:"mismatch,omitempty"`
+	Silence      string         `yaml:"silence,omitempty"`
+	Public       string         `yaml:"public,omitempty"`
+	MismatchList []string       `yaml:"mismatch_list,omitempty"`
+	SilenceList  []string       `yaml:"silence_list,omitempty"`
+	GlobalNodes  []rtGlobalRule `yaml:"global_nodes,omitempty"`
+}
+
+// rtGlobalRule 全局节点规则（价格 / 区域 / 周期…）：按 seq 顺序匹配，命中即跳转
+type rtGlobalRule struct {
+	Label string `yaml:"label,omitempty"`
+	Match string `yaml:"match"`
+	Goto  string `yaml:"goto"`
+	Seq   int    `yaml:"seq,omitempty"`
 }
 
 // rtConverge 逻辑收敛（意图分类服务）配置：关键词全部未命中时调用
@@ -844,14 +882,26 @@ func treeToRuntimeYAML(tree *pg.FlowTemplateTree) ([]byte, error) {
 	if out.Entry == "" {
 		out.Entry = "node_0"
 	}
-	// 全局节点
+	// 全局节点（不匹配 / 静音支持多候选：每条候选是一个节点，运行时随机选一条播放）
 	gj := tree.Template.GlobalsJSON
-	if strOf(gj, "mismatch") != "" || strOf(gj, "silence") != "" || strOf(gj, "public") != "" {
-		out.Globals = &rtGlobals{
-			Mismatch: strOf(gj, "mismatch"),
-			Silence:  strOf(gj, "silence"),
-			Public:   strOf(gj, "public"),
+	mm := strListOf(gj, "mismatch")
+	ss := strListOf(gj, "silence")
+	gn := globalRulesOf(gj)
+	if len(mm) > 0 || len(ss) > 0 || len(gn) > 0 || strOf(gj, "public") != "" {
+		g := &rtGlobals{Public: strOf(gj, "public"), GlobalNodes: gn}
+		if len(mm) > 0 {
+			g.Mismatch = mm[0]
+			if len(mm) > 1 {
+				g.MismatchList = mm
+			}
 		}
+		if len(ss) > 0 {
+			g.Silence = ss[0]
+			if len(ss) > 1 {
+				g.SilenceList = ss
+			}
+		}
+		out.Globals = g
 	}
 	// 逻辑收敛（意图分类服务）：关键词全部未命中时兜底调用
 	if boolOf(gj, "logic_converge_enabled") {
@@ -900,7 +950,7 @@ func treeToRuntimeYAML(tree *pg.FlowTemplateTree) ([]byte, error) {
 			}
 		}
 		for _, k := range n.Keys {
-			rn.Keys = append(rn.Keys, rtKey{Match: k.MatchRe, Goto: k.GotoKey, Weight: int(k.Weight)})
+			rn.Keys = append(rn.Keys, rtKey{Match: normalizeKeyRegex(k.MatchRe), Goto: k.GotoKey, Weight: int(k.Weight)})
 		}
 		// 动作：仅导出有意义的（next 是默认，省略）
 		if at := strOf(n.ActionJSON, "type"); at != "" && at != "next" {
@@ -929,6 +979,67 @@ func strOf(m map[string]any, key string) string {
 		return v
 	}
 	return ""
+}
+
+// strListOf 取字符串列表：兼容历史单值写法（string）与新的多值写法（[]any）
+func strListOf(m map[string]any, key string) []string {
+	if m == nil {
+		return nil
+	}
+	switch v := m[key].(type) {
+	case string:
+		if v == "" {
+			return nil
+		}
+		return []string{v}
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, it := range v {
+			if s, ok := it.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// globalRulesOf 解析 globals_json.global_nodes（[{label,match,goto,seq}]），按 seq 升序返回；
+// 关键词里的 `*` 通配在这里就翻译成正则，运行时直接编译。
+func globalRulesOf(m map[string]any) []rtGlobalRule {
+	if m == nil {
+		return nil
+	}
+	arr, ok := m["global_nodes"].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]rtGlobalRule, 0, len(arr))
+	for _, it := range arr {
+		row, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		match := strings.TrimSpace(strOf(row, "match"))
+		gotoKey := strings.TrimSpace(strOf(row, "goto"))
+		if match == "" || gotoKey == "" {
+			continue
+		}
+		// 表格里「启用」关掉的规则不下发，配置保留便于临时停用
+		if b, ok := row["enabled"].(bool); ok && !b {
+			continue
+		}
+		out = append(out, rtGlobalRule{
+			Label: strOf(row, "label"),
+			Match: normalizeKeyRegex(match),
+			Goto:  gotoKey,
+			Seq:   intOf(row, "seq"),
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
+	return out
 }
 
 // intOf 从 map 取整数（JSONB 反序列化可能是 float64 / int / json.Number）

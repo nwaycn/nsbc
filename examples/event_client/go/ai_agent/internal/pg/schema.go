@@ -11,6 +11,16 @@ package pg
 // FullDDL — 一次性跑完就能把所有表建好。已存在的表/列/索引会被跳过（IF NOT EXISTS）。
 const FullDDL = `
 CREATE EXTENSION IF NOT EXISTS vector;
+-- pg_trgm：号码/通话ID/对话内容 ILIKE '%kw%' 模糊检索走 GIN 索引（否则全表扫描）。
+-- 少数环境没装 contrib，装不上就降级为普通扫描，不能阻塞启动。
+DO $$
+BEGIN
+    BEGIN
+        CREATE EXTENSION IF NOT EXISTS pg_trgm;
+    EXCEPTION WHEN OTHERS THEN
+        RAISE NOTICE 'pg_trgm unavailable, fallback to seq scan: %', SQLERRM;
+    END;
+END $$;
 
 -- =====================================================================
 -- 0. 通用触发器函数（所有含 updated_at 的表复用）
@@ -83,6 +93,16 @@ BEGIN
         ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS contact_id BIGINT;
         ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS campaign_id VARCHAR(64);
         ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+        -- 录音：rec_path 由 nsbcd CDR END 事件回填（相对 recording 根的路径）
+        ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS recording_path VARCHAR(512);
+        ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS recording_ms BIGINT DEFAULT 0;
+    END IF;
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='call_logs') THEN
+        -- 逐轮对话：同一轮 user/bot 共用一个 turn_id（UUID），推荐按 seq 排序展示
+        ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS turn_id VARCHAR(36);
+        ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS speaker VARCHAR(8);
+        ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS started_ms INTEGER;
+        ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS ended_ms INTEGER;
     END IF;
     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='campaigns') THEN
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS display_name VARCHAR(128);
@@ -94,6 +114,9 @@ BEGIN
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS caller_id_pool TEXT[] DEFAULT '{}';
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS time_window_start VARCHAR(8);
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS time_window_end VARCHAR(8);
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS time_windows JSONB DEFAULT '[]'::jsonb;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS daily_call_limit INTEGER;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS dnc_on_refuse BOOLEAN DEFAULT TRUE;
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS voicemail_strategy VARCHAR(32);
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ;
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
@@ -105,6 +128,8 @@ BEGIN
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS dnc_enabled BOOLEAN DEFAULT TRUE;
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS retry_max_attempts INTEGER DEFAULT 3;
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS retry_intervals_min VARCHAR(64) DEFAULT '5,30,120';
+        -- 频次控制：同一号码 N 天内被别的任务拨过就跳过（0 = 不限）
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS dedup_days INTEGER DEFAULT 0;
         ALTER TABLE campaigns ALTER COLUMN scenario_id DROP NOT NULL;
     END IF;
     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='number_records') THEN
@@ -118,6 +143,8 @@ BEGIN
         ALTER TABLE number_records ADD COLUMN IF NOT EXISTS duration_ms INTEGER DEFAULT 0;
         ALTER TABLE number_records ADD COLUMN IF NOT EXISTS intent_label VARCHAR(64);
         ALTER TABLE number_records ADD COLUMN IF NOT EXISTS call_back_needed BOOLEAN DEFAULT FALSE;
+        ALTER TABLE number_records ADD COLUMN IF NOT EXISTS call_id VARCHAR(64);
+        ALTER TABLE number_records ADD COLUMN IF NOT EXISTS customer_tag VARCHAR(32);
         ALTER TABLE number_records ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
     END IF;
     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='knowledge_bases') THEN
@@ -591,6 +618,15 @@ CREATE INDEX IF NOT EXISTS idx_agent_sessions_tenant_time ON agent_sessions(tena
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_call     ON agent_sessions(call_id);
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_status    ON agent_sessions(status);
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_intent    ON agent_sessions(intent_level);
+-- 通话记录检索：号码/通话ID 模糊匹配（ILIKE '%kw%' 走 trigram GIN）
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') THEN
+        CREATE INDEX IF NOT EXISTS idx_agent_sessions_trgm_origin ON agent_sessions USING gin (origin_number gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_agent_sessions_trgm_dest   ON agent_sessions USING gin (destination gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_agent_sessions_trgm_call   ON agent_sessions USING gin (call_id gin_trgm_ops);
+    END IF;
+END $$;
 
 -- 4.2 会话事件流（比 call_logs 更细粒度）
 CREATE TABLE IF NOT EXISTS agent_session_events (
@@ -609,31 +645,195 @@ CREATE INDEX IF NOT EXISTS idx_agent_session_events_session ON agent_session_eve
 CREATE INDEX IF NOT EXISTS idx_agent_session_events_type   ON agent_session_events(event_type);
 
 -- 4.3 通话转录（ASR 文本 + LLM 回复 + TTS）
-CREATE TABLE IF NOT EXISTS call_logs (
-    log_id      BIGSERIAL PRIMARY KEY,
-    session_id  VARCHAR(64) NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
-    tenant_id   VARCHAR(64) NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
-    call_id     VARCHAR(64) NOT NULL,
-    seq         INTEGER NOT NULL,
-    leg         VARCHAR(4)  NOT NULL,                           -- A=来电 | B=agent | SYS
-    direction   VARCHAR(8),                                     -- in | out | sys
-    audio_text  TEXT,                                           -- ASR 原文
-    llm_reply   TEXT,                                           -- LLM 生成的回复文本
-    tts_text    TEXT,                                           -- 实际 TTS 合成文本（可能与 llm_reply 有差异）
-    skill_id    VARCHAR(64) REFERENCES skills(skill_id) ON DELETE SET NULL,
-    intent      VARCHAR(64),
-    confidence  NUMERIC(4,2),
-    duration_ms INTEGER,
-    llm_latency_ms INTEGER,
-    tts_latency_ms INTEGER,
-    asr_latency_ms INTEGER,
-    audio_url   VARCHAR(512),
-    created_at  TIMESTAMPTZ DEFAULT NOW(),
-    UNIQUE (session_id, seq)
-);
+-- 一条消息一行（user/bot），量大（每天可达数百万行）→ 按 created_at 天分区：
+--   * 按通查询必须用 agent_sessions.start_at 限定 created_at 范围，才有分区裁剪
+--   * 超期分区整表 DROP，删除不产生膨胀
+--   * 分区表唯一约束必须包含分区键 → UNIQUE(session_id, seq, created_at)
+--     写入端因此只能写无目标的 ON CONFLICT DO NOTHING
+--   * default 分区兜底，任何日期都不丢消息
+--   * 预建未来分区由应用定时维护（pg.MaintainCallPartitions）
+CREATE OR REPLACE FUNCTION create_call_log_partition(p_day date) RETURNS void AS $$
+DECLARE
+    v_name  text := 'call_logs_p' || to_char(p_day, 'YYYYMMDD');
+    v_start timestamptz := (p_day::timestamp AT TIME ZONE 'Asia/Shanghai');
+    v_end   timestamptz := ((p_day + 1)::timestamp AT TIME ZONE 'Asia/Shanghai');
+BEGIN
+    IF to_regclass(v_name) IS NULL THEN
+        EXECUTE format('CREATE TABLE %I PARTITION OF call_logs FOR VALUES FROM (%L) TO (%L)',
+                       v_name, v_start, v_end);
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION drop_call_log_partitions_before(p_day date) RETURNS int AS $$
+DECLARE
+    r record;
+    n int := 0;
+BEGIN
+    FOR r IN
+        SELECT child.relname AS name
+        FROM pg_inherits i
+        JOIN pg_class parent ON parent.oid = i.inhparent
+        JOIN pg_class child  ON child.oid  = i.inhrelid
+        WHERE parent.relname = 'call_logs'
+          AND child.relname ~ '^call_logs_p[0-9]{8}$'
+          AND to_date(substring(child.relname from 12), 'YYYYMMDD') < p_day
+    LOOP
+        EXECUTE format('DROP TABLE IF EXISTS %I', r.name);
+        n := n + 1;
+    END LOOP;
+    RETURN n;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+DECLARE
+    v_kind "char";
+    v_seq  text;
+    r      record;
+BEGIN
+    SELECT relkind INTO v_kind
+    FROM pg_class
+    WHERE relname = 'call_logs' AND relnamespace = 'public'::regnamespace;
+
+    -- 老库：普通表 → 改名后按分区表重建并搬数据（幂等：搬完即删）
+    IF v_kind IS NOT NULL AND v_kind <> 'p' THEN
+        ALTER TABLE call_logs RENAME TO call_logs_legacy;
+        -- 序列名字会撞新表 BIGSERIAL 生成的同名序列，先改名让位
+        SELECT pg_get_serial_sequence('call_logs_legacy', 'log_id') INTO v_seq;
+        IF v_seq IS NOT NULL THEN
+            EXECUTE format('ALTER SEQUENCE %s RENAME TO call_logs_legacy_log_id_seq', v_seq);
+        END IF;
+        -- 主键/唯一约束的索引名（call_logs_pkey 等）是 schema 内全局唯一，
+        -- 不先摘掉会和分区表新约束的索引名冲突
+        FOR r IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'call_logs_legacy'::regclass AND contype IN ('p', 'u')
+        LOOP
+            EXECUTE format('ALTER TABLE call_logs_legacy DROP CONSTRAINT %I', r.conname);
+        END LOOP;
+        v_kind := NULL;
+    END IF;
+
+    IF v_kind IS NULL THEN
+        CREATE TABLE call_logs (
+            log_id      BIGSERIAL,
+            session_id  VARCHAR(64) NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+            tenant_id   VARCHAR(64) NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+            call_id     VARCHAR(64) NOT NULL,
+            seq         INTEGER NOT NULL,
+            leg         VARCHAR(4)  NOT NULL,                   -- A=来电 | B=agent | SYS
+            direction   VARCHAR(8),                             -- in | out | sys
+            audio_text  TEXT,                                   -- ASR 原文
+            llm_reply   TEXT,                                   -- LLM 生成的回复文本
+            tts_text    TEXT,                                   -- 实际 TTS 合成文本（可能与 llm_reply 有差异）
+            skill_id    VARCHAR(64) REFERENCES skills(skill_id) ON DELETE SET NULL,
+            intent      VARCHAR(64),
+            confidence  NUMERIC(4,2),
+            duration_ms INTEGER,
+            llm_latency_ms INTEGER,
+            tts_latency_ms INTEGER,
+            asr_latency_ms INTEGER,
+            audio_url   VARCHAR(512),
+            turn_id     VARCHAR(36),                            -- 同一轮 user/bot 消息共用（UUID）
+            speaker     VARCHAR(8),                             -- user | bot
+            started_ms  INTEGER,                                -- 相对本通开头的毫秒偏移
+            ended_ms    INTEGER,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (log_id, created_at),
+            UNIQUE (session_id, seq, created_at)
+        ) PARTITION BY RANGE (created_at);
+
+        IF to_regclass('call_logs_legacy') IS NOT NULL THEN
+            -- 先按历史数据覆盖的日期建分区（近 400 天），更老的落 default
+            FOR r IN
+                SELECT DISTINCT (created_at AT TIME ZONE 'Asia/Shanghai')::date AS d
+                FROM call_logs_legacy
+                WHERE created_at >= NOW() - INTERVAL '400 days'
+            LOOP
+                PERFORM create_call_log_partition(r.d);
+            END LOOP;
+        END IF;
+
+        IF to_regclass('call_logs_default') IS NULL THEN
+            CREATE TABLE call_logs_default PARTITION OF call_logs DEFAULT;
+        END IF;
+
+        IF to_regclass('call_logs_legacy') IS NOT NULL THEN
+            INSERT INTO call_logs
+                (log_id, session_id, tenant_id, call_id, seq, leg, direction,
+                 audio_text, llm_reply, tts_text, skill_id, intent, confidence, duration_ms,
+                 llm_latency_ms, tts_latency_ms, asr_latency_ms, audio_url, turn_id, speaker,
+                 started_ms, ended_ms, created_at)
+            SELECT log_id, session_id, tenant_id, call_id, seq, leg, direction,
+                 audio_text, llm_reply, tts_text, skill_id, intent, confidence, duration_ms,
+                 llm_latency_ms, tts_latency_ms, asr_latency_ms, audio_url, turn_id, speaker,
+                 started_ms, ended_ms, COALESCE(created_at, NOW())
+            FROM call_logs_legacy;
+            PERFORM setval(pg_get_serial_sequence('call_logs', 'log_id'),
+                           COALESCE((SELECT MAX(log_id) FROM call_logs), 0) + 1, false);
+            DROP TABLE call_logs_legacy;
+        END IF;
+    END IF;
+END $$;
+
+-- 初始分区（昨天 ~ 未来 7 天；后续由应用定时维护）
+SELECT create_call_log_partition((NOW() AT TIME ZONE 'Asia/Shanghai')::date + g)
+FROM generate_series(-1, 7) g;
+
+CREATE INDEX IF NOT EXISTS idx_call_logs_turn        ON call_logs(turn_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_session     ON call_logs(session_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_call        ON call_logs(call_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_tenant_time ON call_logs(tenant_id, created_at);
+-- 按通查逐轮：session_id + created_at 范围（配合 agent_sessions.start_at 做裁剪）
+CREATE INDEX IF NOT EXISTS idx_call_logs_session_time ON call_logs(session_id, created_at);
+-- 对话内容检索（通话记录「含对话内容」搜索走 trigram GIN；父表建索引自动级联到所有分区）
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') THEN
+        CREATE INDEX IF NOT EXISTS idx_call_logs_trgm_audio ON call_logs USING gin (audio_text gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_call_logs_trgm_reply ON call_logs USING gin (llm_reply gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_call_logs_trgm_tts   ON call_logs USING gin (tts_text gin_trgm_ops);
+    END IF;
+END $$;
+
+-- 4.3b 质检评分卡（模板）：维度/权重/规则配置，rule 与 llm 两种评分来源共用
+CREATE TABLE IF NOT EXISTS quality_scorecards (
+    scorecard_id BIGSERIAL PRIMARY KEY,
+    tenant_id    VARCHAR(64) NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    name         VARCHAR(128) NOT NULL,
+    description  VARCHAR(512),
+    kind         VARCHAR(8) DEFAULT 'rule',                     -- rule | llm | hybrid
+    dimensions   JSONB DEFAULT '[]',                            -- [{key,label,weight,type,params}]
+    enabled      BOOLEAN DEFAULT TRUE,
+    created_at   TIMESTAMPTZ DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_quality_scorecards_tenant ON quality_scorecards(tenant_id);
+
+-- 4.3c 质检结果：一通会话 × 一张评分卡 = 一条（重评覆盖）
+-- appeal_status 形成「通话记录 → 质检 → 申诉」闭环
+CREATE TABLE IF NOT EXISTS quality_results (
+    result_id     BIGSERIAL PRIMARY KEY,
+    tenant_id     VARCHAR(64) NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    session_id    VARCHAR(64) NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+    call_id       VARCHAR(64),
+    scorecard_id  BIGINT REFERENCES quality_scorecards(scorecard_id) ON DELETE SET NULL,
+    source        VARCHAR(8) DEFAULT 'rule',                    -- rule | llm
+    score         NUMERIC(5,2) DEFAULT 0,
+    grade         VARCHAR(4),                                   -- A/B/C/D
+    dimensions    JSONB DEFAULT '[]',                           -- 维度明细（含得分/说明）
+    comment       TEXT,
+    appeal_status VARCHAR(16) DEFAULT 'none',                   -- none | pending | accepted | rejected
+    appeal_reason TEXT,
+    appealed_at   TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (session_id, scorecard_id)
+);
+CREATE INDEX IF NOT EXISTS idx_quality_results_session     ON quality_results(session_id);
+CREATE INDEX IF NOT EXISTS idx_quality_results_tenant_time ON quality_results(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_quality_results_grade       ON quality_results(tenant_id, grade);
 
 -- 4.4 ASR 分段（utterance 级，时间戳精确）
 CREATE TABLE IF NOT EXISTS asr_segments (
@@ -725,10 +925,14 @@ CREATE TABLE IF NOT EXISTS campaigns (
     intent_e INTEGER DEFAULT 0,
     time_window_start VARCHAR(8),                               -- 本地时间 HH:MM
     time_window_end  VARCHAR(8),
+    time_windows     JSONB DEFAULT '[]'::jsonb,                  -- 多时段作息 [{start,end}]，段间即休息时间
     voicemail_strategy VARCHAR(32),                            -- skip | call_again | leave_msg
     dnc_enabled      BOOLEAN DEFAULT TRUE,                     -- 拨号前查 dnc_records
     retry_max_attempts   INTEGER DEFAULT 3,                    -- 单个号码最多尝试次数（0=不重试）
     retry_intervals_min  VARCHAR(64) DEFAULT '5,30,120',       -- 逗号分隔的重试间隔（分钟）
+    dedup_days       INTEGER DEFAULT 0,                        -- 频次控制：同号码 N 天内不重复呼叫
+    daily_call_limit INTEGER,                                  -- 单号码每日呼叫上限（NULL=平台默认）
+    dnc_on_refuse    BOOLEAN DEFAULT TRUE,                      -- 客户明确拒绝时自动加入 DNC
     scheduled_at     TIMESTAMPTZ,                              -- 定时启动时间（status=scheduled 时生效）
     started_at       TIMESTAMPTZ,
     finished_at      TIMESTAMPTZ,
@@ -806,6 +1010,8 @@ CREATE TABLE IF NOT EXISTS number_records (
     last_result  VARCHAR(64),
     duration_ms  INTEGER DEFAULT 0,
     session_id   VARCHAR(64) REFERENCES agent_sessions(session_id) ON DELETE SET NULL,
+    call_id      VARCHAR(64),                                  -- NSBC call_id：通话结果按此回写
+    customer_tag VARCHAR(32),                                  -- 客户分类：intent_high/intent_mid/follow_up/intent_low/refused/no_answer
     intent_label VARCHAR(64),
     call_back_needed BOOLEAN DEFAULT FALSE,
     created_at   TIMESTAMPTZ DEFAULT NOW(),
@@ -819,6 +1025,111 @@ ALTER TABLE number_records ADD COLUMN IF NOT EXISTS group_id VARCHAR(64);
 ALTER TABLE number_records ALTER COLUMN campaign_id DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_number_records_group      ON number_records(group_id);
 CREATE INDEX IF NOT EXISTS idx_number_records_grp_status ON number_records(group_id, status);
+-- 通话结果回写：agent 会话结束时按 call_id 反查号码行
+CREATE INDEX IF NOT EXISTS idx_number_records_call_id    ON number_records(call_id);
+CREATE INDEX IF NOT EXISTS idx_number_records_tag        ON number_records(campaign_id, customer_tag);
+
+-- 外呼话单（通话尝试流水）：单号码每日频次的计数依据，也是话单明细。
+-- 量大（每天可达数百万行）→ 按 dialed_at 天分区（Asia/Shanghai 自然日）：
+--   * 查询/统计按天裁剪；超期分区整表 DROP，删除不产生膨胀
+--   * default 分区兜底，极端情况下不丢话单
+--   * 预建未来分区由应用定时维护（pg.MaintainCallPartitions）
+--   * 分区表主键必须包含分区键，所以是 (attempt_id, dialed_at)
+CREATE OR REPLACE FUNCTION create_call_attempt_partition(p_day date) RETURNS void AS $$
+DECLARE
+    v_name  text := 'number_call_attempts_p' || to_char(p_day, 'YYYYMMDD');
+    v_start timestamptz := (p_day::timestamp AT TIME ZONE 'Asia/Shanghai');
+    v_end   timestamptz := ((p_day + 1)::timestamp AT TIME ZONE 'Asia/Shanghai');
+BEGIN
+    IF to_regclass(v_name) IS NULL THEN
+        EXECUTE format('CREATE TABLE %I PARTITION OF number_call_attempts FOR VALUES FROM (%L) TO (%L)',
+                       v_name, v_start, v_end);
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION drop_call_attempt_partitions_before(p_day date) RETURNS int AS $$
+DECLARE
+    r record;
+    n int := 0;
+BEGIN
+    FOR r IN
+        SELECT child.relname AS name
+        FROM pg_inherits i
+        JOIN pg_class parent ON parent.oid = i.inhparent
+        JOIN pg_class child  ON child.oid  = i.inhrelid
+        WHERE parent.relname = 'number_call_attempts'
+          AND child.relname ~ '^number_call_attempts_p[0-9]{8}$'
+          AND to_date(substring(child.relname from 23), 'YYYYMMDD') < p_day
+    LOOP
+        EXECUTE format('DROP TABLE IF EXISTS %I', r.name);
+        n := n + 1;
+    END LOOP;
+    RETURN n;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+DECLARE
+    v_kind "char";
+BEGIN
+    SELECT relkind INTO v_kind
+    FROM pg_class
+    WHERE relname = 'number_call_attempts' AND relnamespace = 'public'::regnamespace;
+
+    -- 老库：普通表 → 改名后按分区表重建并搬数据（幂等：搬完即删）
+    IF v_kind IS NOT NULL AND v_kind <> 'p' THEN
+        ALTER TABLE number_call_attempts RENAME TO number_call_attempts_legacy;
+        v_kind := NULL;
+    END IF;
+
+    IF v_kind IS NULL THEN
+        CREATE TABLE number_call_attempts (
+            attempt_id  BIGSERIAL,
+            tenant_id   VARCHAR(64) NOT NULL DEFAULT '',
+            campaign_id VARCHAR(64) NOT NULL DEFAULT '',
+            phone       VARCHAR(32) NOT NULL,
+            call_id     VARCHAR(64),
+            result      VARCHAR(32) DEFAULT 'dialed',
+            duration_ms BIGINT DEFAULT 0,
+            dialed_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            answered_at TIMESTAMPTZ,
+            PRIMARY KEY (attempt_id, dialed_at)
+        ) PARTITION BY RANGE (dialed_at);
+
+        IF to_regclass('number_call_attempts_legacy') IS NOT NULL THEN
+            INSERT INTO number_call_attempts
+                (attempt_id, tenant_id, campaign_id, phone, call_id, result, duration_ms, dialed_at, answered_at)
+            SELECT attempt_id, tenant_id, campaign_id, phone, call_id, result, duration_ms, dialed_at, answered_at
+            FROM number_call_attempts_legacy;
+            PERFORM setval(pg_get_serial_sequence('number_call_attempts', 'attempt_id'),
+                           COALESCE((SELECT MAX(attempt_id) FROM number_call_attempts), 0) + 1, false);
+            DROP TABLE number_call_attempts_legacy;
+        END IF;
+    END IF;
+END $$;
+
+-- 兜底分区 + 初始分区（昨天 ~ 未来 7 天；后续由应用定时维护）
+DO $$
+BEGIN
+    IF to_regclass('number_call_attempts_default') IS NULL THEN
+        CREATE TABLE number_call_attempts_default PARTITION OF number_call_attempts DEFAULT;
+    END IF;
+END $$;
+
+SELECT create_call_attempt_partition((NOW() AT TIME ZONE 'Asia/Shanghai')::date + g)
+FROM generate_series(-1, 7) g;
+CREATE INDEX IF NOT EXISTS idx_call_attempts_phone_day ON number_call_attempts(phone, dialed_at);
+CREATE INDEX IF NOT EXISTS idx_call_attempts_tenant    ON number_call_attempts(tenant_id, dialed_at);
+CREATE INDEX IF NOT EXISTS idx_call_attempts_call_id   ON number_call_attempts(call_id);
+
+-- 频次策略（租户级，网页「任务监控 → 频次设置」维护）
+CREATE TABLE IF NOT EXISTS dial_policies (
+    tenant_id          VARCHAR(64) PRIMARY KEY,
+    daily_call_limit   INTEGER DEFAULT 1,     -- 单号码每日呼叫上限（0 = 不限）
+    default_dedup_days INTEGER DEFAULT 0,     -- 新建任务默认跨任务去重天数
+    updated_at         TIMESTAMPTZ DEFAULT NOW()
+);
 
 -- 5.5 异步号码导入
 CREATE TABLE IF NOT EXISTS import_tasks (

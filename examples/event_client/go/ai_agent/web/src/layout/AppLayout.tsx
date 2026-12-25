@@ -6,6 +6,7 @@ import {
   AudioOutlined,
   BarChartOutlined,
   ClusterOutlined,
+  CustomerServiceOutlined,
   DashboardOutlined,
   DeploymentUnitOutlined,
   LogoutOutlined,
@@ -13,6 +14,7 @@ import {
   PhoneOutlined,
   ProfileOutlined,
   SafetyOutlined,
+  SolutionOutlined,
   TeamOutlined,
   WalletOutlined,
 } from '@ant-design/icons'
@@ -62,6 +64,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       // 话术技能 / 知识库随场景走：入口在「场景管理」每行的技能/知识库按钮，不再单独占菜单
       { key: '/scenes', label: '场景管理', icon: <AppstoreOutlined />, minRole: 'operator' },
       { key: '/contacts', label: '联系人', icon: <TeamOutlined />, minRole: 'operator' },
+      { key: '/customers', label: '客户库', icon: <SolutionOutlined />, minRole: 'operator' },
       { key: '/tenants', label: '租户管理', icon: <WalletOutlined />, adminOnly: true },
       { key: '/users', label: '用户管理', icon: <TeamOutlined />, minRole: 'tenant_admin' },
     ],
@@ -74,6 +77,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       { key: '/number-groups', label: '号码管理', icon: <ProfileOutlined />, minRole: 'operator' },
       { key: '/routes', label: '呼入路由', icon: <NodeIndexOutlined />, minRole: 'tenant_admin' },
       { key: '/call-tasks', label: '呼叫任务', icon: <PhoneOutlined />, minRole: 'operator' },
+      { key: '/call-records', label: '通话记录', icon: <CustomerServiceOutlined />, minRole: 'viewer' },
       { key: '/campaign-monitor', label: '任务监控', icon: <BarChartOutlined />, minRole: 'viewer' },
     ],
   },

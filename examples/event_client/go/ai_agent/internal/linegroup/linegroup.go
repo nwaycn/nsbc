@@ -158,15 +158,17 @@ func NewLineGroupManager(tenantID string, configs []LineGroupConfig, carrierRout
 
 // Acquire — 外呼前拿并发槽。ctx 超时返回 ok=false。
 // 返回的 release 必须在呼叫结束时调用（defer 或 SSE CALL_END 触发）。
+// 租户未配置任何线路组 / 指定的组与默认组都不存在时，视为“不做并发限制”，
+// 返回 no-op release + ok=true —— 否则外呼任务会一直退避、一个号都拨不出去。
 func (m *LineGroupManager) Acquire(ctx context.Context, groupName string) (release func(), ok bool) {
 	m.mu.RLock()
 	g, exists := m.groups[groupName]
-	m.mu.RUnlock()
 	if !exists {
 		g, exists = m.groups[m.defaultLineGroup]
-		if !exists {
-			return nil, false
-		}
+	}
+	m.mu.RUnlock()
+	if !exists || g == nil {
+		return func() {}, true
 	}
 	select {
 	case g.sem <- struct{}{}:

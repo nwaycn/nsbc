@@ -2,13 +2,15 @@
 //
 // NumberRepo + DNCRepo 实现 campaign.NumberSource / campaign.DNCNumberSource 接口。
 // 关键 SQL:
-//   FetchPending: SELECT FOR UPDATE SKIP LOCKED — 分布式安全，两个 scheduler 不互锁
-//   IsDNC:        SELECT 1 FROM dnc_records — 主键查询 O(logN)
+//
+//	FetchPending: SELECT FOR UPDATE SKIP LOCKED — 分布式安全，两个 scheduler 不互锁
+//	IsDNC:        SELECT 1 FROM dnc_records — 主键查询 O(logN)
 package pg
 
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -34,7 +36,43 @@ func NewNumberRepo(pool *pgxpool.Pool) *NumberRepo {
 //   - 取号与置 dialing 在同一个语句里完成，不存在「取到但没标记」的窗口
 //   - SKIP LOCKED 保证多实例/多 goroutine 不抢同一行
 //   - next_dial_at 支持重试退避（重试中的号码未到点不被取出）
-func (r *NumberRepo) FetchPending(ctx context.Context, campaignID string, limit int) ([]campaign.NumberRecord, error) {
+//   - dedupDays > 0 时先做跨任务去重：同号码在别的任务里 N 天内拨过 → 标 skipped
+//   - dailyLimit > 0 时按 number_call_attempts 统计当天该号码已被拨打次数，超限 → 标 skipped
+func (r *NumberRepo) FetchPending(ctx context.Context, campaignID string, limit int, policy campaign.DialPolicy) ([]campaign.NumberRecord, error) {
+	if policy.DedupDays > 0 {
+		const dedup = `
+			UPDATE number_records n SET status = 'skipped', last_result = 'dedup'
+			WHERE n.campaign_id = $1 AND n.status = 'pending'
+			  AND EXISTS (
+			      SELECT 1 FROM number_records h
+			      JOIN campaigns hc ON hc.campaign_id = h.campaign_id
+			      WHERE h.phone = n.phone
+			        AND hc.tenant_id = (SELECT tenant_id FROM campaigns WHERE campaign_id = $1)
+			        AND h.campaign_id <> n.campaign_id
+			        AND h.last_dial_at > NOW() - make_interval(days => $2::int)
+			        AND h.status IN ('success', 'connected', 'failed', 'no_answer', 'dnc', 'do_not_call')
+			  )`
+		if _, err := r.pool.Exec(ctx, dedup, campaignID, policy.DedupDays); err != nil {
+			return nil, fmt.Errorf("dedup mark: %w", err)
+		}
+	}
+	if policy.DailyLimit > 0 {
+		// 本地自然日（Asia/Shanghai）起点：与话单按天分区边界一致，可做分区裁剪
+		const daily = `
+			UPDATE number_records n SET status = 'skipped', last_result = 'daily_limit'
+			WHERE n.campaign_id = $1 AND n.status = 'pending'
+			  AND (
+			      SELECT COUNT(*) FROM number_call_attempts a
+			      JOIN campaigns ac ON ac.campaign_id = a.campaign_id
+			      WHERE a.phone = n.phone
+			        AND ac.tenant_id = (SELECT tenant_id FROM campaigns WHERE campaign_id = $1)
+			        AND a.dialed_at >= ((NOW() AT TIME ZONE 'Asia/Shanghai')::date::timestamp AT TIME ZONE 'Asia/Shanghai')
+			  ) >= $2::int`
+		if _, err := r.pool.Exec(ctx, daily, campaignID, policy.DailyLimit); err != nil {
+			return nil, fmt.Errorf("daily limit mark: %w", err)
+		}
+	}
+
 	const q = `
 		UPDATE number_records SET status = 'dialing', last_dial_at = NOW()
 		WHERE record_id IN (
@@ -47,7 +85,8 @@ func (r *NumberRepo) FetchPending(ctx context.Context, campaignID string, limit 
 		    LIMIT $2
 		    FOR UPDATE SKIP LOCKED
 		)
-		RETURNING record_id, phone, COALESCE(name, ''), status, COALESCE(attempt, 0), COALESCE(last_result, '')`
+		RETURNING record_id, phone, COALESCE(name, ''), status, COALESCE(attempt, 0), COALESCE(last_result, ''),
+		          COALESCE(call_id, '')`
 	rows, err := r.pool.Query(ctx, q, campaignID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("fetch pending: %w", err)
@@ -57,13 +96,87 @@ func (r *NumberRepo) FetchPending(ctx context.Context, campaignID string, limit 
 	result := make([]campaign.NumberRecord, 0, limit)
 	for rows.Next() {
 		var rec campaign.NumberRecord
-		if err := rows.Scan(&rec.RecordID, &rec.Phone, &rec.Name, &rec.Status, &rec.Attempt, &rec.LastResult); err != nil {
+		if err := rows.Scan(&rec.RecordID, &rec.Phone, &rec.Name, &rec.Status, &rec.Attempt, &rec.LastResult,
+			&rec.CallID); err != nil {
 			return nil, fmt.Errorf("scan pending: %w", err)
 		}
 		rec.CampaignID = campaignID
 		result = append(result, rec)
 	}
 	return result, rows.Err()
+}
+
+// FetchStaleDialing 拨出后超过 olderThan 仍停在 dialing 的号码 → 标记 no_answer 并返回。
+// 调度器据此做「未接通重呼」：按重试策略退回待拨，或落最终 no_answer。
+func (r *NumberRepo) FetchStaleDialing(ctx context.Context, campaignID string, olderThan time.Duration) ([]campaign.NumberRecord, error) {
+	secs := int(olderThan.Seconds())
+	if secs <= 0 {
+		secs = 90
+	}
+	const q = `
+		UPDATE number_records SET status = 'no_answer'
+		WHERE record_id IN (
+		    SELECT record_id FROM number_records
+		    WHERE campaign_id = $1 AND status = 'dialing'
+		      AND (last_dial_at IS NULL OR last_dial_at < NOW() - make_interval(secs => $2::int))
+		    ORDER BY record_id ASC
+		    LIMIT 50
+		    FOR UPDATE SKIP LOCKED
+		)
+		RETURNING record_id, phone, COALESCE(name, ''), status, COALESCE(attempt, 0), COALESCE(last_result, ''),
+		          COALESCE(call_id, '')`
+	rows, err := r.pool.Query(ctx, q, campaignID, secs)
+	if err != nil {
+		return nil, fmt.Errorf("fetch stale dialing: %w", err)
+	}
+	defer rows.Close()
+
+	var out []campaign.NumberRecord
+	for rows.Next() {
+		var rec campaign.NumberRecord
+		if err := rows.Scan(&rec.RecordID, &rec.Phone, &rec.Name, &rec.Status, &rec.Attempt, &rec.LastResult,
+			&rec.CallID); err != nil {
+			return nil, fmt.Errorf("scan stale dialing: %w", err)
+		}
+		rec.CampaignID = campaignID
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// MarkAnsweredByCallID 会话建立即视为接通：dialing → connected（供实时接通率与未接回收区分）
+func (r *NumberRepo) MarkAnsweredByCallID(ctx context.Context, callID string) error {
+	if callID == "" {
+		return nil
+	}
+	if _, err := r.pool.Exec(ctx,
+		`UPDATE number_records SET status = 'connected' WHERE call_id = $1 AND status = 'dialing'`, callID); err != nil {
+		return err
+	}
+	_, err := r.pool.Exec(ctx,
+		`UPDATE number_call_attempts SET answered_at = NOW(), result = 'answered'
+		 WHERE call_id = $1 AND answered_at IS NULL
+		   AND dialed_at >= NOW() - INTERVAL '2 days'`, callID)
+	return err
+}
+
+// LogAttempt 记录一次成功拨出的通话尝试（单号码每日频次与轻量话单流水的计数依据）
+func (r *NumberRepo) LogAttempt(ctx context.Context, campaignID, phone, callID string) error {
+	const q = `
+		INSERT INTO number_call_attempts (tenant_id, campaign_id, phone, call_id, dialed_at)
+		SELECT c.tenant_id, c.campaign_id, $2, $3, NOW() FROM campaigns c WHERE c.campaign_id = $1`
+	_, err := r.pool.Exec(ctx, q, campaignID, phone, callID)
+	return err
+}
+
+// PendingCount 仍待拨的号码数（含退避等待中的 pending）。调度器用它判断任务是否真的没号可拨。
+func (r *NumberRepo) PendingCount(ctx context.Context, campaignID string) (int64, error) {
+	var n int64
+	if err := r.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM number_records WHERE campaign_id = $1 AND status = 'pending'`, campaignID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("pending count: %w", err)
+	}
+	return n, nil
 }
 
 // ScheduleRetry 拨号失败但未达上限：退回 pending 并设置下次拨号时间
@@ -85,13 +198,69 @@ func (r *NumberRepo) MarkDialing(ctx context.Context, recordIDs []int64) error {
 	return err
 }
 
-// MarkResult 标记最终结果
-func (r *NumberRepo) MarkResult(ctx context.Context, recordID int64, status, result string) error {
+// MarkResult 标记结果；callID 非空时同时记入 call_id（供通话结果回写匹配）。
+// status=dialing 表示"已拨出、等接通"，不计入 attempt；其它终态才累加尝试次数。
+func (r *NumberRepo) MarkResult(ctx context.Context, recordID int64, status, result, callID string) error {
 	const q = `UPDATE number_records
-		SET status = $1, attempt = attempt + 1, last_result = $2, last_dial_at = NOW()
+		SET status = $1,
+		    attempt = CASE WHEN $1::varchar = 'dialing' THEN attempt ELSE attempt + 1 END,
+		    last_result = $2, last_dial_at = NOW(),
+		    call_id = COALESCE(NULLIF($4, ''), call_id)
 		WHERE record_id = $3`
-	_, err := r.pool.Exec(ctx, q, status, result, recordID)
+	_, err := r.pool.Exec(ctx, q, status, result, recordID, callID)
 	return err
+}
+
+// FinishByCallID 通话结束回写：按 call_id 更新号码池的真实结果
+// （接通状态 / 通话时长 / 最终意向 / 客户分类），并按任务配置把明确拒绝的客户自动加入 DNC。
+// 只有真正接通并进入 AI 会话的通话才会走到这里；未接通的号码保持拨号时的状态。
+// 返回受影响行数：0 表示 call_id 不在任何任务号码池里（呼入通话或 call_id 不一致）。
+func (r *NumberRepo) FinishByCallID(ctx context.Context, callID string, durationMs int64, intent, intentLevel string) (int64, error) {
+	if callID == "" {
+		return 0, nil
+	}
+	result := strings.TrimSpace(intent)
+	if result == "" {
+		result = "answered"
+	}
+	const q = `
+		WITH upd AS (
+		    UPDATE number_records SET
+		        status = 'success',
+		        duration_ms = $2,
+		        last_result = $3,
+		        intent_label = COALESCE(NULLIF($4, ''), intent_label),
+		        customer_tag = CASE COALESCE(NULLIF($4, ''), intent_label)
+		            WHEN 'A' THEN 'intent_high'
+		            WHEN 'B' THEN 'intent_mid'
+		            WHEN 'C' THEN 'follow_up'
+		            WHEN 'D' THEN 'intent_low'
+		            WHEN 'E' THEN 'refused'
+		            ELSE customer_tag
+		        END
+		    WHERE call_id = $1
+		    RETURNING record_id, phone, campaign_id, customer_tag
+		), ins_dnc AS (
+		    INSERT INTO dnc_records (phone, tenant_id, source, reason)
+		    SELECT u.phone, c.tenant_id, 'customer_request', '通话中明确拒绝'
+		    FROM upd u JOIN campaigns c ON c.campaign_id = u.campaign_id
+		    WHERE u.customer_tag = 'refused' AND COALESCE(c.dnc_on_refuse, TRUE)
+		    ON CONFLICT (phone) DO NOTHING
+		    RETURNING phone
+		), att AS (
+		    UPDATE number_call_attempts SET
+		        answered_at = COALESCE(answered_at, NOW()),
+		        duration_ms = $2,
+		        result = COALESCE(NULLIF($4, ''), 'answered')
+		    WHERE call_id = $1
+		      AND dialed_at >= NOW() - INTERVAL '2 days'
+		)
+		SELECT COUNT(*) FROM upd`
+	var n int64
+	if err := r.pool.QueryRow(ctx, q, callID, durationMs, result, intentLevel).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // MarkDNC 批量标记为 dnc
@@ -165,8 +334,8 @@ func (r *NumberRepo) ImportFromGroup(ctx context.Context, campaignID, groupID st
 	return inserted, total - inserted, nil
 }
 
-// ListCampaignNumbers 任务号码池（分页/状态筛选/关键词）
-func (r *NumberRepo) ListCampaignNumbers(ctx context.Context, campaignID, status, keyword string, page, size int) (*Page[NumberRow], error) {
+// ListCampaignNumbers 任务号码池（分页/状态筛选/客户分类筛选/关键词）
+func (r *NumberRepo) ListCampaignNumbers(ctx context.Context, campaignID, status, tag, keyword string, page, size int) (*Page[NumberRow], error) {
 	if page <= 0 {
 		page = 1
 	}
@@ -179,6 +348,10 @@ func (r *NumberRepo) ListCampaignNumbers(ctx context.Context, campaignID, status
 		args = append(args, status)
 		where += fmt.Sprintf(" AND status = $%d", len(args))
 	}
+	if tag != "" {
+		args = append(args, tag)
+		where += fmt.Sprintf(" AND COALESCE(customer_tag, '') = $%d", len(args))
+	}
 	if keyword != "" {
 		args = append(args, "%"+keyword+"%")
 		where += fmt.Sprintf(" AND (phone LIKE $%d OR name LIKE $%d)", len(args), len(args))
@@ -190,7 +363,8 @@ func (r *NumberRepo) ListCampaignNumbers(ctx context.Context, campaignID, status
 	}
 	args = append(args, size, (page-1)*size)
 	rows, err := r.pool.Query(ctx, `
-		SELECT record_id, group_id, phone, COALESCE(name,''), status, attempt, COALESCE(last_result,'')
+		SELECT record_id, group_id, phone, COALESCE(name,''), status, attempt, COALESCE(last_result,''),
+		       COALESCE(duration_ms, 0), COALESCE(call_id, ''), COALESCE(customer_tag, '')
 		FROM number_records `+where+`
 		ORDER BY record_id DESC
 		LIMIT $`+itoa(len(args)-1)+` OFFSET $`+itoa(len(args)), args...)
@@ -202,12 +376,103 @@ func (r *NumberRepo) ListCampaignNumbers(ctx context.Context, campaignID, status
 	items := []NumberRow{}
 	for rows.Next() {
 		var n NumberRow
-		if err := rows.Scan(&n.RecordID, &n.GroupID, &n.Phone, &n.Name, &n.Status, &n.Attempt, &n.LastResult); err != nil {
+		if err := rows.Scan(&n.RecordID, &n.GroupID, &n.Phone, &n.Name, &n.Status, &n.Attempt, &n.LastResult,
+			&n.DurationMS, &n.CallID, &n.CustomerTag); err != nil {
 			return nil, fmt.Errorf("scan campaign number: %w", err)
 		}
 		items = append(items, n)
 	}
 	return &Page[NumberRow]{Items: items, Total: total, Page: page, PageSize: size}, rows.Err()
+}
+
+// CustomerRow 客户库一行（同一号码在租户内取最近一次通话记录）
+type CustomerRow struct {
+	Phone        string     `json:"phone"`
+	Name         string     `json:"name"`
+	CampaignID   string     `json:"campaign_id"`
+	CampaignName string     `json:"campaign_name"`
+	CustomerTag  string     `json:"customer_tag"`
+	IntentLabel  string     `json:"intent_label"`
+	Status       string     `json:"status"`
+	DurationMS   int64      `json:"duration_ms"`
+	LastResult   string     `json:"last_result"`
+	LastDialAt   *time.Time `json:"last_dial_at"`
+}
+
+// customerBase 客户库取数：同号码按最近拨打时间去重（租户范围）
+const customerBase = `
+    SELECT DISTINCT ON (n.phone)
+           n.phone,
+           COALESCE(n.name, '')          AS name,
+           n.campaign_id,
+           c.name                        AS campaign_name,
+           COALESCE(n.customer_tag, '')  AS customer_tag,
+           COALESCE(n.intent_label, '')  AS intent_label,
+           n.status,
+           COALESCE(n.duration_ms, 0)    AS duration_ms,
+           COALESCE(n.last_result, '')   AS last_result,
+           n.last_dial_at
+    FROM number_records n
+    JOIN campaigns c ON c.campaign_id = n.campaign_id
+    WHERE c.tenant_id = $1
+      AND ($2 = '' OR c.campaign_id = $2)
+      AND ($3 = '' OR n.phone LIKE '%' || $3 || '%' OR n.name LIKE '%' || $3 || '%')
+    ORDER BY n.phone, n.last_dial_at DESC NULLS LAST, n.record_id DESC`
+
+// ListCustomers 跨任务客户库：按分类 / 关键词 / 任务筛选，返回分页数据与分类汇总
+func (r *NumberRepo) ListCustomers(ctx context.Context, tenantID, tag, keyword, campaignID string, page, size int) (*Page[CustomerRow], map[string]int64, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if size <= 0 || size > 500 {
+		size = 20
+	}
+	q := `WITH base AS (` + customerBase + `), filtered AS (
+	        SELECT * FROM base WHERE ($4 = '' OR customer_tag = $4)
+	      )
+	      SELECT phone, name, campaign_id, campaign_name, customer_tag, intent_label, status,
+	             duration_ms, last_result, last_dial_at, (SELECT COUNT(*) FROM filtered) AS total
+	      FROM filtered
+	      ORDER BY last_dial_at DESC NULLS LAST, phone
+	      LIMIT $5 OFFSET $6`
+	rows, err := r.pool.Query(ctx, q, tenantID, campaignID, keyword, tag, size, (page-1)*size)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list customers: %w", err)
+	}
+	defer rows.Close()
+
+	items := []CustomerRow{}
+	var total int64
+	for rows.Next() {
+		var c CustomerRow
+		if err := rows.Scan(&c.Phone, &c.Name, &c.CampaignID, &c.CampaignName, &c.CustomerTag,
+			&c.IntentLabel, &c.Status, &c.DurationMS, &c.LastResult, &c.LastDialAt, &total); err != nil {
+			return nil, nil, fmt.Errorf("scan customer: %w", err)
+		}
+		items = append(items, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	// 分类汇总（不受当前分类筛选影响，供页面标签页展示）
+	sumRows, err := r.pool.Query(ctx,
+		`WITH base AS (`+customerBase+`)
+		 SELECT customer_tag, COUNT(*) FROM base GROUP BY customer_tag`, tenantID, campaignID, keyword)
+	if err != nil {
+		return nil, nil, fmt.Errorf("customer summary: %w", err)
+	}
+	defer sumRows.Close()
+	summary := map[string]int64{}
+	for sumRows.Next() {
+		var tagKey string
+		var n int64
+		if err := sumRows.Scan(&tagKey, &n); err != nil {
+			return nil, nil, err
+		}
+		summary[tagKey] = n
+	}
+	return &Page[CustomerRow]{Items: items, Total: total, Page: page, PageSize: size}, summary, sumRows.Err()
 }
 
 // ResetCampaignPool 任务号码池重置为待拨（黑名单保持不变）

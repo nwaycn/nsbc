@@ -11,10 +11,12 @@ import Scenes from './pages/Scenes'
 import Skills from './pages/Skills'
 import Knowledge from './pages/Knowledge'
 import Contacts from './pages/Contacts'
+import Customers from './pages/Customers'
 import Lines from './pages/Lines'
 import LineGroups from './pages/LineGroups'
 import NumberGroups from './pages/NumberGroups'
 import RouteList from './pages/RouteList'
+import CallRecords from './pages/CallRecords'
 import CallTasks from './pages/CallTasks'
 import CampaignMonitor from './pages/CampaignMonitor'
 import FlowEditor from './pages/FlowEditor'
@@ -67,11 +69,13 @@ export default function App() {
                 <Route path="/skills" element={<Skills />} />
                 <Route path="/knowledge" element={<Knowledge />} />
                 <Route path="/contacts" element={<Contacts />} />
+                <Route path="/customers" element={<Customers />} />
                 <Route path="/lines" element={<Lines />} />
                 <Route path="/line-groups" element={<LineGroups />} />
                 <Route path="/number-groups" element={<NumberGroups />} />
                 <Route path="/routes" element={<RouteList />} />
                 <Route path="/call-tasks" element={<CallTasks />} />
+                <Route path="/call-records" element={<CallRecords />} />
                 <Route path="/campaign-monitor" element={<CampaignMonitor />} />
                 <Route path="/flow-editor" element={<FlowEditor />} />
                 <Route path="/observe" element={<Observe />} />

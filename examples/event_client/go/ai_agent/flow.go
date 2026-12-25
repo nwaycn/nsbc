@@ -16,6 +16,7 @@ package main
 
 import (
 	"fmt"
+	"math/rand"
 	"os"
 	"regexp"
 	"strings"
@@ -37,21 +38,21 @@ const (
 
 // 场景意向 scene
 const (
-	ScenePositive     = "positive"     // 肯定 → 意向 A
-	SceneNegative     = "negative"     // 否定 → 意向 B
+	ScenePositive     = "positive"      // 肯定 → 意向 A
+	SceneNegative     = "negative"      // 否定 → 意向 B
 	SceneStrongReject = "strong_reject" // 强烈拒绝 → 意向 C + DNC
-	SceneKeyNode       = "key_node"      // 关键节点（必须到达）
-	SceneUnknown       = "unknown"       // 未知 → fallback
-	SceneSMS           = "sms"           // 触发短信
-	SceneRetain        = "retain"        // 挽留
-	SceneJudge         = "judge"         // 判断（条件分支）
+	SceneKeyNode      = "key_node"      // 关键节点（必须到达）
+	SceneUnknown      = "unknown"       // 未知 → fallback
+	SceneSMS          = "sms"           // 触发短信
+	SceneRetain       = "retain"        // 挽留
+	SceneJudge        = "judge"         // 判断（条件分支）
 )
 
 // 打断模式 mode
 const (
-	ModeBargeIn      = "barge_in"      // 支持打断（默认）
-	ModeNoBargeIn    = "no_barge_in"   // 不打断
-	ModeDemandBarge  = "demand_barge"   // 按需打断
+	ModeBargeIn     = "barge_in"     // 支持打断（默认）
+	ModeNoBargeIn   = "no_barge_in"  // 不打断
+	ModeDemandBarge = "demand_barge" // 按需打断
 )
 
 // 节点动作 action
@@ -60,13 +61,13 @@ const (
 	ActionGoto      = "goto"       // 跳转
 	ActionRepeat    = "repeat"     // 再说一遍
 	ActionHangup    = "hangup"     // 挂断
-	ActionTransfer  = "transfer"    // 转人工
-	ActionRetain    = "retain"      // 挽留
+	ActionTransfer  = "transfer"   // 转人工
+	ActionRetain    = "retain"     // 挽留
 	ActionAPICall   = "api_call"   // 外部请求
 	ActionAskBack   = "ask_back"   // 反问
 	ActionDTMF      = "dtmf"       // 按键识别
 	ActionJumpFlow  = "jump_flow"  // 跳转流程
-	ActionSeatGroup = "seat_group"  // 座席组
+	ActionSeatGroup = "seat_group" // 座席组
 )
 
 // 全局节点 ID（对标 process.go node=-1/-2/-5/-6）
@@ -82,17 +83,33 @@ const (
 
 // FlowConfig 整个流程文件
 type FlowConfig struct {
-	Entry     string             `yaml:"entry"`      // 入口节点 ID
-	RootID    int64              `yaml:"root_id"`    // 父模板 ID（0=独立）
-	Nodes     map[string]FlowNode `yaml:"nodes"`
-	Globals   *FlowGlobals       `yaml:"globals"`     // 全局节点
+	Entry   string              `yaml:"entry"`   // 入口节点 ID
+	RootID  int64               `yaml:"root_id"` // 父模板 ID（0=独立）
+	Nodes   map[string]FlowNode `yaml:"nodes"`
+	Globals *FlowGlobals        `yaml:"globals"` // 全局节点
 }
 
 // FlowGlobals 全局节点体系
 type FlowGlobals struct {
-	Mismatch string `yaml:"mismatch"` // 全局不匹配节点 ID
-	Silence  string `yaml:"silence"`  // 全局静音节点 ID
-	Public   string `yaml:"public"`   // 全局公共节点 ID
+	Mismatch string `yaml:"mismatch"` // 全局不匹配节点 ID（单条捷径字段）
+	Silence  string `yaml:"silence"`  // 全局静音节点 ID（单条捷径字段）
+	Public   string `yaml:"public"`   // 全局公共节点 ID（已废弃，用关键词 * 代替）
+
+	// 多条候选：每次命中随机选一条播放，避免同一句兜底反复出现。
+	// 长度 > 1 时优先于上面的单条字段。
+	MismatchList []string `yaml:"mismatch_list"`
+	SilenceList  []string `yaml:"silence_list"`
+
+	// 全局节点规则（价格 / 区域 / 周期 等）：按 Seq 顺序匹配，命中即跳转
+	GlobalNodes []FlowGlobalRule `yaml:"global_nodes"`
+}
+
+// FlowGlobalRule 一条全局节点规则：任何节点上都能命中的意图 → 跳转
+type FlowGlobalRule struct {
+	Label string `yaml:"label"` // 名称，如「价格」「区域」「周期」
+	Match string `yaml:"match"` // 关键词或正则（`*` 已在导出时翻译为 `.*`）
+	Goto  string `yaml:"goto"`  // 命中后进入的节点
+	Seq   int    `yaml:"seq"`   // 先后顺序，小的先匹配
 }
 
 // FlowNode 单个节点（三维配置）
@@ -102,7 +119,7 @@ type FlowNode struct {
 	Desc string `yaml:"desc"` // 描述
 
 	// node_type：节点内容
-	NodeType string       `yaml:"node_type"` // audio_file / tts_text / mixed
+	NodeType string        `yaml:"node_type"` // audio_file / tts_text / mixed
 	Contents []FlowContent `yaml:"contents"`  // 多段内容（mixed 时按 order 播）
 
 	// 兼容旧版：单句 say
@@ -118,19 +135,19 @@ type FlowNode struct {
 	BInterrupt bool `yaml:"b_interrupt"` // 打断后跳回此节点
 
 	// 关键词路由
-	Keys           []FlowKey `yaml:"keys"`
-	AdjustKeyword  string    `yaml:"adjust_keyword"` // 动态关键词
+	Keys          []FlowKey `yaml:"keys"`
+	AdjustKeyword string    `yaml:"adjust_keyword"` // 动态关键词
 
 	// 动作
 	Action *FlowAction `yaml:"action"`
 
 	// 时序参数
-	MinSpeakMs      int `yaml:"min_speak_ms"`
-	MinPauseMs      int `yaml:"min_pause_ms"`
-	MaxWaitingMs    int `yaml:"max_waiting_ms"`
-	MaxRecordingMs  int `yaml:"max_recording_ms"`
-	Gain            float64 `yaml:"gain"`
-	Retry           int `yaml:"retry"`
+	MinSpeakMs     int     `yaml:"min_speak_ms"`
+	MinPauseMs     int     `yaml:"min_pause_ms"`
+	MaxWaitingMs   int     `yaml:"max_waiting_ms"`
+	MaxRecordingMs int     `yaml:"max_recording_ms"`
+	Gain           float64 `yaml:"gain"`
+	Retry          int     `yaml:"retry"`
 
 	// 不匹配兜底
 	Fallback *FlowFallback `yaml:"fallback"`
@@ -139,29 +156,29 @@ type FlowNode struct {
 // FlowContent 节点内的一段内容
 type FlowContent struct {
 	Order      int     `yaml:"order"`
-	Type       string  `yaml:"type"`       // audio_file / tts_text
+	Type       string  `yaml:"type"`        // audio_file / tts_text
 	Text       string  `yaml:"text"`        // tts_text 时
-	AudioPath  string  `yaml:"audio_path"` // audio_file 时
+	AudioPath  string  `yaml:"audio_path"`  // audio_file 时
 	SpeechRate float64 `yaml:"speech_rate"` // 语速 0.5~2.0
 }
 
 // FlowKey 关键词匹配 → 跳转
 type FlowKey struct {
-	Match string `yaml:"match"`
-	Goto  string `yaml:"goto"`
-	Weight int   `yaml:"weight"` // 优先级（默认 0）
+	Match  string `yaml:"match"`
+	Goto   string `yaml:"goto"`
+	Weight int    `yaml:"weight"` // 优先级（默认 0）
 }
 
 // FlowAction 节点动作
 type FlowAction struct {
 	Type      string `yaml:"type"`
 	Dest      string `yaml:"dest"`       // transfer 目标分机
-	DestGroup string `yaml:"dest_group"`  // transfer 座席组
-	URL       string `yaml:"url"`         // api_call
-	Method    string `yaml:"method"`      // api_call method
-	Params    string `yaml:"params"`      // api_call params
-	Digits    string `yaml:"digits"`      // dtmf 按键映射
-	FlowID    string `yaml:"flow_id"`     // jump_flow
+	DestGroup string `yaml:"dest_group"` // transfer 座席组
+	URL       string `yaml:"url"`        // api_call
+	Method    string `yaml:"method"`     // api_call method
+	Params    string `yaml:"params"`     // api_call params
+	Digits    string `yaml:"digits"`     // dtmf 按键映射
+	FlowID    string `yaml:"flow_id"`    // jump_flow
 }
 
 // FlowFallback 不匹配兜底
@@ -284,15 +301,15 @@ func (f *FlowRuntime) OnTranscript(transcript string) FlowActionResult {
 
 	// 1. 关键词匹配（按 weight 降序）
 	type matchResult struct {
-		key  FlowKey
-		idx  int
+		key FlowKey
+		idx int
 	}
 	var matches []matchResult
 	for i, k := range node.Keys {
 		if k.Match == "" {
 			continue
 		}
-		re, err := regexp.Compile("(?i)" + k.Match)
+		re, err := regexp.Compile("(?i)" + normalizeKeyRegex(k.Match))
 		if err != nil {
 			continue
 		}
@@ -321,6 +338,31 @@ func (f *FlowRuntime) OnTranscript(transcript string) FlowActionResult {
 		return FlowActionResult{Type: ActionRepeat, Say: nodeSay(node), Intent: f.intent}
 	}
 
+	// 1.5 全局节点规则（价格 / 区域 / 周期…）：任何节点上都能命中，按 Seq 顺序取第一条
+	if f.cfg.Globals != nil {
+		for _, r := range f.cfg.Globals.GlobalNodes {
+			if r.Match == "" || r.Goto == "" {
+				continue
+			}
+			if _, ok := f.cfg.Nodes[r.Goto]; !ok {
+				continue
+			}
+			re, err := regexp.Compile("(?i)" + normalizeKeyRegex(r.Match))
+			if err != nil || !re.MatchString(transcript) {
+				continue
+			}
+			target := f.cfg.Nodes[r.Goto]
+			f.mismatchCnt = 0
+			f.currentID = r.Goto
+			return FlowActionResult{
+				Type:   ActionGoto,
+				Say:    nodeSay(target),
+				NextID: r.Goto,
+				Intent: f.intent,
+			}
+		}
+	}
+
 	// 2. 不匹配兜底
 	f.mismatchCnt++
 	retry := node.Retry
@@ -347,21 +389,97 @@ func (f *FlowRuntime) OnTranscript(transcript string) FlowActionResult {
 		return FlowActionResult{Type: ActionRepeat, Say: nodeSay(node), Intent: f.intent}
 	}
 
-	// 无 fallback → 全局不匹配节点
-	if f.cfg.Globals != nil && f.cfg.Globals.Mismatch != "" {
-		if gm, ok := f.cfg.Nodes[f.cfg.Globals.Mismatch]; ok {
-			f.mismatchCnt = 0
-			f.currentID = f.cfg.Globals.Mismatch
-			return FlowActionResult{
-				Type:   ActionGoto,
-				Say:    nodeSay(gm),
-				NextID: f.cfg.Globals.Mismatch,
-				Intent: f.intent,
+	// 无 fallback → 全局不匹配节点（多条候选时随机选一条）
+	if f.cfg.Globals != nil {
+		if id := f.pickGlobalNode(f.cfg.Globals.MismatchList, f.cfg.Globals.Mismatch); id != "" {
+			if gm, ok := f.cfg.Nodes[id]; ok {
+				f.mismatchCnt = 0
+				f.currentID = id
+				return FlowActionResult{
+					Type:   ActionGoto,
+					Say:    nodeSay(gm),
+					NextID: id,
+					Intent: f.intent,
+				}
 			}
 		}
 	}
 
 	return FlowActionResult{Type: ActionRepeat, Say: nodeSay(node), Intent: f.intent}
+}
+
+// OnSilence 静音超时 → 进入全局静音节点（多条候选时随机选一条）。
+// 调用方为主循环的静音计时器；没有配置静音节点时返回零值（Type 为空）。
+func (f *FlowRuntime) OnSilence() FlowActionResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.cfg.Globals != nil {
+		if id := f.pickGlobalNode(f.cfg.Globals.SilenceList, f.cfg.Globals.Silence); id != "" {
+			sn, ok := f.cfg.Nodes[id]
+			if ok {
+				f.currentID = id
+				return FlowActionResult{
+					Type:   ActionGoto,
+					Say:    nodeSay(sn),
+					NextID: id,
+					Intent: f.intent,
+				}
+			}
+		}
+	}
+	node, ok := f.cfg.Nodes[f.currentID]
+	if !ok {
+		return FlowActionResult{Type: ActionHangup}
+	}
+	return FlowActionResult{Type: ActionRepeat, Say: nodeSay(node), Intent: f.intent}
+}
+
+// pickGlobalNode 从全局候选里随机选一个「配置中真实存在」的节点：
+// 优先使用多候选列表（list），否则回落到单条字段（single）。
+// 返回 "" 表示没有可用候选。
+func (f *FlowRuntime) pickGlobalNode(list []string, single string) string {
+	cands := list
+	if len(cands) == 0 {
+		if single == "" {
+			return ""
+		}
+		cands = []string{single}
+	}
+	valid := make([]string, 0, len(cands))
+	for _, id := range cands {
+		if id == "" {
+			continue
+		}
+		if _, ok := f.cfg.Nodes[id]; ok {
+			valid = append(valid, id)
+		}
+	}
+	switch len(valid) {
+	case 0:
+		return ""
+	case 1:
+		return valid[0]
+	default:
+		return valid[rand.Intn(len(valid))]
+	}
+}
+
+// normalizeKeyRegex 把话术里习惯写的通配翻译成正则：`*` → `.*`，`*客服*` → `.*客服.*`
+func normalizeKeyRegex(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return s
+	}
+	if s == "*" {
+		return ".*"
+	}
+	if strings.Contains(s, "*") && !strings.Contains(s, ".*") {
+		if _, err := regexp.Compile("(?i)" + s); err != nil {
+			return strings.ReplaceAll(s, "*", ".*")
+		}
+	}
+	return s
 }
 
 // nodeSay 从节点提取提示语（优先 contents，其次 say）

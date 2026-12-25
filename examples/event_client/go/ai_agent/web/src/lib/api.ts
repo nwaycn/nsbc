@@ -96,6 +96,25 @@ export const api = {
   del: <T = unknown>(path: string) => request<T>('DELETE', path),
 }
 
+/**
+ * 取二进制（录音 wav）。<audio src> 带不了 Authorization 头，
+ * 所以统一 fetch 成 Blob 再用 URL.createObjectURL 交给播放器。
+ */
+export async function getBlob(path: string): Promise<Blob> {
+  const headers: Record<string, string> = {}
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+
+  const res = await fetch(path, { headers })
+  if (res.status === 401) {
+    setToken('')
+    if (!location.pathname.startsWith('/login')) location.replace('/login')
+    throw new ApiError(401, '登录已过期，请重新登录')
+  }
+  if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`)
+  return res.blob()
+}
+
 /** 租户级通用表 CRUD 基址：/admin/v1/tenants/{tid}/db */
 export function dbBase(tenantId: string): string {
   return `/admin/v1/tenants/${encodeURIComponent(tenantId)}/db`

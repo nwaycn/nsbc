@@ -19,6 +19,7 @@ import {
   Switch,
   Spin,
   Table,
+  Tabs,
   Tag,
   Tooltip,
   Typography,
@@ -26,6 +27,8 @@ import {
 } from 'antd'
 import type { TableProps } from 'antd'
 import {
+  ArrowDownOutlined,
+  ArrowUpOutlined,
   AudioOutlined,
   CheckCircleOutlined,
   CloudUploadOutlined,
@@ -40,6 +43,7 @@ import {
   PlayCircleOutlined,
   ReloadOutlined,
   SaveOutlined,
+  SettingOutlined,
 } from '@ant-design/icons'
 import { api, getToken, qs, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
@@ -110,11 +114,23 @@ interface FlowNode {
   inherited?: boolean
 }
 
+/** 一条全局节点规则（价格 / 区域 / 周期…）：按 seq 顺序匹配，命中即跳转 */
+interface GlobalRule {
+  label: string
+  match: string
+  goto: string
+  seq: number
+  /** 关掉后该规则不参与匹配（配置保留，便于临时停用） */
+  enabled?: boolean
+}
+
 /** 全局跳转节点配置 + 逻辑收敛（意图分类服务）配置 */
 interface FlowGlobals {
-  mismatch?: string
-  silence?: string
+  mismatch?: string | string[]
+  silence?: string | string[]
   public?: string
+  /** 全局节点规则表：任何节点上都能命中的意图 → 跳转 */
+  global_nodes?: GlobalRule[]
   /** 是否启用逻辑收敛（调用意图分类服务做关键词之外的语义判定） */
   logic_converge_enabled?: boolean
   /** 逻辑收敛服务地址，如 http://127.0.0.1:18880/classify */
@@ -265,6 +281,21 @@ function audioSrc(path?: string): string {
   return `/sounds/${name}`
 }
 
+/** 全局节点字段兼容「单值」与「数组」两种历史写法 */
+function asKeyList(v?: string | string[]): string[] {
+  if (!v) return []
+  return Array.isArray(v) ? v : [v]
+}
+
+/** 数组内移动元素（全局节点 / 放音列表的顺序调整） */
+function moveRow<T>(arr: T[], from: number, to: number): T[] {
+  if (from === to || to < 0 || to >= arr.length) return arr
+  const out = arr.slice()
+  const [x] = out.splice(from, 1)
+  out.splice(to, 0, x)
+  return out
+}
+
 /**
  * 批量关键词解析：支持几万条粘贴。
  * - 每行一个词；`#` 开头视为注释
@@ -413,6 +444,134 @@ function normalizeTree(input: FlowTree): FlowTree {
   return { template, nodes }
 }
 
+// ===== 分层自动布局 =====
+// 卡片宽 190 / 高约 130：列间距 250、行间距 150；单列最多 8 个节点，
+// 超出后横向拆出子列——保证几十上百个节点也能一屏铺开，而不是拉成一条长蛇。
+const LAYOUT_GAP_X = 250
+const LAYOUT_GAP_Y = 150
+const LAYOUT_MAX_ROWS = 8
+
+/**
+ * 分层布局坐标：入口节点在最左列，沿出边逐层向右扩散。
+ * 出边与画布连线同语义（关键词 / goto / 顺序 next / 不匹配 / 静音）。
+ * 层内按父节点重心排序减少连线交叉；孤立节点统一挂在最右列。
+ */
+function layeredPositions(nodes: FlowNode[], entryKey: string): Map<string, { x: number; y: number }> {
+  const pos = new Map<string, { x: number; y: number }>()
+  if (!nodes.length) return pos
+
+  const byKey = new Map(nodes.map((n) => [n.node_key, n]))
+  const seqSorted = [...nodes].sort((a, b) => a.node_seq - b.node_seq)
+  const children = new Map<string, string[]>()
+  const parents = new Map<string, string[]>()
+  const link = (from: string, to?: string) => {
+    if (!to || from === to || !byKey.has(from) || !byKey.has(to)) return
+    const cs = children.get(from) || []
+    if (!cs.includes(to)) {
+      cs.push(to)
+      children.set(from, cs)
+    }
+    const ps = parents.get(to) || []
+    if (!ps.includes(from)) {
+      ps.push(from)
+      parents.set(to, ps)
+    }
+  }
+  seqSorted.forEach((n, i) => {
+    n.keys.forEach((k) => link(n.node_key, k.goto_key))
+    const at = n.action_json?.type
+    if (at === 'goto') link(n.node_key, n.action_json?.target)
+    else if (at === 'next') link(n.node_key, seqSorted[i + 1]?.node_key)
+    link(n.node_key, n.fallback_json?.after)
+    link(n.node_key, n.fallback_json?.silence)
+  })
+
+  const entry = byKey.has(entryKey) ? entryKey : byKey.has('node_0') ? 'node_0' : seqSorted[0]?.node_key
+  const depth = new Map<string, number>()
+  if (entry) {
+    const queue: string[] = [entry]
+    depth.set(entry, 0)
+    while (queue.length) {
+      const cur = queue.shift() as string
+      const d = depth.get(cur) ?? 0
+      for (const next of children.get(cur) || []) {
+        if (depth.has(next)) continue
+        depth.set(next, d + 1)
+        queue.push(next)
+      }
+    }
+  }
+  let maxDepth = 0
+  depth.forEach((d) => {
+    if (d > maxDepth) maxDepth = d
+  })
+  // 不可达（孤立）节点挂到最右一列，避免与主干抢位
+  seqSorted.forEach((n) => {
+    if (!depth.has(n.node_key)) depth.set(n.node_key, maxDepth + 1)
+  })
+
+  const layers = new Map<number, FlowNode[]>()
+  seqSorted.forEach((n) => {
+    const d = depth.get(n.node_key) ?? 0
+    const arr = layers.get(d) || []
+    arr.push(n)
+    layers.set(d, arr)
+  })
+
+  // 先把各层切成「每列最多 LAYOUT_MAX_ROWS 个」的块，再统一按最大块高居中
+  const placedY = new Map<string, number>()
+  const chunks: FlowNode[][] = []
+  const depths = [...layers.keys()].sort((a, b) => a - b)
+  depths.forEach((d) => {
+    const arr = [...(layers.get(d) || [])]
+    arr.sort((a, b) => {
+      const score = (n: FlowNode) => {
+        const ys = (parents.get(n.node_key) || [])
+          .map((p) => placedY.get(p))
+          .filter((v): v is number => typeof v === 'number')
+        return ys.length ? ys.reduce((s, v) => s + v, 0) / ys.length : Number.MAX_SAFE_INTEGER
+      }
+      const sa = score(a)
+      const sb = score(b)
+      if (sa !== sb) return sa - sb
+      return a.node_seq - b.node_seq
+    })
+    for (let i = 0; i < arr.length; i += LAYOUT_MAX_ROWS) chunks.push(arr.slice(i, i + LAYOUT_MAX_ROWS))
+  })
+
+  const maxRows = chunks.reduce((m, c) => Math.max(m, c.length), 1)
+  chunks.forEach((chunk, col) => {
+    const offset = ((maxRows - chunk.length) * LAYOUT_GAP_Y) / 2
+    chunk.forEach((n, row) => {
+      const y = Math.round(offset + row * LAYOUT_GAP_Y + 40)
+      pos.set(n.node_key, { x: col * LAYOUT_GAP_X + 40, y })
+      placedY.set(n.node_key, y)
+    })
+  })
+  return pos
+}
+
+/** 坐标是否退化（多个节点坐标完全相同）：旧数据 / 导入数据常见，需要自动重排 */
+function needsAutoLayout(nodes: FlowNode[]): boolean {
+  if (nodes.length < 2) return false
+  const seen = new Set<string>()
+  for (const n of nodes) {
+    const cell = `${Math.round(n.position_x)}:${Math.round(n.position_y)}`
+    if (seen.has(cell)) return true
+    seen.add(cell)
+  }
+  return false
+}
+
+/** 用分层布局坐标替换节点位置（纯函数，返回新节点数组） */
+function withLayeredLayout(nodes: FlowNode[], entryKey: string): FlowNode[] {
+  const pos = layeredPositions(nodes, entryKey)
+  return nodes.map((n) => {
+    const p = pos.get(n.node_key)
+    return p ? { ...n, position_x: p.x, position_y: p.y } : n
+  })
+}
+
 /** 右侧属性面板的小标题 */
 function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
@@ -448,6 +607,10 @@ export default function FlowEditor() {
   const [tree, setTree] = useState<FlowTree>(emptyTree)
   const [treeLoading, setTreeLoading] = useState(false)
   const [selected, setSelected] = useState(0)
+  // 节点详情抽屉：只有点了某个节点才打开，不再常驻右侧占位（节点多时给画布留空间）
+  const [detailOpen, setDetailOpen] = useState(false)
+  // 全局节点（不匹配 / 静音）设置弹窗
+  const [globalOpen, setGlobalOpen] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [valErrors, setValErrors] = useState<ValError[]>([])
@@ -479,29 +642,14 @@ export default function FlowEditor() {
   zoomRef.current = zoom
   const [viewMode, setViewMode] = useState<'canvas' | 'list'>('canvas')
 
-  /** 自动排列：按 node_seq 蛇形网格铺开，一行 5 个，相邻序号左右相连便于阅读 */
+  /** 自动排列：入口在最左，按出边逐层向右分层；单列超过 8 个自动拆子列 */
   const autoLayout = () => {
-    const sorted = [...tree.nodes].sort((a, b) => a.node_seq - b.node_seq)
-    const perRow = 5
-    const dx = 230
-    const dy = 170
-    const pos = new Map<string, { x: number; y: number }>()
-    sorted.forEach((n, i) => {
-      const row = Math.floor(i / perRow)
-      const col = i % perRow
-      const x = (row % 2 === 0 ? col : perRow - 1 - col) * dx + 20
-      pos.set(n.node_key, { x, y: row * dy + 20 })
-    })
     setTree((prev) => ({
       ...prev,
-      nodes: prev.nodes.map((n) => ({
-        ...n,
-        position_x: pos.get(n.node_key)?.x ?? n.position_x,
-        position_y: pos.get(n.node_key)?.y ?? n.position_y,
-      })),
+      nodes: withLayeredLayout(prev.nodes, prev.template.entry_node),
     }))
     setDirty(true)
-    message.success('已自动排列（按节点序号蛇形铺开）')
+    message.success('已按层级重新排列（开场白在最左，逐层向右）')
   }
 
   // ===== 模板列表加载 =====
@@ -643,8 +791,20 @@ export default function FlowEditor() {
     setTreeLoading(true)
     try {
       const data = await api.get<FlowTree>(`${flow}/templates/${id}`)
-      setTree(normalizeTree(data))
+      let loaded = normalizeTree(data)
+      // 旧数据/导入数据的坐标可能全挤在一起，打开时自动分层重排（保存后落库）
+      if (needsAutoLayout(loaded.nodes)) {
+        loaded = { ...loaded, nodes: withLayeredLayout(loaded.nodes, loaded.template.entry_node) }
+        message.info('检测到节点坐标重叠，已自动按层级排列（保存草稿后生效）')
+      }
+      setTree(loaded)
+      // 打开后按树宽自动缩放，尽量一屏放下（最小 30%，与滑块下限一致）
+      const treeW = loaded.nodes.reduce((m, n) => Math.max(m, n.position_x + 240), 900)
+      const viewW = canvasRef.current?.clientWidth || Math.max(560, window.innerWidth - 420)
+      const fit = Math.round(((viewW - 48) / treeW) * 10) / 10
+      setZoom(fit >= 1 ? 1 : Math.max(0.3, fit))
       setSelected(0)
+      setDetailOpen(false)
       setDirty(false)
       setValErrors([])
       setView('editor')
@@ -661,6 +821,7 @@ export default function FlowEditor() {
       setDirty(false)
       setValErrors([])
       setSelected(0)
+      setDetailOpen(false)
       reloadList()
     }
     if (!dirty) {
@@ -972,6 +1133,16 @@ export default function FlowEditor() {
   const cur = tree.nodes[selected] || null
   const ro = !!cur?.inherited
 
+  // 节点详情抽屉：点节点 → 打开该节点详情
+  const openDetail = (index: number) => {
+    setSelected(index)
+    setDetailOpen(true)
+  }
+  const openDetailByKey = (key: string) => {
+    const i = tree.nodes.findIndex((n) => n.node_key === key)
+    if (i >= 0) openDetail(i)
+  }
+
   const patchNodeAt = (index: number, patch: Partial<FlowNode>) => {
     setTree((prev) => {
       const nodes = prev.nodes.slice()
@@ -1008,6 +1179,68 @@ export default function FlowEditor() {
   const patchKey = (index: number, patch: Partial<FlowKey>) => {
     if (!cur) return
     patchNode({ keys: cur.keys.map((k, i) => (i === index ? { ...k, ...patch } : k)) })
+  }
+
+  /** 全局节点设置：改该节点的放音文本（没有 TTS 段时补一段） */
+  const setNodeSay = (nodeIdx: number, text: string) => {
+    const n = tree.nodes[nodeIdx]
+    if (!n) return
+    const cs = n.contents.slice()
+    const i = cs.findIndex((c) => c.ctype === 'tts_text')
+    if (i >= 0) cs[i] = { ...cs[i], text }
+    else cs.unshift({ seq: 0, ctype: 'tts_text', text, audio_path: '', speech_rate: 1 })
+    patchNodeAt(nodeIdx, { contents: cs })
+  }
+
+  /** 全局节点设置：放音结束后的下一跳（stay=停在该节点等客户说话） */
+  const setNodeNext = (nodeIdx: number, v: string) => {
+    if (v === 'stay') return patchNodeAt(nodeIdx, { action_json: { type: 'repeat' } })
+    if (v === 'next') return patchNodeAt(nodeIdx, { action_json: { type: 'next' } })
+    if (v === 'hangup') return patchNodeAt(nodeIdx, { action_json: { type: 'hangup' } })
+    if (v === 'transfer') return patchNodeAt(nodeIdx, { action_json: { type: 'transfer' } })
+    patchNodeAt(nodeIdx, { action_json: { type: 'goto', target: v.replace(/^goto:/, '') } })
+  }
+
+  const nextHopValue = (n: FlowNode): string => {
+    const a = n.action_json || { type: 'next' }
+    if (a.type === 'goto' && a.target) return `goto:${a.target}`
+    if (a.type === 'next' || a.type === 'hangup' || a.type === 'transfer') return a.type
+    return 'stay'
+  }
+
+  /** 写回模板级全局节点候选（单条存字符串，多条存数组） */
+  const setGlobalField = (field: 'mismatch' | 'silence', v: string[]) => {
+    const val = v.length <= 1 ? v[0] || '' : v
+    const g = { ...tree.template.globals_json }
+    if (field === 'mismatch') g.mismatch = val
+    else g.silence = val
+    patchTemplate({ globals_json: g })
+  }
+
+  /** 全局节点规则表（价格/区域/周期…）：写回时重排 seq */
+  const globalRules = tree.template.globals_json.global_nodes || []
+  const setGlobalRules = (rows: GlobalRule[]) => {
+    patchTemplate({
+      globals_json: {
+        ...tree.template.globals_json,
+        global_nodes: rows.map((r, i) => ({ ...r, seq: i + 1 })),
+      },
+    })
+  }
+  const patchRule = (i: number, patch: Partial<GlobalRule>) => {
+    setGlobalRules(globalRules.map((r, j) => (j === i ? { ...r, ...patch } : r)))
+  }
+
+  /** 不匹配 / 静音：新增一条只放音的节点并加入候选 */
+  const addGlobalSayNode = (field: 'mismatch' | 'silence') => {
+    const key = nextNodeKey()
+    const node = makeNode(key, tree.nodes.length, field === 'mismatch' ? '不匹配提示' : '静音提示', '', 'repeat')
+    const list = [...asKeyList(field === 'mismatch' ? tree.template.globals_json.mismatch : tree.template.globals_json.silence), key]
+    const g = { ...tree.template.globals_json }
+    if (field === 'mismatch') g.mismatch = list.length <= 1 ? list[0] || '' : list
+    else g.silence = list.length <= 1 ? list[0] || '' : list
+    setTree((prev) => ({ ...prev, nodes: [...prev.nodes, node], template: { ...prev.template, globals_json: g } }))
+    setDirty(true)
   }
 
   const addContent = () => {
@@ -1133,6 +1366,12 @@ export default function FlowEditor() {
 
   // ===== 关键词批量配置 =====
   const [kwOpen, setKwOpen] = useState(false)
+  // 「添加同级分支」弹窗：父节点固定，名称/关键词/权重可填
+  const [branchOpen, setBranchOpen] = useState(false)
+  const [branchParent, setBranchParent] = useState('')
+  const [branchName, setBranchName] = useState('')
+  const [branchKeyword, setBranchKeyword] = useState('')
+  const [branchWeight, setBranchWeight] = useState(0)
   const [kwText, setKwText] = useState('')
   const [kwTarget, setKwTarget] = useState('')
   const [kwMode, setKwMode] = useState<'append' | 'replace'>('append')
@@ -1279,11 +1518,11 @@ export default function FlowEditor() {
     return key
   }
 
-  /** 添加下级节点：插在其后，并把当前节点动作设为跳转到新节点 */
-  const addChildNode = (index: number) => {
+  /** 添加顺序下一节点：做为「顺序流转」的单线下游（原 addChild 语义） */
+  const addNextNode = (index: number) => {
     const src = tree.nodes[index]
     if (!src) return
-    const key = insertAfter(index, { name: `${src.name || src.node_key} 下级`, below: true })
+    const key = insertAfter(index, { name: `${src.name || src.node_key} 下一节点`, below: true })
     if (!key) return
     setTree((prev) => ({
       ...prev,
@@ -1291,15 +1530,74 @@ export default function FlowEditor() {
         n.node_key === src.node_key ? { ...n, action_json: { ...n.action_json, type: 'goto', target: key } } : n,
       ),
     }))
-    message.success(`已添加下级节点 ${key}`)
+    message.success(`已添加顺序下一节点 ${key}`)
   }
 
-  /** 添加同级节点：插在其后但不改变当前节点动作 */
-  const addSiblingNode = (index: number) => {
-    const src = tree.nodes[index]
-    if (!src) return
-    const key = insertAfter(index, { name: `${src.name || src.node_key} 同级`, below: false })
-    if (key) message.success(`已添加同级节点 ${key}`)
+  /** 打开「添加同级分支」弹窗：同一父节点下的兄弟分支，靠关键词命中 */
+  const openAddBranch = (parentKey: string) => {
+    const parent = tree.nodes.find((n) => n.node_key === parentKey)
+    if (!parent) return
+    setBranchParent(parentKey)
+    setBranchName(`${parent.name || parent.node_key} 分支`)
+    setBranchKeyword('')
+    setBranchWeight(0)
+    setBranchOpen(true)
+  }
+
+  /**
+   * 确认添加分支：新建节点 + 在父节点挂一条关键词路由。
+   * 关键点——不覆盖父节点的动作边，所以同一父节点可以挂任意多条同级分支，
+   * 它们按关键词优先级（数组顺序 / weight）命中，而不是被串成一条线。
+   */
+  const confirmAddBranch = () => {
+    const parent = tree.nodes.find((n) => n.node_key === branchParent)
+    if (!parent) {
+      setBranchOpen(false)
+      return
+    }
+    const keyword = branchKeyword.trim()
+    if (!keyword) {
+      message.warning('请填写触发关键词（多个用 | 分隔，支持 * 通配）')
+      return
+    }
+    const key = nextNodeKey()
+    const maxSeq = tree.nodes.reduce((m, n) => Math.max(m, n.node_seq), -1)
+    const name = branchName.trim() || `${parent.name || parent.node_key} 分支`
+    const node = makeNode(key, maxSeq + 1, name, '', 'next')
+    // 分支入口默认「再说一遍」：讲完后停在本节点继续等客户说话，不自动串到别的节点
+    node.action_json = { type: 'repeat' }
+    // 兄弟分支排到父节点右侧一列，纵向依次下排，避免与已有卡片重叠
+    const siblingCount = tree.nodes.filter((n) =>
+      parent.keys.some((k) => k.goto_key === n.node_key),
+    ).length
+    node.position_x = parent.position_x + LAYOUT_GAP_X
+    node.position_y = parent.position_y + (siblingCount + 1) * LAYOUT_GAP_Y
+    setTree((prev) => ({
+      ...prev,
+      nodes: [
+        ...prev.nodes.map((n) =>
+          n.node_key === parent.node_key
+            ? { ...n, keys: [...n.keys, { match_re: keyword, goto_key: key, weight: branchWeight }] }
+            : n,
+        ),
+        node,
+      ],
+    }))
+    setSelected(tree.nodes.length)
+    setDirty(true)
+    setBranchOpen(false)
+    message.success(`已添加分支 ${key}（客户说到「${keyword}」时进入）`)
+  }
+
+  /** 调整关键词优先级：同权重下数组靠前的先命中 */
+  const moveKey = (index: number, delta: number) => {
+    if (!cur) return
+    const to = index + delta
+    if (to < 0 || to >= cur.keys.length) return
+    const keys = [...cur.keys]
+    const [item] = keys.splice(index, 1)
+    keys.splice(to, 0, item)
+    patchNode({ keys })
   }
 
   /** 节点悬浮/右键菜单 */
@@ -1308,8 +1606,8 @@ export default function FlowEditor() {
     const mk = (prefix: string) =>
       others.map((x) => ({ key: `${prefix}:${x.node_key}`, label: `${x.node_key} · ${x.name || ''}` }))
     return [
-      { key: 'add-child', label: '添加下级节点' },
-      { key: 'add-sibling', label: '添加同级节点' },
+      { key: 'add-branch', label: '添加同级分支（关键词命中后进入）' },
+      { key: 'add-next', label: '添加顺序下一节点（线性流转）' },
       { key: 'copy', label: '复制节点' },
       { type: 'divider' as const },
       { key: 'goto', label: '设为跳转目标', children: mk('goto'), disabled: !others.length },
@@ -1323,8 +1621,8 @@ export default function FlowEditor() {
   const onNodeMenuClick = (key: string, n: FlowNode) => {
     const idx = tree.nodes.findIndex((x) => x.node_key === n.node_key)
     if (idx < 0) return
-    if (key === 'add-child') return addChildNode(idx)
-    if (key === 'add-sibling') return addSiblingNode(idx)
+    if (key === 'add-branch') return openAddBranch(n.node_key)
+    if (key === 'add-next') return addNextNode(idx)
     if (key === 'copy') return copyNode(idx)
     if (key === 'delete') return delNode(idx)
     // 形如 goto:t:node_2 —— 取最后一段为目标节点
@@ -1433,6 +1731,10 @@ export default function FlowEditor() {
 
   const nodeOptions = tree.nodes.map((n) => ({ value: n.node_key, label: `${n.node_key} · ${n.name || ''}` }))
 
+  // 全局节点候选（不匹配 / 静音），用于在节点卡片与详情里标出它们的身份
+  const mismatchKeys = asKeyList(tree.template.globals_json.mismatch)
+  const silenceKeys = asKeyList(tree.template.globals_json.silence)
+
   // 后端列表接口当前只支持状态筛选；关键字同时作为查询参数下发并做一次本地兜底过滤
   const visibleTemplates = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
@@ -1441,6 +1743,29 @@ export default function FlowEditor() {
   }, [templates, keyword])
 
   const tagStyle = { marginInlineEnd: 0, fontSize: 11, lineHeight: '16px' }
+
+  /**
+   * 全局节点多选框的标签渲染：
+   * - 点标签 → 打开该节点详情（播放内容 / 多条关键词或正则 / 命中后跳转）
+   * - 点 × → 从全局候选里移除
+   */
+  const globalTag =
+    (color: string) =>
+    (p: { label?: ReactNode; value?: unknown; closable?: boolean; onClose?: (e: ReactMouseEvent<HTMLElement>) => void }) => (
+      <Tag
+        color={color}
+        style={{ marginInlineEnd: 4, cursor: 'pointer' }}
+        closable={p.closable}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClose={(e) => {
+          e.stopPropagation()
+          p.onClose?.(e)
+        }}
+        onClick={() => openDetailByKey(String(p.value ?? ''))}
+      >
+        {String(p.value ?? '')}
+      </Tag>
+    )
 
   const columns: TableProps<FlowTemplate>['columns'] = [
     {
@@ -1679,6 +2004,292 @@ export default function FlowEditor() {
     )
   }
 
+  /** 下一个动作可选项（放音结束后的去向） */
+  const nextHopOptions = (selfKey: string) => [
+    { value: 'stay', label: '停在该节点，等客户继续说话' },
+    { value: 'next', label: '放完按序号进入下一节点' },
+    { value: 'hangup', label: '放完挂断' },
+    { value: 'transfer', label: '转人工（分机在节点详情里配）' },
+    ...tree.nodes
+      .filter((x) => x.node_key !== selfKey)
+      .map((x) => ({ value: `goto:${x.node_key}`, label: `跳转到 ${x.node_key} · ${x.name || ''}` })),
+  ]
+
+  /** 全局节点规则表（价格 / 区域 / 周期 …）：多条、有先后顺序 */
+  const rulesPanel = () => (
+    <div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          价格 / 区域 / 周期 这类全局问答：在任意节点上都能命中，按序号从小到大匹配，第一条命中就跳到目标节点。
+          匹配填关键词或正则，可用 <code>*</code>（如 <code>*价格*</code>、<code>*区域*|哪里</code>）。
+        </Text>
+        <span style={{ flex: 1 }} />
+        <Button
+          size="small"
+          icon={<PlusOutlined />}
+          onClick={() => setGlobalRules([...globalRules, { label: '', match: '', goto: '', seq: globalRules.length + 1 }])}
+        >
+          新增全局节点
+        </Button>
+      </div>
+      <Table<GlobalRule>
+        size="small"
+        rowKey={(r, i) => `${i}-${r.label}-${r.match}`}
+        pagination={globalRules.length > 20 ? { pageSize: 20, size: 'small' } : false}
+        scroll={{ x: 1080 }}
+        dataSource={globalRules}
+        locale={{
+          emptyText: '还没有全局节点。点「新增全局节点」加一行，例如 名称=价格、匹配=*价格*|多少钱|报价、跳转到=价格节点',
+        }}
+        columns={[
+          { title: '序号', width: 56, render: (_: unknown, __: GlobalRule, i: number) => i + 1 },
+          {
+            title: '启用',
+            width: 64,
+            render: (_: unknown, r: GlobalRule, i: number) => (
+              <Switch
+                size="small"
+                checked={r.enabled !== false}
+                onChange={(v) => patchRule(i, { enabled: v })}
+              />
+            ),
+          },
+          {
+            title: '名称',
+            width: 130,
+            render: (_: unknown, r: GlobalRule, i: number) => (
+              <Input
+                size="small"
+                value={r.label}
+                placeholder="价格 / 区域 / 周期"
+                onChange={(e) => patchRule(i, { label: e.target.value })}
+              />
+            ),
+          },
+          {
+            title: '匹配（关键词或正则，支持 *）',
+            width: 280,
+            render: (_: unknown, r: GlobalRule, i: number) => (
+              <Input
+                size="small"
+                value={r.match}
+                placeholder="*价格*|多少钱|报价"
+                onChange={(e) => patchRule(i, { match: e.target.value })}
+              />
+            ),
+          },
+          {
+            title: '条数',
+            width: 64,
+            render: (_: unknown, r: GlobalRule) => {
+              const n = r.match
+                .split('|')
+                .map((x) => x.trim())
+                .filter(Boolean).length
+              return <Tag style={tagStyle}>{n}</Tag>
+            },
+          },
+          {
+            title: '跳转到',
+            width: 220,
+            render: (_: unknown, r: GlobalRule, i: number) => (
+              <Select
+                size="small"
+                style={{ width: '100%' }}
+                allowClear
+                value={r.goto || undefined}
+                placeholder="选择目标节点"
+                options={nodeOptions}
+                onChange={(v?: string) => patchRule(i, { goto: v || '' })}
+              />
+            ),
+          },
+          {
+            title: '目标节点放音（只读，去节点详情改）',
+            render: (_: unknown, r: GlobalRule) => {
+              const n = tree.nodes.find((x) => x.node_key === r.goto)
+              if (!n) return <span style={{ fontSize: 11, color: '#ff4d4f' }}>未选择目标节点</span>
+              const tts = n.contents.find((c) => c.ctype === 'tts_text')?.text || ''
+              const audio = n.contents.find((c) => c.ctype === 'audio_file')?.audio_path || ''
+              return (
+                <div style={{ fontSize: 11, color: '#64748b', lineHeight: '16px' }}>
+                  <div>
+                    {n.name || '(未命名)'} · {n.contents.length} 段
+                  </div>
+                  <div style={{ color: '#94a3b8' }}>{tts || (audio ? `录音：${audio}` : '(无放音内容)')}</div>
+                </div>
+              )
+            },
+          },
+          {
+            title: '操作',
+            width: 120,
+            render: (_: unknown, __: GlobalRule, i: number) => (
+              <Space size={0}>
+                <Button size="small" type="text" disabled={i === 0} onClick={() => setGlobalRules(moveRow(globalRules, i, i - 1))}>
+                  ↑
+                </Button>
+                <Button
+                  size="small"
+                  type="text"
+                  disabled={i === globalRules.length - 1}
+                  onClick={() => setGlobalRules(moveRow(globalRules, i, i + 1))}
+                >
+                  ↓
+                </Button>
+                <Button
+                  size="small"
+                  type="text"
+                  danger
+                  icon={<DeleteOutlined />}
+                  onClick={() => setGlobalRules(globalRules.filter((_, j) => j !== i))}
+                />
+              </Space>
+            ),
+          },
+        ]}
+      />
+    </div>
+  )
+
+  /** 不匹配 / 静音：多条放音列表（每条一个节点，命中随机播一条） */
+  const sayPanel = (field: 'mismatch' | 'silence') => {
+    const list = asKeyList(
+      field === 'mismatch' ? tree.template.globals_json.mismatch : tree.template.globals_json.silence,
+    )
+    const idxOf = (k: string) => tree.nodes.findIndex((x) => x.node_key === k)
+    return (
+      <div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {field === 'mismatch'
+              ? '客户说的话没命中关键词、也没命中全局节点时进入；'
+              : '客户长时间不说话时进入；'}
+            每一行是一条放音，命中时随机播一条，避免每次都同一句；「下一跳」决定放完之后去哪。
+          </Text>
+          <span style={{ flex: 1 }} />
+          <Button size="small" icon={<PlusOutlined />} onClick={() => addGlobalSayNode(field)}>
+            新增一条放音
+          </Button>
+        </div>
+        <Table<{ key: string }>
+          size="small"
+          rowKey="key"
+          pagination={list.length > 20 ? { pageSize: 20, size: 'small' } : false}
+          scroll={{ x: 1000 }}
+          dataSource={list.map((k) => ({ key: k }))}
+          locale={{ emptyText: '还没有配置。点「新增一条放音」会自动建一个只放音的节点，并加入本列表' }}
+          columns={[
+            { title: '序号', width: 56, render: (_: unknown, __: { key: string }, i: number) => i + 1 },
+            {
+              title: '节点',
+              width: 170,
+              render: (_: unknown, __: { key: string }, i: number) => (
+                <div>
+                  <Tag style={tagStyle}>{list[i]}</Tag>
+                  <div style={{ fontSize: 11, color: '#94a3b8' }}>
+                    {tree.nodes.find((x) => x.node_key === list[i])?.name || '(节点不存在)'}
+                  </div>
+                </div>
+              ),
+            },
+            {
+              title: '放音内容',
+              render: (_: unknown, __: { key: string }, i: number) => {
+                const idx = idxOf(list[i] || '')
+                const n = tree.nodes[idx]
+                if (!n) return null
+                const audio = n.contents.find((c) => c.ctype === 'audio_file')?.audio_path || ''
+                return (
+                  <>
+                    <Input.TextArea
+                      rows={2}
+                      style={{ fontSize: 12 }}
+                      value={n.contents.find((c) => c.ctype === 'tts_text')?.text || ''}
+                      placeholder="TTS 放音文本，例如：不好意思，我没听清，您再说一遍好吗？"
+                      onChange={(e) => setNodeSay(idx, e.target.value)}
+                    />
+                    {audio ? (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                        <AudioOutlined style={{ color: '#1677ff' }} />
+                        <audio controls preload="none" src={audioSrc(audio)} style={{ height: 24, flex: 1, maxWidth: 240 }} />
+                      </div>
+                    ) : null}
+                  </>
+                )
+              },
+            },
+            {
+              title: '下一跳',
+              width: 240,
+              render: (_: unknown, __: { key: string }, i: number) => {
+                const idx = idxOf(list[i] || '')
+                const n = tree.nodes[idx]
+                if (!n) return null
+                return (
+                  <Select
+                    size="small"
+                    style={{ width: '100%' }}
+                    value={nextHopValue(n)}
+                    options={nextHopOptions(n.node_key)}
+                    onChange={(v: string) => setNodeNext(idx, v)}
+                  />
+                )
+              },
+            },
+            {
+              title: '关键词',
+              width: 92,
+              render: (_: unknown, __: { key: string }, i: number) => {
+                const idx = idxOf(list[i] || '')
+                const n = tree.nodes[idx]
+                if (!n) return null
+                return (
+                  <Button
+                    size="small"
+                    type="link"
+                    onClick={() => {
+                      setGlobalOpen(false)
+                      openDetail(idx)
+                    }}
+                  >
+                    {n.keys.length} 条
+                  </Button>
+                )
+              },
+            },
+            {
+              title: '操作',
+              width: 130,
+              render: (_: unknown, __: { key: string }, i: number) => (
+                <Space size={0}>
+                  <Button size="small" type="text" disabled={i === 0} onClick={() => setGlobalField(field, moveRow(list, i, i - 1))}>
+                    ↑
+                  </Button>
+                  <Button
+                    size="small"
+                    type="text"
+                    disabled={i === list.length - 1}
+                    onClick={() => setGlobalField(field, moveRow(list, i, i + 1))}
+                  >
+                    ↓
+                  </Button>
+                  <Button
+                    size="small"
+                    type="text"
+                    danger
+                    icon={<DeleteOutlined />}
+                    onClick={() => setGlobalField(field, list.filter((_, j) => j !== i))}
+                  />
+                </Space>
+              ),
+            },
+          ]}
+        />
+      </div>
+    )
+  }
+
   // ===== 编辑器视图 =====
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: 'calc(100vh - 88px)', minHeight: 520 }}>
@@ -1708,12 +2319,79 @@ export default function FlowEditor() {
           <Button size="small" type="primary" onClick={() => void publishCurrent()}>
             发布
           </Button>
-          <Button size="small" icon={<ExportOutlined />} onClick={() => void exportYaml(tree.template, 'raw')}>
-            导出(可再导入)
-          </Button>
-          <Button size="small" icon={<DownloadOutlined />} onClick={() => void exportYaml(tree.template, 'runtime')}>
-            导出运行时
-          </Button>
+          <Dropdown
+            menu={{
+              items: [
+                { key: 'raw', label: '导出（可再导入）' },
+                { key: 'runtime', label: '导出运行时' },
+              ],
+              onClick: ({ key }) => void exportYaml(tree.template, key === 'raw' ? 'raw' : 'runtime'),
+            }}
+          >
+            <Button size="small" icon={<DownloadOutlined />}>
+              导出 ▾
+            </Button>
+          </Dropdown>
+
+          <span style={{ width: 1, height: 16, background: '#e5e7eb' }} />
+          <Tooltip title="客户接通后说的第一句所在节点">
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              入口
+            </Text>
+          </Tooltip>
+          <Select
+            size="small"
+            style={{ width: 150 }}
+            allowClear
+            placeholder="（未设置）"
+            value={tree.template.entry_node || undefined}
+            onChange={(v?: string) => patchTemplate({ entry_node: v || '' })}
+            options={tree.nodes
+              .filter((n) => !n.inherited)
+              .map((n) => ({ value: n.node_key, label: `${n.node_key} · ${n.name || ''}` }))}
+          />
+          <Tooltip title="关键词全部未命中时进入，可配多个候选、每次随机播一条；点这里配置放音 / 下一跳">
+            <span style={{ fontSize: 12, color: '#1677ff', cursor: 'pointer' }} onClick={() => setGlobalOpen(true)}>
+              不匹配
+            </span>
+          </Tooltip>
+          <Select
+            size="small"
+            mode="multiple"
+            style={{ width: 160 }}
+            allowClear
+            maxTagCount={2}
+            placeholder="未配置"
+            value={mismatchKeys}
+            onChange={(v: string[]) =>
+              patchTemplate({
+                globals_json: { ...tree.template.globals_json, mismatch: v.length <= 1 ? v[0] || '' : v },
+              })
+            }
+            options={nodeOptions}
+            tagRender={globalTag('orange')}
+          />
+          <Tooltip title="客户长时间不说话时进入，可配多个候选、每次随机播一条；点这里配置放音 / 下一跳">
+            <span style={{ fontSize: 12, color: '#722ed1', cursor: 'pointer' }} onClick={() => setGlobalOpen(true)}>
+              静音
+            </span>
+          </Tooltip>
+          <Select
+            size="small"
+            mode="multiple"
+            style={{ width: 150 }}
+            allowClear
+            maxTagCount={2}
+            placeholder="未配置"
+            value={silenceKeys}
+            onChange={(v: string[]) =>
+              patchTemplate({
+                globals_json: { ...tree.template.globals_json, silence: v.length <= 1 ? v[0] || '' : v },
+              })
+            }
+            options={nodeOptions}
+            tagRender={globalTag('purple')}
+          />
         </Space>
       </Card>
 
@@ -1743,190 +2421,6 @@ export default function FlowEditor() {
       ) : null}
 
       <div style={{ display: 'flex', gap: 8, flex: 1, minHeight: 0 }}>
-        {/* 左：节点树 + 全局配置 */}
-        <Card
-          size="small"
-          style={{ flex: '0 0 232px', width: 232, height: '100%', overflow: 'hidden' }}
-          styles={{ body: { padding: 8, height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-            <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
-              节点树
-            </Text>
-            <Button type="link" size="small" icon={<PlusOutlined />} onClick={addNode}>
-              节点
-            </Button>
-          </div>
-          <div style={{ flex: 1, minHeight: 60, overflowY: 'auto' }}>
-            {tree.nodes.length === 0 ? (
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有节点" />
-            ) : (
-              tree.nodes.map((n, i) => (
-                <div
-                  key={`${n.node_key}-${i}`}
-                  onClick={() => setSelected(i)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    padding: '3px 6px',
-                    borderRadius: 4,
-                    cursor: 'pointer',
-                    background: selected === i ? '#e6f4ff' : undefined,
-                    color: selected === i ? '#1677ff' : undefined,
-                  }}
-                >
-                  <span style={{ fontSize: 10, color: '#94a3b8', width: 16 }}>{n.node_seq}</span>
-                  <span
-                    style={{
-                      flex: 1,
-                      fontSize: 12,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {n.name || n.node_key}
-                  </span>
-                  {n.action_json.type === 'hangup' || n.action_json.type === 'transfer' ? (
-                    <Tooltip title="终止节点">
-                      <span style={{ color: '#ff4d4f' }}>●</span>
-                    </Tooltip>
-                  ) : null}
-                  {n.b_interrupt ? (
-                    <Tooltip title="打断回流点">
-                      <span style={{ color: '#fa8c16' }}>●</span>
-                    </Tooltip>
-                  ) : null}
-                  {n.inherited ? (
-                    <Tooltip title="继承自父模板（只读）">
-                      <LinkOutlined style={{ fontSize: 11, color: '#faad14' }} />
-                    </Tooltip>
-                  ) : null}
-                </div>
-              ))
-            )}
-          </div>
-          <div style={{ borderTop: '1px solid #f0f0f0', paddingTop: 8, marginTop: 8 }}>
-            <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
-              全局配置
-            </Text>
-            <div style={{ marginTop: 6 }}>
-              <Field label="入口节点">
-                <Select
-                  size="small"
-                  style={{ width: '100%' }}
-                  allowClear
-                  placeholder="（未设置）"
-                  value={tree.template.entry_node || undefined}
-                  onChange={(v?: string) => patchTemplate({ entry_node: v || '' })}
-                  options={tree.nodes
-                    .filter((n) => !n.inherited)
-                    .map((n) => ({ value: n.node_key, label: n.node_key }))}
-                />
-              </Field>
-              <Field label="全局不匹配节点">
-                <Select
-                  size="small"
-                  style={{ width: '100%' }}
-                  allowClear
-                  placeholder="（未设置）"
-                  value={tree.template.globals_json.mismatch || undefined}
-                  onChange={(v?: string) =>
-                    patchTemplate({ globals_json: { ...tree.template.globals_json, mismatch: v || '' } })
-                  }
-                  options={nodeOptions}
-                />
-              </Field>
-              <Field label="全局静音节点">
-                <Select
-                  size="small"
-                  style={{ width: '100%' }}
-                  allowClear
-                  placeholder="（未设置）"
-                  value={tree.template.globals_json.silence || undefined}
-                  onChange={(v?: string) =>
-                    patchTemplate({ globals_json: { ...tree.template.globals_json, silence: v || '' } })
-                  }
-                  options={nodeOptions}
-                />
-              </Field>
-              <Field label="全局公共节点">
-                <Select
-                  size="small"
-                  style={{ width: '100%' }}
-                  allowClear
-                  placeholder="（未设置）"
-                  value={tree.template.globals_json.public || undefined}
-                  onChange={(v?: string) =>
-                    patchTemplate({ globals_json: { ...tree.template.globals_json, public: v || '' } })
-                  }
-                  options={nodeOptions}
-                />
-              </Field>
-              <div style={{ fontSize: 10, color: '#94a3b8' }}>
-                不匹配：所有节点未命中且无 fallback 时进入；静音：barge-in 时播放；公共：任意节点可跳转
-              </div>
-
-              {/* 逻辑收敛（意图分类服务） */}
-              <div style={{ borderTop: '1px solid #f0f0f0', marginTop: 8, paddingTop: 8 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
-                    逻辑收敛
-                  </Text>
-                  <Switch
-                    size="small"
-                    checked={!!tree.template.globals_json.logic_converge_enabled}
-                    onChange={(v) =>
-                      patchTemplate({
-                        globals_json: {
-                          ...tree.template.globals_json,
-                          logic_converge_enabled: v,
-                          logic_converge_endpoint:
-                            tree.template.globals_json.logic_converge_endpoint || 'http://127.0.0.1:18880/classify',
-                        },
-                      })
-                    }
-                  />
-                </div>
-                <Field label="服务地址">
-                  <Input
-                    size="small"
-                    disabled={!tree.template.globals_json.logic_converge_enabled}
-                    placeholder="http://127.0.0.1:18880/classify"
-                    value={tree.template.globals_json.logic_converge_endpoint || ''}
-                    onChange={(e) =>
-                      patchTemplate({
-                        globals_json: { ...tree.template.globals_json, logic_converge_endpoint: e.target.value },
-                      })
-                    }
-                  />
-                </Field>
-                <Field label="超时(ms)">
-                  <InputNumber
-                    size="small"
-                    style={{ width: '100%' }}
-                    min={50}
-                    max={5000}
-                    disabled={!tree.template.globals_json.logic_converge_enabled}
-                    placeholder="300"
-                    value={tree.template.globals_json.logic_converge_timeout_ms}
-                    onChange={(v) =>
-                      patchTemplate({
-                        globals_json: { ...tree.template.globals_json, logic_converge_timeout_ms: v ?? undefined },
-                      })
-                    }
-                  />
-                </Field>
-                <div style={{ fontSize: 10, color: '#94a3b8' }}>
-                  开启后，关键词都没命中时调用该服务做语义判定；服务返回 status=matched 且 confidence 达标才跳转，
-                  超时或未命中则走「不匹配」兜底。请求体带当前节点子意图（id/label/priority）与 global_nodes。
-                </div>
-              </div>
-            </div>
-          </div>
-        </Card>
-
         {/* 中：画布 */}
         <Card
           size="small"
@@ -1965,6 +2459,14 @@ export default function FlowEditor() {
               <Button size="small" disabled={!tree.nodes.length} onClick={autoLayout}>
                 自动排列
               </Button>
+              <Button size="small" type="primary" ghost icon={<PlusOutlined />} onClick={addNode}>
+                新建节点
+              </Button>
+              <Tooltip title="配置不匹配 / 静音节点的放音内容、关键词与下一跳">
+                <Button size="small" icon={<SettingOutlined />} onClick={() => setGlobalOpen(true)}>
+                  全局节点
+                </Button>
+              </Tooltip>
               <span style={{ fontSize: 11, color: '#94a3b8' }}>
                 {tree.nodes.length} 节点
                 {tree.nodes.length > 40 ? ' · 节点较多，建议用「列表」或缩放到 40% 以下' : ''}
@@ -1979,7 +2481,7 @@ export default function FlowEditor() {
                   dataSource={[...tree.nodes].sort((a, b) => a.node_seq - b.node_seq)}
                   pagination={{ pageSize: 50, showSizeChanger: false, showTotal: (t) => `共 ${t} 个节点` }}
                   onRow={(rec) => ({
-                    onClick: () => setSelected(tree.nodes.findIndex((x) => x.node_key === rec.node_key)),
+                    onClick: () => openDetail(tree.nodes.findIndex((x) => x.node_key === rec.node_key)),
                     style: {
                       cursor: 'pointer',
                       background:
@@ -2007,6 +2509,8 @@ export default function FlowEditor() {
                         <Space size={2} wrap>
                           <Tag style={tagStyle}>{n.action_json.type || 'next'}</Tag>
                           {n.action_json.target ? <Tag style={tagStyle}>→ {n.action_json.target}</Tag> : null}
+                          {mismatchKeys.includes(n.node_key) ? <Tag color="orange" style={tagStyle}>全局不匹配</Tag> : null}
+                          {silenceKeys.includes(n.node_key) ? <Tag color="purple" style={tagStyle}>全局静音</Tag> : null}
                           {n.fallback_json?.after ? <Tag color="orange" style={tagStyle}>不匹配→{n.fallback_json.after}</Tag> : null}
                           {n.fallback_json?.silence ? <Tag color="purple" style={tagStyle}>静音→{n.fallback_json.silence}</Tag> : null}
                         </Space>
@@ -2143,7 +2647,7 @@ export default function FlowEditor() {
                   <Card
                     size="small"
                     onMouseDown={(e) => onCardMouseDown(e, i)}
-                    onClick={() => setSelected(i)}
+                    onClick={() => openDetail(i)}
                     onMouseUp={(e) => {
                       if (linkFromRef.current) finishLink(e, n.node_key)
                     }}
@@ -2183,6 +2687,23 @@ export default function FlowEditor() {
                         入口
                       </Tag>
                     ) : null}
+                    {n.inherited ? null : (
+                      <Tooltip title="添加同级分支：客户说到某关键词时进入的新节点">
+                        <Button
+                          size="small"
+                          type="text"
+                          icon={<PlusOutlined />}
+                          style={{ height: 18, padding: '0 4px', fontSize: 11, color: '#1677ff' }}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            openAddBranch(n.node_key)
+                          }}
+                        >
+                          分支
+                        </Button>
+                      </Tooltip>
+                    )}
                   </div>
                   <div style={{ fontSize: 11, color: '#64748b', marginTop: 4, maxHeight: 28, overflow: 'hidden' }}>
                     {nodePreview(n)}
@@ -2199,6 +2720,16 @@ export default function FlowEditor() {
                     {n.action_json.type && n.action_json.type !== 'next' ? (
                       <Tag color="red" style={tagStyle}>
                         {ACTION_LABEL[n.action_json.type] || n.action_json.type}
+                      </Tag>
+                    ) : null}
+                    {mismatchKeys.includes(n.node_key) ? (
+                      <Tag color="orange" style={tagStyle}>
+                        全局不匹配
+                      </Tag>
+                    ) : null}
+                    {silenceKeys.includes(n.node_key) ? (
+                      <Tag color="purple" style={tagStyle}>
+                        全局静音
                       </Tag>
                     ) : null}
                     {n.fallback_json?.after ? (
@@ -2243,14 +2774,17 @@ export default function FlowEditor() {
           </div>
         </Card>
 
-        {/* 右：节点详情 */}
-        <Card
-          size="small"
-          style={{ flex: '0 0 400px', width: 400, height: '100%', overflow: 'hidden' }}
-          styles={{ body: { padding: 10, height: '100%', overflowY: 'auto' } }}
+        {/* 右：节点详情 → 抽屉（点节点才打开，不常驻占位，节点多时给画布留空间） */}
+        <Drawer
+          open={detailOpen && !!cur}
+          onClose={() => setDetailOpen(false)}
+          width={560}
+          title={cur ? `节点详情 · ${cur.name || cur.node_key}` : '节点详情'}
+          styles={{ body: { padding: 12 } }}
+          destroyOnHidden
         >
           {!cur ? (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="← 选择左侧节点进行编辑" />
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="选择节点进行编辑" />
           ) : (
             <>
               {cur.inherited ? (
@@ -2264,10 +2798,29 @@ export default function FlowEditor() {
                 />
               ) : null}
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
-                  节点详情
-                </Text>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4, gap: 6 }}>
+                <Space size={4} wrap>
+                  {mismatchKeys.includes(cur.node_key) ? (
+                    <Tag color="orange" style={tagStyle}>
+                      全局不匹配
+                    </Tag>
+                  ) : null}
+                  {silenceKeys.includes(cur.node_key) ? (
+                    <Tag color="purple" style={tagStyle}>
+                      全局静音
+                    </Tag>
+                  ) : null}
+                  {tree.template.entry_node === cur.node_key ? (
+                    <Tag color="green" style={tagStyle}>
+                      入口
+                    </Tag>
+                  ) : null}
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {mismatchKeys.includes(cur.node_key) || silenceKeys.includes(cur.node_key)
+                      ? '全局节点：在下方「关键词路由」配多条关键词/正则，命中后跳到目标节点'
+                      : `序号 ${cur.node_seq} · ${cur.node_key}`}
+                  </Text>
+                </Space>
                 <Space size={0}>
                   <Button
                     size="small"
@@ -2544,7 +3097,7 @@ export default function FlowEditor() {
               <div style={{ borderTop: '1px solid #f0f0f0', marginTop: 4, paddingTop: 8 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                   <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
-                    关键词路由（{cur.keys.length} 条）
+                    关键词路由（{cur.keys.length} 条 · 同一级的多个分支）
                   </Text>
                   <Space size={0}>
                     <Button type="link" size="small" icon={<ImportOutlined />} disabled={ro} onClick={openBulk}>
@@ -2555,9 +3108,13 @@ export default function FlowEditor() {
                     </Button>
                   </Space>
                 </div>
+                <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 6 }}>
+                  顺序即优先级：weight 相同时靠前的先命中。一条路由 = 一个同级分支。
+                </div>
                 {(kwExpanded ? cur.keys : cur.keys.slice(0, 20)).map((k, j) => (
                   <div key={j} style={{ border: '1px solid #f0f0f0', borderRadius: 6, padding: 8, marginBottom: 8 }}>
                     <div style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
+                      <span style={{ fontSize: 11, color: '#94a3b8', width: 18, lineHeight: '24px' }}>{j + 1}</span>
                       <Input
                         size="small"
                         value={k.match_re}
@@ -2565,6 +3122,24 @@ export default function FlowEditor() {
                         placeholder="正则，如 人工|客服"
                         onChange={(e) => patchKey(j, { match_re: e.target.value })}
                       />
+                      <Tooltip title="提高优先级（与上一条交换）">
+                        <Button
+                          size="small"
+                          type="text"
+                          icon={<ArrowUpOutlined />}
+                          disabled={ro || j === 0}
+                          onClick={() => moveKey(j, -1)}
+                        />
+                      </Tooltip>
+                      <Tooltip title="降低优先级（与下一条交换）">
+                        <Button
+                          size="small"
+                          type="text"
+                          icon={<ArrowDownOutlined />}
+                          disabled={ro || j === cur.keys.length - 1}
+                          onClick={() => moveKey(j, 1)}
+                        />
+                      </Tooltip>
                       <Button
                         size="small"
                         type="text"
@@ -2723,10 +3298,136 @@ export default function FlowEditor() {
                   不匹配：客户说的话匹配不到任何关键词时；静音：客户长时间不说话时。留空则用模板级全局节点。
                 </div>
               </div>
+
+              {/* 逻辑收敛（意图分类服务）：模板级配置，放在节点详情里随节点一起查看 */}
+              <div style={{ borderTop: '1px solid #f0f0f0', marginTop: 4, paddingTop: 8, paddingBottom: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
+                    逻辑收敛（模板级）
+                  </Text>
+                  <Switch
+                    size="small"
+                    checked={!!tree.template.globals_json.logic_converge_enabled}
+                    onChange={(v) =>
+                      patchTemplate({
+                        globals_json: {
+                          ...tree.template.globals_json,
+                          logic_converge_enabled: v,
+                          logic_converge_endpoint:
+                            tree.template.globals_json.logic_converge_endpoint || 'http://127.0.0.1:18880/classify',
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 6 }}>
+                  <Field label="服务地址">
+                    <Input
+                      size="small"
+                      disabled={!tree.template.globals_json.logic_converge_enabled}
+                      placeholder="http://127.0.0.1:18880/classify"
+                      value={tree.template.globals_json.logic_converge_endpoint || ''}
+                      onChange={(e) =>
+                        patchTemplate({
+                          globals_json: { ...tree.template.globals_json, logic_converge_endpoint: e.target.value },
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="超时(ms)">
+                    <InputNumber
+                      size="small"
+                      style={{ width: '100%' }}
+                      min={50}
+                      max={5000}
+                      disabled={!tree.template.globals_json.logic_converge_enabled}
+                      placeholder="300"
+                      value={tree.template.globals_json.logic_converge_timeout_ms}
+                      onChange={(v) =>
+                        patchTemplate({
+                          globals_json: { ...tree.template.globals_json, logic_converge_timeout_ms: v ?? undefined },
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
+                <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 4 }}>
+                  开启后，关键词都没命中时调用该服务做语义判定；服务返回 status=matched 且 confidence 达标才跳转，
+                  超时或未命中则走「不匹配」兜底。请求体带当前节点子意图（id/label/priority）与 global_nodes。
+                </div>
+              </div>
             </>
           )}
-        </Card>
+        </Drawer>
       </div>
+
+      {/* 添加同级分支：同一父节点下挂多个关键词路由，优先级按顺序/权重 */}
+      <Modal
+        open={branchOpen}
+        title={`添加同级分支 · ${branchParent || ''}`}
+        width={520}
+        okText="创建分支"
+        cancelText="取消"
+        onOk={confirmAddBranch}
+        onCancel={() => setBranchOpen(false)}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div>
+            <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>分支名称</div>
+            <Input value={branchName} onChange={(e) => setBranchName(e.target.value)} placeholder="如：询问价格" />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>
+              触发关键词（必填，多个用 | 分隔，支持 * 通配）
+            </div>
+            <Input
+              value={branchKeyword}
+              onChange={(e) => setBranchKeyword(e.target.value)}
+              placeholder="如：价格|多少钱|收费"
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>
+              优先级 weight（越大越优先；同为 0 时按列表顺序，靠前的先命中）
+            </div>
+            <InputNumber
+              style={{ width: 140 }}
+              value={branchWeight}
+              onChange={(v) => setBranchWeight(v ?? 0)}
+            />
+          </div>
+          <div style={{ fontSize: 11, color: '#94a3b8' }}>
+            父节点会新增一条关键词路由，原来的动作边保持不变——所以可以重复添加多个同级分支。
+            客户说的话命中哪条就进哪个分支；都没命中才走父节点的动作边（或全局不匹配兜底）。
+          </div>
+        </div>
+      </Modal>
+
+      {/* 全局节点设置：全局节点规则表 + 不匹配/静音多条放音列表 */}
+      <Modal
+        open={globalOpen}
+        title="全局节点设置"
+        width={1180}
+        onCancel={() => setGlobalOpen(false)}
+        footer={
+          <Button type="primary" onClick={() => setGlobalOpen(false)}>
+            完成
+          </Button>
+        }
+        styles={{ body: { maxHeight: '72vh', overflowY: 'auto', paddingTop: 4 } }}
+      >
+        <Tabs
+          size="small"
+          items={[
+            { key: 'rules', label: `全局节点（${globalRules.length}）`, children: rulesPanel() },
+            { key: 'mismatch', label: `不匹配（${mismatchKeys.length}）`, children: sayPanel('mismatch') },
+            { key: 'silence', label: `静音（${silenceKeys.length}）`, children: sayPanel('silence') },
+          ]}
+        />
+        <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>
+          全局节点规则优先于「不匹配」兜底；不匹配 / 静音的每条候选都是一个只放音的节点，命中时随机播一条，「下一跳」决定放完之后去哪。
+        </div>
+      </Modal>
 
       {/* 关键词批量配置 */}
       <Modal

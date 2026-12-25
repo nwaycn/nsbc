@@ -1227,6 +1227,29 @@ static int parse_fs_brace_vars(const char *src, const char **out_buf,
  * 完整 FS API 风格 + 原有 key=value 后置兼容。
  * ==================================================================*/
 
+/* 解析 &ai 的括号后端名：&ai → 默认后端（out 置空）；&ai(<name>) → name。
+ * 只允许 [A-Za-z0-9._-]（直接进 ai_backends.name / 日志），长度 1..63。
+ * 返回 1=可用（out 已填或为空=用默认），0=括号内非法（调用方按默认后端继续）。 */
+static int originate_parse_ai_backend(const char *app, char *out, size_t outsz)
+{
+    out[0] = '\0';
+    const char *lp = strchr(app, '(');
+    if (!lp) return 1;                       /* &ai → 用默认后端 */
+    const char *rp = strchr(lp + 1, ')');
+    if (!rp || rp == lp + 1) return 0;
+    size_t n = (size_t)(rp - lp - 1);
+    if (n >= outsz || n >= 64) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ch = (unsigned char)lp[1 + i];
+        int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+              || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+        if (!ok) return 0;
+    }
+    memcpy(out, lp + 1, n);
+    out[n] = '\0';
+    return 1;
+}
+
 static int cmd_originate(cmd_ctx_t *c, int argc, char **argv, void *ud)
 {
     if (!c || !c->io_printf) return NSBC_INVAL;
@@ -1245,6 +1268,7 @@ static int cmd_originate(cmd_ctx_t *c, int argc, char **argv, void *ud)
     char bridge_url_buf[512] = {0};  /* 前置：argv[2+] 位置参数先写这里 */
     const char *bridge_url_saved = NULL;
     int post_app = B2B_APP_NONE;
+    char ai_backend_buf[64] = {0};   /* &ai(<backend>) 的后端名（复用给 o.ai_backend）*/
     const char *rest = NULL;
     int rc = parse_fs_brace_vars(argv[1], &rest, &opt_timeout,
                                   opt_caller, sizeof(opt_caller),
@@ -1310,6 +1334,13 @@ static int cmd_originate(cmd_ctx_t *c, int argc, char **argv, void *ud)
                     post_app = B2B_APP_HANGUP;
                 } else if (an == 4 && !strncasecmp(app, "echo", 4)) {
                     post_app = B2B_APP_ECHO;
+                } else if (an == 2 && !strncasecmp(app, "ai", 2)) {
+                    /* 外呼转 AI：answer 后把该通呼叫挂到 AI 会话 */
+                    post_app = B2B_APP_AI;
+                    if (!originate_parse_ai_backend(app, ai_backend_buf,
+                                                    sizeof(ai_backend_buf)))
+                        llog(LOG_INFO, "oam",
+                             "originate &ai backend 非法（只允许 [A-Za-z0-9._-]）→ 用默认后端");
                 } else if (an > 0) {
                     llog(LOG_INFO, "oam", "originate argv-app skip: %.*s", (int)an, app);
                 }
@@ -1391,6 +1422,12 @@ static int cmd_originate(cmd_ctx_t *c, int argc, char **argv, void *ud)
             post_app = B2B_APP_HANGUP;    /* REQ-ORIGINATE-003 待补：answer 后挂断 */
         } else if (an == 4 && !strncasecmp(app, "echo", 4)) {
             post_app = B2B_APP_ECHO;      /* 预留（无环回媒体，运行时告警） */
+        } else if (an == 2 && !strncasecmp(app, "ai", 2)) {
+            /* 外呼转 AI：originate 尾部 &ai / &ai(<backend>) */
+            post_app = B2B_APP_AI;
+            if (!originate_parse_ai_backend(app, ai_backend_buf, sizeof(ai_backend_buf)))
+                llog(LOG_INFO, "oam",
+                     "originate &ai backend 非法（只允许 [A-Za-z0-9._-]）→ 用默认后端");
         } else if (an > 0) {
             /* 其他 app（playback/answer 等）暂不支持，忽略不拒 */
             llog(LOG_INFO, "oam", "originate app skip: %.*s", (int)an, app);
@@ -1524,6 +1561,10 @@ static int cmd_originate(cmd_ctx_t *c, int argc, char **argv, void *ud)
         o.orig_caller_id_name = opt_caller_name;
     /* REQ-ORIGINATE-003 待补：尾随 app（&park/&hangup/&echo），bridge 模式此值为 NONE */
     o.post_app = post_app;
+    /* 外呼转 AI：&ai(<backend>) 指定的后端名（空=Go agent 默认后端）。
+     * ai_backend_buf 是 cmd_originate 的栈缓冲 —— b2b_originate 在本函数内
+     * 同步执行（含 post-app 等待），生命周期覆盖 attach 调用。 */
+    o.ai_backend = ai_backend_buf[0] ? ai_backend_buf : NULL;
 
     /* REQ-ORIGINATE-004：auto SDP codec 控制 */
     if (opt_audio_codecs[0]) {

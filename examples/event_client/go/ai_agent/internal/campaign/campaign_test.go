@@ -36,7 +36,7 @@ func TestCampaignScheduler_StopCampaign(t *testing.T) {
 	defer cancel()
 
 	cfg := &CampaignConfig{
-		CampaignID:     "c1",
+		CampaignID:      "c1",
 		ConcurrentLimit: 2,
 		LineGroup:       "lg1",
 	}
@@ -112,6 +112,43 @@ func TestInTimeWindow(t *testing.T) {
 	if !InTimeWindow("9点", "18:00", at(3, 0)) {
 		t.Fatal("invalid format should fall back to allow-all")
 	}
+}
+
+func TestInTimeWindows(t *testing.T) {
+	at := func(h, m int) time.Time { return time.Date(2026, 12, 24, h, m, 0, 0, time.Local) }
+	wins := []TimeWindow{{Start: "09:00", End: "12:00"}, {Start: "13:30", End: "18:00"}}
+
+	// 未配置 → 全天
+	if !InTimeWindows(nil, at(3, 0)) {
+		t.Fatal("empty windows should allow any time")
+	}
+	if !InTimeWindows(wins, at(9, 0)) || !InTimeWindows(wins, at(17, 59)) {
+		t.Fatal("09:00 / 17:59 should be inside")
+	}
+	// 午休与下班后不外呼
+	if InTimeWindows(wins, at(12, 30)) {
+		t.Fatal("lunch break 12:30 should be outside")
+	}
+	if InTimeWindows(wins, at(18, 0)) || InTimeWindows(wins, at(8, 59)) {
+		t.Fatal("before 09:00 / after 18:00 should be outside")
+	}
+	// 全部非法 → 降级为全天
+	if !InTimeWindows([]TimeWindow{{Start: "9点", End: "18:00"}}, at(3, 0)) {
+		t.Fatal("invalid windows should fall back to allow-all")
+	}
+}
+
+func TestCallReleaseRegistry(t *testing.T) {
+	released := 0
+	RegisterCallRelease("cid-1", func() { released++ })
+	ReleaseCall("cid-1")
+	ReleaseCall("cid-1") // 幂等
+	if released != 1 {
+		t.Fatalf("released = %d, want 1", released)
+	}
+	// 无登记的 call_id 不 panic
+	ReleaseCall("")
+	ReleaseCall("no-such")
 }
 
 func TestRetryInterval(t *testing.T) {

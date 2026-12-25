@@ -39,6 +39,7 @@ import (
 	"event_client/ai_agent/internal/admin"
 	"event_client/ai_agent/internal/auth"
 	"event_client/ai_agent/internal/boundary"
+	"event_client/ai_agent/internal/campaign"
 	"event_client/ai_agent/internal/daemon"
 	"event_client/ai_agent/internal/intent"
 	"event_client/ai_agent/internal/linegroup"
@@ -48,6 +49,7 @@ import (
 	"event_client/ai_agent/internal/session"
 	"event_client/ai_agent/internal/skill"
 	"event_client/ai_agent/internal/tenant"
+	"event_client/nsbc_sdk"
 
 	"github.com/spf13/viper"
 )
@@ -85,6 +87,12 @@ func main() {
 	ttsAddr := flag.String("tts-addr", "localhost:9999", "TTS TCP/HTTP addr")
 	bargeInRMS := flag.Int("barge-in-rms", 800, "barge-in VAD RMS 阈值（PCM16 幅度，800 ≈ 清晰人声）")
 	flag.Parse()
+
+	// 测试环境 nsbc-web 常用自签/过期证书：显式 NSBC_TLS_VERIFY=false 才关闭校验（默认严格校验）
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("NSBC_TLS_VERIFY")), "false") {
+		nsbc_sdk.SetSSLVerify(false)
+		slog.Warn("NSBC TLS verify disabled by NSBC_TLS_VERIFY=false")
+	}
 
 	// =========================================================================
 	// 定位 yaml: AGENT_CONFIG env 优先 → exe 同目录 agent.yaml → cwd agent.yaml
@@ -194,6 +202,9 @@ func main() {
 		os.Exit(1)
 	}
 	defer pool.Close()
+
+	// 话单分区后台维护：预建未来分区 + 清理超期分区（每 6 小时）
+	go pg.RunCallPartitionMaintenance(ctx, pool)
 
 	// =========================================================================
 	// 2. TenantManager — 租户级配置 + 热更新
@@ -328,7 +339,6 @@ func main() {
 		lineMgr = m
 		slog.Info("line group manager ready", "tenant", tid, "groups", len(lgConfigs))
 	}
-	_ = lineMgr
 
 	// =========================================================================
 	// 7. Auth + Admin API
@@ -340,6 +350,8 @@ func main() {
 	badcaseRepo := pg.NewBadcaseRepo(pool)
 	sessionEventRepo := pg.NewSessionEventRepo(pool)
 	sessionRepo := pg.NewSessionRepo(pool)
+	numberRepo := pg.NewNumberRepo(pool)
+	callLogRepo := pg.NewCallLogRepo(pool) // 逐轮对话（call_logs）
 
 	svcs := &admin.Services{
 		Auth:          authSvc,
@@ -349,6 +361,8 @@ func main() {
 		SessionMgr:    sessMgr,
 		BadcaseRepo:   badcaseRepo,
 		PgPool:        pool, // 51 张表 PG CRUD 路由
+		// 录音根目录（nsbcd recording.path）— 通话记录详情播放/切片用
+		RecordingDir: env("RECORDING_DIR", "/var/lib/nsbc/recordings"),
 		// BadcaseAggregate — 包装 pg.BadcaseRepo.AggregateByType，返回 []map 供 admin.go JSON 直出
 		BadcaseAggregate: func(ctx context.Context, tenantID string, since time.Duration) ([]map[string]any, error) {
 			items, err := badcaseRepo.AggregateByType(ctx, tenantID, since)
@@ -387,6 +401,11 @@ func main() {
 				"tenants":   tm.ListTenantIDs(),
 			}
 		},
+	}
+
+	// 线路组管理器 → 外呼任务（并发硬控 + 出局 route_group）
+	if lineMgr != nil {
+		svcs.LineMgr = lineMgr
 	}
 
 	// === 注入 NSBC 中继管理代理（配了 NSBC_BASE + NSBC_EXT_KEY 才启用）===
@@ -631,6 +650,8 @@ func main() {
 						Leg:       legPtr,
 						Data:      data,
 					})
+					// 逐轮对话：同一批事件里抽出 user / bot 消息写 call_logs
+					callLogRepo.HandleTurn(ctx, sessID, tenantID, callID, seq, eventType, data)
 				},
 
 				// --- agent_sessions 主表生命周期 ---
@@ -665,6 +686,12 @@ func main() {
 						Status:      "listening",
 						StartAt:     sess.StartTime,
 					})
+					// 会话建立即代表已接通：号码池 dialing → connected（未接回收不会误杀这通）
+					if numberRepo != nil && sess.CallID != "" {
+						actx, acancel := context.WithTimeout(context.Background(), 2*time.Second)
+						defer acancel()
+						_ = numberRepo.MarkAnsweredByCallID(actx, sess.CallID)
+					}
 				},
 				OnSessionFinish: func(ctx context.Context, sess *session.SessionContext, terminationReason string) {
 					if sessionRepo == nil {
@@ -679,6 +706,28 @@ func main() {
 						TerminationReason: terminationReason,
 						TransferredTo:     sess.TransferDest,
 					})
+					if sess.CallID == "" {
+						return
+					}
+					// 释放外呼拨号时占用的线路组并发槽（幂等；未占用时无副作用）
+					campaign.ReleaseCall(sess.CallID)
+					// 通话结果回写号码池：接通状态 / 通话时长 / 最终意向 —— 任务统计靠这条链路
+					if numberRepo == nil {
+						return
+					}
+					durMs := int64(0)
+					if !sess.StartTime.IsZero() {
+						durMs = time.Since(sess.StartTime).Milliseconds()
+					}
+					wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer wcancel()
+					n, werr := numberRepo.FinishByCallID(wctx, sess.CallID, durMs, sess.CurrentSkill, sess.IntentLevel)
+					if werr != nil {
+						slog.Warn("number record writeback failed", "call_id", sess.CallID, "err", werr)
+					} else if n == 0 {
+						// 呼入通话不走任务号码池；外呼出现这条日志说明 call_id 与拨号时不一致，需要排查
+						slog.Warn("number record writeback matched nothing", "call_id", sess.CallID)
+					}
 				},
 			}
 			return deps
@@ -715,6 +764,20 @@ func main() {
 				}
 				slog.Debug("route tenant fallback", "orig", orig, "to", to)
 				return "default-tenant"
+			},
+
+			// OnCDR — 通话结束话单：rec_path 回填 agent_sessions，供通话记录详情播放
+			OnCDR: func(ctx context.Context, callID, recPath string, durationSec int64, disposition string) {
+				if sessionRepo == nil || recPath == "" {
+					return
+				}
+				wctx, wcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer wcancel()
+				if err := sessionRepo.SetRecording(wctx, callID, recPath, durationSec*1000); err != nil {
+					slog.Warn("recording path writeback failed", "call_id", callID, "rec", recPath, "err", err)
+					return
+				}
+				slog.Info("recording path saved", "call_id", callID, "rec", recPath, "dur_s", durationSec, "disp", disposition)
 			},
 		})
 

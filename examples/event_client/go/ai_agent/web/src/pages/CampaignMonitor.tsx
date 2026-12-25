@@ -34,17 +34,21 @@ import {
   PlayCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SettingOutlined,
   StopOutlined,
   UndoOutlined,
 } from '@ant-design/icons'
 import dayjs, { type Dayjs } from 'dayjs'
 import { api, qs, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
+import { CUSTOMER_TAG_OPTIONS, customerTagMeta } from '../lib/customerTags'
 import type {
   CampaignNumber,
   CampaignPoolStats,
   CampaignRuntime,
   CampaignTask,
+  CampaignTimeWindow,
+  DialSettings,
   PageResult,
 } from '../lib/types'
 
@@ -142,8 +146,11 @@ const POOL_TABS = [
   { key: '', label: '全部' },
   { key: 'pending', label: '待拨' },
   { key: 'dialing', label: '拨打中' },
-  { key: 'success', label: '成功' },
+  { key: 'connected', label: '通话中' },
+  { key: 'success', label: '已接通' },
+  { key: 'no_answer', label: '未接听' },
   { key: 'failed', label: '失败' },
+  { key: 'skipped', label: '频次跳过' },
   { key: 'dnc', label: '黑名单' },
 ]
 
@@ -175,13 +182,17 @@ const STATUS_COLOR: Record<string, string> = {
   failed: 'red',
 }
 
+/** 客户分类标签由 lib/customerTags 统一维护（客户库页面共用） */
+
 const NUM_STATUS_META: Record<string, { label: string; color: string }> = {
   pending: { label: '待拨', color: 'blue' },
   dialing: { label: '拨打中', color: 'gold' },
-  success: { label: '成功', color: 'green' },
-  done: { label: '成功', color: 'green' },
-  connected: { label: '成功', color: 'green' },
+  connected: { label: '通话中', color: 'cyan' },
+  success: { label: '已接通', color: 'green' },
+  done: { label: '已接通', color: 'green' },
+  no_answer: { label: '未接听', color: 'orange' },
   failed: { label: '失败', color: 'red' },
+  skipped: { label: '频次跳过', color: 'default' },
   dnc: { label: '黑名单', color: 'default' },
   do_not_call: { label: '黑名单', color: 'default' },
 }
@@ -209,19 +220,24 @@ function numColor(s?: string | null): string {
   return (s && NUM_STATUS_META[s]?.color) || 'default'
 }
 
-/** 进度 = (成功 + 失败 + 黑名单) / 号码总量 */
+/** 进度 = (成功 + 失败 + 黑名单 + 跳过) / 号码总量 */
 function progressOf(t: CampaignTask): number {
   const total = Number(t.pool_total) || 0
   if (!total) return 0
-  const done = (Number(t.pool_success) || 0) + (Number(t.pool_failed) || 0) + (Number(t.pool_dnc) || 0)
+  const done =
+    (Number(t.pool_success) || 0) +
+    (Number(t.pool_failed) || 0) +
+    (Number(t.pool_dnc) || 0) +
+    (Number(t.pool_skipped) || 0)
   return Math.min(100, Math.round((done * 100) / total))
 }
 
-/** 接通率 = 成功 / 号码总量 */
+/** 接通率 = 真正接通的号码 / 号码总量（未接通不计数） */
 function answerRate(t: CampaignTask): number {
   const total = Number(t.pool_total) || 0
   if (!total) return 0
-  return ((Number(t.pool_success) || 0) * 100) / total
+  const answered = Number(t.pool_answered) || Number(t.pool_success) || 0
+  return (answered * 100) / total
 }
 
 function rateColor(rate: number): string {
@@ -235,6 +251,14 @@ function errText(e: unknown): string {
   if (e instanceof Error) return e.message
   if (typeof e === 'string') return e
   return String(e)
+}
+
+/** 任务的可拨时段文案：多时段优先，其次旧的单时间窗，都没有即全天 */
+function windowsText(t: CampaignTask): string {
+  const wins = t.time_windows || []
+  if (wins.length) return wins.map((w) => `${w.start}-${w.end}`).join('、')
+  if (t.time_window_start && t.time_window_end) return `${t.time_window_start}-${t.time_window_end}`
+  return '全天'
 }
 
 /** "HH:mm" -> Dayjs（后端时间窗字段就是这种格式） */
@@ -260,6 +284,12 @@ function fmtDT(v?: string | null): string {
 /* 向导表单模型                                                        */
 /* ------------------------------------------------------------------ */
 
+/** 向导里的单个时段（TimePicker 的空值用 null 表示） */
+interface WizardWindow {
+  start: Dayjs | null
+  end: Dayjs | null
+}
+
 interface WizardForm {
   name: string
   display_name: string
@@ -272,11 +302,14 @@ interface WizardForm {
   number_group_id: string
   import_group_now: boolean
   csv: string
-  time_window_start: Dayjs | null
-  time_window_end: Dayjs | null
+  time_windows: WizardWindow[]
   scheduled_at: Dayjs | null
   retry_max_attempts: number
   retry_intervals_min: string
+  dedup_days: number
+  daily_call_limit: number | null
+  dnc_on_refuse: boolean
+  caller_pool_text: string
 }
 
 const EMPTY_WIZARD: WizardForm = {
@@ -291,11 +324,32 @@ const EMPTY_WIZARD: WizardForm = {
   number_group_id: '',
   import_group_now: false,
   csv: '',
-  time_window_start: null,
-  time_window_end: null,
+  time_windows: [],
   scheduled_at: null,
   retry_max_attempts: 3,
   retry_intervals_min: '5,30,120',
+  dedup_days: 0,
+  daily_call_limit: null,
+  dnc_on_refuse: true,
+  caller_pool_text: '',
+}
+
+/** 某个 HH:mm 的 Dayjs（dayjs 的日期部分无关紧要，只取时分） */
+function hm(hour: number, minute: number): Dayjs {
+  return dayjs().hour(hour).minute(minute).second(0).millisecond(0)
+}
+
+/** 新建任务默认作息：上午 + 下午（中间为午休） */
+function defaultWindows(): WizardWindow[] {
+  return [
+    { start: hm(9, 0), end: hm(12, 0) },
+    { start: hm(13, 30), end: hm(18, 0) },
+  ]
+}
+
+/** 每次打开向导都拿一份全新的默认值，避免共享数组被改 */
+function makeEmptyWizard(): WizardForm {
+  return { ...EMPTY_WIZARD, time_windows: defaultWindows() }
 }
 
 /** 向导/表单里的字段标签 */
@@ -346,7 +400,13 @@ export default function CampaignMonitor() {
   const [wizardStep, setWizardStep] = useState(0)
   const [saving, setSaving] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
-  const [wf, setWf] = useState<WizardForm>(EMPTY_WIZARD)
+  const [wf, setWf] = useState<WizardForm>(makeEmptyWizard)
+
+  /* ---------------- 频次设置（租户级） ---------------- */
+  const [dialSettings, setDialSettings] = useState<DialSettings | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsSaving, setSettingsSaving] = useState(false)
+  const [settingsForm, setSettingsForm] = useState({ daily_call_limit: 1, default_dedup_days: 0 })
 
   /* ---------------- 详情抽屉 ---------------- */
   const [detailOpen, setDetailOpen] = useState(false)
@@ -360,6 +420,7 @@ export default function CampaignMonitor() {
   const [numPage, setNumPage] = useState(1)
   const [numPageSize, setNumPageSize] = useState(20)
   const [numStatus, setNumStatus] = useState('')
+  const [numTag, setNumTag] = useState('')
   const [numKeyword, setNumKeyword] = useState('')
   const [numKeywordInput, setNumKeywordInput] = useState('')
   const [numLoading, setNumLoading] = useState(false)
@@ -368,6 +429,26 @@ export default function CampaignMonitor() {
 
   const setField = <K extends keyof WizardForm>(key: K, value: WizardForm[K]) => {
     setWf((prev) => Object.assign({}, prev, { [key]: value }))
+  }
+
+  /** 修改第 idx 个时段的开始/结束 */
+  const patchWindow = (idx: number, key: 'start' | 'end', value: Dayjs | null) => {
+    setWf((prev) => ({
+      ...prev,
+      time_windows: prev.time_windows.map((w, i) => (i === idx ? { ...w, [key]: value } : w)),
+    }))
+  }
+
+  const addWindow = () => {
+    setWf((prev) =>
+      prev.time_windows.length >= 8
+        ? prev
+        : { ...prev, time_windows: [...prev.time_windows, { start: null, end: null }] },
+    )
+  }
+
+  const removeWindow = (idx: number) => {
+    setWf((prev) => ({ ...prev, time_windows: prev.time_windows.filter((_, i) => i !== idx) }))
   }
 
   /* ---------------------------- 加载 ---------------------------- */
@@ -386,6 +467,44 @@ export default function CampaignMonitor() {
       message.error(`加载下拉数据失败：${errText(e)}`)
     }
   }, [base, message])
+
+  /** 租户频次策略：向导新建时预填去重天数，设置弹窗里可改 */
+  const loadSettings = useCallback(async () => {
+    if (!base) return
+    try {
+      const s = await api.get<DialSettings>(`${base}/settings`)
+      setDialSettings(s)
+    } catch {
+      setDialSettings(null)
+    }
+  }, [base])
+
+  useEffect(() => {
+    void loadSettings()
+  }, [loadSettings])
+
+  const openSettings = () => {
+    setSettingsForm({
+      daily_call_limit: Number(dialSettings?.daily_call_limit ?? 1),
+      default_dedup_days: Number(dialSettings?.default_dedup_days ?? 0),
+    })
+    setSettingsOpen(true)
+  }
+
+  const saveSettings = async () => {
+    if (!base) return
+    setSettingsSaving(true)
+    try {
+      const s = await api.put<DialSettings>(`${base}/settings`, settingsForm)
+      setDialSettings(s)
+      setSettingsOpen(false)
+      message.success('频次设置已保存（重启任务后生效）')
+    } catch (e) {
+      message.error(`保存失败：${errText(e)}`)
+    } finally {
+      setSettingsSaving(false)
+    }
+  }
 
   /** silent=true 用于 3s 轮询，不切换 loading、不弹错误（避免刷屏） */
   const loadTasks = useCallback(
@@ -470,6 +589,7 @@ export default function CampaignMonitor() {
         const r = await api.get<PageResult<CampaignNumber>>(
           `${base}/tasks/${encodeURIComponent(detailId)}/numbers${qs({
             status: numStatus,
+            tag: numTag,
             keyword: numKeyword,
             page: numPage,
             page_size: numPageSize,
@@ -483,7 +603,7 @@ export default function CampaignMonitor() {
         if (!silent) setNumLoading(false)
       }
     },
-    [base, detailId, numStatus, numKeyword, numPage, numPageSize, message],
+    [base, detailId, numStatus, numTag, numKeyword, numPage, numPageSize, message],
   )
 
   const openDetail = (t: CampaignTask) => {
@@ -494,6 +614,7 @@ export default function CampaignMonitor() {
     setNumTotal(0)
     setNumPage(1)
     setNumStatus('')
+    setNumTag('')
     setNumKeyword('')
     setNumKeywordInput('')
     setImportGroupId('')
@@ -638,7 +759,8 @@ export default function CampaignMonitor() {
 
   const openCreate = () => {
     setEditingId(null)
-    setWf(EMPTY_WIZARD)
+    // 新建任务按租户频次策略预填去重天数（仍可在向导里改）
+    setWf({ ...makeEmptyWizard(), dedup_days: Number(dialSettings?.default_dedup_days ?? 0) })
     setWizardStep(0)
     setWizardOpen(true)
   }
@@ -650,6 +772,14 @@ export default function CampaignMonitor() {
         `${base}/tasks/${encodeURIComponent(t.campaign_id)}`,
       )
       const full: CampaignTask = 'task' in r ? r.task : r
+      // 多时段优先；老数据只有单时间窗时也映射成一条时段，避免编辑后被清空
+      const wins: WizardWindow[] = (full.time_windows || []).map((w) => ({
+        start: parseHM(w.start),
+        end: parseHM(w.end),
+      }))
+      if (!wins.length && (full.time_window_start || full.time_window_end)) {
+        wins.push({ start: parseHM(full.time_window_start), end: parseHM(full.time_window_end) })
+      }
       setEditingId(full.campaign_id || t.campaign_id)
       setWf({
         name: full.name || '',
@@ -663,11 +793,14 @@ export default function CampaignMonitor() {
         number_group_id: full.number_group_id || '',
         import_group_now: false,
         csv: '',
-        time_window_start: parseHM(full.time_window_start),
-        time_window_end: parseHM(full.time_window_end),
+        time_windows: wins,
         scheduled_at: parseDT(full.scheduled_at),
         retry_max_attempts: Number(full.retry_max_attempts) || 0,
         retry_intervals_min: full.retry_intervals_min || '',
+        dedup_days: Number(full.dedup_days) || 0,
+        daily_call_limit: full.daily_call_limit == null ? null : Number(full.daily_call_limit),
+        dnc_on_refuse: full.dnc_on_refuse !== false,
+        caller_pool_text: (full.caller_id_pool || []).join('\n'),
       })
       setWizardStep(0)
       setWizardOpen(true)
@@ -710,9 +843,21 @@ export default function CampaignMonitor() {
 
   const submitWizard = async () => {
     if (!base) return
-    if (!!wf.time_window_start !== !!wf.time_window_end) {
-      message.error('时间窗需成对填写（开始与结束）')
-      return
+    // 时段：空行忽略；必须成对；起止不能相同（否则等于全天）
+    const windows: CampaignTimeWindow[] = []
+    for (const w of wf.time_windows) {
+      if (!w.start && !w.end) continue
+      if (!w.start || !w.end) {
+        message.error('时段需成对填写（开始与结束）')
+        return
+      }
+      const start = w.start.format('HH:mm')
+      const end = w.end.format('HH:mm')
+      if (start === end) {
+        message.error(`时段开始与结束不能相同（${start}）`)
+        return
+      }
+      windows.push({ start, end })
     }
     const intervals = wf.retry_intervals_min.trim()
     if (intervals && !/^\d+(\s*,\s*\d+)*$/.test(intervals)) {
@@ -728,12 +873,21 @@ export default function CampaignMonitor() {
       number_group_id: wf.number_group_id,
       concurrent_limit: Number(wf.concurrent_limit) || 10,
       caller_id: wf.caller_id.trim(),
-      time_window_start: wf.time_window_start ? wf.time_window_start.format('HH:mm') : '',
-      time_window_end: wf.time_window_end ? wf.time_window_end.format('HH:mm') : '',
+      // 旧单时间窗字段同步第一段，兼容呼叫任务页与旧接口
+      time_window_start: windows[0]?.start || '',
+      time_window_end: windows[0]?.end || '',
+      time_windows: windows,
       voicemail_strategy: wf.voicemail_strategy,
       dnc_enabled: !!wf.dnc_enabled,
       retry_max_attempts: Number(wf.retry_max_attempts) || 0,
       retry_intervals_min: intervals,
+      dedup_days: Number(wf.dedup_days) || 0,
+      daily_call_limit: wf.daily_call_limit == null ? null : Number(wf.daily_call_limit),
+      dnc_on_refuse: !!wf.dnc_on_refuse,
+      caller_id_pool: wf.caller_pool_text
+        .split(/[\s,，;；]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
       scheduled_at: wf.scheduled_at ? wf.scheduled_at.format('YYYY-MM-DDTHH:mm') : '',
     }
 
@@ -911,11 +1065,7 @@ export default function CampaignMonitor() {
       align: 'center',
       render: (_v, r) => (
         <div style={{ fontSize: 11 }}>
-          <span className="mono">
-            {r.task.time_window_start && r.task.time_window_end
-              ? `${r.task.time_window_start}-${r.task.time_window_end}`
-              : '全天'}
-          </span>
+          <span className="mono">{windowsText(r.task)}</span>
           {r.task.scheduled_at ? (
             <div style={{ fontSize: 10, color: '#8c8c8c' }}>定时 {fmtDT(r.task.scheduled_at)}</div>
           ) : null}
@@ -996,6 +1146,16 @@ export default function CampaignMonitor() {
       render: (_v, r) => <span style={{ fontSize: 12 }}>{r.name || '-'}</span>,
     },
     {
+      title: '客户分类',
+      key: 'customer_tag',
+      width: 100,
+      render: (_v, r) => {
+        const meta = customerTagMeta(r.customer_tag)
+        if (!meta) return <span style={{ color: '#cbd5e1' }}>-</span>
+        return <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>
+      },
+    },
+    {
       title: '状态',
       key: 'status',
       width: 92,
@@ -1018,6 +1178,17 @@ export default function CampaignMonitor() {
       key: 'last_result',
       render: (_v, r) => (
         <span style={{ fontSize: 11, color: '#8c8c8c' }}>{r.last_result || '-'}</span>
+      ),
+    },
+    {
+      title: '通话时长',
+      key: 'duration',
+      width: 88,
+      align: 'center',
+      render: (_v, r) => (
+        <span className="mono" style={{ fontSize: 11 }}>
+          {r.duration_ms > 0 ? `${Math.round(r.duration_ms / 1000)}s` : '-'}
+        </span>
       ),
     },
   ]
@@ -1135,6 +1306,9 @@ export default function CampaignMonitor() {
           />
           <Button icon={<ReloadOutlined />} loading={refreshing} onClick={() => void reload()}>
             刷新
+          </Button>
+          <Button icon={<SettingOutlined />} onClick={openSettings}>
+            频次设置
           </Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
             新建外呼任务
@@ -1267,7 +1441,7 @@ export default function CampaignMonitor() {
               description={
                 <span>
                   尾随 app 由服务端环境变量 <span className="mono">AI_OUTBOUND_APP</span> 控制，当前：
-                  <span className="mono">{options.outbound_app || '&park'}</span>
+                  <span className="mono">{options.outbound_app || '&ai'}</span>
                 </span>
               }
             />
@@ -1382,29 +1556,52 @@ export default function CampaignMonitor() {
         {wizardStep === 3 ? (
           <>
             <Row gutter={12}>
-              <Col span={12}>
-                <Field label="允许拨打时间窗（开始）">
-                  <TimePicker
-                    style={{ width: '100%' }}
-                    format="HH:mm"
-                    value={wf.time_window_start}
-                    onChange={(v) => setField('time_window_start', v)}
-                    placeholder="留空=全天可拨"
-                  />
-                </Field>
-              </Col>
-              <Col span={12}>
+              <Col span={24}>
                 <Field
-                  label="允许拨打时间窗（结束）"
-                  hint="留空=全天可拨；开始>结束表示跨夜（如 22:00-06:00）"
+                  label="允许拨打时段"
+                  hint="可配置多段，段与段之间即休息时间（如上午 09:00-12:00、下午 13:30-18:00）；全部留空表示全天可拨"
                 >
-                  <TimePicker
-                    style={{ width: '100%' }}
-                    format="HH:mm"
-                    value={wf.time_window_end}
-                    onChange={(v) => setField('time_window_end', v)}
-                    placeholder="留空=全天可拨"
-                  />
+                  <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                    {wf.time_windows.length === 0 ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        未配置时段：全天可拨
+                      </Typography.Text>
+                    ) : null}
+                    {wf.time_windows.map((w, i) => (
+                      <Space key={i} size={8} wrap>
+                        <TimePicker
+                          style={{ width: 132 }}
+                          format="HH:mm"
+                          value={w.start}
+                          onChange={(v) => patchWindow(i, 'start', v)}
+                          placeholder="开始"
+                        />
+                        <span style={{ color: '#94a3b8' }}>—</span>
+                        <TimePicker
+                          style={{ width: 132 }}
+                          format="HH:mm"
+                          value={w.end}
+                          onChange={(v) => patchWindow(i, 'end', v)}
+                          placeholder="结束"
+                        />
+                        <Button
+                          size="small"
+                          danger
+                          type="text"
+                          icon={<DeleteOutlined />}
+                          onClick={() => removeWindow(i)}
+                        />
+                      </Space>
+                    ))}
+                    <Button
+                      size="small"
+                      icon={<PlusOutlined />}
+                      onClick={addWindow}
+                      disabled={wf.time_windows.length >= 8}
+                    >
+                      新增时段
+                    </Button>
+                  </Space>
                 </Field>
               </Col>
               <Col span={12}>
@@ -1438,6 +1635,60 @@ export default function CampaignMonitor() {
                   />
                 </Field>
               </Col>
+              <Col span={12}>
+                <Field
+                  label="频次控制（天）"
+                  hint="同一号码 N 天内被其它任务拨过则跳过，0 = 不限制（防骚扰）"
+                >
+                  <InputNumber
+                    style={{ width: '100%' }}
+                    min={0}
+                    max={365}
+                    value={wf.dedup_days}
+                    onChange={(v) => setField('dedup_days', Number(v) || 0)}
+                  />
+                </Field>
+              </Col>
+              <Col span={12}>
+                <Field
+                  label="主叫号码池（可选）"
+                  hint="每行一个号码，按顺序轮换，降低单号被标记风险；留空用上方主叫号码"
+                >
+                  <Input.TextArea
+                    rows={3}
+                    className="mono"
+                    placeholder={'4001234567\n4001234568'}
+                    value={wf.caller_pool_text}
+                    onChange={(e) => setField('caller_pool_text', e.target.value)}
+                  />
+                </Field>
+              </Col>
+              <Col span={12}>
+                <Field
+                  label="单号码每日呼叫上限"
+                  hint="同一号码本平台每天最多被拨打几次（含重试），留空用平台默认值"
+                >
+                  <InputNumber
+                    style={{ width: '100%' }}
+                    min={0}
+                    max={50}
+                    value={wf.daily_call_limit}
+                    placeholder="留空 = 平台默认（默认 1 次/天）"
+                    onChange={(v) => setField('daily_call_limit', v == null ? null : Number(v))}
+                  />
+                </Field>
+              </Col>
+              <Col span={12}>
+                <Field
+                  label="明确拒绝自动加黑"
+                  hint="客户在通话中明确拒绝时，自动把号码加入 DNC 名单，后续任务不再拨打"
+                >
+                  <Switch
+                    checked={wf.dnc_on_refuse}
+                    onChange={(v) => setField('dnc_on_refuse', v)}
+                  />
+                </Field>
+              </Col>
             </Row>
             <Alert
               type="info"
@@ -1448,6 +1699,58 @@ export default function CampaignMonitor() {
             />
           </>
         ) : null}
+      </Modal>
+
+      {/* ---------- 频次设置（租户级，网页配置） ---------- */}
+      <Modal
+        open={settingsOpen}
+        onCancel={() => setSettingsOpen(false)}
+        onOk={() => void saveSettings()}
+        confirmLoading={settingsSaving}
+        title="频次设置"
+        okText="保存"
+        cancelText="取消"
+        width={460}
+      >
+        <Space direction="vertical" size={14} style={{ width: '100%', paddingTop: 8 }}>
+          <div>
+            <div style={{ fontSize: 13, marginBottom: 6 }}>单号码每日呼叫上限</div>
+            <InputNumber
+              style={{ width: '100%' }}
+              min={0}
+              max={50}
+              value={settingsForm.daily_call_limit}
+              onChange={(v) =>
+                setSettingsForm((prev) => ({ ...prev, daily_call_limit: Number(v) || 0 }))
+              }
+            />
+            <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 4 }}>
+              同一号码在本平台每天最多被拨打几次（含重试）；0 = 不限制。任务里显式填了上限时以任务为准。
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: 13, marginBottom: 6 }}>新建任务默认去重天数</div>
+            <InputNumber
+              style={{ width: '100%' }}
+              min={0}
+              max={365}
+              value={settingsForm.default_dedup_days}
+              onChange={(v) =>
+                setSettingsForm((prev) => ({ ...prev, default_dedup_days: Number(v) || 0 }))
+              }
+            />
+            <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 4 }}>
+              仅用于新建任务时预填“频次控制（天）”，不会改动已有任务。
+            </div>
+          </div>
+          <Alert
+            type="info"
+            showIcon
+            style={{ fontSize: 12 }}
+            message="对运行中的任务不追溯"
+            description="已启动的任务沿用启动时的策略，保存后请暂停再启动任务生效。"
+          />
+        </Space>
       </Modal>
 
       {/* ---------- 详情抽屉 ---------- */}
@@ -1521,10 +1824,38 @@ export default function CampaignMonitor() {
           </Col>
           <Col span={6}>
             <Statistic
-              title="失败"
+              title="失败/未接"
               value={failedLive}
               valueStyle={{ fontSize: 18, color: '#ff4d4f' }}
             />
+          </Col>
+        </Row>
+
+        {/* 通话质量与意向分布（话单回写结果） */}
+        <Row gutter={8} style={{ marginBottom: 10, fontSize: 12 }}>
+          <Col span={8}>
+            <span style={{ color: '#64748b' }}>平均通话时长：</span>
+            <span className="mono">
+              {detailPool && Number(detailPool.avg_duration_ms) > 0
+                ? `${Math.round(Number(detailPool.avg_duration_ms) / 1000)} 秒`
+                : '—'}
+            </span>
+            <span style={{ color: '#94a3b8', marginLeft: 8 }}>
+              已接通 {detailPool ? Number(detailPool.answered) || 0 : 0} / 明确拒绝{' '}
+              {detailPool ? Number(detailPool.refused) || 0 : 0} / 跳过{' '}
+              {detailPool ? Number(detailPool.skipped) || 0 : 0}
+            </span>
+          </Col>
+          <Col span={16} style={{ textAlign: 'right' }}>
+            <span style={{ color: '#64748b', marginRight: 6 }}>意向分布：</span>
+            {(['A', 'B', 'C', 'D', 'E'] as const).map((k) => {
+              const v = detailPool ? Number(detailPool[`intent_${k.toLowerCase()}` as keyof CampaignPoolStats]) || 0 : 0
+              return (
+                <Tag key={k} color={v > 0 ? 'green' : 'default'} style={{ marginInlineEnd: 4 }}>
+                  {k} {v}
+                </Tag>
+              )
+            })}
           </Col>
         </Row>
 
@@ -1554,6 +1885,17 @@ export default function CampaignMonitor() {
         />
 
         <Space wrap style={{ marginBottom: 10 }}>
+          <Select
+            allowClear
+            style={{ width: 150 }}
+            placeholder="客户分类"
+            value={numTag || undefined}
+            onChange={(v) => {
+              setNumTag(v || '')
+              setNumPage(1)
+            }}
+            options={CUSTOMER_TAG_OPTIONS}
+          />
           <Input.Search
             allowClear
             placeholder="号码 / 姓名"

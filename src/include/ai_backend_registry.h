@@ -76,6 +76,8 @@ typedef int     (*ai_fp_set_producer_t)(void *call_key, int producer);
 typedef size_t  (*ai_fp_get_rx_audio_t)(void *call_key, uint8_t *out_buf, size_t out_max_len);
 typedef int     (*ai_fp_send_tx_audio_t)(void *call_key, const uint8_t *data, size_t len, int format);
 typedef int     (*ai_fp_request_transfer_t)(void *call_key, const char *dest);
+/* 外呼转 AI：把已接通的单腿 originate 呼叫挂到 AI 会话上（可选，模块未提供则返回 NOENT）*/
+typedef int     (*ai_fp_attach_call_t)(void *call_key, const char *backend);
 
 /* mod_ai_dialog.so 的 ai_init 里调这个注册真实实现 */
 typedef struct {
@@ -83,6 +85,9 @@ typedef struct {
     ai_fp_get_rx_audio_t      get_rx_audio;
     ai_fp_send_tx_audio_t     send_tx_audio;
     ai_fp_request_transfer_t  request_transfer;
+    /* 可选：为单腿外呼（originate &ai）创建 AI 会话。
+     * 为空时 ai_attach_call 返回 NSBC_NOENT，外呼尾部 &ai 会因 attach 失败而挂断。 */
+    ai_fp_attach_call_t       attach;
 } ai_passthrough_fns_t;
 
 int ai_passthrough_register_fns(const ai_passthrough_fns_t *fns);
@@ -99,6 +104,12 @@ int ai_passthrough_available(void);   /* 1=模块已加载 0=未加载 */
  * dest:      目标分机号或完整 SIP URI，最长 256 字节，可见 ASCII
  * 返回：     NSBC_OK=设置成功；NSBC_NOENT=call_key 没 session 或模块未加载；NSBC_INVAL=dest 非法 */
 int  ai_request_transfer(void *call_key, const char *dest);
+
+/* 外呼转 AI：originate 尾部 &ai / &ai(<backend>) 在 B 腿接通后调用。
+ * call_key:  b2b_call_t*（不透明指针）
+ * backend:   ai_backends.name，NULL/空串 = 用 Go agent 默认后端
+ * 返回：NSBC_OK=会话已创建；NSBC_NOENT=模块未加载/未注册 attach；其他=失败 */
+int  ai_attach_call(void *call_key, const char *backend);
 
 /* REQ-AI-MEDIA-001：Pass-through 公共 API —— AI 模块做媒体管道，ASR/LLM/TTS 交给外部第三方 AI
  *

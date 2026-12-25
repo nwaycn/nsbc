@@ -35,6 +35,19 @@ type RetryPolicy struct {
 	IntervalsMin []int `json:"intervals_min"` // [5,30,120] 第 n 次重试的间隔（分钟）
 }
 
+// TimeWindow 单个可拨时段（本地时间 HH:MM，[start,end)）
+// 多个时段之间即为休息时间（如 09:00-12:00 + 13:30-18:00 → 午休 12:00-13:30 不外呼）
+type TimeWindow struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+// DialPolicy 频次策略（取号前统一执行，命中即标 skipped）
+type DialPolicy struct {
+	DedupDays  int `json:"dedup_days"`  // 跨任务去重：同号码 N 天内被别的任务拨过 → 跳过
+	DailyLimit int `json:"daily_limit"` // 单号码每日上限（含重试次数），0 = 不限
+}
+
 // CampaignConfig 任务运行配置（由 admin 层从 DB 行构建）
 type CampaignConfig struct {
 	CampaignID      string `json:"campaign_id"`
@@ -47,10 +60,17 @@ type CampaignConfig struct {
 	CallerID        string `json:"caller_id"`
 	Status          string `json:"status"` // draft|scheduled|running|paused|finished|failed
 	// 时间窗（本地时间 HH:MM；任一为空 = 不限时段）
-	TimeWindowStart string      `json:"time_window_start"`
-	TimeWindowEnd   string      `json:"time_window_end"`
-	DNCEnabled      bool        `json:"dnc_enabled"`
-	RetryPolicy     RetryPolicy `json:"retry_policy"`
+	// TimeWindows 非空时优先于 TimeWindowStart/End（多时段作息，含午休）
+	TimeWindows     []TimeWindow `json:"time_windows"`
+	TimeWindowStart string       `json:"time_window_start"`
+	TimeWindowEnd   string       `json:"time_window_end"`
+	// DedupDays 频次控制：同一号码 N 天内被别的任务拨过就跳过（0 = 不限）
+	DedupDays   int         `json:"dedup_days"`
+	Policy      DialPolicy  `json:"policy"`
+	DNCEnabled  bool        `json:"dnc_enabled"`
+	RetryPolicy RetryPolicy `json:"retry_policy"`
+	// CallerIDs 主叫号码池：按顺序轮换，降低单号被标记风险；为空则用 CallerID
+	CallerIDs []string `json:"caller_id_pool"`
 }
 
 // NumberRecord 号码池中的一行
@@ -59,9 +79,11 @@ type NumberRecord struct {
 	CampaignID string `json:"campaign_id"`
 	Phone      string `json:"phone"`
 	Name       string `json:"name"`
-	Status     string `json:"status"` // pending|dialing|connected|failed|completed|dnc
+	Status     string `json:"status"` // pending|dialing|connected|success|no_answer|failed|skipped|dnc
 	Attempt    int    `json:"attempt"`
 	LastResult string `json:"last_result"`
+	CallID     string `json:"call_id"`   // 最近一次外呼的 NSBC call_id
+	CallerID   string `json:"caller_id"` // 本次使用的主叫（号码池轮换结果，不落库）
 }
 
 // Stats 运行态统计快照
@@ -84,8 +106,9 @@ type LineGroupAcquirer interface {
 	PickRouteGroup(phone, scenarioLineGroup string) (string, error)
 }
 
-// DialFn 单号码外呼函数（admin 层注入 → POST /ext/v1/originate）
-type DialFn func(ctx context.Context, campaign *CampaignConfig, record *NumberRecord) error
+// DialFn 单号码外呼函数（admin 层注入 → POST /ext/v1/originate）。
+// 返回 call_id 用于把后续通话结果（接通/时长/意向）回写到号码池。
+type DialFn func(ctx context.Context, campaign *CampaignConfig, record *NumberRecord) (callID string, err error)
 
 // StatsSink 统计上报（每 3s 一次 + 结束时一次）
 type StatsSink func(stats Stats)
@@ -96,9 +119,16 @@ type FinishHook func(campaignID string, stats Stats)
 // NumberSource 号码池接口（pg.NumberRepo 实现）
 type NumberSource interface {
 	// FetchPending 原子取出并置为 dialing（SELECT ... FOR UPDATE SKIP LOCKED）
-	FetchPending(ctx context.Context, campaignID string, limit int) ([]NumberRecord, error)
-	// MarkResult 标记最终结果（success/failed）
-	MarkResult(ctx context.Context, recordID int64, status, result string) error
+	// policy 非零时先把命中频次策略的号码标 skipped，再取号
+	FetchPending(ctx context.Context, campaignID string, limit int, policy DialPolicy) ([]NumberRecord, error)
+	// LogAttempt 记录一次成功拨出的通话尝试（单号码每日频次计数依据）
+	LogAttempt(ctx context.Context, campaignID, phone, callID string) error
+	// FetchStaleDialing 拨出后超过 olderThan 仍未接通的号码（未接听重呼）
+	FetchStaleDialing(ctx context.Context, campaignID string, olderThan time.Duration) ([]NumberRecord, error)
+	// PendingCount 仍待拨的数量（含退避等待中的 pending）：用于空闲结束判定
+	PendingCount(ctx context.Context, campaignID string) (int64, error)
+	// MarkResult 标记最终结果（callID 非空时记入 number_records.call_id，供结果回写匹配）
+	MarkResult(ctx context.Context, recordID int64, status, result, callID string) error
 	// ScheduleRetry 未达重试上限：退回 pending 并设置下次拨号时间
 	ScheduleRetry(ctx context.Context, recordID int64, attempt int, nextDialAt time.Time) error
 	// MarkDNC 命中 DNC 名单
@@ -144,6 +174,7 @@ type campaignRuntime struct {
 	success   atomic.Int64
 	failure   atomic.Int64
 	inFlight  atomic.Int64
+	callerIdx atomic.Int64 // 主叫号码池轮换游标
 }
 
 func NewCampaignScheduler(
@@ -335,13 +366,16 @@ func (s *CampaignScheduler) runLoop(ctx context.Context, rt *campaignRuntime) {
 	}
 }
 
-// tick 一次调度：时间窗 → 取号 → 起拨号 goroutine → 空闲检测
+// tick 一次调度：未接回收 → 时间窗 → 取号 → 起拨号 goroutine → 空闲检测
 func (s *CampaignScheduler) tick(ctx context.Context, rt *campaignRuntime) {
 	if !rt.isRunning() {
 		return
 	}
-	if !InTimeWindow(rt.cfg.TimeWindowStart, rt.cfg.TimeWindowEnd, time.Now()) {
-		return // 窗外空转，不取号
+	if s.numbers != nil {
+		s.reapNoAnswer(ctx, rt)
+	}
+	if !rt.inWindow(time.Now()) {
+		return // 窗外（含午休）空转，不取号
 	}
 	if s.numbers == nil || s.dialFn == nil {
 		return
@@ -352,14 +386,24 @@ func (s *CampaignScheduler) tick(ctx context.Context, rt *campaignRuntime) {
 		return
 	}
 
-	recs, err := s.numbers.FetchPending(ctx, rt.cfg.CampaignID, free)
+	recs, err := s.numbers.FetchPending(ctx, rt.cfg.CampaignID, free, rt.cfg.Policy)
 	if err != nil {
 		rt.setError("fetch_pending: " + err.Error())
 		return
 	}
 	if len(recs) == 0 {
-		// 没号可拨：确认在途也清零才算「空闲」
+		// 没号可拨：先看在途，再看号码池是不是真的空了。
+		// 重试退避中的号码仍是 pending —— 不能因为这一 tick 取不到就把任务判完成。
 		if rt.inFlight.Load() == 0 {
+			pending, perr := s.numbers.PendingCount(ctx, rt.cfg.CampaignID)
+			if perr != nil {
+				rt.setError("pending_count: " + perr.Error())
+				return
+			}
+			if pending > 0 {
+				rt.resetIdle()
+				return
+			}
 			rt.mu.Lock()
 			rt.idle++
 			idle := rt.idle
@@ -385,7 +429,34 @@ func (s *CampaignScheduler) tick(ctx context.Context, rt *campaignRuntime) {
 	}
 }
 
-// dialOne 单号码：DNC 过滤 → 外呼 → 结果落库（失败按策略重试）
+// noAnswerTimeout 拨出后多久仍未接通就判未接听（约等于运营商振铃超时）
+const noAnswerTimeout = 90 * time.Second
+
+// reapNoAnswer 未接通重呼：拨出后超过 noAnswerTimeout 仍停在 dialing 的号码，
+// 视为没人接 → 释放线路槽，按重试策略退回待拨，或直接落 no_answer。
+func (s *CampaignScheduler) reapNoAnswer(ctx context.Context, rt *campaignRuntime) {
+	stale, err := s.numbers.FetchStaleDialing(ctx, rt.cfg.CampaignID, noAnswerTimeout)
+	if err != nil {
+		rt.setError("reap_stale: " + err.Error())
+		return
+	}
+	for i := range stale {
+		rec := stale[i]
+		ReleaseCall(rec.CallID) // 这通没人接，先还线路槽
+		rt.failure.Add(1)
+
+		attempt := rec.Attempt + 1
+		if max := rt.cfg.RetryPolicy.MaxAttempts; max > 0 && attempt < max {
+			next := time.Now().Add(time.Duration(retryInterval(rt.cfg.RetryPolicy.IntervalsMin, attempt)) * time.Minute)
+			if serr := s.numbers.ScheduleRetry(ctx, rec.RecordID, attempt, next); serr == nil {
+				continue
+			}
+		}
+		_ = s.numbers.MarkResult(ctx, rec.RecordID, "no_answer", "no_answer", "")
+	}
+}
+
+// dialOne 单号码：DNC 过滤 → 线路组并发 → 外呼 → 结果落库（失败按策略重试）
 func (s *CampaignScheduler) dialOne(ctx context.Context, rt *campaignRuntime, rec *NumberRecord) {
 	defer func() {
 		<-rt.sem
@@ -404,8 +475,30 @@ func (s *CampaignScheduler) dialOne(ctx context.Context, rt *campaignRuntime, re
 		}
 	}
 
+	// --- 线路组并发硬控 ---
+	// 线路组已满不算拨号失败：号码退回待拨、attempt 不递增，稍后再取。
+	// 槽位在通话结束时释放（ReleaseCall），并带 10 分钟兜底，避免事件丢失导致槽位泄漏。
+	releaseLine := func() {}
+	acquired := false
+	if s.lineMgr != nil && strings.TrimSpace(rt.cfg.LineGroup) != "" {
+		actx, acancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		release, ok := s.lineMgr.Acquire(actx, rt.cfg.LineGroup)
+		acancel()
+		if !ok {
+			_ = s.numbers.ScheduleRetry(ctx, rec.RecordID, rec.Attempt, time.Now().Add(30*time.Second))
+			return
+		}
+		releaseLine, acquired = release, true
+	}
+
 	rt.dialed.Add(1)
-	if err := s.dialFn(ctx, rt.cfg, rec); err != nil {
+	// 主叫号码池轮换（未配池则沿用任务级 CallerID）
+	rec.CallerID = rt.nextCallerID()
+	callID, err := s.dialFn(ctx, rt.cfg, rec)
+	if err != nil {
+		if acquired {
+			releaseLine()
+		}
 		rt.failure.Add(1)
 		rt.setError(err.Error())
 
@@ -416,13 +509,25 @@ func (s *CampaignScheduler) dialOne(ctx context.Context, rt *campaignRuntime, re
 				return
 			}
 		}
-		_ = s.numbers.MarkResult(ctx, rec.RecordID, "failed", trim(err.Error(), 60))
+		_ = s.numbers.MarkResult(ctx, rec.RecordID, "failed", trim(err.Error(), 60), "")
 		return
 	}
 
+	// 拨出成功 ≠ 接通：先把号码停在 dialing 等会话/未接回收，
+	// 会话建立时回写 connected，会话结束回写 success + 时长 + 意向。
 	rt.success.Add(1)
-	rt.connected.Add(1)
-	_ = s.numbers.MarkResult(ctx, rec.RecordID, "success", "originated")
+	if acquired {
+		if callID != "" {
+			RegisterCallRelease(callID, releaseLine)
+		} else {
+			releaseLine()
+		}
+	}
+	_ = s.numbers.MarkResult(ctx, rec.RecordID, "dialing", "originated", callID)
+	// 记一次通话尝试：单号码每日频次（跨任务、跨重试）按这张流水统计
+	if callID != "" {
+		_ = s.numbers.LogAttempt(ctx, rt.cfg.CampaignID, rec.Phone, callID)
+	}
 }
 
 // finish 自然结束：停循环 + 回调
@@ -464,6 +569,27 @@ func (rt *campaignRuntime) isRunning() bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	return rt.running
+}
+
+// inWindow 当前是否可拨：优先多时段作息，未配置则退化为旧的单时间窗
+func (rt *campaignRuntime) inWindow(now time.Time) bool {
+	if len(rt.cfg.TimeWindows) > 0 {
+		return InTimeWindows(rt.cfg.TimeWindows, now)
+	}
+	return InTimeWindow(rt.cfg.TimeWindowStart, rt.cfg.TimeWindowEnd, now)
+}
+
+// nextCallerID 主叫号码池轮换；未配置池时返回空串（dialFn 回退到任务级 CallerID）
+func (rt *campaignRuntime) nextCallerID() string {
+	pool := rt.cfg.CallerIDs
+	if len(pool) == 0 {
+		return ""
+	}
+	i := rt.callerIdx.Add(1) - 1
+	if i < 0 {
+		i = -i
+	}
+	return pool[int(i%int64(len(pool)))]
 }
 
 func (rt *campaignRuntime) resetIdle() {
@@ -525,6 +651,28 @@ func InTimeWindow(start, end string, now time.Time) bool {
 	return cur >= sm || cur < em
 }
 
+// InTimeWindows 多时段作息判断：任一 [start,end) 命中即可拨。
+// 空列表 → 全天可拨；格式非法的时段被忽略；全部非法 → 全天可拨（与 InTimeWindow 降级一致）。
+func InTimeWindows(windows []TimeWindow, now time.Time) bool {
+	if len(windows) == 0 {
+		return true
+	}
+	valid := 0
+	for _, w := range windows {
+		if _, ok := parseHHMM(w.Start); !ok {
+			continue
+		}
+		if _, ok := parseHHMM(w.End); !ok {
+			continue
+		}
+		valid++
+		if InTimeWindow(w.Start, w.End, now) {
+			return true
+		}
+	}
+	return valid == 0
+}
+
 func parseHHMM(s string) (int, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -558,6 +706,37 @@ func retryInterval(intervals []int, attempt int) int {
 		return 5
 	}
 	return intervals[idx]
+}
+
+// =============================================================================
+// 线路槽位释放（通话结束回写）
+// =============================================================================
+
+// callReleaseTTL 兜底释放时间：事件丢失时也不让线路槽位永久泄漏
+const callReleaseTTL = 10 * time.Minute
+
+var callReleases sync.Map // call_id → func()
+
+// RegisterCallRelease 登记某通话占用的线路组槽位释放函数。
+// 通话结束（agent 会话 Finish）时调 ReleaseCall；TTL 到期也会自动释放。
+func RegisterCallRelease(callID string, release func()) {
+	if callID == "" || release == nil {
+		return
+	}
+	callReleases.Store(callID, release)
+	time.AfterFunc(callReleaseTTL, func() { ReleaseCall(callID) })
+}
+
+// ReleaseCall 释放某通话占用的线路组槽位（幂等：重复调用只有第一次生效）
+func ReleaseCall(callID string) {
+	if callID == "" {
+		return
+	}
+	if v, ok := callReleases.LoadAndDelete(callID); ok {
+		if fn, ok := v.(func()); ok && fn != nil {
+			fn()
+		}
+	}
 }
 
 // =============================================================================
