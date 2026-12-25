@@ -578,6 +578,33 @@ func ValidateFlowTree(tree *pg.FlowTemplateTree) []FlowValidationError {
 	if _, ok := keys[entry]; ok {
 		reachable := map[string]bool{}
 		queue := []string{entry}
+
+		// 全局兜底节点（globals.silence_list / mismatch_list / global_nodes[].goto）
+		// 由运行时静默/不匹配/全局规则触发，不经过 entry 的关键词跳转，
+		// 因此不算孤立节点——把它们当作可达起点。
+		gj := tree.Template.GlobalsJSON
+		for _, s := range strListOf(gj, "silence_list") {
+			if s != "" {
+				queue = append(queue, s)
+			}
+		}
+		if s := strings.TrimSpace(strOf(gj, "silence")); s != "" {
+			queue = append(queue, s)
+		}
+		for _, s := range strListOf(gj, "mismatch_list") {
+			if s != "" {
+				queue = append(queue, s)
+			}
+		}
+		if s := strings.TrimSpace(strOf(gj, "mismatch")); s != "" {
+			queue = append(queue, s)
+		}
+		for _, gr := range globalRulesOf(gj) {
+			if gr.Goto != "" {
+				queue = append(queue, gr.Goto)
+			}
+		}
+
 		for len(queue) > 0 {
 			cur := queue[0]
 			queue = queue[1:]

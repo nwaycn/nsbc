@@ -1016,6 +1016,9 @@ type FlowTemplate struct {
 	CreatedAt   time.Time      `json:"created_at"`
 	UpdatedAt   time.Time      `json:"updated_at"`
 	DeletedAt   *time.Time     `json:"deleted_at,omitempty"`
+	// 仅列表查询时填充（JOIN scenarios 带出），DB 不存。呼入路由选择模板时显示，避免只看 flow-xxx 机器名
+	ScenarioName string `json:"scenario_name,omitempty"`
+	ScenarioID   string `json:"scenario_id,omitempty"`
 }
 
 // FlowNode — 表 flow_nodes，话术节点（三维配置）

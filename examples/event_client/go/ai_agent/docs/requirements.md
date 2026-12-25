@@ -269,6 +269,175 @@ skill_tree:
           └──────────────────┘
 ```
 
+> **静音 / 不匹配兜底补充（运行时实际行为）**：
+> 上述流程未覆盖「用户沉默」与「所有关键词未命中」两类边界。运行时 Flow 引擎（`flow.go`）的实际处理顺序为：
+> 1. **用户静音超时**（`OnSilence`）：固定跳转全局 `silence` 节点（`globals.silence_list` 随机选一条）；未配置则重播当前节点台词。
+> 2. **关键词全部未命中**：节点 `fallback.repeat_max` 计数 +1；达上限则跳 `fallback.after`，否则重播当前节点。
+> 3. **节点无 fallback**：落到全局 `mismatch` 节点（`globals.mismatch_list` 随机选一条）；都没有则无限重播当前节点（**即「智障」现象根因**）。
+>
+> 因此商用话术必须：**每个节点显式配 `fallback.repeat_max + fallback.after`，且全局 `mismatch_list` / `silence_list` 配 ≥2 条候选**，避免重播同一句台词。
+
+#### 2.2.4 教育邀约外呼场景（完整闭环范例）
+
+> 本节是一个**可直接落库的完整话术树**，修复了「动不动就智障」「静音/不匹配重复同一节点语音」两类问题。
+> 设计原则：
+> - **每个下级节点都有显式 `fallback.repeat_max` + `fallback.after`**，不依赖全局兜底重播。
+> - **所有分支最终收敛到三类终止**：① 用户成功预约（自然挂机）② 用户拒绝/无兴趣（礼貌挂机）③ 多次沉默/不匹配（强制礼貌挂机，避免死循环）。
+> - **全局 `mismatch_list` / `silence_list` 各配 3 条不同候选**，随机轮播，不重复同一句。
+> - **全局节点规则（`global_nodes`）**：把「转人工 / 投诉 / 骚扰」等高优先级意图提升为任意节点可命中的全局跳转。
+
+**场景定位**：K12 课外辅导机构外呼，向家长介绍试听课并邀约到店。
+
+```
+场景：education_invite（教育邀约）
+greeting: "您好，请问是 XX 同学的家长吗？我是 XX 教育的课程顾问小周。"
+
+┌─────────────────────────────────────────────────────────────────┐
+│  globals（全局配置）                                            │
+├─────────────────────────────────────────────────────────────────┤
+│  silence_list: [silence_prompt_1, silence_prompt_2, silence_prompt_3] │
+│  mismatch_list: [mismatch_prompt_1, mismatch_prompt_2, mismatch_prompt_3] │
+│  global_nodes:                                                  │
+│    - label: "转人工"   match: "转人工|人工服务|找人|接人工"  goto: node_transfer  seq: 1 │
+│    - label: "投诉"     match: "投诉|举报|差评|消费者协会"     goto: node_complain   seq: 2 │
+│    - label: "骚扰挂机" match: "骚扰|骗子|滚|别打了|再打报警"   goto: node_hangup_angry seq: 3 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**节点树（含完整分支与兜底）：**
+
+```
+node_0 开场白确认（entry, act=repeat, fallback: repeat_max=2 → node_clarify_identity）
+ │  "您好，请问是 XX 同学的家长吗？"
+ │
+ ├─ 关键词：是|对|嗯|我是|家长    → node_intro            （确认身份 → 介绍）
+ ├─ 关键词：不是|打错|你找谁|哪位  → node_wrong_number    （拨错 → 礼貌挂机）
+ ├─ 关键词：孩子睡了|在忙|不方便   → node_busy             （占线 → 约定回拨 → 挂机）
+ └─ fallback.repeat_max=2 次仍无有效应答 → node_clarify_identity（再澄清一次身份）
+        └─ node_clarify_identity 仍 fallback 2 次 → node_hangup_silent（强制礼貌挂机）
+
+node_intro 机构介绍（fallback: repeat_max=2 → node_clarify_intro）
+ │  "我们是做中小学课外辅导的，想跟您聊聊孩子的学习情况。"
+ │
+ ├─ 关键词：价格|多少钱|收费|费用|学费 → node_price          （问价 → 报价）
+ ├─ 关键词：地址|在哪|位置|怎么走     → node_loc             （问地点 → 指路）
+ ├─ 关键词：时间|什么时候|几点|上课时间 → node_time           （问时间 → 排课）
+ ├─ 关键词：年级|几年级|初一|初二|初三 → node_grade         （问年级 → 推荐班型）
+ ├─ 关键词：效果|提分|有用吗|靠谱吗    → node_effect         （问效果 → 案例背书）
+ ├─ 关键词：不需要|没兴趣|不考虑|不报名 → node_no            （拒绝 → 挽留一次 → 挂机）
+ ├─ 关键词：好的|可以|有兴趣|那你说说   → node_yes            （接受 → 邀约试听）
+ └─ fallback.repeat_max=2 → node_clarify_intro（换个角度再介绍）
+        └─ node_clarify_intro 仍 fallback 2 次 → node_hangup_silent
+```
+
+**核心下级节点（每个都带独立 fallback 链 → 强制收敛）：**
+
+```
+node_price 报价（fallback: repeat_max=2 → node_price_clarify）
+ │  "我们一对一课程是 200 元一节课，班课是 80 元。"
+ ├─ 单人|一个孩子|一个人 → node_price_single（"好的，单课时 200 元。" → 收尾邀约）
+ ├─ 多人|两个|团报|两个孩子 → node_price_multi（"两个孩子可以打 8 折。" → 收尾邀约）
+ ├─ 太贵|便宜点|能不能优惠 → node_price_negotiate（"老学员可以申请 9 折。" → 收尾邀约）
+ ├─ 行吧|可以|那怎么报名 → node_yes（转入正式邀约流程）
+ └─ fallback 2 次 → node_price_clarify（"简单说，一对一 200，班课 80。"）
+        └─ node_price_clarify fallback 2 次 → node_hangup_silent
+
+node_loc 指路（fallback: repeat_max=2 → node_loc_clarify）
+ │  "我们在 XX 路 XX 广场 3 楼，地铁 X 号线直达。"
+ ├─ 好的|知道了|那我过来看看 → node_yes（确认到店 → 留手机号 → 预约）
+ ├─ 太远|不方便|有更近的吗 → node_loc_far（"我们在 YY 区也有分校。" → 收尾）
+ └─ fallback 2 次 → node_loc_clarify（"XX 广场 3 楼，出地铁就是。"）
+        └─ 再 fallback 2 次 → node_hangup_silent
+
+node_grade 年级推荐（fallback: repeat_max=2 → node_grade_clarify）
+ │  "孩子现在几年级？我帮您推荐合适的班型。"
+ ├─ 一年级|二年级|小学 → node_grade_primary（"小学我们侧重习惯养成。" → 收尾）
+ ├─ 初一|初二|初三|初中 → node_grade_junior（"初中是提分黄金期。" → 收尾）
+ ├─ 高一|高二|高三|高中 → node_grade_senior（"高中冲刺我们有专项。" → 收尾）
+ └─ fallback 2 次 → node_grade_clarify（"孩子是小学还是初中？"）
+        └─ 再 fallback 2 次 → node_hangup_silent
+
+node_time 排课（fallback: repeat_max=2 → node_time_clarify）
+ │  "我们周末和晚上都有课，您看哪个时间方便？"
+ ├─ 周末|周六|周日 → node_time_weekend（"好的，周末班有名额。" → 留号预约）
+ ├─ 晚上|工作日|放学後 → node_time_weekday（"晚 6 点到 8 点有班。" → 留号预约）
+ └─ fallback 2 次 → node_time_clarify（"周末还是晚上方便？"）
+        └─ 再 fallback 2 次 → node_hangup_silent
+
+node_effect 效果背书（fallback: repeat_max=2 → node_effect_clarify）
+ │  "去年我们有个学生数学从 60 提到 90。"
+ ├─ 真的假的|怎么证明|有案例吗 → node_effect_case（"我可以发您往期成绩单。" → 收尾）
+ ├─ 行|那我先试听 → node_yes（进入正式邀约）
+ └─ fallback 2 次 → node_effect_clarify（"很多家长反馈孩子进步明显。"）
+        └─ 再 fallback 2 次 → node_hangup_silent
+```
+
+**终止节点（全部 `act=hangup` 或自然结束）：**
+
+```
+node_yes 正式邀约（fallback: repeat_max=2 → node_yes_clarify）
+ │  "那我帮您预约一节免费试听课，请问您手机号多少？"
+ ├─ 手机号|138|139|186|1[3-9]\d{9} → node_booked（"好的，已为您预约，老师会提前联系您。" → act=hangup）
+ ├─ 不方便给号码|再想想|回头再说 → node_no（转入挽留流程）
+ └─ fallback 2 次 → node_yes_clarify（"留个手机号，老师好跟您约时间。"）
+        └─ 再 fallback 2 次 → node_hangup_soft
+
+node_no 拒绝/挽留（act=repeat, fallback: repeat_max=1 → node_hangup_refuse）
+ │  "理解，那我加您微信发点资料，您有需要再联系？"
+ ├─ 好吧|行|那你加吧 → node_booked_wechat（"好的，稍后加您。" → act=hangup）
+ ├─ 不用了|别加我|不需要 → node_hangup_refuse（"抱歉打扰您了，再见。" → act=hangup）
+ └─ fallback 1 次 → node_hangup_refuse（"好的，不打扰了，再见。" → act=hangup）
+
+node_hangup_angry 恶意骚扰挂机（act=hangup）
+ │  "抱歉打扰您了，祝您生活愉快，再见。"
+
+node_hangup_refuse 明确拒绝挂机（act=hangup）
+ │  "好的，不打扰您了，祝您孩子学习进步，再见。"
+
+node_hangup_silent 多次沉默强制挂机（act=hangup）
+ │  "抱歉，可能信号不好，我稍后再打给您，再见。"
+
+node_hangup_soft 软挽留失败挂机（act=hangup）
+ │  "没关系，我稍后把资料发短信给您，再见。"
+
+node_wrong_number 拨错挂机（act=hangup）
+ │  "抱歉打错了，打扰您了，再见。"
+
+node_busy 占线回拨挂机（act=hangup）
+ │  "好的，那我晚些再打给您，再见。"
+
+node_complain 投诉处理（act=hangup）
+ │  "非常抱歉给您带来不好的体验，我马上反馈给主管，稍后由专人联系您，再见。"
+
+node_transfer 转人工（act=transfer, dest="sales_team")
+ │  "好的，马上为您转接课程顾问，请稍等。"
+```
+
+**全局兜底节点（`mismatch_list` / `silence_list`，各 3 条不重复候选）：**
+
+```
+mismatch_prompt_1: "抱歉我没太听清，您是想问价格、地址还是预约时间呢？"
+mismatch_prompt_2: "不好意思，我这边信号可能不太好，能麻烦您再说一遍吗？"
+mismatch_prompt_3: "您的问题我记下来了，要不我先帮您约个试听课，让老师详细跟您聊？"
+
+silence_prompt_1: "喂？您还在听吗？"
+silence_prompt_2: "不好意思我这边没声音，您方便再说一下吗？"
+silence_prompt_3: "喂？如果您不方便接听，我稍后再打给您可以吗？"
+```
+
+**收敛性验证清单（发布前必须逐条过）：**
+
+| 检查项 | 标准 |
+|--------|------|
+| 每个非终止节点都有 `fallback.repeat_max` | 是（避免依赖全局重播） |
+| 每个 `fallback.after` 指向的节点存在 | 是（V2 校验覆盖） |
+| 所有关键词 `goto` 目标节点存在 | 是（V2 校验覆盖） |
+| 树中至少有 1 个 `act=hangup` / `act=transfer` 终止节点 | 是（V6 校验覆盖） |
+| 从 entry 出发 BFS 可达所有节点 | 是（V7 校验覆盖，无孤立节点） |
+| 全局 `mismatch_list` ≥ 2 条候选 | 是（避免兜底时重复同一句） |
+| 全局 `silence_list` ≥ 2 条候选 | 是 |
+| 任意沉默/不匹配路径 ≤ 3 跳必达终止 | 是（防死循环） |
+
 ---
 
 ### 2.3 业务收敛（Safety Boundary）
@@ -383,6 +552,13 @@ skill_tree:
      │
      └── 超时 / CALL_END 事件 → 任意状态 → SESSION_END
 ```
+
+> **静音 / 不匹配兜底边（运行时实际行为，教育邀约场景 §2.2.4 已按此设计）**：
+> - `LISTENING` 状态超时未检测到语音 → 直接跳 `globals.silence_list` 随机候选节点（**不经过 ASW/ROUTING**），再回到 `LISTENING`。
+> - `SKILL_ROUTING` 中所有关键词未命中 → 节点 `fallback.repeat_max` 计数；达上限跳 `fallback.after`，否则重播当前节点台词回到 `LISTENING`。
+> - 节点无 `fallback` → 跳 `globals.mismatch_list` 随机候选节点；都没有则**无限重播当前节点（即「智障」根因）**。
+>
+> 因此商用话术的状态机必须保证：**从 `LISTENING` 出发的任意兜底边，≤3 跳必达 `HANGUP` / `TRANSFER` / 自然结束**，不允许存在「兜了一圈又回到原节点」的环。§2.2.4 教育邀约场景已按此约束设计。
 
 #### 2.4.2 Session 上下文
 
@@ -755,6 +931,13 @@ Admin Dashboard 实时展示：
 
 最终: 加权总分 → 映射到 A/B/C/D/E
 ```
+
+> **教育邀约场景（§2.2.4）的意向映射对照**：
+> - `node_booked` / `node_booked_wechat`（留号预约）→ **A 级**，立即推送销售企微跟进。
+> - `node_grade_*` / `node_time_*` / `node_price_*` 等收尾节点（有兴趣但未留号）→ **B 级**，当天发资料短信。
+> - 仅在 `node_intro` 停留、未深入任何子分支 → **C 级**，后续营销触达。
+> - `node_hangup_refuse` / `node_hangup_angry`（明确拒绝/投诉）→ **D 级**，加入 DNC 本地黑名单。
+> - `node_hangup_silent` / `node_wrong_number` / `node_busy`（沉默/拨错/占线）→ **E 级**，不进入销售流程，按重拨策略处理。
 
 #### 2.10.3 通话摘要自动生成
 

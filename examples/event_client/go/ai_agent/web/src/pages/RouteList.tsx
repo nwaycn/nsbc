@@ -57,6 +57,9 @@ interface FlowTemplate {
   template_id: number
   name: string
   version: number
+  node_count?: number
+  scenario_name?: string
+  scenario_id?: string
 }
 
 /** 保存/重同步返回 */
@@ -206,9 +209,19 @@ export default function RouteList() {
     void loadTemplates()
   }, [loadTemplates])
 
-  const templateName = (id: number): string => {
+  /** 话术模板列渲染：场景名/模板名加粗 + id/版本灰色小字，避免只看到一串数字 */
+  const renderTemplate = (id: number) => {
     const t = templates.find((x) => x.template_id === id)
-    return t ? `${t.name} (v${t.version})` : `#${id}`
+    if (!t) {
+      return <span className="mono">#{id}</span>
+    }
+    const label = t.scenario_name ? `${t.scenario_name} · ${t.name}` : t.name
+    return (
+      <span>
+        <Typography.Text strong>{label}</Typography.Text>
+        <span className="muted"> · #{id} v{t.version}</span>
+      </span>
+    )
   }
 
   const openCreate = () => {
@@ -449,8 +462,8 @@ export default function RouteList() {
     {
       title: '话术模板',
       dataIndex: 'template_id',
-      width: 190,
-      render: (v: number) => <span>{templateName(v)}</span>,
+      width: 240,
+      render: (v: number) => renderTemplate(v),
     },
     { title: '优先级', dataIndex: 'priority', width: 86, align: 'center' },
     {
@@ -657,7 +670,10 @@ export default function RouteList() {
               showSearch
               optionFilterProp="label"
               placeholder={templates.length ? '请选择话术模板' : '暂无话术模板，请先在「话术编排」创建'}
-              options={templates.map((t) => ({ value: t.template_id, label: `${t.name} (v${t.version})` }))}
+              options={templates.map((t) => {
+                const label = t.scenario_name ? `${t.scenario_name} · ${t.name}` : t.name
+                return { value: t.template_id, label: `${label} (v${t.version})` }
+              })}
             />
           </Form.Item>
 
