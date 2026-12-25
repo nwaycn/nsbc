@@ -2624,6 +2624,64 @@ sqlx::query(acct_ddl).execute(pool).await?;
             .execute(pool).await;
     }
 
+    // ================ 默认分机队列 + 3300 拨号规则 ================
+    // 全新库开箱即用：queues 为空时建默认队列 'support'（对齐 extensions 的
+    // “空表才 seed”策略），并幂等补一条“拨 3300 进入该队列”的拨号规则。
+    // prio=5 高于内置 ^\d{4}$ 分机直呼（prio=10），确保 3300 走队列而不是被当成分机。
+    let queue_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queues")
+        .fetch_one(pool).await.unwrap_or(0);
+    if queue_count == 0 {
+        info!("queues is empty — seeding default extension queue 'support'");
+        let sql = match backend {
+            "postgres" =>
+                "INSERT INTO queues \
+                 (tenant_id, name, enabled, ring_strategy, max_wait_sec, wrap_time_s, require_skill, overflow, moh_sound, members_json, description) \
+                 VALUES (1, $1, 1, 'ringall', 600, 30, '', '', 'default', '[]', $2) \
+                 ON CONFLICT (tenant_id, name) DO NOTHING",
+            "mysql" =>
+                "INSERT IGNORE INTO queues \
+                 (tenant_id, name, enabled, ring_strategy, max_wait_sec, wrap_time_s, require_skill, overflow, moh_sound, members_json, description) \
+                 VALUES (1, ?, 1, 'ringall', 600, 30, '', '', 'default', '[]', ?)",
+            _ =>
+                "INSERT OR IGNORE INTO queues \
+                 (tenant_id, name, enabled, ring_strategy, max_wait_sec, wrap_time_s, require_skill, overflow, moh_sound, members_json, description) \
+                 VALUES (1, $1, 1, 'ringall', 600, 30, '', '', 'default', '[]', $2)",
+        };
+        let _ = sqlx::query(sql)
+            .bind("support")
+            .bind("默认客服队列（ringall 全员振铃，初始无成员，请在队列管理中添加座席分机）")
+            .execute(pool).await;
+    } else {
+        info!("queues already has {queue_count} rows — skipping default queue seed");
+    }
+    {
+        let sql = match backend {
+            "postgres" =>
+                "INSERT INTO dialplan_rules \
+                 (tenant_id, name, layer, profile_name, match_expr, caller_match, prio, strip, \
+                  target, action_json, app_chain, enabled, description) \
+                 VALUES (1, $1, 'biz', 'internal', '=3300', '', 5, 0, \
+                         'queue:support', '{}', '[]', 1, $2) \
+                 ON CONFLICT (tenant_id, name) DO NOTHING",
+            "mysql" =>
+                "INSERT IGNORE INTO dialplan_rules \
+                 (tenant_id, name, layer, profile_name, match_expr, caller_match, prio, strip, \
+                  target, action_json, app_chain, enabled, description) \
+                 VALUES (1, ?, 'biz', 'internal', '=3300', '', 5, 0, \
+                         'queue:support', '{}', '[]', 1, ?)",
+            _ =>
+                "INSERT OR IGNORE INTO dialplan_rules \
+                 (tenant_id, name, layer, profile_name, match_expr, caller_match, prio, strip, \
+                  target, action_json, app_chain, enabled, description) \
+                 VALUES (1, $1, 'biz', 'internal', '=3300', '', 5, 0, \
+                         'queue:support', '{}', '[]', 1, $2)",
+        };
+        let _ = sqlx::query(sql)
+            .bind("分机队列 3300 直入")
+            .bind("拨 3300 进入默认客服队列 queue:support（请在队列管理中添加座席分机）")
+            .execute(pool).await;
+    }
+
     // ================ web_users (Web admin login users) ================
     // Web admin backend login account table: username + role(L0/L1/L2) + argon2id PHC.
     // Completely independent from extensions (SIP extensions): extensions store SIP Digest ha1,
