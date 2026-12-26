@@ -451,6 +451,109 @@ Two registered extensions (e.g. `1001` and `1002`) can call each other directly.
 
 If you're using an IP phone or softphone, you'll need to fill in similar settings. Specifically for tools like MicroSIP that require a domain, enter nsbc.local. Otherwise, you need to change the default domain to your current machine's IP address.
 For the management platform, the default database uses SQLite. The account is admin:Admin123, and you can access the management platform at https://:443.
+
+### 8. Build & run ai_agent (optional voice AI dialog)
+
+`ai_agent` is a standalone Go process under `examples/event_client/go/ai_agent/` that
+runs the realtime ASR → LLM → TTS voice pipeline. It subscribes to `nsbc-web` over SSE
+and joins the C-side `mod_ai_dialog` RTP stream over WebSocket — `nsbcd`, `nsbc-web`,
+and `ai_agent` are three decoupled binaries.
+
+> **Entry point**: deploy with `cmd/agent` (multi-tenant commercial build). The legacy
+> root `main.go` is a demo stub only and is not used in production.
+
+#### 8.1 Prerequisites
+
+| Component | Notes |
+|-----------|-------|
+| Go ≥ 1.22 | Build-time only; the binary is statically linked |
+| PostgreSQL ≥ 14 + pgvector | Persists sessions, flows, number pools |
+| ASR/TTS backend | Defaults to local `nway-asr-tcp :8089` / `nway-tts-tcp :8090`; switchable to mock / ollama |
+| `nsbc-web` already running | SSE subscription + `/ws/ai-media` handshake |
+
+#### 8.2 Build (on the Linux host — do not cross-compile from Windows)
+
+```bash
+cd /home/github/nsbc/examples/event_client/go
+/opt/go/bin/go build -o /home/github/nsbc/ai_agent_daemon ./ai_agent/cmd/agent/
+```
+
+`ai_agent_daemon` is a single static binary you can scp to any Linux host.
+
+#### 8.3 Write `config.ini`
+
+A template lives at `examples/event_client/go/ai_agent/config.ini`. Minimum required keys:
+
+```ini
+[pg]
+dsn = postgresql://postgres:PASSWORD@127.0.0.1:5432/nsbc_agent?sslmode=disable
+
+[jwt]
+secret = <at least 32 random bytes; openssl rand -hex 32>
+
+[tenant]
+config_dir = /home/github/nsbc/examples/event_client/go/config/tenants
+
+[http]
+listen = :18080              # Admin API port
+
+[nsbc]
+api_base = https://127.0.0.1:443
+api_token = nsbc_live_<...>  # ★ must be a row from db/web.db ext_api_keys with scope=admin
+                              #   otherwise /ws/ai-media returns 401 and the call is BYE'd within 16 ms
+
+[providers]
+asr_driver = nway
+asr_addr = 127.0.0.1:8089
+llm_driver = mock            # verify the audio loop first, then switch to ollama / deepseek
+llm_addr = http://127.0.0.1:11434/api/chat
+llm_model = qwen2.5:7b
+tts_driver = nway
+tts_addr = 127.0.0.1:8090
+
+[call]
+barge_in_rms = 2000
+asr_dump_dir = /home/github/nsbc/logs/asr_dump   # empty = disabled
+```
+
+> **Precedence**: CLI flags > `config.ini` > `agent.yaml` (viper) > code defaults.
+> Restart `ai_agent_daemon` after editing `config.ini`.
+
+#### 8.4 systemd unit
+
+```ini
+# /etc/systemd/system/nsbc-agent.service
+[Unit]
+Description=NSBC AI Agent (Go, cmd/agent)
+After=network.target nsbcd.service nsbc-web.service
+
+[Service]
+Type=simple
+ExecStart=/home/github/nsbc/ai_agent_daemon -config /home/github/nsbc/examples/event_client/go/ai_agent/config.ini
+Environment=NSBC_TLS_VERIFY=false
+Environment=ASR_DUMP_DIR=/home/github/nsbc/logs/asr_dump
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now nsbc-agent.service
+journalctl -u nsbc-agent -f
+```
+
+#### 8.5 Common pitfalls
+
+| Symptom | Root cause | Fix |
+|---------|-----------|-----|
+| Call BYE'd within 16 ms | Legacy `dist/ai_agent-linux-amd64` is still grabbing calls alongside the new daemon | Keep only the systemd-managed `ai_agent_daemon`; kill the old binary |
+| `/ws/ai-media` handshake 401 | `api_token` is not a row in `db/web.db` `ext_api_keys` | Use `sqlite3 db/web.db "SELECT key FROM ext_api_keys WHERE scope='admin'"` |
+| CPU spikes to 200 % after a call | `sse_gateway.go` playLoop busy-polls a closed channel (fixed on main) | Pull latest code and rebuild |
+| Noise in `asr_dump/*.wav` | C-side `cmd_ai_get_rx` truncated 4096-byte replies to an odd byte count (fixed on main) | Rebuild `nsbcd` |
+
 ---
 
 ## Configuration

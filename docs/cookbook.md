@@ -38,16 +38,22 @@
    - [9.1 Prometheus Metrics](#91-prometheus-metrics)
    - [9.2 Structured Logging](#92-structured-logging)
    - [9.3 HEPv3 Mirroring](#93-hepv3-mirroring)
-10. [Troubleshooting](#10-troubleshooting)
-    - [10.1 nsbcd Starts but No Invite Routes](#101-nsbcd-starts-but-no-invite-routes)
-    - [10.2 REGISTER Returns 403](#102-register-returns-403)
-    - [10.3 trunk Sinks Are Empty After Reload](#103-trunk-sinks-are-empty-after-reload)
-    - [10.4 Media One-Way Audio](#104-media-one-way-audio)
-    - [10.5 control.sock `cfg.pull_all` Timeouts](#105-controlsock-cfgpull_all-timeouts)
-    - [10.6 WebRTC Leg Answers Then Hangs Up (DTLS)](#106-webrtc-leg-answers-then-hangs-up-dtls)
-    - [10.7 Conference Video Black But Audio OK](#107-conference-video-black-but-audio-ok)
-    - [10.8 MCU Requested But Room Runs SFU](#108-mcu-requested-but-room-runs-sfu)
-    - [10.9 Ghost Registrations After nsbcd Restart](#109-ghost-registrations-after-nsbcd-restart)
+10. [ai_agent (Go voice AI) Deployment Recipe](#10-ai_agent-go-voice-ai-deployment-recipe)
+    - [10.1 Build](#101-build)
+    - [10.2 Config (`config.ini`)](#102-config-configini)
+    - [10.3 systemd unit](#103-systemd-unit)
+    - [10.4 Smoke check](#104-smoke-check)
+    - [10.5 Troubleshooting matrix](#105-troubleshooting-matrix)
+11. [Troubleshooting](#11-troubleshooting)
+    - [11.1 nsbcd Starts but No Invite Routes](#111-nsbcd-starts-but-no-invite-routes)
+    - [11.2 REGISTER Returns 403](#112-register-returns-403)
+    - [11.3 trunk Sinks Are Empty After Reload](#113-trunk-sinks-are-empty-after-reload)
+    - [11.4 Media One-Way Audio](#114-media-one-way-audio)
+    - [11.5 control.sock `cfg.pull_all` Timeouts](#115-controlsock-cfgpull_all-timeouts)
+    - [11.6 WebRTC Leg Answers Then Hangs Up (DTLS)](#116-webrtc-leg-answers-then-hangs-up-dtls)
+    - [11.7 Conference Video Black But Audio OK](#117-conference-video-black-but-audio-ok)
+    - [11.8 MCU Requested But Room Runs SFU](#118-mcu-requested-but-room-runs-sfu)
+    - [11.9 Ghost Registrations After nsbcd Restart](#119-ghost-registrations-after-nsbcd-restart)
 
 ---
 
@@ -1004,9 +1010,90 @@ hep:
 
 ---
 
-## 10. Troubleshooting
+## 10. ai_agent (Go voice AI) Deployment Recipe
 
-### 10.1 nsbcd Starts but No Invite Routes
+`ai_agent` is the commercial voice-AI companion (ASR → LLM → TTS) that rides on top of
+`nsbcd` + `nsbc-web`. It is **not** part of the C core — it is a standalone Go process
+that subscribes to `nsbc-web` over SSE and joins the C-side `mod_ai_dialog` RTP stream
+over WebSocket.
+
+> Entry point: **`examples/event_client/go/ai_agent/cmd/agent`**. The legacy root
+> `main.go` under `ai_agent/` is a demo stub and must not be deployed in production.
+
+### 10.1 Build
+
+```bash
+# On the Linux target (Go >= 1.22). Do NOT cross-compile from Windows.
+cd /home/github/nsbc/examples/event_client/go
+/opt/go/bin/go build -o /home/github/nsbc/ai_agent_daemon ./ai_agent/cmd/agent/
+```
+
+### 10.2 Config (`config.ini`)
+
+Template: `examples/event_client/go/ai_agent/config.ini`. Precedence is
+CLI flags > `config.ini` > `agent.yaml` (viper) > code defaults.
+
+| Section | Key | What it does |
+|---------|-----|--------------|
+| `[pg]` | `dsn` | PostgreSQL DSN — agent auto-runs DDL + pgvector on boot |
+| `[jwt]` | `secret` | Admin API signing key (≥ 32 random bytes) |
+| `[tenant]` | `config_dir` | Absolute path to tenant YAML directory |
+| `[http]` | `listen` | Admin API listen address (`:18080`) |
+| `[nsbc]` | `api_base` | `https://<nsbc-web>` — SSE + WS endpoint |
+| `[nsbc]` | `api_token` | **Must** match a row in `db/web.db` `ext_api_keys` with `scope=admin`, otherwise `/ws/ai-media` returns 401 |
+| `[providers]` | `asr_*` / `llm_*` / `tts_*` | Driver selection: `nway` (local TCP), `mock`, `ollama`, `deepseek` |
+| `[call]` | `barge_in_rms` | VAD threshold for barge-in (2000 for typical line) |
+| `[call]` | `asr_dump_dir` | Optional debug dump of per-sentence WAV + TXT |
+
+### 10.3 systemd unit
+
+```ini
+# /etc/systemd/system/nsbc-agent.service
+[Unit]
+Description=NSBC AI Agent (Go, cmd/agent)
+After=network.target nsbcd.service nsbc-web.service
+
+[Service]
+Type=simple
+ExecStart=/home/github/nsbc/ai_agent_daemon -config /home/github/nsbc/examples/event_client/go/ai_agent/config.ini
+Environment=NSBC_TLS_VERIFY=false
+Environment=ASR_DUMP_DIR=/home/github/nsbc/logs/asr_dump
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now nsbc-agent.service
+journalctl -u nsbc-agent -f
+```
+
+### 10.4 Smoke check
+
+1. `journalctl -u nsbc-agent` should show `SSE subscribed` and `Admin API listening on :18080`.
+2. Place a call to a tenant extension routed into the AI flow. You should see
+   `ws/ai-media` handshake succeed (no 401), then `session started` in the agent log.
+3. CPU should stay under 1 % idle; after a 1-minute call it must not climb (the
+   `sse_gateway.go` playLoop previously busy-polled a closed channel and leaked a
+   goroutine pinned at 100 % — fixed on `main`).
+
+### 10.5 Troubleshooting matrix
+
+| Symptom | Root cause | Fix |
+|---------|-----------|-----|
+| Call BYE'd within ~16 ms | Both the legacy `dist/ai_agent-linux-amd64` and the new daemon are grabbing the same SSE stream | `pkill -f ai_agent-linux-amd64`; keep only the systemd-managed `ai_agent_daemon` |
+| `/ws/ai-media` handshake 401 | `api_token` is not a row in `db/web.db.ext_api_keys` | `sqlite3 db/web.db "SELECT key FROM ext_api_keys WHERE scope='admin'"`; paste the raw key into `config.ini` |
+| CPU pinned at 200 % after each call | `sse_gateway.go` playLoop busy-polls a closed channel | Pull latest `main`, rebuild |
+| Noise in `asr_dump/*.wav` | C-side `cmd_ai_get_rx` truncated 4096-byte OAM replies to an odd byte count | Rebuild `nsbcd` (obs_control.c / call_commands.c / ai_dialog.c already on `main`) |
+
+---
+
+## 11. Troubleshooting
+
+### 11.1 nsbcd Starts but No Invite Routes
 
 **Symptom**: INVITE → 404 or rings forever, `trunks.list` shows empty.
 
@@ -1030,7 +1117,7 @@ echo "reload" | nc -U /var/run/nsbc/control.sock
 kill -HUP $(pidof nsbcd)
 ```
 
-### 10.2 REGISTER Returns 403
+### 11.2 REGISTER Returns 403
 
 **NEW in v0.5.0**: If your SIP profile has `auth_calls: 0`, REGISTER gets **403 Forbidden** instead of silent timeout. This is **expected behavior**:
 
@@ -1044,7 +1131,7 @@ echo "profiles.list" | nc -U /var/run/nsbc/control.sock
 # Or route REGISTER to a profile that accepts them
 ```
 
-### 10.3 trunk Sinks Are Empty After Reload
+### 11.3 trunk Sinks Are Empty After Reload
 
 **Checklist**:
 ```bash
@@ -1061,7 +1148,7 @@ grep 'cfg-sync.*trunks OK' logs/nsbcd.log
 echo "trunks.list" | nc -U /var/run/nsbc/control.sock
 ```
 
-### 10.4 Media One-Way Audio
+### 11.4 Media One-Way Audio
 
 ```bash
 # Check media bridge mode
@@ -1076,7 +1163,7 @@ sudo tcpdump -ni any udp port range 16384-32768
 sudo iptables -L -n | grep -E 'REJECT|DROP'
 ```
 
-### 10.5 control.sock `cfg.pull_all` Timeouts
+### 11.5 control.sock `cfg.pull_all` Timeouts
 
 **Symptom**: `cfg_sync` startup retry runs out (10×500ms = 5s).
 
@@ -1098,7 +1185,7 @@ sqlite3 data/nsbc.db ".tables"   # should show trunks, dialplan_rules, ...
 # After=network.target nsbc-web.service
 ```
 
-### 10.6 WebRTC Leg Answers Then Hangs Up (DTLS)
+### 11.6 WebRTC Leg Answers Then Hangs Up (DTLS)
 
 **Symptom**: a browser (WSS) call receives 200 OK with SDP, then BYE within a
 few milliseconds and no media flows.
@@ -1119,7 +1206,7 @@ profile (`sip.profiles.*.media`), and `media.external_rtp_ip` must be the
 address the browser can reach. nsbcd then terminates DTLS-SRTP for WebRTC legs
 — including conference `local_media` legs — and bridges them to plain RTP.
 
-### 10.7 Conference Video Black But Audio OK
+### 11.7 Conference Video Black But Audio OK
 
 **Symptom**: members hear each other, but the video window stays black.
 
@@ -1139,7 +1226,7 @@ audio  l->ssrc  = 0x434F4E46 ^ call_key
 video  l->vssrc = l->ssrc ^ 0x56564F31
 ```
 
-### 10.8 MCU Requested But Room Runs SFU
+### 11.8 MCU Requested But Room Runs SFU
 
 **Symptom**: a room is configured `video_mode = mcu`, but no composite canvas
 appears; members only see the active speaker.
@@ -1165,7 +1252,7 @@ The Web API room header also exposes `layout=<..> mcu_cap=<..>`.
 number of members sending video, or keep SFU. MCU for more than 9 concurrent
 video sources needs a larger canvas, which is on the roadmap.
 
-### 10.9 Ghost Registrations After nsbcd Restart
+### 11.9 Ghost Registrations After nsbcd Restart
 
 **Symptom**: after restarting nsbcd, `show registrations` or the Web UI still
 lists contacts that have already expired.

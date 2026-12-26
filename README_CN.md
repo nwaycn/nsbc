@@ -51,6 +51,7 @@
   - [5. 运行](#5-运行)
   - [6. Debian 包部署](#6-debian-包部署)
   - [7. 打开并测试](#7-打开并测试)
+  - [8. 编译并运行 ai_agent（可选的语音 AI 对话）](#8-编译并运行-ai_agent可选的语音-ai-对话)
 - [配置说明](#配置说明)
 - [Web 管理控制台](#web-管理控制台)
 - [内部架构](#内部架构)
@@ -450,6 +451,107 @@ journalctl -u nsbcd -u nsbc-web -f
 如果是ip 话机或软电话，那么就需要类似的填，特别是如microsip工具等，需要domain,那么要填 nsbc.local。 否则你需要改默认domain为当前机器的ip。 这里吐槽一下x信话机，没地方填domain。 所以这里的多租户测试做不了了。
 
 管理平台，默认数据库使用sqlite, 账号：admin:Admin123, https://<your-ip>:443 即可看到管理平台。
+
+### 8. 编译并运行 ai_agent（可选的语音 AI 对话）
+
+`ai_agent` 是独立的 Go 进程（位于 `examples/event_client/go/ai_agent/`），负责
+ASR → LLM → TTS 的实时语音对话。它通过 SSE 订阅 `nsbc-web` 事件、通过 WebSocket
+接入 C 侧 `mod_ai_dialog` 的 RTP 流，**和 nsbcd / nsbc-web 是解耦的三个二进制**。
+
+> **入口选择**：实际部署使用 `cmd/agent`（多租户商业版）。老的根目录 `main.go`
+> 仅作为 demo 保留，不参与生产。
+
+#### 8.1 前置依赖
+
+| 组件 | 说明 |
+|------|------|
+| Go ≥ 1.22 | 仅编译时需要，二进制静态链接 |
+| PostgreSQL ≥ 14 + pgvector | 会话、流程、号码池持久化 |
+| ASR/TTS 后端 | 默认本地 `nway-asr-tcp :8089` / `nway-tts-tcp :8090`；也可切 mock / ollama |
+| nsbc-web 已运行 | SSE 订阅 + `/ws/ai-media` 握手 |
+
+#### 8.2 编译（远程 / Linux 上执行，不要在 Windows 上编）
+
+```bash
+cd /home/github/nsbc/examples/event_client/go
+/opt/go/bin/go build -o /home/github/nsbc/ai_agent_daemon ./ai_agent/cmd/agent/
+```
+
+产物 `ai_agent_daemon` 是单静态二进制，可 scp 到任意 Linux 主机运行。
+
+#### 8.3 写配置 `config.ini`
+
+模板见 `examples/event_client/go/ai_agent/config.ini`。最小必填项：
+
+```ini
+[pg]
+dsn = postgresql://postgres:PASSWORD@127.0.0.1:5432/nsbc_agent?sslmode=disable
+
+[jwt]
+secret = <至少 32 字节随机串，openssl rand -hex 32>
+
+[tenant]
+config_dir = /home/github/nsbc/examples/event_client/go/config/tenants
+
+[http]
+listen = :18080              # Admin API 端口
+
+[nsbc]
+api_base = https://127.0.0.1:443
+api_token = nsbc_live_<...>  # ★ 必须是 db/web.db 中 ext_api_keys 表 scope=admin 的 key
+                              #   否则 /ws/ai-media 握手 401，呼叫会被 C 侧 16ms 内 BYE
+
+[providers]
+asr_driver = nway
+asr_addr = 127.0.0.1:8089
+llm_driver = mock            # 先打通语音链路，再换 ollama / deepseek
+llm_addr = http://127.0.0.1:11434/api/chat
+llm_model = qwen2.5:7b
+tts_driver = nway
+tts_addr = 127.0.0.1:8090
+
+[call]
+barge_in_rms = 2000
+asr_dump_dir = /home/github/nsbc/logs/asr_dump   # 空 = 关闭
+```
+
+> **优先级**：命令行 flag > `config.ini` > `agent.yaml`（viper） > 代码默认值。
+> 修改 `config.ini` 后重启 `ai_agent_daemon` 生效。
+
+#### 8.4 systemd 托管
+
+```ini
+# /etc/systemd/system/nsbc-agent.service
+[Unit]
+Description=NSBC AI Agent (Go, cmd/agent)
+After=network.target nsbcd.service nsbc-web.service
+
+[Service]
+Type=simple
+ExecStart=/home/github/nsbc/ai_agent_daemon -config /home/github/nsbc/examples/event_client/go/ai_agent/config.ini
+Environment=NSBC_TLS_VERIFY=false
+Environment=ASR_DUMP_DIR=/home/github/nsbc/logs/asr_dump
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now nsbc-agent.service
+journalctl -u nsbc-agent -f
+```
+
+#### 8.5 常见坑
+
+| 现象 | 根因 | 处置 |
+|------|------|------|
+| 呼叫 16ms 内 BYE | 老的 `dist/ai_agent-linux-amd64` 与新 daemon 同时抢呼叫 | 只保留 systemd 托管的 `ai_agent_daemon`，杀掉旧进程 |
+| `/ws/ai-media` 握手 401 | `api_token` 不在 `db/web.db` 的 `ext_api_keys` 表 | 用 `sqlite3 db/web.db "SELECT key FROM ext_api_keys WHERE scope='admin'"` 拿原文 |
+| 呼叫后 CPU 200% | `sse_gateway.go` playLoop 对已关闭 channel 忙等（已在最新 main 修复） | 拉最新代码重编 |
+| asr_dump/*.wav 有杂音 | C 侧 `cmd_ai_get_rx` 截断 4096 字节偶数字节对齐（已在最新 main 修复） | 重编 nsbcd |
 
 ---
 
