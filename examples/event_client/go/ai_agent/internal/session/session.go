@@ -47,9 +47,10 @@ type SessionContext struct {
 	TenantID    string
 	CallID      string
 	ScenarioID  string
-	Direction   string // inbound|outbound
-	Destination string
-	LineGroup   string
+	Direction     string // inbound|outbound
+	OriginNumber  string // 主叫号码（inbound=客户号码, outbound=外呼显示主叫）
+	Destination   string // 被叫号码（inbound=路由号码, outbound=客户号码）
+	LineGroup     string
 
 	// 对话
 	CurrentSkill string

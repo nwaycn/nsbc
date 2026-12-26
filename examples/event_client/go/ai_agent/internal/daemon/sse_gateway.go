@@ -92,10 +92,12 @@ func NewSseGateway(deps DaemonDeps) *SseGateway {
 	if deps.BuildSessionCtx == nil {
 		deps.BuildSessionCtx = func(callID, tenantID, orig, to string) *session.SessionContext {
 			return &session.SessionContext{
-				SessionID: callID,
-				CallID:    callID,
-				TenantID:  tenantID,
-				Direction: "inbound",
+				SessionID:    callID,
+				CallID:       callID,
+				TenantID:     tenantID,
+				Direction:    "inbound",
+				OriginNumber: orig,
+				Destination:  to,
 			}
 		}
 	}
@@ -562,6 +564,14 @@ func (g *SseGateway) cleanupSession(callID string, sess *session.Session) {
 	g.mu.Unlock()
 	if g.deps.SessionMgr != nil {
 		g.deps.SessionMgr.Close(sess.Sess.SessionID)
+	}
+	// AI 侧结束 → 主动发 SIP BYE 挂断通话（否则 C 侧 SIP leg 仍挂着）
+	if g.deps.ApiClient != nil {
+		if err := g.deps.ApiClient.Hangup(callID); err != nil {
+			slog.Warn("api hangup failed", "call", callID, "err", err)
+		} else {
+			slog.Info("api hangup sent", "call", callID)
+		}
 	}
 }
 

@@ -156,9 +156,10 @@ func (c *ApiClient) Transfer(callID, dest string) error {
 	return nil
 }
 
-// Hangup — 挂断通话 (ai-request-hangup)。
+// Hangup — 挂断通话 (uuid_kill <call-id> [cause])。
+// C 侧仿 FreeSWITCH 命令名 uuid_kill（下划线）；cause 默认 487，16=normal clearing。
 func (c *ApiClient) Hangup(callID string) error {
-	rc, out := c.rawCmd(fmt.Sprintf("ai-request-hangup %s", callID), 5*time.Second)
+	rc, out := c.rawCmd(fmt.Sprintf("uuid_kill %s 16", callID), 5*time.Second)
 	if rc != 0 {
 		return fmt.Errorf("hangup %s: rc=%d out=%s", callID, rc, out)
 	}

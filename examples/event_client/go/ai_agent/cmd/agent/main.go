@@ -662,7 +662,7 @@ func main() {
 					if sessionRepo == nil {
 						return
 					}
-					var scenarioPtr, destPtr, lineGrpPtr *string
+					var scenarioPtr, destPtr, lineGrpPtr, originPtr *string
 					if sess.ScenarioID != "" {
 						s := sess.ScenarioID
 						scenarioPtr = &s
@@ -671,20 +671,25 @@ func main() {
 						d := sess.Destination
 						destPtr = &d
 					}
+					if sess.OriginNumber != "" {
+						o := sess.OriginNumber
+						originPtr = &o
+					}
 					if sess.LineGroup != "" {
 						lg := sess.LineGroup
 						lineGrpPtr = &lg
 					}
 					_ = sessionRepo.UpsertSession(ctx, &pg.AgentSession{
-						SessionID:   sess.SessionID,
-						TenantID:    sess.TenantID,
-						CallID:      sess.CallID,
-						ScenarioID:  scenarioPtr,
-						Direction:   sess.Direction,
-						Destination: destPtr,
-						LineGroup:   lineGrpPtr,
-						Status:      "listening",
-						StartAt:     sess.StartTime,
+						SessionID:     sess.SessionID,
+						TenantID:      sess.TenantID,
+						CallID:        sess.CallID,
+						ScenarioID:    scenarioPtr,
+						Direction:     sess.Direction,
+						OriginNumber:  originPtr,
+						Destination:   destPtr,
+						LineGroup:     lineGrpPtr,
+						Status:        "listening",
+						StartAt:       sess.StartTime,
 					})
 					// 会话建立即代表已接通：号码池 dialing → connected（未接回收不会误杀这通）
 					if numberRepo != nil && sess.CallID != "" {
