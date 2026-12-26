@@ -806,6 +806,9 @@ func handleCall(
 		sentenceBuf          []byte
 		sentenceSilenceStart time.Time
 		sentenceIdx          int
+		// ASR 输入缓存索引：每通会话结束时汇总成一份 .tsv，方便人工对照
+		// 「这段送给 ASR 的 PCM16 音频 = 这句 ASR 文字」，定位文字与录音不匹配。
+		sentenceManifest []string
 
 		// --- 异步 TTS 状态（channel 驱动，主循环永不阻塞）---
 		// ttsPlayingCh declared before greeting (L656) — avoids forward reference
@@ -834,6 +837,16 @@ func handleCall(
 		fmt.Printf("[ai_agent] ★ ASR flush reason=%s buf=%d bytes (%d ms)\n",
 			reason, len(sentenceBuf), len(sentenceBuf)/320*20)
 		transcript := asr.Transcribe(sentenceBuf)
+
+		// 2b. ASR 文字落盘：与 sentence WAV 同名 .txt，方便人工对照「这段音频=这句文字」
+		if recordDir != "" {
+			txtPath := fmt.Sprintf("%s/%s_sentence_%03d.txt", recordDir, callID, sentenceIdx)
+			_ = os.WriteFile(txtPath, []byte(transcript), 0o644)
+			// 索引行：seq \t 时长ms \t 字节数 \t transcript
+			msDur := len(sentenceBuf) / 320 * 20
+			sentenceManifest = append(sentenceManifest,
+				fmt.Sprintf("%d\t%d\t%d\t%s", sentenceIdx, msDur, len(sentenceBuf), transcript))
+		}
 
 		// 3. 清空句子缓冲（立即！让后续 sentenceBuf 从干净状态开始）
 		sentenceBuf = sentenceBuf[:0]
@@ -929,6 +942,16 @@ func handleCall(
 				if err := os.WriteFile(recWAVPath, wav, 0o644); err == nil {
 					fmt.Printf("[ai_agent] ★ 全通话录音 WAV → %s (%d bytes)\n", recWAVPath, len(wav))
 				}
+			}
+		}
+		// ASR 输入索引：把整通所有 sentence 的「序号 / 时长 / 字节数 / ASR文字」汇总成 .tsv
+		// 操作员打开它就能一眼对照「这段送给 ASR 的音频 = 这句 ASR 文字」，定位错位。
+		if recordDir != "" && len(sentenceManifest) > 0 {
+			idxPath := fmt.Sprintf("%s/%s_asr_index.tsv", recordDir, callID)
+			body := "seq\tduration_ms\tpcm_bytes\tasr_text\n" +
+				strings.Join(sentenceManifest, "\n") + "\n"
+			if err := os.WriteFile(idxPath, []byte(body), 0o644); err == nil {
+				fmt.Printf("[ai_agent] ★ ASR 输入索引 → %s (%d sentences)\n", idxPath, len(sentenceManifest))
 			}
 		}
 	}()

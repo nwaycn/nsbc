@@ -62,6 +62,10 @@ type wsTransport struct {
 	pendingPing        bool
 
 	apiBase, apiToken, callID string
+
+	// 16bit 采样对齐：C 侧可能吐出奇数长度 payload，末尾单字节留到下一帧拼接
+	oddByte  []byte
+	oddCount int
 }
 
 // NewWsTransport 拨号 nsbc-web /ws/ai-media/{callID} WebSocket 端点。
@@ -343,12 +347,36 @@ func (t *wsTransport) RunReadLoop(rxCh chan []byte, errCh chan<- error) {
 
 			switch frame.opcode {
 			case wsOpBinary:
+				// 采样边界保护：PCM16 必须以 2 字节为单位。
+				// C 侧 ai-get-rx 可能吐出奇数长度（ring 游标恰好切在样本中间），
+				// 一旦有 1 个字节错位，后续整条流全部变成噪声（实测每段只有开头
+				// 200~400ms 与录音对得上，后面全错、峰值满幅）。
+				// 处理：把末尾的单字节留到下一帧拼上，保证 16bit 对齐。
+				payload := frame.payload
+				if len(t.oddByte) > 0 {
+					payload = append(t.oddByte, payload...)
+					t.oddByte = nil
+				}
+				if len(payload)%2 == 1 {
+					t.oddByte = []byte{payload[len(payload)-1]}
+					payload = payload[:len(payload)-1]
+					// 奇数帧说明上游少给了字节（历史根因：ai-get-rx 回复被 4096
+					// 字节 printf 缓冲截断）。只告警首帧会掩盖复发，这里按次数节流。
+					t.oddCount++
+					if t.oddCount == 1 || t.oddCount%100 == 0 {
+						slog.Warn("WS audio payload odd length, carrying 1 byte to next frame",
+							"call", t.callID, "len", len(frame.payload), "odd_total", t.oddCount)
+					}
+				}
+				if len(payload) == 0 {
+					break
+				}
 				select {
-				case rxCh <- frame.payload:
+				case rxCh <- payload:
 				default:
 					// consumer lagging — drop oldest, send new
 					<-rxCh
-					rxCh <- frame.payload
+					rxCh <- payload
 				}
 			case wsOpPing:
 				_ = t.wsWrite(wsOpPong, frame.payload)

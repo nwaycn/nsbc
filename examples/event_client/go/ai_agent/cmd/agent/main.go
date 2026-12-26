@@ -86,7 +86,40 @@ func main() {
 	ttsDriver := flag.String("tts", "mock", "TTS driver: mock|nway|elevenlabs")
 	ttsAddr := flag.String("tts-addr", "localhost:9999", "TTS TCP/HTTP addr")
 	bargeInRMS := flag.Int("barge-in-rms", 2000, "barge-in VAD RMS 阈值（PCM16 幅度；800 会被 AEC 残留回声误触发，导致 AI 自我打断/重播）")
+	asrDumpDir := flag.String("asr-dump-dir", env("ASR_DUMP_DIR", ""),
+		"ASR 输入缓存目录（空=关闭）。开启后每通落 <callID>_sentence_NNN.wav + .txt + _asr_index.tsv，用于人工对照「这段音频=这句文字」")
+	// -config 显式指定 INI 路径（在 flag.Parse 之前被 locateINI 扫描使用）
+	_ = flag.String("config", "", "config.ini 路径（默认: AGENT_CONFIG_INI env > exe 同目录 > cwd）")
+
+	// =========================================================================
+	// INI 配置加载（在 flag.Parse 之前）
+	// 优先级: 命令行 flag > config.ini > agent.yaml(viper) > 代码默认值
+	// INI 路径: -config 显式指定 > AGENT_CONFIG_INI env > exe 同目录 config.ini > cwd config.ini
+	// =========================================================================
+	if iniPath := locateINI(); iniPath != "" {
+		iniFile := loadINI(iniPath)
+		if iniFile.loaded {
+			applyINIToFlags(iniFile)
+			slog.Info("config.ini loaded", "file", iniPath, "keys", iniFile.count())
+		} else {
+			slog.Info("config.ini not found", "tried", iniPath)
+		}
+	} else {
+		slog.Info("config.ini not found (looked: -config, AGENT_CONFIG_INI, exe-dir, cwd)")
+	}
+
 	flag.Parse()
+
+	// ASR 输入缓存：开启时确保目录存在（不建则 dumpASRInput 静默跳过）
+	asrDumpDirValue := strings.TrimSpace(*asrDumpDir)
+	if asrDumpDirValue != "" {
+		if err := os.MkdirAll(asrDumpDirValue, 0o755); err != nil {
+			slog.Warn("asr-dump-dir mkdir failed, dump disabled", "dir", asrDumpDirValue, "err", err)
+			asrDumpDirValue = ""
+		} else {
+			slog.Info("ASR input dump enabled", "dir", asrDumpDirValue)
+		}
+	}
 
 	// 测试环境 nsbc-web 常用自签/过期证书：显式 NSBC_TLS_VERIFY=false 才关闭校验（默认严格校验）
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("NSBC_TLS_VERIFY")), "false") {
@@ -556,6 +589,10 @@ func main() {
 			}
 
 			deps := session.SessionDeps{
+				// --- ASR 输入缓存目录（人工对照「这段音频=这句文字」用） ---
+				// 空串 → dumpASRInput 直接返回，零开销；非空 → 自动建目录 + 落盘。
+				ASRDumpDir: asrDumpDirValue,
+
 				// --- VAD + Barge-in ---
 				VadCheck: func(ctx context.Context) (bool, int, bool, int, error) {
 					vad := apiClient.VadState(callID)

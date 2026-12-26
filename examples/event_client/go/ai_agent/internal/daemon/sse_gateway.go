@@ -404,7 +404,7 @@ func (g *SseGateway) runCall(ctx context.Context, callID string, sess *session.S
 	}()
 
 	// --- WS 读循环 → Session.InAudio ---
-	wsRxCh := make(chan []byte, 128)
+	wsRxCh := make(chan []byte, 1024)
 	wsErrCh := make(chan error, 1)
 	go ws.RunReadLoop(wsRxCh, wsErrCh)
 
@@ -425,6 +425,7 @@ func (g *SseGateway) runCall(ctx context.Context, callID string, sess *session.S
 	defer close(ttsQ)
 
 	// --- 主事件循环：三路汇合 ---
+	audioDrops := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -454,9 +455,16 @@ func (g *SseGateway) runCall(ctx context.Context, callID string, sess *session.S
 			select {
 			case sess.InAudio <- wsAudio:
 			default:
-				// consumer lagging — drop oldest 发新的
+				// 消费端落后（ASR/LLM/TTS 阻塞期间）→ 丢最旧、发新的。
+				// 丢帧会在句内留下拼接断点：实测使 dump 与录音的逐样本相关从 0.98 掉到 0.71，
+				// 听感就是"噪音/破碎"，并直接拉低识别准确率。这里计数并告警，便于确认缓冲是否够。
 				<-sess.InAudio
 				sess.InAudio <- wsAudio
+				audioDrops++
+				if audioDrops%50 == 1 {
+					slog.Warn("InAudio overflow: dropped oldest audio frame",
+						"call", callID, "drops", audioDrops)
+				}
 			}
 
 		case err := <-wsErrCh:
@@ -507,7 +515,16 @@ func (g *SseGateway) playLoop(ctx context.Context, callID string, sess *session.
 			drain:
 				for {
 					select {
-					case <-q:
+					case _, ok := <-q:
+						if !ok {
+							// ★ 队列已关闭：closed channel 在 select 里永远立即可读，
+							//   不在这里退出会让 default 永不命中 → 死循环空转 100% CPU。
+							break drain
+						}
+					case <-ctx.Done():
+						break drain
+					case <-sess.End:
+						break drain
 					default:
 						break drain
 					}

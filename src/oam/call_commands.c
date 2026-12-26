@@ -503,6 +503,17 @@ static int cmd_ai_get_rx(cmd_ctx_t *c, int argc, char **argv, void *ud)
     if (!pick_callid(c, argv, argc, &callid)) return NSBC_INVAL;
     int max_bytes = (argc >= 3 && argv[2] && argv[2][0]) ? atoi(argv[2]) : 4096;
     if (max_bytes <= 0 || max_bytes > 65536) max_bytes = 4096;
+    /* 回复体是单条 printf："OK rx_bytes=N call=<id>\nb64:<4/3 倍膨胀>"。
+     * 这里先按 OAM 控制通道单条回复 4096 字节上限反推 max_bytes，并强制偶数：
+     *   - 超限会让客户端拿到的字节数少于 ring 已消费的字节数，且差额是奇数时
+     *     PCM16 采样边界整体错 1 字节（sound = 噪声，实测 4096→3027 丢 1069）
+     *   - 奇数长度同样会打乱 16bit 对齐（一个样本半字节）
+     * 即使 ctl_vprintf 已改为堆分配，此处仍保守钳制，兼容旧版 nsbcd。 */
+    size_t hdr = 23 + 6 + strlen(callid) + 16;   /* 固定串 + 位数上限 + call-id + 余量 */
+    size_t cap = ((4096 - hdr) / 4) * 3;
+    cap &= ~(size_t)1;
+    if (cap < 320) cap = 320;
+    if ((size_t)max_bytes > cap) max_bytes = (int)cap;
     b2b_core_t *b = b2b_from_ctx(ctx_from_ud(ud));
     if (!b) { c->io_printf(c->io_ud, "ERR b2b not available\n"); return NSBC_ERR; }
     B2B_CALL_GUARD(_cg, b, callid, strlen(callid));

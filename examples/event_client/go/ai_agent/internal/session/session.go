@@ -8,8 +8,12 @@ package session
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -137,6 +141,12 @@ type SessionDeps struct {
 	OnBoundaryEvent func(ctx *SessionContext, eventType, action, safeText string)
 	OnIntentChange  func(ctx *SessionContext, newSkill string, confidence float64)
 	OnSessionEnd    func(ctx *SessionContext)
+
+	// --- ASR 输入缓存目录（可选，空串则不落盘） ---
+	// 非空时把每段送给 ASR 的 PCM16 写成 <ASRDumpDir>/<callID>_sentence_NNN.wav，
+	// ASR 文字写成同名 .txt；会话结束时汇总 <callID>_asr_index.tsv。
+	// 用途：人工对照「这段音频 = 这句文字」排查 ASR/VAD 错位，不影响主链路。
+	ASRDumpDir string
 }
 
 // BoundaryEventRecord — RunTurn 拦截后 async 写 DB 的最小载荷
@@ -174,6 +184,21 @@ type Session struct {
 	sentenceActive       bool      // 当前正在积累一句
 	sentenceBuf          []byte    // PCM16_LE 8kHz 累积
 	sentenceSilenceStart time.Time // 静音开始时间（用于 grace period）
+	preRoll              []byte    // 最近 400ms 音频，句首回填防丢字头
+
+	// 句首回填水位：preRoll 是无条件滚动的，上一句尾部 400ms 也在里面。
+	// 若每句都整段回填，会把上一句已送过 ASR 的音频再送一遍（实测 sentence N-1
+	// 尾部与 sentence N 头部 8 个 20ms 块完全相同）。用「已决策水位」裁剪后只
+	// 回填真正还没送过识别的那一段。
+	rxTotal     int64 // 累计收到的音频字节数（单调递增）
+	flushedUpTo int64 // 已送 ASR（或已明确丢弃）到的绝对字节位置
+
+	// --- ASR 输入缓存（对照「这段音频 = 这句 ASR 文字」排查错配用） ---
+	// 开启后每通会落 <recordDir>/<callID>_sentence_NNN.wav + .txt，并在会话结束时汇总
+	// 一份 <callID>_asr_index.tsv。recordDir 来自 SessionDeps.ASRDumpDir（环境变量注入）。
+	// 关闭（空串）→ 完全不落盘，零开销。
+	asrDumpIdx      int      // 本通已写过的 sentence 序号
+	asrDumpManifest []string // 本通 ASR 索引行（seq \t ms \t bytes \t text）
 
 	// --- TTS 播放状态（跨 goroutine：Session 主循环 ↔ daemon 播放器）---
 	// ttsPlaying: speak() 置 true，daemon 播放器播完/被打断后 MarkPlaybackDone 置 false
@@ -215,6 +240,13 @@ const maxHistoryTurns = 10
 // vadBufMaxBytes 单句 PCM16_LE 8kHz 上限（~5s 音频 × 16000 bytes/s = 80KB，留安全裕度）
 const vadBufMaxBytes = 80_000
 
+// vadPreRollBytes 句首回填预录上限（400ms × 16000 bytes/s = 6400 bytes）。
+// C 侧 VAD 一判 SPEECH 就放行音频，但 Go 侧靠 100ms 轮询 ai-vad-state 才知道
+// 「开始了」，这段时差内的字头会被 Go 的 sentenceActive 门控丢掉
+// （实测「不方便」被切成「方便」）。因此音频路径常驻保留最近 400ms，
+// 句首回填即可补回字头。
+const vadPreRollBytes = 6_400
+
 func NewSession(ctx context.Context, sess *SessionContext, deps SessionDeps) *Session {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
@@ -222,7 +254,7 @@ func NewSession(ctx context.Context, sess *SessionContext, deps SessionDeps) *Se
 		cancel:   cancel,
 		Sess:     sess,
 		deps:     deps,
-		InAudio:  make(chan []byte, 64), // 20ms/帧，64 帧 ≈ 1.28s 缓冲（ASR/LLM 阻塞期间不丢帧）
+		InAudio:  make(chan []byte, 1024), // 20ms/帧，1024 帧 ≈ 20s 缓冲：ASR/LLM/TTS 阻塞期间不丢帧（丢帧会造成句内拼接断点）
 		OutAudio: make(chan []byte, 4),
 		End:      make(chan struct{}),
 	}
@@ -290,6 +322,8 @@ func (s *Session) Run() error {
 		if s.sentenceActive && len(s.sentenceBuf) > 0 {
 			s.flushAndRecognize("CALL_END")
 		}
+		// 写 ASR 输入索引（.tsv）—— 人工对照「这段音频=这句文字」用
+		s.flushASRManifest()
 		if s.deps.OnSessionEnd != nil {
 			s.deps.OnSessionEnd(s.Sess)
 		}
@@ -373,6 +407,10 @@ func (s *Session) Run() error {
 			if len(audio) == 0 {
 				continue
 			}
+			// 预录：无论当前是否在句中，都滚动保留最近 400ms 音频。
+			// 句首由 onVadTick 回填，补回被「Go 侧 VAD 轮询滞后」切掉的字头。
+			s.pushPreRoll(audio)
+			s.rxTotal += int64(len(audio))
 			// 累积到 sentenceBuf（VAD sentenceActive 门控 或 passthrough 无条件）
 			if passthrough || s.sentenceActive {
 				s.sentenceBuf = append(s.sentenceBuf, audio...)
@@ -391,24 +429,32 @@ func (s *Session) onVadTick() {
 	if s.deps.VadCheck == nil {
 		return // passthrough 模式由 passthroughFlush 管
 	}
-	aSpeech, aRMS, bSpeech, _, err := s.deps.VadCheck(ctx)
+	aSpeech, aRMS, bSpeech, bRMS, err := s.deps.VadCheck(ctx)
 	if err != nil {
 		slog.Debug("vad check error", "call", s.Sess.CallID, "err", err)
 		return
 	}
+	// 客户腿在呼入时是 A 腿、单腿外呼时是 B 腿（C 侧按 1-tx_leg 过滤，并在腿假设
+	// 反了时自动纠正）。这里刻意不做方向假设：任一腿有语音即视为客户在说话，
+	// RMS 取两者较大值，保证呼入/外呼两种链路的 barge-in 与切句都能工作。
 	nowSpeech := aSpeech || bSpeech
+	rms := aRMS
+	if bRMS > rms {
+		rms = bRMS
+	}
 	playing := s.ttsPlaying.Load()
+	barge := s.deps.BargeInEnabled && nowSpeech && rms >= s.deps.BargeInRMS
 
-	// --- Barge-in：TTS 播放期间用户抢话（A 腿 RMS 超过阈值）→ 请求打断 ---
-	if playing && s.deps.BargeInEnabled && aSpeech && aRMS >= s.deps.BargeInRMS {
+	// --- Barge-in：TTS 播放期间客户抢话（客户腿 RMS 超过阈值）→ 请求打断 ---
+	if playing && barge {
 		s.bargeIn.Store(true)
-		slog.Info("barge-in detected", "call", s.Sess.CallID, "rms", aRMS, "threshold", s.deps.BargeInRMS)
+		slog.Info("barge-in detected", "call", s.Sess.CallID, "rms", rms, "threshold", s.deps.BargeInRMS)
 	}
 
 	// --- 播放期间的自激抑制：本端 TTS 回采进麦克风时 RMS 通常低于 barge-in 阈值。
-	//     播放期间只承认"越过阈值"的 A 腿语音，其余（含 B 腿回采）一律当静音，
+	//     播放期间只承认"越过阈值"的客户语音，其余（含对端回采）一律当静音，
 	//     否则 AI 会被自己的回声反复触发新一轮对话 ---
-	if playing && !(s.deps.BargeInEnabled && aSpeech && aRMS >= s.deps.BargeInRMS) {
+	if playing && !barge {
 		nowSpeech = false
 	}
 
@@ -416,7 +462,19 @@ func (s *Session) onVadTick() {
 	if nowSpeech {
 		if !s.sentenceActive {
 			s.sentenceActive = true
-			slog.Debug("sentence start", "call", s.Sess.CallID)
+			// 句首回填预录：补齐 C 侧已放行、但被 Go 侧轮询时差丢掉的字头。
+			// 只回填 flushedUpTo 之后的音频——已送过 ASR 的上一句尾部不能重复送。
+			if len(s.sentenceBuf) == 0 && len(s.preRoll) > 0 {
+				skip := s.flushedUpTo - (s.rxTotal - int64(len(s.preRoll)))
+				if skip < 0 {
+					skip = 0
+				}
+				if skip < int64(len(s.preRoll)) {
+					s.sentenceBuf = append(s.sentenceBuf, s.preRoll[skip:]...)
+				}
+			}
+			slog.Debug("sentence start", "call", s.Sess.CallID,
+				"preroll_bytes", len(s.preRoll), "used_bytes", len(s.sentenceBuf))
 		}
 		if !s.sentenceSilenceStart.IsZero() {
 			// 用户继续说，取消 grace
@@ -440,6 +498,9 @@ func (s *Session) flushAndRecognize(reason string) {
 	s.sentenceBuf = s.sentenceBuf[:0]
 	s.sentenceActive = false
 	s.sentenceSilenceStart = time.Time{}
+	// 水位前移：本段音频已经"决策过"（送 ASR 或按播放期策略丢弃），
+	// 下一句句首回填时不得再重复带上这一段。
+	s.flushedUpTo = s.rxTotal
 
 	// ★ 播放期间不送 ASR：AEC 未完全消除回声时，AI 自己的声音会被识别成用户输入
 	// （实测 transcript=" o 的我的道的"），flow 未匹配就重播当前节点 → 听感上多段
@@ -461,12 +522,18 @@ func (s *Session) flushAndRecognize(reason string) {
 	text, err := s.deps.ASRRecognize(s.ctx, pcm)
 	if err != nil {
 		slog.Error("ASR recognize failed", "call", s.Sess.CallID, "err", err)
+		s.dumpASRInput(pcm, reason, "", "asr_error:"+err.Error())
 		return
 	}
 	if text == "" {
+		s.dumpASRInput(pcm, reason, "", "asr_empty")
 		return
 	}
 	slog.Info("ASR transcript", "call", s.Sess.CallID, "text", text)
+
+	// ASR 输入缓存：把「送给 ASR 的同一份 PCM16」+「ASR 文字」成对落盘，
+	// 用于人工对照排查「这段音频 = 这句文字」错位（ASRDumpDir 为空时此调用是零开销）。
+	s.dumpASRInput(pcm, reason, text, "")
 
 	// DB: asr_done
 	s.fireEvent("asr_done", "A", map[string]any{
@@ -975,6 +1042,105 @@ func (s *Session) fireEvent(eventType, leg string, data map[string]any) {
 		defer cancel()
 		s.deps.OnSessionEvent(ctx, sess.SessionID, sess.TenantID, sess.CallID, seq, eventType, leg, data)
 	}()
+}
+
+// pushPreRoll — 滚动保留最近 vadPreRollBytes 字节音频，供句首回填补字头。
+// 用 copy 前移而非切片引用，避免底层数组无限增长。
+func (s *Session) pushPreRoll(pcm []byte) {
+	if len(pcm) >= vadPreRollBytes {
+		s.preRoll = append(s.preRoll[:0], pcm[len(pcm)-vadPreRollBytes:]...)
+		return
+	}
+	s.preRoll = append(s.preRoll, pcm...)
+	if len(s.preRoll) > vadPreRollBytes {
+		extra := len(s.preRoll) - vadPreRollBytes
+		copy(s.preRoll, s.preRoll[extra:])
+		s.preRoll = s.preRoll[:vadPreRollBytes]
+	}
+}
+
+// dumpASRInput — 把「送给 ASR 的 PCM16」和「ASR 文字」成对落盘，用于人工对照排查。
+// ASRDumpDir 为空 → 直接返回（零开销）。任何写盘错误只记日志，不影响主链路。
+//
+// 文件命名约定：
+//   <dir>/<callID>_sentence_NNN.wav   44B WAV header + PCM16 LE 8kHz
+//   <dir>/<callID>_sentence_NNN.txt   ASR 转写文字（UTF-8，可能为空或带 asr_error 标记）
+//   <dir>/<callID>_asr_index.tsv      会话结束时汇总的索引（seq \t ms \t bytes \t reason \t text）
+func (s *Session) dumpASRInput(pcm []byte, reason, text, failTag string) {
+	dir := s.deps.ASRDumpDir
+	if dir == "" || len(pcm) == 0 {
+		return
+	}
+	s.asrDumpIdx++
+	idx := s.asrDumpIdx
+	callID := s.Sess.CallID
+	if callID == "" {
+		callID = "unknown"
+	}
+	name := fmt.Sprintf("%s_sentence_%03d", callID, idx)
+
+	// 1. 写 WAV（PCM16 LE 8kHz）
+	wavPath := filepath.Join(dir, name+".wav")
+	wav := pcm16LE8kToWav(pcm)
+	if err := os.WriteFile(wavPath, wav, 0o644); err != nil {
+		slog.Warn("asr dump wav write failed", "call", callID, "path", wavPath, "err", err)
+		return
+	}
+
+	// 2. 写 ASR 文字（失败时 text 为空，但 txt 仍落盘，便于知道「这段音频没识别出文字」）
+	txt := text
+	if failTag != "" {
+		txt = failTag + "\t" + text
+	}
+	txtPath := filepath.Join(dir, name + ".txt")
+	if err := os.WriteFile(txtPath, []byte(txt), 0o644); err != nil {
+		slog.Warn("asr dump txt write failed", "call", callID, "path", txtPath, "err", err)
+	}
+
+	// 3. 累积索引行（会话结束时统一写 .tsv）
+	msDur := len(pcm) / 320 * 20 // PCM16 8kHz mono: 320 bytes = 20ms
+	s.asrDumpManifest = append(s.asrDumpManifest,
+		fmt.Sprintf("%d\t%d\t%d\t%s\t%s", idx, msDur, len(pcm), reason, strings.ReplaceAll(txt, "\n", " ")))
+}
+
+// flushASRManifest — 会话结束时把整通 ASR 索引写成 <callID>_asr_index.tsv
+func (s *Session) flushASRManifest() {
+	dir := s.deps.ASRDumpDir
+	if dir == "" || len(s.asrDumpManifest) == 0 {
+		return
+	}
+	callID := s.Sess.CallID
+	if callID == "" {
+		callID = "unknown"
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%s_asr_index.tsv", callID))
+	body := "seq\tduration_ms\tpcm_bytes\treason\tasr_text\n" +
+		strings.Join(s.asrDumpManifest, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		slog.Warn("asr index write failed", "call", callID, "path", path, "err", err)
+	}
+}
+
+// pcm16LE8kToWav — 加 44B WAV header（PCM16 LE 8kHz mono）
+func pcm16LE8kToWav(pcm []byte) []byte {
+	const hdrLen = 44
+	dataSize := len(pcm)
+	buf := make([]byte, hdrLen+dataSize)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:], uint32(dataSize+36))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:], 16)
+	binary.LittleEndian.PutUint16(buf[20:], 1)
+	binary.LittleEndian.PutUint16(buf[22:], 1)
+	binary.LittleEndian.PutUint32(buf[24:], 8000)
+	binary.LittleEndian.PutUint32(buf[28:], 16000)
+	binary.LittleEndian.PutUint16(buf[32:], 2)
+	binary.LittleEndian.PutUint16(buf[34:], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:], uint32(dataSize))
+	copy(buf[44:], pcm)
+	return buf
 }
 
 // =============================================================================

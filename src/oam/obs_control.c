@@ -154,34 +154,56 @@ static void ctl_write(ctl_conn_t *c, const char *p, size_t n)
     }
 }
 
-static void ctl_printf(ctl_conn_t *c, const char *fmt, ...)
+/* ctl_vprintf — 命令回复统一格式化：小输出走栈缓冲，超长输出按需堆分配。
+ *
+ * 原实现固定 char out[4096] + vsnprintf，超过 4095 字节静默截断；命令侧却
+ * 认为"已完整回复"。ai-get-rx 就是被这条截断路径坑掉：单次回复
+ * "OK rx_bytes=4096 call=<id>\nb64:<5464字符>" 被截到 4095 → 客户端只收到
+ * 3027 字节（少了 1069 字节，奇数）→ PCM16 采样边界整体错 1 字节 →
+ * 送 ASR 的音频变噪声。此处改为按需堆分配，彻底消除静默截断。 */
+static int ctl_vprintf(ctl_conn_t *c, const char *fmt, va_list ap)
 {
     char out[4096];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(out, sizeof(out), fmt, ap2);
+    va_end(ap2);
+    if (n < 0) return n;
+    if ((size_t)n < sizeof(out)) {
+        ctl_write(c, out, (size_t)n);
+        return n;
+    }
+    char *big = (char *)malloc((size_t)n + 1);
+    if (!big) {
+        /* 堆分配失败才退化为截断，且必须留痕（不再静默） */
+        llog(LOG_WARN, "oam",
+             "ctl_vprintf nomem need=%d — reply truncated to %zu bytes",
+             n, sizeof(out) - 1);
+        ctl_write(c, out, sizeof(out) - 1);
+        return (int)(sizeof(out) - 1);
+    }
+    int m = vsnprintf(big, (size_t)n + 1, fmt, ap);
+    if (m > 0) ctl_write(c, big, (size_t)m);
+    free(big);
+    return m;
+}
+
+static void ctl_printf(ctl_conn_t *c, const char *fmt, ...)
+{
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(out, sizeof(out), fmt, ap);
+    (void)ctl_vprintf(c, fmt, ap);
     va_end(ap);
-    if (n > 0) {
-        if ((size_t)n >= sizeof(out))
-            n = (int)sizeof(out) - 1; /* 截断：绝不越界读 */
-        ctl_write(c, out, (size_t)n);
-    }
 }
 
 /* cmd_ctx_t.io_printf 适配器（cmd_registry 要求 int 返回；ctl_printf 返回 void） */
 static int ctl_io_printf(void *ud, const char *fmt, ...)
 {
     ctl_conn_t *c = (ctl_conn_t *)ud;
-    char out[4096];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(out, sizeof(out), fmt, ap);
+    int n = ctl_vprintf(c, fmt, ap);
     va_end(ap);
-    if (n > 0) {
-        if ((size_t)n >= sizeof(out))
-            n = (int)sizeof(out) - 1;
-        ctl_write(c, out, (size_t)n);
-    }
     return n;
 }
 

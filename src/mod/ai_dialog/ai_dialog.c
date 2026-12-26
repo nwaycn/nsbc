@@ -58,6 +58,17 @@ extern bridge_mgr_t *sig_bridge_instance(void);
 
 typedef struct ai_cfg {
     int enabled;
+    /* 只把「客户腿」音频写进 ring（默认 1）。
+     * 0 = 老行为（双腿都抓，兼容排查用）；1 = 只喂客户腿，避免 AI 自己的 TTS
+     * 从对端回流后被当成用户输入送进 ASR（实测会污染转写结果）。
+     * 客户腿 = 1 - tx_leg：呼入(tx_leg=1) → leg 0；单腿外呼(tx_leg=0) → leg 1。*/
+    int cust_leg_only;
+    /* 送给 ASR 的音频取点（默认 1 = DSP 之前）。
+     * 0 = 老行为：ring 吃 AECM+NS+AGC 之后的音频；
+     * 1 = 取 HPF 之后、AECM/NS/AGC 之前的原始解码 PCM。
+     * 实测 DSP 后处理会把客户语音推成满幅削顶（峰值 32767/32768、ZCR 0.20），
+     * 听起来基本是噪声，而录音文件里同一段是清晰语音 → ASR 应吃原始 PCM。*/
+    int asr_tap;
 } ai_cfg_t;
 
 /* ================================================================== */
@@ -106,6 +117,9 @@ extern int   WebRtcAgc_Process(void *agcInst, const int16_t *const *inNear,
                                  * 静音样本 ±8 直接归零，避免 30~50 残噪被 AGC 放大成 200+ 嘶声 */
 #define AI_GATE_PREROLL   1600  /* 200ms @8kHz：静音期预录，VAD 判 SPEECH 时补发（防丢字头）*/
 #define AI_GATE_HANGOVER  1600  /* 200ms @8kHz：SPEECH 结束后继续放行（防丢字尾）*/
+/* 客户腿自动纠正门限：期望的客户腿一帧 RTP 都没有、另一条腿累计到该帧数（≈2s @20ms）
+ * 时，判定腿假设反了并切换 —— 保证呼入 / 单腿外呼都能采到客户音频。*/
+#define AI_CUST_LEG_LEARN_FRAMES 100u
 /* AECM 启动门限提示：AECM 启动阶段要求 farend 缓冲达到
  * bufSizeStart = 3*(delay+10)/40 块（80 样本/块）才结束 startup。
  * 我们的 farend 是「发一包 TTS 补一块」的实时流，缓冲深度 = TX 分包长度
@@ -138,6 +152,14 @@ typedef struct ai_session {
      * 1 = 普通 B2BUA/local:ai 呼入（AI 视为 B 腿，发回主叫 side 0）；
      * 0 = 单腿 originate 外呼（唯一真实腿是 leg[1]=被叫，必须发往 side 1）。 */
     int       tx_leg;
+    /* 客户腿（cust_leg_only 开启时只放行这条腿）。
+     * cust_leg_fixed=0 → 每次按 1-tx_leg 现算；自动纠正命中后置 1 固定。
+     * rx_frames[leg] 统计每条腿收到的 RTP 帧数（不受 VAD 门控影响），
+     * 用于发现"腿假设反了"：期望的客户腿 0 帧、另一条腿持续有帧 → 自动切换，
+     * 保证呼入（客户=leg0）与单腿外呼（客户=leg1）都能正常采到音频。*/
+    int       cust_leg;
+    int       cust_leg_fixed;
+    uint32_t  rx_frames[2];
     int       pt_in;                /* 抓进来的 PT（通常 8=PCMA） */
     /* codec layer: internal baseline is PCMA. in_codec resolved from first RX frame
      * （默认 CODEC_PCMA）；rx_tc/tx_tc 是cross-codec transcode sessions, rebuilt on codec change. */
@@ -154,6 +176,7 @@ typedef struct ai_session {
     uint8_t   ring[AI_RING_CAP];
     size_t    r_head;
     size_t    r_tail;
+    unsigned  ring_wrap_drop;   /* ring 溢出丢最旧的次数（诊断用）*/
     time_t    opened_at;
     int       producer;  /* 外部 producer 模式（第三方 AI 直接喂 tx_audio / 拉 rx_audio）*/
 
@@ -351,7 +374,7 @@ static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
              call_key, pt_in, src,
              (s->dsp[0].aecm && s->dsp[1].aecm) ? "on(8k)" : "off",
              (s->dsp[0].ns && s->dsp[1].ns) ? "on(8k,mild)" : "off",
-             (s->dsp[0].agc && s->dsp[1].agc) ? "on(8k,+12dB)" : "off");
+             (s->dsp[0].agc && s->dsp[1].agc) ? "on(8k,0dB)" : "off");
 
         /* emit AI_SESSION_OPENED via uds_send_session('session' topic)
          * → UDS data.sock → uds_server.rs → calls_tx.send()
@@ -440,10 +463,13 @@ static void ai_dsp_init(ai_dsp_t *d)
         d->aecm = NULL;
     }
 
-    /* AGC：adaptive digital，目标 -3dBFS / 压缩增益 12dB / 开 limiter */
+    /* AGC：adaptive digital，目标 -3dBFS / 压缩增益 0dB / 开 limiter。
+     * compressionGaindB 由 12 降到 0（2026-12-26）：G.711 话务本身峰值已到 30k+，
+     * +12dB 会把它推到满幅削顶（实测 dump 峰值 32767/32768，听感是噪声），
+     * 而录音文件（DSP 之前）同一段清晰可辨。AECM/NS 保留，AGC 不再猛推电平。*/
     d->agc = WebRtcAgc_Create();
     if (d->agc) {
-        ai_agc_cfg_t cfg = { 3, 12, 1 };
+        ai_agc_cfg_t cfg = { 3, 0, 1 };
         if (WebRtcAgc_Init(d->agc, 0, 255, 2 /* kAgcModeAdaptiveDigital */, 8000) != 0 ||
             WebRtcAgc_set_config(d->agc, cfg) != 0) {
             WebRtcAgc_Free(d->agc);
@@ -613,8 +639,21 @@ static void ai_ring_put(ai_session_t *s, const int16_t *pcm, size_t n)
         ? (AI_RING_CAP - s->r_head + s->r_tail - 1)
         : (s->r_tail - s->r_head - 1);
     if (space < ring_len) {
-        /* ring 满：丢最旧（不阻塞媒体线程） */
-        s->r_tail = (s->r_tail + (ring_len - space) + 1) % AI_RING_CAP;
+        /*  2026-12-26：丢最旧时读游标必须按「偶数字节」推进。
+         * 原先按 (ring_len - space) + 1 任意推进：一旦变成奇数偏移，ring 里后续
+         * 所有 16bit 样本整体错位 1 字节 → 送 ASR 的音频全变噪声、峰值恒满幅
+         * （实测每段只有开头 200~400ms 与录音对得上、后面全是垃圾）。
+         * 这里对齐到 2 字节，并计数告警。*/
+        size_t drop = (ring_len - space) + 1;
+        if (drop & 1u) drop++;
+        if (drop > AI_RING_CAP - 2) drop = AI_RING_CAP - 2;
+        s->r_tail = (s->r_tail + drop) % AI_RING_CAP;
+        if ((s->r_tail & 1u)) s->r_tail--; /* 双保险：起点永远落在样本边界 */
+        if (s->ring_wrap_drop++ < 5) {
+            llog(LOG_WARN, "ai",
+                 "ring overflow: dropped %zu bytes (tail 对齐到 %zu) call=%p",
+                 drop, s->r_tail, s->call_key);
+        }
         space = AI_RING_CAP - 1 - ((s->r_head >= s->r_tail)
               ? (s->r_head - s->r_tail)
               : (s->r_tail - s->r_head));
@@ -716,6 +755,42 @@ static void ai_rec_feed(void *ud, void *call_key,
     if (__atomic_load_n(&s->suspended, __ATOMIC_RELAXED))
         return;
 
+    /*  2026-12-26：只抓「客户腿」，过滤掉 AI 自己 TTS 的回流腿。
+     * B2BUA 两条腿的 RTP 都会进 rec_feed hook；AI 播给客户的 TTS 会从对端回采
+     * （实测一通 68s 通话 B 腿语音 26s ≈ TTS 总时长），双抓会让 ASR 同时"听到"
+     * 客户和 AI 自己 → 转写内容与客户录音对不上、VAD 也被 B 腿误触发。
+     * 客户腿 = 1 - tx_leg：呼入(tx_leg=1) → leg 0；单腿外呼(tx_leg=0) → leg 1。
+     * 兜底：若期望的客户腿一直没有任何 RTP、另一条腿持续有帧（约 2s），说明腿假设反了，
+     * 自动纠正并固定，保证两种方向都能正常采集。ai_dialog.cust_leg_only=0 回退老行为。*/
+    if (st->cfg.cust_leg_only && leg >= 0 && leg < 2) {
+        int cust_leg = s->cust_leg_fixed
+            ? s->cust_leg
+            : (1 - __atomic_load_n(&s->tx_leg, __ATOMIC_RELAXED));
+        uint32_t mine = __atomic_fetch_add(&s->rx_frames[leg], 1, __ATOMIC_RELAXED) + 1;
+
+        if (leg != cust_leg) {
+            /* 自动纠正：期望腿一帧都没有，而本腿已累计约 2s（100 帧）→ 腿假设反了 */
+            if (!s->cust_leg_fixed &&
+                __atomic_load_n(&s->rx_frames[cust_leg], __ATOMIC_RELAXED) == 0 &&
+                mine > AI_CUST_LEG_LEARN_FRAMES) {
+                s->cust_leg = leg;
+                s->cust_leg_fixed = 1;
+                llog(LOG_WARN, "ai",
+                     "cust_leg 自动纠正为 leg=%d（期望 leg=%d 无任何 RTP，本腿已 %u 帧）call=%p",
+                     leg, cust_leg, mine, call_key);
+                /* 纠正后放行本帧 */
+            } else {
+                static unsigned skip_dbg = 0;
+                if (skip_dbg++ < 8) {
+                    llog(LOG_INFO, "ai",
+                         "rec_feed skip non-customer leg=%d (cust_leg=%d) call=%p",
+                         leg, cust_leg, call_key);
+                }
+                return;
+            }
+        }
+    }
+
     /*   codec layer: static PT maps to codec_id. Dynamic PT (>=96, e.g. Opus) needs SDP rtpmap
      * 建立 per-session 映射（见 media_codec.h），暂不支持 → drop，不污染 ring。 */
     const codec_ops_t *ops = codec_registry_find_pt(pt, 8000);
@@ -816,6 +891,18 @@ static void ai_rec_feed(void *ud, void *call_key,
     /* P0: HPF strips DC offset and 50Hz mains hum
      * ring buffer previously had no HPF, so ASR fed slightly different audio than VAD detected
      * 现在两边都用同一份 HPF 系数，ASR 吃到干净音频 */
+    /*  2026-12-26：送 ASR 的这一路先预衰减 1.2dB（×0.87）。
+     * 实测客户 G.711 话务本身就贴着满幅（A 腿录音峰值 32256/32768），
+     * HPF 的滤波过冲会再抬 0.5~1dB，直接把 2%~10% 的样本顶死在 32767/32768。
+     * 削顶后的音频听感是噪声、识别率明显下降。只影响 ring（送 ASR），
+     * 不改通话、不改录音文件。*/
+    if (pcm16_samples > 0) {
+        const float atten = 0.87f;
+        for (size_t i = 0; i < pcm16_samples; i++) {
+            pcm16_buf[i] = (int16_t)((float)pcm16_buf[i] * atten);
+        }
+    }
+
     if (pcm16_samples > 0 && leg >= 0 && leg < 2) {
         vad_hpf_process(&s->hpf[leg], pcm16_buf, pcm16_samples);
     }
@@ -825,7 +912,10 @@ static void ai_rec_feed(void *ud, void *call_key,
      * 原先手写的 peak-normalization AGC 已由 WebRTC AGC 取代（避免双重增益）。 */
     int32_t dsp_pre = 0, dsp_post = 0;
     if (pcm16_samples > 0) dsp_pre = ai_rms16(pcm16_buf, pcm16_samples);
-    if (pcm16_samples > 0 && leg >= 0 && leg < 2) {
+    /* asr_tap=1（默认）：跳过 AECM/NS/AGC，ring 直接吃 HPF 后的原始 PCM。
+     * 实测 DSP 输出在 TTS 播放期会把客户语音推到满幅削顶，听感是噪声，
+     * 而同一段在录音文件里清晰可辨 → 只有 asr_tap=0 时才做 DSP 处理。*/
+    if (pcm16_samples > 0 && leg >= 0 && leg < 2 && st->cfg.asr_tap == 0) {
         ai_dsp_near(&s->dsp[leg], pcm16_buf, pcm16_samples);
     }
 
@@ -935,6 +1025,8 @@ int ai_set_producer(void *call_key, int producer)
 size_t ai_get_rx_audio(void *call_key, uint8_t *out_buf, size_t out_max_len)
 {
     if (!call_key || !out_buf || out_max_len == 0) return 0;
+    out_max_len &= ~(size_t)1;   /* PCM16 必须整样本：奇数长度会让 ring 游标错半个样本 */
+    if (out_max_len == 0) return 0;
     pthread_mutex_lock(&g_ai.lock);
     ai_session_t *s = ai_store_find_locked(&g_ai, call_key);
     if (!s || !s->running) { pthread_mutex_unlock(&g_ai.lock); return 0; }
@@ -1636,6 +1728,8 @@ static int ai_init(struct nsbc_ctx *ctx)
      * 默认值 1 作 fallback；cfg_get_int 成功（返回 0）则用 yaml 值覆盖。
      * 带 layer 诊断：如果被更高优先级层 overlay，log 会揭示来源。*/
     g_ai.cfg.enabled   = 1;      /* 默认启用 */
+    g_ai.cfg.cust_leg_only = 1;  /* 默认只抓客户腿（过滤 AI 自己 TTS 的回流）*/
+    g_ai.cfg.asr_tap = 1;        /* 默认取 DSP 之前的原始 PCM 送 ASR */
 
     long tmp = 0;
     cfg_layer_t got_layer = CFG_L__COUNT;
@@ -1652,6 +1746,30 @@ static int ai_init(struct nsbc_ctx *ctx)
     if (!g_ai.cfg.enabled) {
         llog(LOG_INFO, "ai", "disabled by config");
         return NSBC_OK;
+    }
+
+    /* 只抓客户腿开关：未配置时保持默认 1（启用）。配 0 可回退双腿抓音。*/
+    {
+        long v = 0;
+        cfg_layer_t l = CFG_L__COUNT;
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.cust_leg_only", &v, &l) == 0) {
+            g_ai.cfg.cust_leg_only = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.cust_leg_only=%ld (layer=%s)",
+                 v, cfg_layer_name(l));
+        }
+        llog(LOG_INFO, "ai", "cust_leg_only=%d (1=只抓客户腿，0=双腿)", g_ai.cfg.cust_leg_only);
+    }
+
+    /* 送 ASR 音频取点：未配置时默认 1（DSP 之前，避免 AGC 削顶失真）*/
+    {
+        long v = 0;
+        cfg_layer_t l = CFG_L__COUNT;
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.asr_tap", &v, &l) == 0) {
+            g_ai.cfg.asr_tap = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.asr_tap=%ld (layer=%s)", v, cfg_layer_name(l));
+        }
+        llog(LOG_INFO, "ai", "asr_tap=%d (1=DSP前原始PCM，0=DSP后AECM+NS+AGC)",
+             g_ai.cfg.asr_tap);
     }
 
     /* 拿 bridge_mgr —— REQUIRED signaling 先 init，这里桥一定已建 */
