@@ -433,6 +433,11 @@ int     mb__sdp_truncate_mlines(char *sdp, size_t len, int max_m);
 void    mb__tok_copy(char *dst, size_t cap, sip_tok_t t);
 int     mb__sdp_video_select(const char *sdp, size_t len, sdp_vsel_t *out);
 int     mb__sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap);
+/* BUNDLE 内 PT 去重（RFC 9143 §7）：把与前面 m= 段编码名冲突的动态 PT
+ * 重新编号并同步改写 fmt-list / rtpmap / fmtp / rtcp-fb。
+ * 无冲突返回 0（不触碰 out），有改写返回写出的新长度。 */
+int     mb__sdp_xc_bundle_dedup_pt(const char *in, size_t inlen,
+                                   char *out, size_t outsz);
 size_t  mb__sdp_answer_fix_directions(char *ans, size_t len, size_t cap,
                                       const char *offer, size_t offer_len);
 size_t  mb__sdp_answer_add_ssrc(char *ans, size_t len, size_t cap,

@@ -265,20 +265,39 @@ static size_t nat_sdp_rewrite(char *sdp, size_t sdp_len, size_t cap,
         if (b2b_is_private_ip(ip_str)) {
             if (new_ip_len <= (size_t)len) {
                 memcpy(q, new_rtp_ip, new_ip_len);
-                if (new_ip_len < (size_t)len)
-                    memset(q + new_ip_len, ' ', (size_t)len - new_ip_len);
+                if (new_ip_len < (size_t)len) {
+                    /*  REQ-NAT-SDP-002：新 IP 比原 IP 短时必须**左移压缩**，
+                     *  绝不能补空格占位。
+                     *  原实现 memset ' ' 补齐长度，在 c=/o= 行只是行尾空格（无害），
+                     *  但在 a=candidate / a=rtcp 这类"IP 后面还跟 token"的行上会变成
+                     *    a=candidate:1 1 udp 2113937151 39.105.3.177   59994 typ host
+                     *  （172.27.102.160=14B → 39.105.3.177=12B，多出 2 个空格）。
+                     *  RFC 8839 候选行按单空格分隔字段，多空格让 Chrome/JsSIP 的
+                     *  SDP 解析失败 → setRemoteDescription 抛错 → 对 INVITE 回
+                     *  488 Not Acceptable Here（现场：SIP→WebRTC 直呼必 488）。 */
+                    size_t shrink = (size_t)len - new_ip_len;
+                    memmove(q + new_ip_len, q + len, (size_t)(end - (q + len)));
+                    end -= shrink;
+                    sdp_len -= shrink;
+                }
                 changed++;
-            } else {
-                llog(LOG_WARN, "b2b",
-                     "nat_sdp: new_ip(%zuB) > old_ip(%dB) for '%s', skip",
-                     new_ip_len, len, ip_str);
+                q += new_ip_len;   /* 跳过刚写入的新 IP，继续扫描后续字节 */
+                continue;
             }
+            llog(LOG_WARN, "b2b",
+                 "nat_sdp: new_ip(%zuB) > old_ip(%dB) for '%s', skip",
+                 new_ip_len, len, ip_str);
         }
         q += len;
     }
 
-    if (changed)
-        llog(LOG_INFO, "b2b", "nat_sdp_rewrite: %zu private IP(s) → %s", changed, new_rtp_ip);
+    if (changed) {
+        /*  压缩后长度变短：在新区间末尾补 NUL，避免调用方按旧长度
+         *  strlen/拷贝时读到移位后残留的尾部字节。 */
+        sdp[sdp_len] = '\0';
+        llog(LOG_INFO, "b2b", "nat_sdp_rewrite: %zu private IP(s) → %s",
+             changed, new_rtp_ip);
+    }
     return sdp_len;
 }
 

@@ -27,6 +27,7 @@
 #define tok_copy mb__tok_copy
 #define sdp_video_select mb__sdp_video_select
 #define sdp_xc_add_offer_audio mb__sdp_xc_add_offer_audio
+#define sdp_xc_bundle_dedup_pt mb__sdp_xc_bundle_dedup_pt
 #define sdp_answer_fix_directions mb__sdp_answer_fix_directions
 #define sdp_answer_add_ssrc mb__sdp_answer_add_ssrc
 #define sdp_xc_answer_for_a mb__sdp_xc_answer_for_a
@@ -2296,6 +2297,238 @@ int sdp_xc_add_offer_audio(char *sdp, size_t *lenp, size_t cap)
     *lenp = used;
     free(nb);
     return nadd + nvadd;
+}
+
+/* ==================================================================
+ * BUNDLE 内 PT 去重（RFC 9143 §7）—— REQ-MEDIA-BUNDLE-PT-001
+ * ==================================================================
+ *  明文腿的 SDP 里 PT 号作用域是**单个 m= 段**，多段可以复用同一个号：
+ *  Linphone 类软电话常见 audio 96=AMR / 97=AMR-WB，video 又用 96=H264。
+ *  这份 offer 一旦被套进 WebRTC 的 a=group:BUNDLE + 单一 relay 端口，
+ *  PT 就变成整个 BUNDLE 组共享 → 同一个 96 既是 AMR 又是 H264，
+ *  RFC 9143 §7 要求 "payload types MUST be unique across bundled m= lines"。
+ *  严格实现（Chrome / JsSIP）解析失败 → setRemoteDescription 抛错 →
+ *  对 INVITE 回 488 Not Acceptable Here（现场：SIP→WebRTC 必失败）。
+ *
+ *  策略：按 m= 段顺序扫描，把与"前面段"编码名不同的动态 PT 重新分配到
+ *  BUNDLE 内空闲号，并同步改写该段的 m= fmt-list / a=rtpmap /
+ *  a=fmtp / a=rtcp-fb。**无冲突时返回 0 且完全不触碰 out**，
+ *  因此对所有已正常工作的场景（WebRTC↔WebRTC、WebRTC→明文）零影响。
+ *  成功返回写出的新长度。
+ */
+int sdp_xc_bundle_dedup_pt(const char *in, size_t inlen, char *out, size_t outsz)
+{
+    enum { XC_MAXSEC = 6, XC_MAXFMT = 24 };
+    struct xc_sec { int n; int pt[XC_MAXFMT]; char enc[XC_MAXFMT][24]; };
+    struct xc_sec secs[XC_MAXSEC];
+    int remap[128], remap_sec[128];
+    size_t used = 0;
+    const char *p, *end;
+    int sec = -1;
+
+#define XC_APP(s_, l_)                                                       \
+    do {                                                                     \
+        size_t xl_ = (l_);                                                   \
+        if (used + xl_ >= outsz) return 0;                                    \
+        memcpy(out + used, (s_), xl_);                                        \
+        used += xl_;                                                          \
+    } while (0)
+
+    if (!in || !inlen || !out || outsz == 0) return 0;
+    memset(secs, 0, sizeof(secs));
+    for (int i = 0; i < 128; ++i) { remap[i] = -1; remap_sec[i] = -1; }
+
+    /* ---------- Pass 1：收集每段 fmt 列表 + rtpmap 编码名 ---------- */
+    p = in; end = in + inlen;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        const char *le = eol ? eol : end;
+        size_t ll = (size_t)(le - p);
+        if (ll >= 2 && p[0] == 'm' && p[1] == '=') {
+            ++sec;
+            if (sec >= XC_MAXSEC) return 0;   /* 段数超预期：放弃改写，保持原样 */
+            const char *t = p;
+            for (int skip = 0; skip < 3 && t < le; ++skip) {
+                const char *sp = memchr(t, ' ', (size_t)(le - t));
+                if (!sp) { t = le; break; }
+                t = sp + 1;
+            }
+            int guard = 0;
+            while (t < le && guard++ < XC_MAXFMT) {
+                while (t < le && (*t == ' ' || *t == '\r' || *t == '\n')) ++t;
+                if (t >= le) break;
+                const char *nx = t;
+                while (nx < le && *nx != ' ' && *nx != '\r' && *nx != '\n') ++nx;
+                if (nx == t) break;
+                int v = 0; const char *d = t;
+                while (d < nx && *d >= '0' && *d <= '9') {
+                    if (v < 1000) v = v * 10 + (*d - '0');
+                    ++d;
+                }
+                if (d == nx && v >= 0 && v < 128)
+                    secs[sec].pt[secs[sec].n++] = v;
+                t = nx;
+            }
+        } else if (sec >= 0 && ll > 9 && memcmp(p, "a=rtpmap:", 9) == 0) {
+            const char *t = p + 9;
+            int v = 0; const char *d = t;
+            while (d < le && *d >= '0' && *d <= '9') {
+                if (v < 1000) v = v * 10 + (*d - '0');
+                ++d;
+            }
+            if (d > t && d < le && *d == ' ') {
+                const char *e = d + 1;
+                while (e < le && *e != '/' && *e != ' ' && *e != '\r' && *e != '\n') ++e;
+                size_t el = (size_t)(e - (d + 1));
+                if (el > 0 && el < 24) {
+                    for (int k = 0; k < secs[sec].n; ++k) {
+                        if (secs[sec].pt[k] == v) {
+                            memcpy(secs[sec].enc[k], d + 1, el);
+                            secs[sec].enc[k][el] = '\0';
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        p = eol ? eol + 1 : end;
+    }
+    if (sec < 1) return 0;   /* 单段 SDP 不存在段间 PT 冲突 */
+
+    /* ---------- 冲突判定 + 重新分配 ---------- */
+    int need_any = 0;
+    for (int s = 1; s < sec + 1; ++s) {
+        for (int i = 0; i < secs[s].n; ++i) {
+            int pt = secs[s].pt[i];
+            if (pt < 96 || secs[s].enc[i][0] == '\0') continue;  /* 只重编动态 PT */
+            if (remap[pt] >= 0) continue;
+            for (int q = 0; q < s; ++q) {
+                int hit = 0, same_enc = 0;
+                for (int j = 0; j < secs[q].n; ++j) {
+                    if (secs[q].pt[j] != pt) continue;
+                    hit = 1;
+                    if (secs[q].enc[j][0] &&
+                        xc_enc_eq(secs[q].enc[j], secs[s].enc[i]))
+                        same_enc = 1;
+                    break;
+                }
+                if (!hit || same_enc) continue;
+                /* 分配一个 BUNDLE 内完全没被占用的动态 PT */
+                int np = -1;
+                for (int cand = 96; cand <= 127 && np < 0; ++cand) {
+                    int busy = 0;
+                    for (int ss = 0; ss < sec + 1 && !busy; ++ss)
+                        for (int k = 0; k < secs[ss].n; ++k)
+                            if (secs[ss].pt[k] == cand) { busy = 1; break; }
+                    for (int k = 0; k < 128 && !busy; ++k)
+                        if (remap[k] == cand) busy = 1;
+                    if (!busy) np = cand;
+                }
+                if (np < 0) return 0;   /* 没有空号：放弃改写，保持原样 */
+                llog(LOG_INFO, "media",
+                     "BUNDLE_PT_DEDUP: sec=%d %s pt=%d → %d（与前段冲突）",
+                     s, secs[s].enc[i], pt, np);
+                remap[pt] = np;
+                remap_sec[pt] = s;
+                need_any = 1;
+                break;
+            }
+        }
+    }
+    if (!need_any) return 0;
+
+    /* ---------- Pass 2：改写 m= fmt-list 与 rtpmap/fmtp/rtcp-fb ---------- */
+    p = in; sec = -1;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        const char *le = eol ? eol : end;
+        size_t ll = (size_t)(le - p);
+        int is_m = (ll >= 2 && p[0] == 'm' && p[1] == '=');
+        if (is_m) ++sec;
+
+        /* 本行是否含需要改写的 PT */
+        int line_remap = 0, pt_v = -1;
+        size_t pfx = 0;
+        if (is_m) {
+            for (int k = 0; k < 128; ++k)
+                if (remap[k] >= 0 && remap_sec[k] == sec) { line_remap = 1; break; }
+        } else if (sec >= 0 && ll > 7) {
+            if (ll > 9 && memcmp(p, "a=rtpmap:", 9) == 0) pfx = 9;
+            else if (memcmp(p, "a=fmtp:", 7) == 0) pfx = 7;
+            else if (ll > 10 && memcmp(p, "a=rtcp-fb:", 10) == 0) pfx = 10;
+            if (pfx) {
+                const char *t = p + pfx, *d = t;
+                int v = 0;
+                while (d < le && *d >= '0' && *d <= '9') {
+                    if (v < 1000) v = v * 10 + (*d - '0');
+                    ++d;
+                }
+                if (d > t && (d >= le || *d == ' ')) {
+                    pt_v = v;
+                    if (v >= 0 && v < 128 && remap[v] >= 0 && remap_sec[v] == sec)
+                        line_remap = 1;
+                }
+            }
+        }
+
+        if (!line_remap) {
+            XC_APP(p, ll);
+            if (eol) XC_APP("\n", 1);
+            p = eol ? eol + 1 : end;
+            continue;
+        }
+
+        if (is_m) {
+            /* 前三个 token（m=<type> <port> <proto>）原样，其余按 remap 重写 */
+            const char *t = p;
+            for (int skip = 0; skip < 3 && t < le; ++skip) {
+                const char *sp = memchr(t, ' ', (size_t)(le - t));
+                if (!sp) { t = le; break; }
+                t = sp + 1;
+            }
+            XC_APP(p, (size_t)(t - p));
+            int first = 1;
+            while (t < le) {
+                const char *nx = t;
+                while (nx < le && *nx != ' ' && *nx != '\r' && *nx != '\n') ++nx;
+                if (nx == t) break;
+                if (!first) XC_APP(" ", 1);
+                int v = 0, isnum = 1;
+                for (const char *c = t; c < nx; ++c) {
+                    if (*c < '0' || *c > '9') { isnum = 0; break; }
+                    if (v < 1000) v = v * 10 + (*c - '0');
+                }
+                if (isnum && v < 128 && remap[v] >= 0 && remap_sec[v] == sec) {
+                    char nb2[8];
+                    int n2 = snprintf(nb2, sizeof(nb2), "%d", remap[v]);
+                    if (n2 > 0) XC_APP(nb2, (size_t)n2);
+                } else {
+                    XC_APP(t, (size_t)(nx - t));
+                }
+                first = 0;
+                t = nx;
+                while (t < le && *t == ' ') ++t;
+                if (t < le && (*t == '\r' || *t == '\n')) break;
+            }
+            XC_APP(t, (size_t)(le - t));   /* 尾随 "\r" */
+        } else {
+            char nb2[8];
+            int n2 = snprintf(nb2, sizeof(nb2), "%d", remap[pt_v]);
+            XC_APP(p, pfx);
+            if (n2 > 0) XC_APP(nb2, (size_t)n2);
+            {
+                const char *d = p + pfx;
+                while (d < le && *d >= '0' && *d <= '9') ++d;
+                XC_APP(d, (size_t)(le - d));   /* " <enc>/<rate>" 或 " <fmtp>" */
+            }
+        }
+        if (eol) XC_APP("\n", 1);
+        p = eol ? eol + 1 : end;
+    }
+
+#undef XC_APP
+    out[used] = '\0';
+    return (int)used;
 }
 
 /* ==================================================================

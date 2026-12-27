@@ -56,6 +56,7 @@
 #define tok_copy mb__tok_copy
 #define sdp_video_select mb__sdp_video_select
 #define sdp_xc_add_offer_audio mb__sdp_xc_add_offer_audio
+#define sdp_xc_bundle_dedup_pt mb__sdp_xc_bundle_dedup_pt
 #define sdp_answer_fix_directions mb__sdp_answer_fix_directions
 #define sdp_answer_add_ssrc mb__sdp_answer_add_ssrc
 #define sdp_answer_add_media_ssrc mb__sdp_answer_add_media_ssrc
@@ -3564,6 +3565,22 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
             }
             llog(LOG_DEBUG, "dtls", "SRTP_RELAY: offer inject B-side ICE "
                  "credentials fd=%d n=%d", e->relay->fd_rtp[1], ne);
+    }
+    /*  REQ-MEDIA-BUNDLE-PT-001：本腿是 WebRTC（BUNDLE + 单端口），而 offer
+     *  来自明文 SIP 腿时，各 m= 段自带的动态 PT 号会撞车（软电话常见
+     *  audio 96=AMR / video 96=H264）。BUNDLE 组内 PT 必须全局唯一
+     *  （RFC 9143 §7），否则 Chrome/JsSIP 解析失败直接回 488。
+     *  只有检测到冲突才会改写，其余场景输出与原来逐字节一致。 */
+    if (b_ws && !a_ws && !is_bypass && n > 0 && (size_t)n < 8192) {
+        char dtmp[8192];
+        int n3 = sdp_xc_bundle_dedup_pt(out, (size_t)n, dtmp, sizeof(dtmp));
+        if (n3 > 0) {
+            memcpy(out, dtmp, (size_t)n3);
+            n = n3;
+            out[n] = '\0';
+            llog(LOG_INFO, "media",
+                 "offer_hook: BUNDLE PT 去重后重写 offer n=%d", n);
+        }
     }
     /*  诊断：原始 A 的 offer + 最终 offer（改写后） */
     {

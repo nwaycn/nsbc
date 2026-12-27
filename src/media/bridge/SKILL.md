@@ -171,6 +171,23 @@ PRACK（RFC 3262）；Session Timer（RFC 4028，本仓库对 `Session-Expires` 
   修复：`sdp_xc_add_offer_audio()` 用 `pend` 缓冲，在媒体段末尾（下一个 `m=` 或 SDP 结束）flush。
 - **会话级 `c=` 写在 `t=` 之后**：Linphone 判 answer 非法 → ACK 后同毫秒 BYE。
 - **`m=video` fmt-list 列 21 个 PT 但只有 4 条 rtpmap**：严格实现直接丢弃整段视频。
+- **2026-12-27　NAT 改写补空格破坏 `a=candidate` → 浏览器 488**：
+  `src/sip/b2bua.c` 的 `nat_sdp_rewrite()` 用 `memset(' ')` 把短 IP 补齐原长度。
+  `c=`/`o=` 行只是行尾空格（无害），但 `a=candidate` 的 IP 后面还跟 port，
+  于是写出 `a=candidate:1 1 udp 2113937151 39.105.3.177   59994 typ host`（3 个空格）。
+  RFC 8839 候选行按单空格分隔字段 → Chrome/JsSIP 的 `setRemoteDescription` 解析失败
+  → 自动回 `488 Not Acceptable Here`。**现象特征：SIP→WebRTC 直呼必 488，
+  WebRTC→明文正常**（明文腿 offer 没有 candidate 行，看不出损坏）。
+  修复：短 IP 必须**左移压缩**（memmove，长度随之变短），禁止补空格；返回值带回新长度，
+  调用方按新长度算 Content-Length。日志自检：不在 candidates 行出现连续空格。
+- **2026-12-27　BUNDLE 组内 PT 撞号（audio 96=AMR / video 96=H264）**：
+  明文腿各 m= 段可独立复用动态 PT 号；`sdp_build_webrtc_answer()` 把它套进
+  `a=group:BUNDLE` + 单一 relay 端口后，PT 变成全组共享 → 同一个 96 既是 AMR 又是 H264，
+  违反 RFC 9143 §7（payload types MUST be unique across bundled m= lines）
+  → 浏览器解析失败 → 488。修复：`sdp_xc_bundle_dedup_pt()` 检测跨段同号不同编码，
+  把冲突 PT 重编号并同步改写 `m=` fmt-list / `a=rtpmap` / `a=fmtp` / `a=rtcp-fb`；
+  无冲突时返回 0、输出与原来逐字节一致（对其他场景零影响）。
+  自检：`grep BUNDLE_PT_DEDUP` 看到重编号日志，且一个 BUNDLE 内每个 PT 只对应一个编码名。
 
 ---
 
