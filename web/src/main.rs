@@ -17,6 +17,7 @@
 #![deny(unsafe_code)]
 
 mod auth;
+mod ban_snapshot;
 mod config;
 mod coreclient;
 mod tls;
@@ -147,6 +148,11 @@ pub struct AppState<C: CoreApi + Clone> {
     /// through this channel to the ai_agent module for barge-in decisions. Larger
     /// buffer (cap 1024) because VAD frames are high-frequency.
     pub vad_tx:        tokio::sync::broadcast::Sender<String>,
+    /// Persistent snapshot of nsbcd's dynamic ban table (fail2ban). Manual
+    /// permanent bans already live in Postgres; this file covers the
+    /// auto-banned IPs that would otherwise be lost on nsbcd restart.
+    /// Restored on startup, refreshed every 60s in background.
+    pub ban_snapshot:  ban_snapshot::SnapshotState,
 }
 
 pub const API_MAJOR: u32 = 1;
@@ -647,6 +653,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sounds_root.exists()
     );
 
+    // Persistent ban snapshot: nsbcd's fail2ban table is pure in-memory. We
+    // own the on-disk copy here — on startup we re-arm still-active bans from
+    // `data_dir/security_bans.json` into nsbcd via UDS, then spawn a 60s
+    // background tick that refreshes the file from `security.ban.list`.
+    // Manual permanent bans already live in Postgres (security_blacklist);
+    // this file only covers auto-banned IPs.
+    let ban_snapshot_dir = exe_dir.join("data");
+    let ban_snapshot_state = match ban_snapshot::new_state(&ban_snapshot_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(
+                path = %ban_snapshot_dir.display(), error = %e,
+                "ban snapshot dir unavailable — auto-ban persistence disabled"
+            );
+            // Fall back to a state pointing at /dev/null-ish path; restore/save
+            // will just no-op on missing file. We still want handlers to compile.
+            ban_snapshot::new_state(std::path::Path::new("/tmp/nsbc-ban-snapshot"))
+                .unwrap_or_else(|_| ban_snapshot::new_state(std::path::Path::new(".")).expect("cwd data dir"))
+        }
+    };
+    tracing::info!(
+        path = %ban_snapshot_state.path().display(),
+        "ban snapshot state ready"
+    );
+    // Restore active bans from disk into nsbcd (non-fatal if core offline).
+    ban_snapshot::restore(&ban_snapshot_state, &core).await;
+    // Background refresher: pull ban list → rewrite file every 60s.
+    ban_snapshot::spawn(ban_snapshot_state.clone(), core.clone());
+
     let state = Arc::new(AppState {
         core,
         auth,
@@ -659,6 +694,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         trust_proxy: cfg.web.trust_proxy,
         calls_tx: tokio::sync::broadcast::channel(256).0,
         vad_tx:   tokio::sync::broadcast::channel(1024).0,
+        ban_snapshot: ban_snapshot_state,
     });
 
     // CDR background poller: fetch core-side cdr.recent every 15s → write DB.
@@ -987,6 +1023,8 @@ ssrc_out=UNAVAILABLE vq=UNAVAILABLE\n".into()),
             trust_proxy: false,
             calls_tx: tokio::sync::broadcast::channel(256).0,
             vad_tx:   tokio::sync::broadcast::channel(1024).0,
+            ban_snapshot: crate::ban_snapshot::new_state(std::path::Path::new("/tmp/nsbc-test-ban-snapshot"))
+                .expect("test ban snapshot dir"),
         });
         (app_router(st.clone()), st)
     }

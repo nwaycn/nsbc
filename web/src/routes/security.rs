@@ -138,6 +138,9 @@ async fn manual_ban<C: CoreApi + Clone + Send + Sync + 'static>(
     let ip2 = body.ip.clone();
     let _ = tokio::task::spawn_blocking(move || fw::add_ip(&ip2)).await;
 
+    // 3) 立即刷新磁盘快照（后台 fire-and-forget，不阻塞 HTTP 响应）
+    crate::ban_snapshot::request_save(st.ban_snapshot.clone(), st.core.clone());
+
     Ok(axum::Json(json!({
         "ok": true, "ip": body.ip, "duration_s": duration_s, "fw_synced": true,
         "note": "core ban + nftables drop 同步生效；unban 走 DELETE /security/bans/{ip} 一键清两层",
@@ -170,6 +173,9 @@ async fn unban<C: CoreApi + Clone + Send + Sync + 'static>(
         let _ = fw::remove_ip(&ip2);
     })
     .await;
+
+    // 解禁后立即刷新磁盘快照（避免下一次 60s tick 之前快照还指向这个 IP）
+    crate::ban_snapshot::request_save(st.ban_snapshot.clone(), st.core.clone());
 
     Ok(axum::Json(json!({ "ok": true, "ip": ip, "fw_synced": true })))
 }
@@ -212,6 +218,22 @@ fn normalize_cidr(v: &str) -> Result<String, String> {
                 .map_err(|_| format!("invalid ip or cidr: {v}"))?;
             Ok(format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
         }
+    }
+}
+
+/// Extract the bare IP from a CIDR string only when it's a single-host mask
+/// (/32 v4, /128 v6). Returns None for real CIDR ranges (/24, /16, etc.) —
+/// we never want to clear fail2ban counters for an entire subnet when ops
+/// only permanently banned the network block itself.
+fn cidr_to_single_ip(cidr: &str) -> Option<String> {
+    let (ip_s, mask_s) = cidr.split_once('/')?;
+    let ip: std::net::IpAddr = ip_s.parse().ok()?;
+    let mask: u8 = mask_s.parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    if mask == max {
+        Some(ip_s.to_string())
+    } else {
+        None
     }
 }
 
@@ -356,6 +378,32 @@ async fn create_blacklist<C: CoreApi + Clone + Send + Sync + 'static>(
             None, &format!("kind={} type={} value={}", row.kind, row.rule_type, row.value),
         )
         .await;
+
+    /* ★ 手动永久封 deny ip_cidr 时，顺带清掉 core ban 表里该 IP 的 observing 计数：
+     * 已经走永久黑名单的 IP 不该再挂在「观察中」列表里（fail2ban 计数残留
+     * 会让前端 Tab1 同时出现「永久封禁」和「观察中」两条目，用户看不懂）。
+     * fire-and-forget：unban 失败（如 core 离线）不影响 blacklist 落库——
+     * 后台 60s fw::sync 也会把这个 IP 推到 nftables，core 这边残留最多再等
+     * 计数窗口过期自然消失。 */
+    if row.kind == "deny" && row.rule_type == "ip_cidr" {
+        if let Some(ip_only) = cidr_to_single_ip(&row.value) {
+            let core = st.core.clone();
+            let ip_for_unban = ip_only;
+            tokio::spawn(async move {
+                match core.security_ban_unban(&ip_for_unban).await {
+                    Ok(_) => tracing::info!(
+                        ip = %ip_for_unban,
+                        "manual deny ip_cidr: cleared observing counter in core ban table"
+                    ),
+                    Err(e) => tracing::debug!(
+                        ip = %ip_for_unban, error = %e,
+                        "manual deny ip_cidr: core unban failed (observing residue will age out)"
+                    ),
+                }
+            });
+        }
+    }
+
     crate::sync::spawn_push(st.clone(), crate::sync::Kind::SecurityBlacklist);
     Ok((StatusCode::CREATED, axum::Json(json!({ "item": row }))))
 }

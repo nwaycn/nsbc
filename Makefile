@@ -314,8 +314,8 @@ CLI_LDLIBS   = -lpthread -ledit
 endif
 
 .PHONY: all check clean asan tsan ubsan debug install cli modules sync-mod \
-        web web-acme web-check web-clean build-acme \
-        build build-core build-sidecar build-webui dev-webui \
+        web web-acme web-lowmem web-check web-clean build-acme \
+        build build-core build-sidecar build-sidecar-lowmem build-webui dev-webui \
         dev-docker dev-docker-down dev-docker-logs \
         verify-packaging sync-systemd stage \
         pkg-deb pkg-rpm pkg-tar pkg-docker pkg-docker-hostfw \
@@ -538,6 +538,16 @@ build-sidecar:
 	@echo "=== [sidecar] cargo build --release --locked --bin nsbc-web --features acme ==="
 	@cd web && cargo build --release --locked --bin nsbc-web --features acme
 
+# 2G 小云专用：单 rustc 串行编译 + 关闭 LTO，避免 OOM Killer
+# 与 web-acme 一致：先构建 Vue 前端，再串行编 Rust，最后同步 static
+build-sidecar-lowmem:
+	@echo "=== [sidecar-lowmem] 2G 小云专用：前端 + CARGO_BUILD_JOBS=1 + lto=off ==="
+	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
+	@cd web && CARGO_BUILD_JOBS=1 cargo build --profile release-lowmem --locked --bin nsbc-web --features acme
+	@cp -f web/target/release-lowmem/nsbc-web .
+	@rm -rf static && cp -a web/static .
+	@echo "✅ sidecar-lowmem done → ./nsbc-web + ./static"
+
 build-webui:
 	@bash scripts/build/build-webui.sh
 	@echo "=== rm -rf + cp web/static → ./static （确保 ui2 干净覆盖） ==="
@@ -569,6 +579,15 @@ web-acme:
 	cp -f web/target/release/nsbc-web .
 	rm -rf static && cp -a web/static .
 	@echo "✅ nsbc-web + static（含 ui2）→ ./ (和 nsbcd/nsbc_cli 并列)"
+
+# 2G 小云：web-lowmem 一键构建（前端 + 串行编译，与 web-acme 一致）
+web-lowmem:
+	@echo "=== [sidecar-lowmem] 2G 小云专用（前端 + 单 rustc 串行） ==="
+	@if [ "$(WITH_WEBUI)" = "1" ]; then bash scripts/build/build-webui.sh --optional; fi
+	$(MAKE) -C web build-lowmem WITH_WEBUI=0
+	cp -f web/target/release-lowmem/nsbc-web .
+	rm -rf static && cp -a web/static .
+	@echo "✅ nsbc-web (lowmem) + static → ./"
 
 web-check:
 	$(MAKE) -C web check

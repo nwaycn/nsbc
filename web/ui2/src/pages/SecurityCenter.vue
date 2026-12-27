@@ -10,9 +10,11 @@
       <!-- ================ Tab 1: Dynamic Ban ================ -->
       <el-tab-pane :label="t('🚫 Dynamic Ban')" name="bans">
         <div class="flex items-center justify-between mb-3">
-          <el-input v-model="query" :placeholder="t('Search by IP / UA / reason')"
-            size="small" style="width:240px" clearable
-            @keyup.enter="reload" @clear="reload"></el-input>
+          <el-input v-model="query" :placeholder="t('Search IP (wildcard e.g. 8.10.*)')"
+            size="small" style="width:280px" clearable
+            @keyup.enter="reload" @clear="reload">
+            <template #prefix><i class="fa-solid fa-magnifying-glass text-gray-400"></i></template>
+          </el-input>
           <div class="flex items-center gap-2">
             <el-button size="small" type="primary" :disabled="!missingFwIps.length"
               @click="fwSyncMissing" :title="t('Push') + ' ' + missingFwIps.length + ' ' + t('core-banned IP(s) to nftables')">
@@ -27,47 +29,8 @@
           </div>
         </div>
 
-        <!-- Manual permanent ban (supports CIDR subnet) -->
-        <el-card shadow="never" class="border mb-3">
-          <div class="flex items-center justify-between mb-2">
-            <div class="flex items-center gap-2 font-semibold text-sm">
-              <i class="fa-solid fa-user-pen text-red-500"></i>
-              {{ t('Manual Permanent Ban (supports CIDR)') }}
-            </div>
-            <el-tooltip placement="top" effect="dark"
-              :content="t('Writes a permanent deny rule: applies at core fence + nftables, never expires until you unban. Pick a mask to ban a whole subnet.')">
-              <i class="fa-solid fa-circle-question text-gray-400 cursor-help"></i>
-            </el-tooltip>
-          </div>
-          <div class="flex items-end gap-2">
-            <div class="flex-1">
-              <label class="text-xs text-gray-500 block mb-1">{{ t('IP Address') }}</label>
-              <el-input v-model="banIp" size="small" :placeholder="t('e.g. 40.124.187.47')" clearable />
-            </div>
-            <div style="width:170px">
-              <label class="text-xs text-gray-500 block mb-1">{{ t('Mask (CIDR)') }}</label>
-              <el-select v-model="banMask" size="small" style="width:100%">
-                <el-option :label="t('/32 single host')" value="32"></el-option>
-                <el-option :label="t('/24 256 hosts')" value="24"></el-option>
-                <el-option :label="t('/16 65536 hosts')" value="16"></el-option>
-                <el-option :label="t('/8 16.7M hosts')" value="8"></el-option>
-              </el-select>
-            </div>
-            <div>
-              <el-button size="small" type="danger" :loading="banSending"
-                :disabled="!banIp" @click="manualBan">
-                <i class="fa-solid fa-ban"></i> {{ t('Ban Forever') }}
-              </el-button>
-            </div>
-          </div>
-          <div v-if="banPreview" class="text-xs text-gray-500 mt-2">
-            {{ t('Target') }}：<span class="font-mono text-red-600">{{ banPreview }}</span>
-            <span class="ml-1 text-gray-400">· {{ t('permanent until unban') }}</span>
-          </div>
-        </el-card>
-
         <el-alert type="info" :closable="false" class="mb-3"
-          :title="t('Auto-ban when the same IP hits the REGISTER auth failure threshold within the counting window; while banned its REGISTER/INVITE are silently dropped. Observing = count below threshold; it unbans automatically once the remaining time reaches zero. Click Unban to clear it immediately. Restarting nsbcd also clears the table.')" />
+          :title="t('Auto-ban when the same IP hits the REGISTER auth failure threshold within the counting window; while banned its REGISTER/INVITE are silently dropped. Observing = count below threshold; it unbans automatically once the remaining time reaches zero. Click Unban to clear it immediately. nsbc-web snapshots the active ban list to disk every 60s (security_bans.json) and re-arms bans on nsbcd / nsbc-web restart, so active bans survive restarts. Observing counters reset on restart (expected fail2ban behavior).')" />
 
         <!-- 错误横幅独立于表格：/security/bans 与 /security/firewall 是两路独立请求，
              只想屏蔽掉那一路出错时，bans 的真实数据仍要看得见。
@@ -75,224 +38,269 @@
         <div v-if="error && !loading" class="text-red-500 py-2 mb-2 text-center">⚠ {{ error }}</div>
         <div v-if="loading" class="text-gray-400 py-8 text-center">{{ t('Loading......') }}</div>
 
-        <!-- ============ 分组 0：手工永久封禁（blacklist deny ip_cidr） ============ -->
-        <template v-if="!loading">
-          <div class="flex items-center gap-2 mb-2 mt-1">
-            <el-tag type="danger" size="small" effect="dark">
-              <i class="fa-solid fa-user-lock"></i>
-              {{ t('Manual Permanent Ban') }} ({{ manualBans.length }})
-            </el-tag>
-            <span class="text-xs text-gray-500">{{ t('CIDR rules that never expire while enabled') }}</span>
-          </div>
-          <el-table v-if="manualBans.length" :data="manualBans" size="small" border>
-            <el-table-column :label="t('IP / CIDR')" min-width="170">
-              <template #default="{ row }">
-                <span class="font-mono">{{ row.value }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('Geo')" min-width="140">
-              <template #default="{ row }">
-                <span class="text-gray-600">{{ geoTexts[netAddr(row.value)] || '-' }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('Created')" width="170">
-              <template #default="{ row }">{{ row.created_at }}</template>
-            </el-table-column>
-            <el-table-column :label="t('Action')" width="120" align="center">
-              <template #default="{ row }">
-                <el-popconfirm :title="t('Unban') + ' ' + row.value + ' ?'"
-                  :confirm-button-text="t('Unban')" :cancel-button-text="t('Cancel')"
-                  @confirm="unbanManual(row)">
-                  <template #reference>
-                    <el-button size="small" type="danger" plain>
-                      <i class="fa-solid fa-user-xmark"></i> {{ t('Unban') }}
-                    </el-button>
-                  </template>
-                </el-popconfirm>
-              </template>
-            </el-table-column>
-          </el-table>
-          <div v-else class="text-gray-400 text-sm py-3 text-center mb-1">
-            <i class="fa-solid fa-circle-check"></i> {{ t('No manual permanent bans') }}
-          </div>
-        </template>
+        <!-- ============ 动态封禁三个子 Tab：手工封禁 / 自动封禁 / 观察中 ============
+             数量多时三部分各自独立成 Tab，避免垂直堆叠导致后续分组完全看不到。 -->
+        <el-tabs v-if="!loading" v-model="banSubTab">
 
-        <div v-if="!loading && !rows.length && !manualBans.length && !error" class="text-gray-400 py-8 text-center">
-          <i class="fa-solid fa-circle-check text-2xl mb-2 block text-green-500"></i>
-          {{ t('No banned or observing IPs') }}
-        </div>
+          <!-- ---------- 子 Tab 1：手工封禁（blacklist deny ip_cidr，永久） ---------- -->
+          <el-tab-pane name="manual">
+            <template #label>
+              <i class="fa-solid fa-user-lock text-red-500 mr-1"></i>
+              {{ t('Manual Permanent Ban') }} ({{ manualFiltered.length }})
+            </template>
 
-        <!-- ============ 分组 1：已封禁 (Banned) ============ -->
-        <template v-if="rows.length">
-          <div class="flex items-center gap-2 mb-2 mt-1">
-            <el-tag type="danger" size="small" effect="dark">
-              <i class="fa-solid fa-ban"></i>
-              {{ t('Banned') }} ({{ bannedRows.length }})
-            </el-tag>
-            <span class="text-xs text-gray-500">{{ t('IPs currently dropped at core + nftables') }}</span>
-          </div>
-          <el-table v-if="bannedRows.length" :data="bannedRows" size="small" border>
-            <el-table-column :label="t('IP Address')" min-width="150">
-              <template #default="{ row }">
-                <span class="font-mono">{{ row.ip }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('Geo')" min-width="140">
-              <template #default="{ row }">
-                <span class="text-gray-600">{{ geoTexts[row.ip] || '-' }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('State')" width="100">
-              <template #default="{ row }">
-                <el-tag type="danger" size="small">{{ t('Banned') }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('Fails')" width="90" align="center">
-              <template #default="{ row }">{{ row.fails }}</template>
-            </el-table-column>
-            <el-table-column :label="t('Remaining')" width="110" align="center">
-              <template #default="{ row }">
-                <span class="text-red-600 font-mono">{{ fmtDur(row.remaining_s) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('Last Activity')" width="110" align="center">
-              <template #default="{ row }">{{ row.act_ago_s }} {{ t('s ago') }}</template>
-            </el-table-column>
-            <el-table-column :label="t('Core Ban')" width="90" align="center">
-              <template #default="{ row }">
-                <el-tag type="danger" size="small">
-                  <i class="fa-solid fa-lock"></i> {{ t('Core') }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('nftables FW')" width="110" align="center">
-              <template #default="{ row }">
-                <el-tag v-if="fwIps.includes(row.ip)" type="success" size="small" effect="light">
-                  <i class="fa-solid fa-shield-halved"></i> {{ t('Synced') }}
-                </el-tag>
-                <el-tag v-else type="warning" size="small" effect="light">
-                  <i class="fa-solid fa-triangle-exclamation"></i> {{ t('Missing') }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('Action')" min-width="260" align="center">
-              <template #default="{ row }">
-                <el-popconfirm :title="unbanTitle(row)"
-                  :confirm-button-text="t('Unban')" :cancel-button-text="t('Cancel')"
-                  @confirm="unban(row.ip)">
-                  <template #reference>
-                    <el-button size="small" type="danger" plain>
-                      <i class="fa-solid fa-user-xmark"></i> {{ t('Unban') }}
-                    </el-button>
-                  </template>
-                </el-popconfirm>
-                <el-button v-if="fwIps.includes(row.ip)"
-                  size="small" type="warning" plain
-                  @click="fwDelFor(row.ip)">
-                  <i class="fa-solid fa-shield"></i> {{ t('Remove FW') }}
-                </el-button>
-                <el-button v-else
-                  size="small" type="primary" plain
-                  @click="fwAddFor(row.ip)">
-                  <i class="fa-solid fa-fire"></i> {{ t('Push FW') }}
-                </el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-          <div v-else class="text-gray-400 text-sm py-3 text-center mb-3">
-            <i class="fa-solid fa-circle-check"></i> {{ t('No banned IPs right now') }}
-          </div>
+            <!-- Manual permanent ban (supports CIDR subnet) -->
+            <el-card shadow="never" class="border mb-3">
+              <div class="flex items-center justify-between mb-2">
+                <div class="flex items-center gap-2 font-semibold text-sm">
+                  <i class="fa-solid fa-user-pen text-red-500"></i>
+                  {{ t('Manual Permanent Ban (supports CIDR)') }}
+                </div>
+                <el-tooltip placement="top" effect="dark"
+                  :content="t('Writes a permanent deny rule: applies at core fence + nftables, never expires until you unban. Pick a mask to ban a whole subnet.')">
+                  <i class="fa-solid fa-circle-question text-gray-400 cursor-help"></i>
+                </el-tooltip>
+              </div>
+              <div class="flex items-end gap-2">
+                <div class="flex-1">
+                  <label class="text-xs text-gray-500 block mb-1">{{ t('IP Address') }}</label>
+                  <el-input v-model="banIp" size="small" :placeholder="t('e.g. 40.124.187.47')" clearable />
+                </div>
+                <div style="width:170px">
+                  <label class="text-xs text-gray-500 block mb-1">{{ t('Mask (CIDR)') }}</label>
+                  <el-select v-model="banMask" size="small" style="width:100%">
+                    <el-option :label="t('/32 single host')" value="32"></el-option>
+                    <el-option :label="t('/24 256 hosts')" value="24"></el-option>
+                    <el-option :label="t('/16 65536 hosts')" value="16"></el-option>
+                    <el-option :label="t('/8 16.7M hosts')" value="8"></el-option>
+                  </el-select>
+                </div>
+                <div>
+                  <el-button size="small" type="danger" :loading="banSending"
+                    :disabled="!banIp" @click="manualBan">
+                    <i class="fa-solid fa-ban"></i> {{ t('Ban Forever') }}
+                  </el-button>
+                </div>
+              </div>
+              <div v-if="banPreview" class="text-xs text-gray-500 mt-2">
+                {{ t('Target') }}：<span class="font-mono text-red-600">{{ banPreview }}</span>
+                <span class="ml-1 text-gray-400">· {{ t('permanent until unban') }}</span>
+              </div>
+            </el-card>
 
-          <!-- ============ 分组 2：未封禁 (Observing) ============ -->
-          <div class="flex items-center gap-2 mb-2 mt-4">
-            <el-tag type="warning" size="small" effect="dark">
-              <i class="fa-solid fa-eye"></i>
-              {{ t('Observing') }} ({{ observingRows.length }})
-            </el-tag>
-            <span class="text-xs text-gray-500">{{ t('Below threshold, not banned yet') }}</span>
-          </div>
-          <el-table v-if="observingRows.length" :data="observingRows" size="small" border>
-            <el-table-column :label="t('IP Address')" min-width="150">
-              <template #default="{ row }">
-                <span class="font-mono">{{ row.ip }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('Geo')" min-width="140">
-              <template #default="{ row }">
-                <span class="text-gray-600">{{ geoTexts[row.ip] || '-' }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('State')" width="100">
-              <template #default="{ row }">
-                <el-tag type="warning" size="small">{{ t('Observing') }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('Fails')" width="90" align="center">
-              <template #default="{ row }">{{ row.fails }}</template>
-            </el-table-column>
-            <el-table-column :label="t('Remaining')" width="110" align="center">
-              <template #default="{ row }"><span class="text-gray-300">-</span></template>
-            </el-table-column>
-            <el-table-column :label="t('Last Activity')" width="110" align="center">
-              <template #default="{ row }">{{ row.act_ago_s }} {{ t('s ago') }}</template>
-            </el-table-column>
-            <el-table-column :label="t('Core Ban')" width="90" align="center">
-              <template #default="{ row }">
-                <el-tag type="warning" size="small">{{ t('Observe') }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column :label="t('nftables FW')" width="110" align="center">
-              <template #default="{ row }"><span class="text-gray-300">-</span></template>
-            </el-table-column>
-            <el-table-column :label="t('Action')" min-width="260" align="center">
-              <template #default="{ row }">
-                <!-- 主按钮默认 /32 永久封；点右侧箭头可选子网掩码（IP 已自动带入，无需手输） -->
-                <el-dropdown split-button type="danger" size="small" trigger="click"
-                  @click="manualBanFor(row.ip, '32')"
-                  @command="(m) => manualBanFor(row.ip, m)">
-                  <i class="fa-solid fa-ban"></i> {{ t('Ban Now') }}
-                  <template #dropdown>
-                    <el-dropdown-menu>
-                      <el-dropdown-item command="32">{{ t('/32 single host') }}</el-dropdown-item>
-                      <el-dropdown-item command="24">{{ t('/24 256 hosts') }}</el-dropdown-item>
-                      <el-dropdown-item command="16">{{ t('/16 65536 hosts') }}</el-dropdown-item>
-                      <el-dropdown-item command="8">{{ t('/8 16.7M hosts') }}</el-dropdown-item>
-                    </el-dropdown-menu>
-                  </template>
-                </el-dropdown>
-                <el-button size="small" type="warning" plain class="ml-2"
-                  @click="fwAddFor(row.ip)">
-                  <i class="fa-solid fa-shield-halved"></i> {{ t('FW Only') }}
-                </el-button>
-                <el-popconfirm v-if="row.fails > 0"
-                  :title="t('Clear fail counts for ') + row.ip + '?'"
-                  :confirm-button-text="t('Clear')" :cancel-button-text="t('Cancel')"
-                  @confirm="clearCounts(row.ip)">
-                  <template #reference>
-                    <el-button size="small" plain>
-                      <i class="fa-solid fa-eraser"></i> {{ t('Clear') }}
-                    </el-button>
-                  </template>
-                </el-popconfirm>
-              </template>
-            </el-table-column>
-          </el-table>
-          <div v-else class="text-gray-400 text-sm py-3 text-center">
-            <i class="fa-solid fa-shield"></i> {{ t('No observing IPs below threshold') }}
-          </div>
-        </template>
-        <!-- Bans 分页器 -->
-        <div v-if="banTotal > banLimit" class="flex justify-end pt-2">
-          <el-pagination
-            v-model:current-page="banPage"
-            :page-size="banLimit"
-            :total="banTotal"
-            layout="total, prev, pager, next"
-            small
-            background
-            @current-change="load"
-          ></el-pagination>
-        </div>
+            <div class="flex items-center gap-2 mb-2 mt-1">
+              <span class="text-xs text-gray-500">{{ t('CIDR rules that never expire while enabled') }}</span>
+            </div>
+            <el-table v-if="manualFiltered.length" :data="manualFiltered" size="small" border>
+              <el-table-column :label="t('IP / CIDR')" min-width="170">
+                <template #default="{ row }">
+                  <span class="font-mono">{{ row.value }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('Geo')" min-width="140">
+                <template #default="{ row }">
+                  <span class="text-gray-600">{{ geoTexts[netAddr(row.value)] || '-' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('Created')" width="170">
+                <template #default="{ row }">{{ row.created_at }}</template>
+              </el-table-column>
+              <el-table-column :label="t('Action')" width="120" align="center">
+                <template #default="{ row }">
+                  <el-popconfirm :title="t('Unban') + ' ' + row.value + ' ?'"
+                    :confirm-button-text="t('Unban')" :cancel-button-text="t('Cancel')"
+                    @confirm="unbanManual(row)">
+                    <template #reference>
+                      <el-button size="small" type="danger" plain>
+                        <i class="fa-solid fa-user-xmark"></i> {{ t('Unban') }}
+                      </el-button>
+                    </template>
+                  </el-popconfirm>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div v-else class="text-gray-400 text-sm py-3 text-center mb-1">
+              <i class="fa-solid fa-circle-check"></i> {{ t('No manual permanent bans') }}
+            </div>
+          </el-tab-pane>
+
+          <!-- ---------- 子 Tab 2：自动封禁（fail2ban 达阈值，state=ban） ---------- -->
+          <el-tab-pane name="auto">
+            <template #label>
+              <i class="fa-solid fa-robot text-orange-500 mr-1"></i>
+              {{ t('Auto Ban') }} ({{ autoBannedFiltered.length }})
+            </template>
+
+            <div class="flex items-center gap-2 mb-2 mt-1">
+              <span class="text-xs text-gray-500">{{ t('IPs currently dropped at core + nftables') }}</span>
+            </div>
+            <el-table v-if="autoBannedFiltered.length" :data="autoBannedFiltered" size="small" border>
+              <el-table-column :label="t('IP Address')" min-width="150">
+                <template #default="{ row }">
+                  <span class="font-mono">{{ row.ip }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('Geo')" min-width="140">
+                <template #default="{ row }">
+                  <span class="text-gray-600">{{ geoTexts[row.ip] || '-' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('State')" width="100">
+                <template #default="{ row }">
+                  <el-tag type="danger" size="small">{{ t('Banned') }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('Fails')" width="90" align="center">
+                <template #default="{ row }">{{ row.fails }}</template>
+              </el-table-column>
+              <el-table-column :label="t('Remaining')" width="110" align="center">
+                <template #default="{ row }">
+                  <span class="text-red-600 font-mono">{{ fmtDur(row.remaining_s) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('Last Activity')" width="110" align="center">
+                <template #default="{ row }">{{ row.act_ago_s }} {{ t('s ago') }}</template>
+              </el-table-column>
+              <el-table-column :label="t('Core Ban')" width="90" align="center">
+                <template #default="{ row }">
+                  <el-tag type="danger" size="small">
+                    <i class="fa-solid fa-lock"></i> {{ t('Core') }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('nftables FW')" width="110" align="center">
+                <template #default="{ row }">
+                  <el-tag v-if="fwIps.includes(row.ip)" type="success" size="small" effect="light">
+                    <i class="fa-solid fa-shield-halved"></i> {{ t('Synced') }}
+                  </el-tag>
+                  <el-tag v-else type="warning" size="small" effect="light">
+                    <i class="fa-solid fa-triangle-exclamation"></i> {{ t('Missing') }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('Action')" min-width="260" align="center">
+                <template #default="{ row }">
+                  <el-popconfirm :title="unbanTitle(row)"
+                    :confirm-button-text="t('Unban')" :cancel-button-text="t('Cancel')"
+                    @confirm="unban(row.ip)">
+                    <template #reference>
+                      <el-button size="small" type="danger" plain>
+                        <i class="fa-solid fa-user-xmark"></i> {{ t('Unban') }}
+                      </el-button>
+                    </template>
+                  </el-popconfirm>
+                  <el-button v-if="fwIps.includes(row.ip)"
+                    size="small" type="warning" plain
+                    @click="fwDelFor(row.ip)">
+                    <i class="fa-solid fa-shield"></i> {{ t('Remove FW') }}
+                  </el-button>
+                  <el-button v-else
+                    size="small" type="primary" plain
+                    @click="fwAddFor(row.ip)">
+                    <i class="fa-solid fa-fire"></i> {{ t('Push FW') }}
+                  </el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div v-else class="text-gray-400 text-sm py-3 text-center mb-3">
+              <i class="fa-solid fa-circle-check"></i> {{ t('No auto-banned IPs right now') }}
+            </div>
+
+            <!-- 自动封禁分页器（手工封禁为全量；搜索时不分页） -->
+            <div v-if="!query.trim() && banTotal > banLimit" class="flex justify-end pt-2">
+              <el-pagination
+                v-model:current-page="banPage"
+                :page-size="banLimit"
+                :total="banTotal"
+                layout="total, prev, pager, next"
+                small
+                background
+                @current-change="load"
+              ></el-pagination>
+            </div>
+          </el-tab-pane>
+
+          <!-- ---------- 子 Tab 3：观察中（命中计数未达阈值，state=watch） ---------- -->
+          <el-tab-pane name="observe">
+            <template #label>
+              <i class="fa-solid fa-eye text-yellow-500 mr-1"></i>
+              {{ t('Observing') }} ({{ observingFiltered.length }})
+            </template>
+
+            <div class="flex items-center gap-2 mb-2 mt-1">
+              <span class="text-xs text-gray-500">{{ t('Below threshold, not banned yet') }}</span>
+            </div>
+            <el-table v-if="observingFiltered.length" :data="observingFiltered" size="small" border>
+              <el-table-column :label="t('IP Address')" min-width="150">
+                <template #default="{ row }">
+                  <span class="font-mono">{{ row.ip }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('Geo')" min-width="140">
+                <template #default="{ row }">
+                  <span class="text-gray-600">{{ geoTexts[row.ip] || '-' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('State')" width="100">
+                <template #default="{ row }">
+                  <el-tag type="warning" size="small">{{ t('Observing') }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('Fails')" width="90" align="center">
+                <template #default="{ row }">{{ row.fails }}</template>
+              </el-table-column>
+              <el-table-column :label="t('Remaining')" width="110" align="center">
+                <template #default="{ row }"><span class="text-gray-300">-</span></template>
+              </el-table-column>
+              <el-table-column :label="t('Last Activity')" width="110" align="center">
+                <template #default="{ row }">{{ row.act_ago_s }} {{ t('s ago') }}</template>
+              </el-table-column>
+              <el-table-column :label="t('Core Ban')" width="90" align="center">
+                <template #default="{ row }">
+                  <el-tag type="warning" size="small">{{ t('Observe') }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column :label="t('nftables FW')" width="110" align="center">
+                <template #default="{ row }"><span class="text-gray-300">-</span></template>
+              </el-table-column>
+              <el-table-column :label="t('Action')" min-width="260" align="center">
+                <template #default="{ row }">
+                  <!-- 主按钮默认 /32 永久封；点右侧箭头可选子网掩码（IP 已自动带入，无需手输） -->
+                  <el-dropdown split-button type="danger" size="small" trigger="click"
+                    @click="manualBanFor(row.ip, '32')"
+                    @command="(m) => manualBanFor(row.ip, m)">
+                    <i class="fa-solid fa-ban"></i> {{ t('Ban Now') }}
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item command="32">{{ t('/32 single host') }}</el-dropdown-item>
+                        <el-dropdown-item command="24">{{ t('/24 256 hosts') }}</el-dropdown-item>
+                        <el-dropdown-item command="16">{{ t('/16 65536 hosts') }}</el-dropdown-item>
+                        <el-dropdown-item command="8">{{ t('/8 16.7M hosts') }}</el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
+                  <el-button size="small" type="warning" plain class="ml-2"
+                    @click="fwAddFor(row.ip)">
+                    <i class="fa-solid fa-shield-halved"></i> {{ t('FW Only') }}
+                  </el-button>
+                  <el-popconfirm v-if="row.fails > 0"
+                    :title="t('Clear fail counts for ') + row.ip + '?'"
+                    :confirm-button-text="t('Clear')" :cancel-button-text="t('Cancel')"
+                    @confirm="clearCounts(row.ip)">
+                    <template #reference>
+                      <el-button size="small" plain>
+                        <i class="fa-solid fa-eraser"></i> {{ t('Clear') }}
+                      </el-button>
+                    </template>
+                  </el-popconfirm>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div v-else class="text-gray-400 text-sm py-3 text-center">
+              <i class="fa-solid fa-shield"></i> {{ t('No observing IPs below threshold') }}
+            </div>
+          </el-tab-pane>
+        </el-tabs>
       </el-tab-pane>
 
       <!-- ================ Tab 2: Fence Rules ================ -->
@@ -455,7 +463,7 @@
               <div>
                 <div class="text-sm font-medium">fence_mode</div>
                 <div class="text-xs text-gray-500 mt-1">
-                  {{ t('performance (0): fully disable software fence, rely on hardware；') }}
+                  {{ t('performance (0): skip fence check (UA / number prefix / method block / allowlist); auto-ban and reactor-level IP drop still apply；') }}
                   {{ t('security (1): full fence check (recommended)') }}
                 </div>
               </div>
@@ -488,6 +496,9 @@
             </div>
             <div class="mt-3 text-sm">
               {{ t('Current bitmap') }}：<span class="font-mono text-red-500">0x{{ cfg.method_blocked.toString(16) }}</span>
+            </div>
+            <div class="mt-1 text-xs text-gray-400">
+              {{ t('Effective scope: only REGISTER / INVITE / OPTIONS are checked at the SIP entry point; other methods currently have no fence check-point.') }}
             </div>
           </el-card>
 
@@ -523,7 +534,7 @@
                 <el-input-number v-model="cfg.authfail_threshold"
                   :min="1" :max="1000" :step="1" size="small"
                   style="width:100%" />
-                <div class="text-xs text-gray-400 mt-1">{{ t('1–1000, default 3') }}</div>
+                <div class="text-xs text-gray-400 mt-1">{{ t('1–1000, default 5') }}</div>
               </div>
               <div>
                 <label class="text-xs text-gray-500 block mb-1">
@@ -543,7 +554,7 @@
                 <el-input-number v-model="cfg.ban_duration_s"
                   :min="1" :max="604800" :step="60" size="small"
                   style="width:100%" />
-                <div class="text-xs text-gray-400 mt-1">{{ t('1–604800 (7d), default 300') }}</div>
+                <div class="text-xs text-gray-400 mt-1">{{ t('1–604800 (7d), default 3600') }}</div>
               </div>
               <div>
                 <label class="text-xs text-gray-500 block mb-1">
@@ -664,7 +675,26 @@ const tab = ref('bans');
 const rows = ref([]), loading = ref(false), error = ref(null);
 const query = ref('');
 const banPage = ref(1), banLimit = ref(50), banTotal = ref(0);
+const banSubTab = ref('manual');     // 子 Tab：manual / auto / observe
 let timer = null;
+
+// ---------- 模糊搜索匹配器 ----------
+// 支持 * 通配（任意字符序列）与 ? 单字符，例：8.10.* 只匹配 8.10 打头的 IP；
+// 无通配符号时退化为「子串包含」，与后端 security.ban.list 的 strstr 语义一致。
+function makeMatcher(pattern) {
+  const p = String(pattern || '').trim();
+  if (!p) return () => true;
+  if (!p.includes('*') && !p.includes('?')) {
+    return (ip) => String(ip || '').includes(p);
+  }
+  const escaped = p
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.');
+  let re = null;
+  try { re = new RegExp('^' + escaped + '$'); } catch (_) { re = null; }
+  return re ? (ip) => re.test(String(ip || '')) : (ip) => String(ip || '').includes(p);
+}
 
 // ---------- IP 归属地解析（geo）----------
 // 设计要点（参考同类工具 fail2ban-dashboard / pfblockerng 的通用做法）：
@@ -748,9 +778,16 @@ function fmtDur(s) {
 async function load() {
   loading.value = true; error.value = null;
   try {
-    const params = new URLSearchParams({ limit: banLimit.value, offset: (banPage.value - 1) * banLimit.value });
     const q = (query.value || '').trim();
-    if (q) params.set('query', q);
+    // 后端 security.ban.list <filter> 只接受 hexdigit/./:（C 侧按 strstr 子串匹配），
+    // 把通配符剥掉后传给后端先做粗筛；精确的通配语义由前端 makeMatcher 再过滤。
+    const backendQuery = q.replace(/[^0-9a-fA-F.:]/g, '');
+    const searching = backendQuery !== '';
+    // 搜索时尽量取全量（后端上限 500），避免只取前 50 条导致匹配的 IP 看不到。
+    const limit = searching ? 500 : banLimit.value;
+    const offset = searching ? 0 : (banPage.value - 1) * banLimit.value;
+    const params = new URLSearchParams({ limit, offset });
+    if (searching) params.set('query', backendQuery);
     // Parallel: core ban list + nftables fw set
     // 失败不能吞成空列表：/security/bans 挂掉（403/500/core 不可达）时若回落到 {data:[]}
     // 界面会显示「无封禁记录」，运维据此误判为没有封禁。逐路记录错误并显示出来。
@@ -824,7 +861,7 @@ const banPreview = computed(() => {
 
 async function loadManualBans() {
   try {
-    const d = await API.get('/security/blacklist?kind=deny&type=ip_cidr&enabled=true&limit=200');
+    const d = await API.get('/security/blacklist?kind=deny&type=ip_cidr&enabled=true&limit=500');
     manualBans.value = (d.items || []).filter((r) => !!r.enabled);
     resolveGeoBatch(manualBans.value.map((r) => netAddr(r.value)));
   } catch (_) {
@@ -949,9 +986,9 @@ async function removeBl(id) {
 // ============ Tab 3: Global Config ============
 const cfg = reactive({
   fence_mode: 1, method_blocked: 0,
-  // fail2ban 五维（与后端 security_config 表对齐）
-  auto_ban: 1, authfail_threshold: 3, authfail_window_s: 60,
-  ban_duration_s: 300, ratelimit_regs: 20, ratelimit_window_s: 60,
+  // fail2ban 五维（与后端 security_config 表 / C 侧 g_cfg 默认值对齐：5 次 / 60s / 3600s）
+  auto_ban: 1, authfail_threshold: 5, authfail_window_s: 60,
+  ban_duration_s: 3600, ratelimit_regs: 20, ratelimit_window_s: 60,
   // INVITE 限速两维 —— 必须一起读、一起写：后端 PUT 对缺失键一律 unwrap_or(0)
   // （web/src/routes/security.rs:467-474）后整行 upsert，只写其余字段会把它俩清零。
   ratelimit_invites: 0, ratelimit_invites_active: 0,
@@ -996,9 +1033,9 @@ async function loadCfg() {
     cfg.fence_mode           = data.fence_mode         ?? 1;
     cfg.method_blocked       = data.method_blocked     ?? 0;
     cfg.auto_ban             = data.auto_ban           ?? 1;
-    cfg.authfail_threshold   = data.authfail_threshold ?? 3;
+    cfg.authfail_threshold   = data.authfail_threshold ?? 5;
     cfg.authfail_window_s    = data.authfail_window_s  ?? 60;
-    cfg.ban_duration_s       = data.ban_duration_s     ?? 300;
+    cfg.ban_duration_s       = data.ban_duration_s     ?? 3600;
     cfg.ratelimit_regs       = data.ratelimit_regs     ?? 20;
     cfg.ratelimit_window_s   = data.ratelimit_window_s ?? 60;
     // 界面上没有这两个控件，但必须读进来原样回传：
@@ -1048,8 +1085,40 @@ const missingFwIps = computed(() =>
 // 已封禁 / 未封禁 两组（用户要求把 IP 分成两类方便管理）
 // - bannedRows:    state === 'ban'，正在被丢包的 IP
 // - observingRows: 其它（state !== 'ban'，命中但还没到阈值）
+// ★ 已在「手动永久黑名单」里的单 IP（/32 / /128）从观察中剔除——
+//   这类 IP 已经走 deny 路径永久封禁，不该再挂在 fail2ban 计数残留里。
+//   CIDR 网段（/24 等）不过滤，因为同网段其他 IP 仍可能有独立计数条目。
+function maskOfCidr(cidr) {
+  const i = (cidr || '').lastIndexOf('/');
+  return i >= 0 ? cidr.slice(i + 1) : '';
+}
+const manualBanSingleIps = computed(() => new Set(
+  manualBans.value
+    .filter(r => r.kind === 'deny' && r.rule_type === 'ip_cidr')
+    .filter(r => {
+      const m = maskOfCidr(r.value);
+      return m === '32' || m === '128';
+    })
+    .map(r => (r.value || '').split('/')[0])
+));
 const bannedRows = computed(() => rows.value.filter(r => r.state === 'ban'));
-const observingRows = computed(() => rows.value.filter(r => r.state !== 'ban'));
+const observingRows = computed(() => rows.value.filter(r =>
+  r.state !== 'ban' && !manualBanSingleIps.value.has(r.ip)
+));
+
+// ---- 三个子 Tab 经搜索过滤后的数据源（搜索框同时作用于三类） ----
+const manualFiltered = computed(() => {
+  const m = makeMatcher(query.value);
+  return manualBans.value.filter((r) => m(netAddr(r.value)) || m(r.value));
+});
+const autoBannedFiltered = computed(() => {
+  const m = makeMatcher(query.value);
+  return bannedRows.value.filter((r) => m(r.ip));
+});
+const observingFiltered = computed(() => {
+  const m = makeMatcher(query.value);
+  return observingRows.value.filter((r) => m(r.ip));
+});
 
 // Unban popconfirm 动态标题：如果 nft 层已同步，提示也清 kernel drop
 function unbanTitle(row) {

@@ -167,3 +167,4 @@ client/*/*.dmg
 client/*/*.pkg
 client/*/*.deb
 client/*/*.AppImage
+/docs/ai

@@ -356,7 +356,10 @@ int security_blacklist_reload_json(const char *json, char *out_err,
 
         /* fail2ban 五维（顶级 JSON 可选字段，缺省不更新） */
         cJSON *jab = cJSON_GetObjectItem(root, "auto_ban");
+        /* Web 下发的是 JSON number 0/1（Rust i64），不是 bool；
+         * 只认 bool 会让面板上的 auto_ban 开关永远不生效，这里两种都接受。 */
         if (cJSON_IsBool(jab)) new_auto_ban = cJSON_IsTrue(jab) ? 1 : 0;
+        else if (cJSON_IsNumber(jab)) new_auto_ban = jab->valueint ? 1 : 0;
         cJSON *jat = cJSON_GetObjectItem(root, "authfail_threshold");
         if (cJSON_IsNumber(jat) && jat->valueint >= 1 && jat->valueint <= 1000)
             new_authfail_threshold = jat->valueint;

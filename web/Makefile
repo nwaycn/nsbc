@@ -59,7 +59,7 @@ $(if $(filter 0,$(_lock_rc)),,$(error cargo generate-lockfile failed (exit $(_lo
 endif
 endif
 
-.PHONY: all fetch vendor build build-acme install run run-acme clean check check-acme
+.PHONY: all fetch vendor build build-acme build-lowmem install run run-acme clean check check-acme
 
 # ===== 1. online preparation (first time or after Cargo.toml changes) =====
 # cargo generate-lockfile auto-parses all deps in Cargo.toml (including optional certon)
@@ -130,6 +130,38 @@ build-acme:
 	cp -f target/release/nsbc-web ../.
 	rm -rf ../static && cp -a static ../.
 	@echo "✅ local copy done (nsbc-web + static → project root)"
+
+# =====================================================================
+# build-lowmem: 2G 小云 / OOM-prone 构建专用
+#
+#   为什么需要:
+#     2core 2G 云上默认 `make build-acme` 必被 OOM Killer 杀——
+#     release profile 的 thin LTO + codegen-units=8 在 axum+sqlx+rustls
+#     全量编译时峰值内存 ~3GB。
+#
+#   怎么工作:
+#     1. --profile release-lowmem  (Cargo.toml 里: lto=off, codegen-units=16)
+#     2. CARGO_BUILD_JOBS=1         强制 cargo 同一时刻只跑 1 个 rustc
+#                                   —— 单进程峰值 ~500MB，2G 稳稳编完
+#     3. 同 build-acme 一样先构建 Vue 前端（WITH_WEBUI=1 时）
+#        产出 static/ 后再串行编 Rust —— 不需要手工单独构建前端
+#
+#   代价:
+#     - 编译时间长 3-5 倍（串行），但不会 OOM
+#     - 二进制比 release 略大 5-10%（无 LTO），运行性能差异 <2%
+#     - 适合: 云上测试 / 2G 内存小机器 / 一次性部署
+# =====================================================================
+build-lowmem:
+	@if [ "$(WITH_WEBUI)" = "1" ] && [ -x ../scripts/build/build-webui.sh ]; then \
+		bash ../scripts/build/build-webui.sh --optional; \
+	fi
+	@echo "=== [lowmem] 2G 小云专用构建（前端 + 串行编译） ==="
+	@echo "=== [lowmem] CARGO_BUILD_JOBS=1 — 强制单 rustc 进程，峰值 ~500MB ==="
+	CARGO_BUILD_JOBS=1 $(CARGO) build --profile release-lowmem $(CARGO_LOCK_FLAGS) --features acme
+	@echo "=== cp to parent directory ==="
+	cp -f target/release-lowmem/nsbc-web ../.
+	rm -rf ../static && cp -a static ../.
+	@echo "✅ lowmem build done → target/release-lowmem/nsbc-web (单 rustc 串行编译)"
 
 # install: 正式部署安装（由根 Makefile install 调，或单独调）
 # PREFIX / DESTDIR 从父 Makefile 或环境继承；默认 /usr/local/web

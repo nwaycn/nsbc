@@ -87,3 +87,23 @@ lto = "thin"
 codegen-units = 8
 panic = "abort"
 strip = true
+
+# ---- 2G 小云专用 profile（make build-lowmem 使用）----
+# 思路:
+#   1. lto = "off"           —— 链接期不跑 LTO（LTO 是峰值内存杀手，
+#                              axum + sqlx + rustls 全量 LTO 在 2G 上必 OOM）
+#   2. codegen-units = 16    —— 单进程更小，但并行由 cargo -j 控制
+#   3. debug = false         —— 不生成调试信息（省磁盘 + 链接内存）
+#   4. panic = "abort"      —— 同 release
+#   5. strip = true         —— 同 release
+# 配合 `CARGO_BUILD_JOBS=1`（在 Makefile 里硬编码）强制 cargo 同一时刻
+# 只跑 1 个 rustc 进程，单进程峰值 ~500MB，2G 机器稳稳编完（慢但不 OOM）。
+[profile.release-lowmem]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+debug = false
+panic = "abort"
+strip = true
+opt-level = 3
+overflow-checks = false
