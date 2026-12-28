@@ -1,0 +1,1869 @@
+{
+  "template": {
+    "tenant_id": "acme",
+    "name": "education_invite_v2",
+    "description": "教育邀约 v2（阶段A：纯配置改造，未改引擎）— 安全中断逐节点前置/否定短语枚举/同意分支拆5步/去单字关键词/手机号200；回拨链暂缓（无回拨任务表，话术不承诺回拨）；校区与价格为示例值，上线前替换",
+    "entry_node": "node_0",
+    "globals_json": {
+      "global_nodes": [
+        {
+          "enabled": true,
+          "goto": "node_complain",
+          "label": "投诉",
+          "match": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉",
+          "seq": 1
+        },
+        {
+          "enabled": true,
+          "goto": "node_transfer",
+          "label": "转人工",
+          "match": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服",
+          "seq": 2
+        },
+        {
+          "enabled": true,
+          "goto": "node_hangup_angry",
+          "label": "骚扰挂机",
+          "match": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码",
+          "seq": 3
+        },
+        {
+          "enabled": true,
+          "goto": "node_no",
+          "label": "明确拒绝",
+          "match": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧",
+          "seq": 4
+        },
+        {
+          "enabled": true,
+          "goto": "node_delay",
+          "label": "现在不方便",
+          "match": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打",
+          "seq": 5
+        },
+        {
+          "enabled": true,
+          "goto": "node_consider",
+          "label": "考虑商量",
+          "match": "考虑一下|再想想|回头再说|和家里商量|跟爱人商量|和孩子爸商量|问问孩子|商量一下|再说吧|以后再说",
+          "seq": 6
+        },
+        {
+          "enabled": true,
+          "goto": "node_identity_explain",
+          "label": "身份质疑",
+          "match": "你们是哪家|你是谁|你哪位|哪家教育|哪个公司|哪个机构|怎么知道我|你们什么机构|干什么的",
+          "seq": 7
+        },
+        {
+          "enabled": true,
+          "goto": "node_price",
+          "label": "问价格",
+          "match": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节",
+          "seq": 8
+        },
+        {
+          "enabled": true,
+          "goto": "node_loc",
+          "label": "问地址",
+          "match": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远",
+          "seq": 9
+        },
+        {
+          "enabled": true,
+          "goto": "node_time",
+          "label": "问时间",
+          "match": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便",
+          "seq": 10
+        },
+        {
+          "enabled": true,
+          "goto": "node_grade",
+          "label": "问年级",
+          "match": "几年级|初几|高几|分年级|什么年级|小学|初中|高中|一年级|二年级|三年级|四年级|五年级|六年级|初一|初二|初三|高一|高二|高三",
+          "seq": 11
+        },
+        {
+          "enabled": true,
+          "goto": "node_effect",
+          "label": "问效果",
+          "match": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用",
+          "seq": 12
+        },
+        {
+          "enabled": true,
+          "goto": "node_yes",
+          "label": "要约试听",
+          "match": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约",
+          "seq": 13
+        },
+        {
+          "enabled": true,
+          "goto": "node_booked_wechat",
+          "label": "发资料",
+          "match": "发资料|发点资料|发短信|发我|加微信|加我微信|发个案例|发案例|发成绩单|发我看看",
+          "seq": 14
+        },
+        {
+          "enabled": true,
+          "goto": "node_repeat",
+          "label": "重听",
+          "match": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思",
+          "seq": 15
+        }
+      ],
+      "mismatch": "mismatch_prompt_1",
+      "mismatch_list": [
+        "mismatch_prompt_1",
+        "mismatch_prompt_2",
+        "mismatch_prompt_3"
+      ],
+      "silence": "silence_prompt_1",
+      "silence_list": [
+        "silence_prompt_1",
+        "silence_prompt_2",
+        "silence_prompt_3"
+      ],
+      "logic_converge_enabled": true,
+      "logic_converge_endpoint": "http://127.0.0.1:18880/classify",
+      "logic_converge_timeout_ms": 800,
+      "logic_converge_min_confidence": 0.55,
+      "logic_converge_label_map": {
+        "company_info": "node_identity_explain",
+        "product_query": "node_yes",
+        "price_query": "node_price",
+        "store_query": "node_loc",
+        "human_agent": "node_transfer",
+        "complaint": "node_complain"
+      }
+    }
+  },
+  "nodes": [
+    {
+      "node_key": "node_0",
+      "node_seq": 0,
+      "name": "开场白确认",
+      "description": "L0 开场：确认是家长并争取一分钟",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_clarify_identity",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "您好，我是课程顾问小周，我们这边做中小学课外辅导。今天想跟您确认一下孩子的学习情况，方便占用您一分钟吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "考虑一下|再想想|回头再说|和家里商量|跟爱人商量|和孩子爸商量|问问孩子|商量一下|再说吧|以后再说", "goto_key": "node_consider", "weight": 90 },
+        { "match_re": "不是|打错|你找谁|没这个人", "goto_key": "node_wrong_number", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "你们是哪家|你是谁|你哪位|哪家教育|哪个公司|哪个机构|怎么知道我|你们什么机构|干什么的", "goto_key": "node_identity_explain", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中|一年级|二年级|三年级|四年级|五年级|六年级|初一|初二|初三|高一|高二|高三", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "发资料|发点资料|发短信|发我|加微信|加我微信|发个案例|发案例|发成绩单|发我看看", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "^(是|是的|是的是的|对|对啊|对对|嗯|嗯嗯|嗯对|嗯是的|是我|我是家长|我就是)[，。！?]*$", "goto_key": "node_grade", "weight": 65 }
+      ]
+    },
+    {
+      "node_key": "node_identity_explain",
+      "node_seq": 1,
+      "name": "身份说明",
+      "description": "L0 回答你们是哪家/怎么知道我电话",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_intro",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我们是在本地做中小学课外辅导的机构。想跟您确认一下孩子的学习情况，孩子在读几年级？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "考虑一下|再想想|回头再说|和家里商量|跟爱人商量|和孩子爸商量|问问孩子|商量一下|再说吧|以后再说", "goto_key": "node_consider", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "一年级|二年级|三年级|四年级|五年级|六年级|初一|初二|初三|高一|高二|高三", "goto_key": "node_grade_detail", "weight": 80 },
+        { "match_re": "小学|初中|高中", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "^(是|是的|是的是的|对|对啊|对对|嗯|嗯嗯|嗯对|嗯是的|是我|我是家长|我就是)[，。！?]*$", "goto_key": "node_grade", "weight": 65 }
+      ]
+    },
+    {
+      "node_key": "node_intro",
+      "node_seq": 2,
+      "name": "机构介绍",
+      "description": "L1 第二次说明并直接问年级",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我这边是课程顾问小周，主要帮中小学生提升成绩。孩子现在几年级？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中|一年级|二年级|三年级|四年级|五年级|六年级|初一|初二|初三|高一|高二|高三", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "^(是|是的|是的是的|对|对啊|对对|嗯|嗯嗯|嗯对|嗯是的|是我|我是家长|我就是)[，。！?]*$", "goto_key": "node_grade", "weight": 65 }
+      ]
+    },
+    {
+      "node_key": "node_clarify_identity",
+      "node_seq": 3,
+      "name": "澄清身份",
+      "description": "L0 开场兜底：二次确认家里是否有学生",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "请问您家里有上学的孩子吗？我们这边做中小学课外辅导。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不是|打错|你找谁|没这个人", "goto_key": "node_wrong_number", "weight": 90 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "一年级|二年级|三年级|四年级|五年级|六年级|初一|初二|初三|高一|高二|高三", "goto_key": "node_grade_detail", "weight": 80 },
+        { "match_re": "小学|初中|高中", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "^(是|是的|是的是的|对|对啊|对对|嗯|嗯嗯|嗯对|嗯是的|是我|我是家长|我就是)[，。！?]*$", "goto_key": "node_grade", "weight": 65 }
+      ]
+    },
+    {
+      "node_key": "node_wrong_number",
+      "node_seq": 4,
+      "name": "拨错挂机",
+      "description": "L6 终态：打错号码",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "hangup"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "抱歉打错了，打扰您了，再见。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    },
+    {
+      "node_key": "node_grade",
+      "node_seq": 5,
+      "name": "探询年级",
+      "description": "L2 肯定分支第1步：问年级",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_grade_clarify",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "孩子现在几年级？我帮您推荐合适的班型。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "一年级|二年级|三年级|四年级|五年级|六年级|小学", "goto_key": "node_grade_primary", "weight": 80 },
+        { "match_re": "初一|初二|初三|初中", "goto_key": "node_grade_junior", "weight": 80 },
+        { "match_re": "高一|高二|高三|高中", "goto_key": "node_grade_senior", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_grade_clarify",
+      "node_seq": 6,
+      "name": "年级澄清",
+      "description": "L2 年级兜底：三选一",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "孩子是小学、初中还是高中？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "小学", "goto_key": "node_grade_primary", "weight": 80 },
+        { "match_re": "初中", "goto_key": "node_grade_junior", "weight": 80 },
+        { "match_re": "高中", "goto_key": "node_grade_senior", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 }
+      ]
+    },
+    {
+      "node_key": "node_grade_primary",
+      "node_seq": 7,
+      "name": "小学班型",
+      "description": "L2 小学卖点 → 问科目",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "小学阶段我们更看重学习习惯和基础，孩子目前哪一科最需要提升？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "数学|语文|英语|物理|化学|生物|历史|地理|全科|理科|文科|都不错", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_grade_junior",
+      "node_seq": 8,
+      "name": "初中班型",
+      "description": "L2 初中卖点 → 问科目",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "初中是提分的关键期，孩子目前哪一科最需要提升？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "数学|语文|英语|物理|化学|生物|历史|地理|全科|理科|文科|都不错", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_grade_senior",
+      "node_seq": 9,
+      "name": "高中班型",
+      "description": "L2 高中卖点 → 问科目",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "高中我们有冲刺专项课程，孩子目前哪一科最需要提升？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "数学|语文|英语|物理|化学|生物|历史|地理|全科|理科|文科|都不错", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_grade_detail",
+      "node_seq": 10,
+      "name": "科目确认",
+      "description": "L2 肯定分支第2步：问科目",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，孩子目前哪一科最想提升？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "数学|语文|英语|物理|化学|生物|历史|地理|全科|理科|文科|都不错", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_yes",
+      "node_seq": 11,
+      "name": "试听意愿确认",
+      "description": "L3 肯定分支第3步：先了解课程 or 直接试听",
+      "node_type": "tts_text",
+      "scene": "positive",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_repeat",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "您是想先了解一下课程，还是直接约一节免费试听？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "先了解|了解一下|先看看|发资料|发点资料|发短信|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约|那就安排|那你安排|行吧|可以吧|可以|好的|好吧|没问题", "goto_key": "node_trial_time", "weight": 70 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_trial_time", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_trial_time",
+      "node_seq": 12,
+      "name": "确认试听时间",
+      "description": "L4 肯定分支第4步：二选一时间",
+      "node_type": "tts_text",
+      "scene": "positive",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，试听有周六上午十点和周日晚上七点，您看哪个方便？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "没空|都不行|不方便|没时间|改天|换个时间", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "周六|星期六|周日|星期天|周末|上午|下午|晚上|周[一二三四五]", "goto_key": "node_phone_collect", "weight": 70 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_phone_collect", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_phone_collect",
+      "node_seq": 13,
+      "name": "登记联系方式",
+      "description": "L5 肯定分支第5步：收号码",
+      "node_type": "tts_text",
+      "scene": "positive",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，我登记一下联系号码，老师会发确认短信，您号码多少？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不方便|不想给|不方便说|不方便留", "goto_key": "node_booked_wechat", "weight": 90 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_book_confirm", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_book_confirm",
+      "node_seq": 14,
+      "name": "预约确认",
+      "description": "L6 肯定分支收尾：核对并确认",
+      "node_type": "tts_text",
+      "scene": "positive",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我跟您核对一下，试听课老师会提前发短信确认具体时间，您注意查收，可以吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不对|不是|错了|有问题|改一下|调整一下", "goto_key": "node_confirm_fix", "weight": 90 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "^(对|是|是的|对啊|没错|可以|好的|行吧|没问题)[，。！?]*$", "goto_key": "node_booked", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_confirm_fix",
+      "node_seq": 15,
+      "name": "修正预约信息",
+      "description": "L6 确认环节的纠错分支",
+      "node_type": "tts_text",
+      "scene": "positive",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_booked",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "不好意思，是时间、号码还是年级需要调整一下？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "时间|周六|周日|上午|下午|晚上", "goto_key": "node_trial_time", "weight": 80 },
+        { "match_re": "号码|电话|手机号", "goto_key": "node_phone_collect", "weight": 80 },
+        { "match_re": "年级|小学|初中|高中|初一|初二|初三|高一|高二|高三", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_book_confirm", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_booked",
+      "node_seq": 16,
+      "name": "预约成功",
+      "description": "L7 终态：登记完成",
+      "node_type": "tts_text",
+      "scene": "positive",
+      "action_json": {
+        "type": "hangup"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，已经为您登记。老师会提前发短信跟您确认试听时间和校区，请留意，再见。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    },
+    {
+      "node_key": "node_price",
+      "node_seq": 17,
+      "name": "报价",
+      "description": "L1 价格支线：报价并问年级与人数",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_price_clarify",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我们一对一课程二百元一节，班课八十元一节。孩子现在几年级？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "太贵|贵了|便宜点|优惠|便宜|能不能少|打折", "goto_key": "node_price_negotiate", "weight": 80 },
+        { "match_re": "一年级|二年级|三年级|四年级|五年级|六年级|初一|初二|初三|高一|高二|高三|几年级", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "一个孩子|一个|单人", "goto_key": "node_price_single", "weight": 80 },
+        { "match_re": "两个|两个孩子|多人|团报", "goto_key": "node_price_multi", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_price_clarify",
+      "node_seq": 18,
+      "name": "价格澄清",
+      "description": "L1 价格兜底：简化报价",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "简单说，一对一二百元一节，班课八十元一节。您是一个孩子还是两个？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "一个孩子|一个|单人", "goto_key": "node_price_single", "weight": 80 },
+        { "match_re": "两个|两个孩子|多人|团报", "goto_key": "node_price_multi", "weight": 80 },
+        { "match_re": "太贵|贵了|便宜点|优惠|便宜|能不能少|打折", "goto_key": "node_price_negotiate", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 }
+      ]
+    },
+    {
+      "node_key": "node_price_single",
+      "node_seq": 19,
+      "name": "价格-单人",
+      "description": "L2 单人：回试听意愿",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "一个孩子的话，一对一更合适。那我先帮您约一节免费试听，看看老师讲得合不合孩子？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "太贵|贵了|便宜点|优惠|便宜|能不能少|打折", "goto_key": "node_price_negotiate", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约|那就安排|那你安排|行吧|可以吧|可以|好的|好吧|没问题", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_trial_time", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_price_multi",
+      "node_seq": 20,
+      "name": "价格-多人",
+      "description": "L2 团报：回试听意愿",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "两个孩子可以打八折，我帮您一起约一节试听？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "太贵|贵了|便宜点|优惠|便宜|能不能少|打折", "goto_key": "node_price_negotiate", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约|那就安排|那你安排|行吧|可以吧|可以|好的|好吧|没问题", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_trial_time", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_price_negotiate",
+      "node_seq": 21,
+      "name": "价格-议价",
+      "description": "L2 议价：拉回年级与试听",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "优惠要根据年级和班型申请。我先确认一下年级，再让老师给您准确优惠，可以吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "一年级|二年级|三年级|四年级|五年级|六年级|初一|初二|初三|高一|高二|高三|几年级", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约|那就安排|那你安排|行吧|可以吧|可以|好的|好吧|没问题", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_loc",
+      "node_seq": 22,
+      "name": "指路",
+      "description": "L1 地址支线：路线 or 到店试听",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_loc_clarify",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我们校区在地铁沿线，出站走几分钟就到。您是想先了解路线，还是约到店试听？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "太远|太远了|有点远", "goto_key": "node_loc_far", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "到店|过来|过去看看|我去看看|过来看看|约到店", "goto_key": "node_trial_time", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_loc_clarify",
+      "node_seq": 23,
+      "name": "指路澄清",
+      "description": "L1 地址兜底：再指一次路",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我们校区就在地铁站旁边，出站几分钟就到。您周末方便过来看看吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "太远|太远了|有点远", "goto_key": "node_loc_far", "weight": 80 },
+        { "match_re": "可以|好的|行吧|过来|过去看看|没问题", "goto_key": "node_trial_time", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_loc_far",
+      "node_seq": 24,
+      "name": "指路-远",
+      "description": "L2 距离异议：问所在区",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我们在别的区也有分校，您在哪个区？我帮您推荐最近的校区。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "[一-龥]{2}区|[一-龥]{2}市", "goto_key": "node_loc_confirm", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_loc_confirm",
+      "node_seq": 25,
+      "name": "就近校区确认",
+      "description": "L2 已给区：确认就近并约到店",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，那我给您安排离您最近的分校。要帮您约一节到店试听吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "可以|好的|行吧|那就约|约吧|没问题", "goto_key": "node_trial_time", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_time",
+      "node_seq": 26,
+      "name": "排课",
+      "description": "L1 时间支线：周末 or 晚上",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_time_clarify",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我们周末和晚上都有课。您是想周末还是晚上？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "周末|周六|星期六|周日|星期天", "goto_key": "node_time_weekend", "weight": 80 },
+        { "match_re": "晚上|工作日|放学后|周[一二三四五]", "goto_key": "node_time_weekday", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_time_clarify",
+      "node_seq": 27,
+      "name": "排课澄清",
+      "description": "L1 时间兜底：二选一",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "周末还是晚上方便？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "周末|周六|星期六|周日|星期天", "goto_key": "node_time_weekend", "weight": 80 },
+        { "match_re": "晚上|工作日|放学后", "goto_key": "node_time_weekday", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 }
+      ]
+    },
+    {
+      "node_key": "node_time_weekend",
+      "node_seq": 28,
+      "name": "周末班",
+      "description": "L2 周末：二选一进收号",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "周末班还有名额，周六上午和周日晚上您哪个方便？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "没空|都不行|不方便|没时间|改天|换个时间", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "周六|星期六|上午", "goto_key": "node_phone_collect", "weight": 70 },
+        { "match_re": "周日|星期天|晚上", "goto_key": "node_phone_collect", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_time_weekday",
+      "node_seq": 29,
+      "name": "工作日晚班",
+      "description": "L2 晚班：问哪天进收号",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "工作日晚上六点到八点有班，您哪天方便？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "没空|都不行|不方便|没时间|改天|换个时间", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "周[一二三四五]|今晚|明天|晚上", "goto_key": "node_phone_collect", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_effect",
+      "node_seq": 30,
+      "name": "效果背书",
+      "description": "L1 效果支线：案例 + 问科目",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_effect_clarify",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "去年我们有个学生数学从六十分提到了九十分。您最关心哪一科？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "发案例|发成绩单|发资料|发我|加微信|真的假的|怎么证明", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "数学|语文|英语|物理|化学|生物|历史|地理|全科|理科|文科", "goto_key": "node_effect_case", "weight": 70 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_effect_clarify",
+      "node_seq": 31,
+      "name": "效果澄清",
+      "description": "L1 效果兜底：转向试听",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "很多家长反馈孩子进步挺明显。要不先约一节试听，让孩子自己感受一下？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约|可以|好的|行吧|那就安排", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_effect_case",
+      "node_seq": 32,
+      "name": "效果案例",
+      "description": "L2 案例：发资料 or 试听",
+      "node_type": "tts_text",
+      "scene": "key_node",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_soft",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "案例我可以发您，也可以先让孩子试听一节感受下，您看哪个方便？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "发案例|发成绩单|发资料|发我|加微信|发短信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约|可以|好的|行吧|那就安排", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_no",
+      "node_seq": 33,
+      "name": "拒绝挽回",
+      "description": "L4 否定分支：先挽回一次再收口",
+      "node_type": "tts_text",
+      "scene": "negative",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_refuse",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "理解，不打扰您。我发一份学习资料给您，您需要就看看，不需要就不发，可以吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不用了|别加|不要|不需要|不打扰|不用谢谢|挂了吧|别打了|别发", "goto_key": "node_hangup_refuse", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "发资料|发点资料|发短信|发我|发吧|那你发|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "可以|好的|行吧|好吧|没问题", "goto_key": "node_booked_wechat", "weight": 70 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_booked_wechat", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_consider",
+      "node_seq": 34,
+      "name": "考虑商量",
+      "description": "L4 考虑/商量：发决策资料",
+      "node_type": "tts_text",
+      "scene": "retain",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_refuse",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "理解，孩子的事确实要和家里商量。我先把课程资料发您，您看完再定，可以吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不用了|别加|不要|不需要|不打扰|不用谢谢|挂了吧|别发", "goto_key": "node_hangup_refuse", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "发资料|发点资料|发短信|发我|发吧|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "可以|好的|行吧|好吧|没问题", "goto_key": "node_booked_wechat", "weight": 70 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_booked_wechat", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_delay",
+      "node_seq": 35,
+      "name": "现在不方便",
+      "description": "L4 不方便：降级为短信资料（阶段A 不承诺回拨）",
+      "node_type": "tts_text",
+      "scene": "retain",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_refuse",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，不占您时间。方便的话我发条短信给您，您有空再看，可以吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不用了|别加|不要|不需要|不打扰|不用谢谢|挂了吧|别发", "goto_key": "node_hangup_refuse", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "发短信|发资料|发点资料|发我|发吧|那你发|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "可以|好的|行吧|好吧|没问题", "goto_key": "node_booked_wechat", "weight": 70 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_booked_wechat", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_booked_wechat",
+      "node_seq": 36,
+      "name": "发资料收号",
+      "description": "L5 渠道：短信/微信 + 收号",
+      "node_type": "tts_text",
+      "scene": "sms",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_booked_wechat_final",
+        "repeat_max": 2
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，我发短信或者加微信，您号码多少？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不方便|不想给|不方便说|不方便留|没空|在忙", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "不用了|别加|不要|不需要|不打扰|不用谢谢|挂了吧|别发", "goto_key": "node_hangup_refuse", "weight": 90 },
+        { "match_re": "没听清|听不清|没听见|听不见|再说一遍|再说一次|再说下|信号不好|听不到|说什么|你刚说什么|你说啥|什么意思", "goto_key": "node_repeat", "weight": 85 },
+        { "match_re": "可以|好的|行吧|那你加|加吧|没问题", "goto_key": "node_booked_wechat_final", "weight": 70 },
+        { "match_re": "1[3-9][0-9]{9}", "goto_key": "node_book_confirm", "weight": 200 }
+      ]
+    },
+    {
+      "node_key": "node_booked_wechat_final",
+      "node_seq": 37,
+      "name": "发资料完成挂机",
+      "description": "L6 终态：短信已发",
+      "node_type": "tts_text",
+      "scene": "sms",
+      "action_json": {
+        "type": "hangup"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，短信已经发出去了，您注意查收，再见。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    },
+    {
+      "node_key": "node_repeat",
+      "node_seq": 38,
+      "name": "重听澄清",
+      "description": "L5 重听：纯路由节点，按第一层分流",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "抱歉，我没太听清，您再说一遍，我按您说的来。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不是|打错|你找谁|没这个人", "goto_key": "node_wrong_number", "weight": 90 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "考虑一下|再想想|回头再说|和家里商量|跟爱人商量|和孩子爸商量|问问孩子|商量一下|再说吧|以后再说", "goto_key": "node_consider", "weight": 90 },
+        { "match_re": "你们是哪家|你是谁|你哪位|哪家教育|哪个公司|哪个机构|怎么知道我|你们什么机构|干什么的", "goto_key": "node_identity_explain", "weight": 80 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中|一年级|二年级|三年级|四年级|五年级|六年级|初一|初二|初三|高一|高二|高三", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "发资料|发点资料|发短信|发我|加微信|加我微信|发个案例|发案例|发成绩单|发我看看", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 },
+        { "match_re": "^(是|是的|是的是的|对|对啊|对对|嗯|嗯嗯|嗯对|嗯是的|是我|我是家长|我就是)[，。！?]*$", "goto_key": "node_grade", "weight": 65 }
+      ]
+    },
+    {
+      "node_key": "mismatch_prompt_1",
+      "node_seq": 39,
+      "name": "不匹配兜底1",
+      "description": "L5 随机池：只澄清，不推进",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "抱歉，我没太听清，您再说一遍可以吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "发资料|发点资料|发短信|发我|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "mismatch_prompt_2",
+      "node_seq": 40,
+      "name": "不匹配兜底2",
+      "description": "L5 随机池：换问法",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "信号好像不太好，您最想先了解哪方面？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "发资料|发点资料|发短信|发我|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "mismatch_prompt_3",
+      "node_seq": 41,
+      "name": "不匹配兜底3",
+      "description": "L5 随机池：请客户重说",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "您先别急，我按您说的记一下，您再说一遍好吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "效果|提分|有用吗|靠谱吗|教得怎么样|成绩能提高|真的有用", "goto_key": "node_effect", "weight": 80 },
+        { "match_re": "发资料|发点资料|发短信|发我|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "silence_prompt_1",
+      "node_seq": 42,
+      "name": "静音兜底1",
+      "description": "L5 静音池：确认在线",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "喂，您还在听吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "发资料|发点资料|发短信|发我|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "silence_prompt_2",
+      "node_seq": 43,
+      "name": "静音兜底2",
+      "description": "L5 静音池：说明听不到",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "我这边没声音，您方便再说一下吗？",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "发资料|发点资料|发短信|发我|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "silence_prompt_3",
+      "node_seq": 44,
+      "name": "静音兜底3",
+      "description": "L5 静音池：不承诺回拨，准备收口",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "repeat"
+      },
+      "fallback_json": {
+        "after": "node_hangup_silent",
+        "repeat_max": 1
+      },
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "您这边能听到吗？如果听不到，我就先不打扰了。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": [
+        { "match_re": "投诉|举报|差评|消费者协会|消协|工商局|市场监管局|我要投诉", "goto_key": "node_complain", "weight": 100 },
+        { "match_re": "转人工|人工服务|找人工|接人工|人工客服|我要找人|找客服", "goto_key": "node_transfer", "weight": 100 },
+        { "match_re": "骚扰|骗子|滚|别打了|不要再打|再打报警|报警|拉黑|你怎么有我电话|哪来的号码", "goto_key": "node_hangup_angry", "weight": 100 },
+        { "match_re": "不(需要|用|想|考虑|报名|感兴趣|行|可以|要|会|参加|麻烦)|没(兴趣|需要)|别(打|加|再|发|联系)|不用了|谢谢不用|不要谢谢|我不报|不打扰了|挂了吧", "goto_key": "node_no", "weight": 90 },
+        { "match_re": "不(方便|太方便)|在忙|在上班|在开会|在开车|在吃饭|孩子睡了|孩子在写作业|现在没时间|没时间|没空|晚点再说|过会儿打", "goto_key": "node_delay", "weight": 90 },
+        { "match_re": "价格|多少钱|收费|学费|费用|贵不贵|怎么收费|怎么算钱|多少钱一节", "goto_key": "node_price", "weight": 80 },
+        { "match_re": "地址|在哪|位置|怎么走|哪里上课|校区在哪|离我多远|多远", "goto_key": "node_loc", "weight": 80 },
+        { "match_re": "什么时候上课|几点上课|上课时间|周末有课|晚上有课|周几上课|时间安排|什么时候方便", "goto_key": "node_time", "weight": 80 },
+        { "match_re": "几年级|初几|高几|分年级|什么年级|小学|初中|高中", "goto_key": "node_grade", "weight": 80 },
+        { "match_re": "发资料|发点资料|发短信|发我|加微信|加我微信", "goto_key": "node_booked_wechat", "weight": 75 },
+        { "match_re": "试听|试一下|先听一节|帮我约|怎么预约|怎么试听|直接约", "goto_key": "node_yes", "weight": 70 }
+      ]
+    },
+    {
+      "node_key": "node_hangup_angry",
+      "node_seq": 45,
+      "name": "骚扰挂机",
+      "description": "L6 终态：客户反感",
+      "node_type": "tts_text",
+      "scene": "strong_reject",
+      "action_json": {
+        "type": "hangup"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "抱歉打扰您了，祝您生活愉快，再见。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    },
+    {
+      "node_key": "node_hangup_refuse",
+      "node_seq": 46,
+      "name": "明确拒绝挂机",
+      "description": "L6 终态：拒绝收口",
+      "node_type": "tts_text",
+      "scene": "strong_reject",
+      "action_json": {
+        "type": "hangup"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，不打扰您了，祝您孩子学习进步，再见。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    },
+    {
+      "node_key": "node_hangup_silent",
+      "node_seq": 47,
+      "name": "多次沉默挂机",
+      "description": "L6 终态：无有效回应",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "type": "hangup"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "抱歉，可能信号不好，我先挂了，再见。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    },
+    {
+      "node_key": "node_hangup_soft",
+      "node_seq": 48,
+      "name": "软失败挂机",
+      "description": "L6 终态：未达成但不冒犯",
+      "node_type": "tts_text",
+      "scene": "negative",
+      "action_json": {
+        "type": "hangup"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，我就不打扰您了，再见。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    },
+    {
+      "node_key": "node_complain",
+      "node_seq": 50,
+      "name": "投诉处理挂机",
+      "description": "L6 终态：投诉转交主管",
+      "node_type": "tts_text",
+      "scene": "strong_reject",
+      "action_json": {
+        "type": "hangup"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "非常抱歉给您带来不好的体验，我马上反馈给主管，稍后由专人联系您，再见。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    },
+    {
+      "node_key": "node_transfer",
+      "node_seq": 51,
+      "name": "转人工",
+      "description": "L6 终态：转课程顾问",
+      "node_type": "tts_text",
+      "scene": "unknown",
+      "action_json": {
+        "dest": "sales_team",
+        "type": "transfer"
+      },
+      "fallback_json": {},
+      "contents": [
+        {
+          "seq": 1,
+          "ctype": "tts_text",
+          "text": "好的，马上为您转接课程顾问，请稍等。",
+          "audio_path": "",
+          "speech_rate": 1
+        }
+      ],
+      "keys": []
+    }
+  ]
+}
