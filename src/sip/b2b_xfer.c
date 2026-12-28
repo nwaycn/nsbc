@@ -240,8 +240,19 @@ int b2b_transfer_call(b2b_call_t *call, int b_leg, const char *dest,
     }
 
     /* API 发起（非 REFER 入站）：与入站共用 xfer 状态机。
-     * 无订阅方 → 按 RFC 4488 norefersub 语义，不发 NOTIFY。 */
-    int ua_leg = (b_leg == -1) ? 0 : b_leg;
+     * 无订阅方 → 按 RFC 4488 norefersub 语义，不发 NOTIFY。
+     * b_leg == -1 表示“自动选腿”：普通入呼的 A 腿（leg[0]）有 dialog，
+     * 而 originate 单腿外呼只建了被叫腿（leg[1]），leg[0] 为空。
+     * 先按 leg[0] 判定，不可用再退到 leg[1]，避免外呼转接一律 rc=-6。 */
+    int ua_leg = b_leg;
+    if (ua_leg == -1) {
+        ua_leg = 0;
+        if (!call->leg[0].dlg ||
+            (call->leg[0].state != LEG_CONFIRMED &&
+             call->leg[0].state != LEG_EARLY)) {
+            ua_leg = 1;
+        }
+    }
     b2b_leg_t *ul = &call->leg[ua_leg];
     if (!ul->dlg || (ul->state != LEG_CONFIRMED && ul->state != LEG_EARLY)) {
         int st = ul->state;
@@ -343,6 +354,20 @@ int b2b__xfer_invite_c(b2b_call_t *c)
              "REFER resolve dest failed rc=%d dest=%s", rc, c->refer_dest);
         b2b__xfer_fail(c, 404, "terminated;reason=failed");
         return rc;
+    }
+
+    /* ★ 目标解析成 local:<app>（AI/IVR 等虚拟本地媒体目标）：
+     * 这类目标没有真实 SIP 地址，B2BUA 自己 INVITE 无处可发。
+     * 改为向对端 UA 发 REFER，让话机自行呼该号码；话机发起的新入呼
+     * 命中 dialplan（如 ^9999$ → local:ai）后由 app 链接管。
+     * 典型链路：originate 1004 → transfer 9999 → AI 话术。 */
+    if (!strncmp(out_ruri, "local:", 6)) {
+        int rleg = c->xfer_ua_leg;
+        if (rleg < 0 || rleg > 1) rleg = 0;
+        llog(LOG_INFO, "b2b",
+             "REFER dest=%s 解析为本地 app '%s' → 改为向 UA 发 REFER",
+             c->refer_dest, out_ruri);
+        return b2b_refer_to_ua(c, rleg, c->refer_dest);
     }
 
     char offer[B2B_SDP_MAX];
