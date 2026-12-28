@@ -364,6 +364,150 @@ func (l *OllamaLLM) keywordFallback(transcript string) LLMReply {
 }
 
 // =============================================================================
+// IntentSvcLLM — /classify REST（nQwen candle 意图分类服务）
+//
+// testing环境.md 描述：intent-svc 监听 127.0.0.1:18880，POST /classify。
+// 入参 (见 testing环境.md L22-32)：
+//
+//	{
+//	  "request_id": "...",
+//	  "utterance": "<ASR 文本>",
+//	  "node": {"id":"root","name":"...","children":[{"id":"...","label":"...","priority":N}]},
+//	  "global_nodes": [{"id":"__NO_MATCH__","label":"流程外","priority":0}]
+//	}
+//
+// 回包 (L34)：
+//
+//	{"status":"matched","action":"route","intent":"stock_query","label":"库存",
+//	 "scope":"current_child","priority":10,"confidence":0.99,"level":"high", ...}
+//
+// 我们把 intent → LLMReply.Text（"intent=stock_query label=库存 conf=0.99"），
+// 让主循环后续走 say 分支把结果回给 TTS 播放；同时保留 transfer/hangup 关键词兜底。
+// =============================================================================
+
+type IntentSvcLLM struct {
+	Endpoint         string // 默认 http://127.0.0.1:18880/classify
+	RootNodeID       string // 话术树根节点 ID（默认 root）
+	RootNodeName     string // 话术树根节点名
+	Children         []IntentChild
+	TransferDest     string
+	TransferKeywords []string
+	HangupKeywords   []string
+	TimeoutS         int
+}
+
+type IntentChild struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Priority int    `json:"priority"`
+}
+
+type intentSvcReq struct {
+	RequestID   string             `json:"request_id"`
+	Utterance   string             `json:"utterance"`
+	Node        intentSvcNode      `json:"node"`
+	GlobalNodes []intentSvcChild   `json:"global_nodes"`
+}
+
+type intentSvcNode struct {
+	ID       string           `json:"id"`
+	Name     string           `json:"name"`
+	Children []intentSvcChild `json:"children"`
+}
+
+type intentSvcChild struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Priority int    `json:"priority"`
+}
+
+type intentSvcResp struct {
+	Status       string  `json:"status"`
+	Action       string  `json:"action"`
+	Intent       string  `json:"intent"`
+	Label        string  `json:"label"`
+	Scope        string  `json:"scope"`
+	Priority     int     `json:"priority"`
+	Confidence   float64 `json:"confidence"`
+	Level        string  `json:"level"`
+	NeedClarify  bool    `json:"need_clarify"`
+	ClarifyQ     string  `json:"clarify_question"`
+}
+
+func (l *IntentSvcLLM) Chat(transcript string) LLMReply {
+	if transcript == "" {
+		return LLMReply{Action: "silence"}
+	}
+	// 关键词兜底（和 MockLLM 一致）
+	lowered := strings.ToLower(transcript)
+	for _, kw := range l.TransferKeywords {
+		if strings.Contains(lowered, strings.ToLower(kw)) {
+			return LLMReply{Action: "transfer", Dest: l.TransferDest, Reason: "keyword=" + kw}
+		}
+	}
+	for _, kw := range l.HangupKeywords {
+		if strings.Contains(lowered, strings.ToLower(kw)) {
+			return LLMReply{Action: "hangup", Reason: "keyword=" + kw}
+		}
+	}
+
+	ep := defaultStr(l.Endpoint, "http://127.0.0.1:18880/classify")
+	children := make([]intentSvcChild, 0, len(l.Children))
+	for _, c := range l.Children {
+		prio := c.Priority
+		if prio == 0 {
+			prio = 10
+		}
+		children = append(children, intentSvcChild{ID: c.ID, Label: c.Label, Priority: prio})
+	}
+	reqBody := intentSvcReq{
+		RequestID:   fmt.Sprintf("call-%d", time.Now().UnixNano()),
+		Utterance:   transcript,
+		Node:        intentSvcNode{ID: defaultStr(l.RootNodeID, "root"), Name: defaultStr(l.RootNodeName, "话术树"), Children: children},
+		GlobalNodes: []intentSvcChild{{ID: "__NO_MATCH__", Label: "流程外", Priority: 0}},
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return LLMReply{Action: "say", Text: "抱歉，识别服务异常。", Reason: "marshal: " + err.Error()}
+	}
+
+	hc := &http.Client{Timeout: time.Duration(defaultInt(l.TimeoutS, 5)) * time.Second}
+	httpReq, _ := http.NewRequest("POST", ep, strings.NewReader(string(payload)))
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := hc.Do(httpReq)
+	if err != nil {
+		fmt.Fprintf(stderr, "[IntentSvcLLM] 请求失败: %v\n", err)
+		return LLMReply{Action: "say", Text: "我收到了您说的：" + truncate(transcript, 30), Reason: "intent-svc unreachable"}
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != 200 {
+		fmt.Fprintf(stderr, "[IntentSvcLLM] HTTP %d: %s\n", resp.StatusCode, string(data[:minInt(len(data), 200)]))
+		return LLMReply{Action: "say", Text: "抱歉，识别服务暂不可用。", Reason: "intent-svc HTTP " + fmt.Sprint(resp.StatusCode)}
+	}
+
+	var blob intentSvcResp
+	if err := json.Unmarshal(data, &blob); err != nil {
+		return LLMReply{Action: "say", Text: "抱歉，识别结果解析失败。", Reason: "unmarshal: " + err.Error()}
+	}
+
+	// 未命中 → 流程外
+	if blob.Intent == "" || blob.Intent == "__NO_MATCH__" || blob.Status != "matched" {
+		return LLMReply{Action: "say",
+			Text:   fmt.Sprintf("我没有完全听清，您刚才说的是：%s。", truncate(transcript, 30)),
+			Reason: fmt.Sprintf("intent=%s status=%s conf=%.2f", blob.Intent, blob.Status, blob.Confidence)}
+	}
+
+	// 命中意图 → 把「意图标签 + 置信度」说出来，方便调试/演示
+	label := blob.Label
+	if label == "" {
+		label = blob.Intent
+	}
+	reply := fmt.Sprintf("识别到您的意图是：%s，置信度 %.0f%%。", label, blob.Confidence*100)
+	return LLMReply{Action: "say", Text: reply, Reason: fmt.Sprintf("intent=%s scope=%s conf=%.3f", blob.Intent, blob.Scope, blob.Confidence)}
+}
+
+// =============================================================================
 // WAV builder — PCM16 LE raw → 44 字节 header + data
 // =============================================================================
 
@@ -698,4 +842,108 @@ done:
 	fmt.Fprintf(stderr, "[NWAYTTS] synthesized %d PCM16_LE bytes (%d samples sr=%d)\n",
 		len(pcm16Bytes), len(pcm16Samples), sampleRate)
 	return pcm16Bytes
+}
+
+// StreamTTS 可选接口：边合成边产出 PCM16 LE 8kHz 块。
+// onPCM 返回 false 表示播放侧要求中止（barge-in / 挂机）。
+type StreamTTS interface {
+	SynthesizeStream(text string, onPCM func(pcm []byte) bool) error
+}
+
+// SynthesizeStream 实现流式合成：每收到一个 DATA 包立即回调，
+// 播放侧可在首包到达时就开始推流，不必等整句合成完（实测整句 ~2.3s）。
+func (t *NWAYTTS) SynthesizeStream(text string, onPCM func(pcm []byte) bool) error {
+	if t.Addr == "" {
+		t.Addr = "10.0.0.80:8090"
+	}
+	textBytes := []byte(text)
+
+	conn, err := net.DialTimeout("tcp", t.Addr, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("dial %s: %w", t.Addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
+
+	lenBuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(lenBuf, uint32(len(textBytes)))
+	if _, err := conn.Write(lenBuf); err != nil {
+		return err
+	}
+	if _, err := conn.Write(textBytes); err != nil {
+		return err
+	}
+
+	sampleRate := 0
+	var carry []int16 // 16k→8k 跨块余量
+	total := 0
+	for {
+		var typeBuf [1]byte
+		if _, err := io.ReadFull(conn, typeBuf[:]); err != nil {
+			if total > 0 {
+				return nil // 已产出音频，按正常结束处理
+			}
+			return err
+		}
+		pt := typeBuf[0]
+
+		var plenBuf [4]byte
+		if _, err := io.ReadFull(conn, plenBuf[:]); err != nil {
+			return err
+		}
+		plen := binary.LittleEndian.Uint32(plenBuf[:])
+		if plen > 16<<20 {
+			return fmt.Errorf("payload_len %d too large", plen)
+		}
+		payload := make([]byte, plen)
+		if plen > 0 {
+			if _, err := io.ReadFull(conn, payload); err != nil {
+				return err
+			}
+		}
+
+		switch pt {
+		case 0x01: // HEAD
+			if plen >= 4 {
+				sampleRate = int(binary.LittleEndian.Uint32(payload[0:4]))
+			}
+		case 0x02: // DATA
+			if sampleRate == 0 {
+				sampleRate = 8000 // 服务端未先发 HEAD 时按 8k
+			}
+			var out []byte
+			switch sampleRate {
+			case 8000:
+				out = payload
+			case 16000:
+				s := Pcm16LEToInt16(payload)
+				if len(carry) > 0 {
+					s = append(carry, s...)
+					carry = nil
+				}
+				n := len(s) / 2
+				ds := make([]int16, n)
+				for i := 0; i < n; i++ {
+					ds[i] = s[i*2]
+				}
+				if len(s) > n*2 {
+					carry = append([]int16(nil), s[n*2:]...)
+				}
+				out = Int16ToPcm16LE(ds)
+			default:
+				return fmt.Errorf("unsupported sample_rate %d", sampleRate)
+			}
+			if len(out) == 0 {
+				continue
+			}
+			total += len(out)
+			if !onPCM(out) {
+				return nil // 播放侧中止
+			}
+		case 0x03: // END
+			return nil
+		case 0xFF: // ERR
+			return fmt.Errorf("tts err: %s", string(payload))
+		}
+	}
 }

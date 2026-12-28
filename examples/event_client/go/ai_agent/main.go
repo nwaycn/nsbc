@@ -41,6 +41,7 @@ import (
 	"syscall"
 	"time"
 
+	"event_client/internal/singleton"
 	"event_client/nsbc_sdk"
 )
 
@@ -156,12 +157,23 @@ func aiVadState(apiBase, apiToken, callID string) vadResp {
 // -EMSGSIZE 拒绝，ai_send_tx_audio 再归为 NSBC_NOENT（rc=-6）。
 // 每片 640B（40ms PCM16_LE @8kHz：320 samples × 16bit）以降低 HTTPS+UDS 单次往返开销；
 // C 侧 ai_send_tx_audio(format=1) 会直接用 G.711 encoder.encode() 一次编码到对端 codec。
+// bargeHitsNeeded：连续多少次 VAD 命中才判定为用户插话（每次轮询 200ms）。
+// 单次呼吸声/环境噪声不应打断整句播报，尤其挂断前的告别语。
+var bargeHitsNeeded = 3
+
 func sendAudioPaced(apiBase, apiToken, callID string, pcm16 []byte,
 	ws *wsTransport, cs *callSession, bargeIn bool, bargeRMS int) bool {
-	const frameBytes = 640 // 40ms PCM16_LE @8kHz (320 samples × 2 bytes)
-	const frameMs = 40
+	// 单次推送 2880B = 180ms 音频：受 /ext/v1/cmd 命令 4096 字节上限约束
+	// （b64 膨胀 4/3 后仍有余量）。原 640B/40ms 一帧一次 HTTPS 请求，
+	// 请求耗时接近或超过 40ms 时推速低于播放速度，C 侧 ring 饥饿 → 开头断续。
+	const frameBytes = 2880
+	const frameMs = 180
+	const bargeStepMs = 200
 	start := time.Now()
 	sent := 0
+	sentMs := 0
+	lastBarge := -10000
+	bargeHits := 0
 	for off := 0; off < len(pcm16); off += frameBytes {
 		if cs != nil {
 			select {
@@ -172,10 +184,18 @@ func sendAudioPaced(apiBase, apiToken, callID string, pcm16 []byte,
 			default:
 			}
 		}
-		if bargeIn && sent > 0 && sent%5 == 0 {
+		// barge-in 去抖：每 200ms 采样一次，连续 bargeHitsNeeded 次命中才中断。
+		if bargeIn && sentMs-lastBarge >= bargeStepMs {
+			lastBarge = sentMs
 			if vad := aiVadState(apiBase, apiToken, callID); vad.aState == "SPEECH" && vad.aRms >= bargeRMS {
-				fmt.Printf("[ai_agent] ★ barge-in! 用户说话 → 停 TTS (rms=%d)\n", vad.aRms)
-				return false
+				bargeHits++
+				if bargeHits >= bargeHitsNeeded {
+					fmt.Printf("[ai_agent] ★ barge-in! 用户持续说话 → 停 TTS (rms=%d hits=%d)\n",
+						vad.aRms, bargeHits)
+					return false
+				}
+			} else {
+				bargeHits = 0
 			}
 		}
 		end := off + frameBytes
@@ -192,12 +212,82 @@ func sendAudioPaced(apiBase, apiToken, callID string, pcm16 []byte,
 			return false
 		}
 		sent++
+		sentMs += (end - off) / 16
 		due := start.Add(time.Duration(sent*frameMs) * time.Millisecond)
 		if d := time.Until(due); d > 0 {
 			time.Sleep(d)
 		}
 	}
 	return true
+}
+
+// streamTTSPlayback 边合成边推送：首个 DATA 包到达即开始发往 C 侧播放，
+// 首字延迟从「整句合成完（~2.3s）」降到「首包到达」。内部按已发送时长
+// 做实时 pacing（合成快于实时时限速），并每 ~600ms 检查一次 barge-in。
+func streamTTSPlayback(st StreamTTS, text, apiBase, apiToken, callID string,
+	ws *wsTransport, cs *callSession, bargeIn bool, bargeRMS int, bytesOut *int) error {
+
+	const pushChunk = 2880 // 受 /ext/v1/cmd 4096 字节上限约束
+	start := time.Now()
+	sentMs := 0
+	lastBarge := -10000
+	bargeHits := 0
+	aborted := false
+
+	err := st.SynthesizeStream(text, func(pcm []byte) bool {
+		if cs != nil {
+			select {
+			case <-cs.stopped:
+				return false
+			case <-cs.done:
+				return false
+			default:
+			}
+		}
+		// barge-in 去抖：每 200ms 采样一次，连续 bargeHitsNeeded 次命中才中断。
+		if bargeIn && sentMs-lastBarge >= 200 {
+			lastBarge = sentMs
+			if vad := aiVadState(apiBase, apiToken, callID); vad.aState == "SPEECH" && vad.aRms >= bargeRMS {
+				bargeHits++
+				if bargeHits >= bargeHitsNeeded {
+					fmt.Printf("[ai_agent] ★ barge-in! 用户持续说话 → 停 TTS (rms=%d hits=%d)\n",
+						vad.aRms, bargeHits)
+					aborted = true
+					return false
+				}
+			} else {
+				bargeHits = 0
+			}
+		}
+		for off := 0; off < len(pcm); off += pushChunk {
+			end := off + pushChunk
+			if end > len(pcm) {
+				end = len(pcm)
+			}
+			piece := pcm[off:end]
+			var ok bool
+			if ws != nil {
+				ok = ws.sendTx(piece)
+			} else {
+				ok = aiSendTx(apiBase, apiToken, callID, piece, true)
+			}
+			if !ok {
+				return false
+			}
+			*bytesOut += len(piece)
+			sentMs += len(piece) / 16 // 8kHz PCM16：16B = 1ms
+		}
+		if due := start.Add(time.Duration(sentMs) * time.Millisecond); true {
+			if d := time.Until(due); d > 0 {
+				time.Sleep(d)
+			}
+		}
+		return true
+	})
+	if aborted {
+		return nil
+	}
+	return err
 }
 
 func aiRequestTransfer(apiBase, apiToken, callID, dest string) bool {
@@ -544,6 +634,25 @@ func buildLLM(name, transferDest string, apiKey, endpoint, model string, transfe
 	case "ollama", "openai_chat", "deepseek":
 		return &OllamaLLM{Driver: name, Model: model, Endpoint: endpoint, APIKey: apiKey,
 			TransferDest: transferDest, TransferKeywords: transferKeywords, TimeoutS: 30}
+	case "intent":
+		// testing环境.md — nQwen/dist/intent-svc 监听 127.0.0.1:18880
+		ep := endpoint
+		if ep == "" {
+			ep = "http://127.0.0.1:18880/classify"
+		}
+		return &IntentSvcLLM{
+			Endpoint:     ep,
+			RootNodeID:   "root",
+			RootNodeName: "测试",
+			Children: []IntentChild{
+				{ID: "stock_query", Label: "库存", Priority: 10},
+				{ID: "price_query", Label: "价格", Priority: 15},
+			},
+			TransferDest:     transferDest,
+			TransferKeywords: transferKeywords,
+			HangupKeywords:   []string{"挂断", "再见", "拜拜", "hangup", "bye"},
+			TimeoutS:         5,
+		}
 	}
 	return &MockLLM{TransferDest: transferDest,
 		TransferKeywords: transferKeywords,
@@ -717,7 +826,6 @@ func handleCall(
 	}
 
 	// --- transport ---
-	var httpMode bool
 	var ws *wsTransport
 	var wsRxCh chan []byte
 	var wsErrCh chan error
@@ -726,7 +834,6 @@ func handleCall(
 		w, err := newWsTransport(apiBase, apiToken, callID)
 		if err == nil {
 			ws = w
-			httpMode = false
 			wsRxCh = make(chan []byte, 128)
 			wsErrCh = make(chan error, 1)
 			go ws.runReadLoop(wsRxCh, wsErrCh)
@@ -734,22 +841,18 @@ func handleCall(
 			if transport == "ws" {
 				fmt.Fprintf(stderr, "[ai_agent] 指定 --transport ws 但连接失败: %v\n", err)
 				ws = nil
-				httpMode = true
 			} else {
 				fmt.Fprintf(stderr, "[ai_agent] WS 连接失败 (%v)，降级 HTTP polling\n", err)
-				httpMode = true
 			}
 		}
-	} else {
-		httpMode = true
 	}
 
-	if httpMode {
-		if !aiSetProducer(apiBase, apiToken, callID, 1) {
-			fmt.Fprintln(stderr, "[ai_agent] producer 设置失败")
-			cs.markDone()
-			return
-		}
+	// producer=1（外部 AI 接管）在两种传输下都必须设置：
+	// WS 只负责收音频，C 侧仍需知道由外部 agent 接管，否则内置线程会消费 ring。
+	if !aiSetProducer(apiBase, apiToken, callID, 1) {
+		fmt.Fprintln(stderr, "[ai_agent] producer 设置失败")
+		cs.markDone()
+		return
 	}
 
 	// cleanup：退出时 producer=0 + 关闭 WS
@@ -796,7 +899,7 @@ func handleCall(
 	defer vadTicker.Stop()
 
 	const (
-		vadGraceMs     = 400   // SILENCE 后 400ms 才真正 flush
+		vadGraceMs     = 600   // SILENCE 后 600ms 才真正 flush（短停顿不碎句）
 		asrBufMaxBytes = 40000 // 5000ms PCMU @ 8kHz safety limit
 	)
 
@@ -865,10 +968,19 @@ func handleCall(
 			action := flow.CurrentAction() // 进入的新节点自带动作（挂断/转人工）
 			fmt.Printf("[ai_agent] ★ flow %s → node=%s intent=%s pcm=%d bytes\n",
 				act.Type, flow.CurrentID(), act.Intent, len(pcm))
+			// 打断方式由话术节点 mode 决定：no_barge_in（不打断）优先；
+			// 挂断前的告别语也强制不打断，避免呼吸声让「祝您生活愉快，再见」半句中断。
+			noBarge := action != nil && action.Type == "hangup"
+			if flow.CurrentMode() == ModeNoBargeIn {
+				noBarge = true
+			}
+			if noBarge {
+				fmt.Printf("[ai_agent] ★ node mode=%s → 本节点不打断\n", flow.CurrentMode())
+			}
 			go func() {
 				if len(pcm) > 0 {
 					ttsPlayingCh <- true
-					sendAudioPaced(apiBase, apiToken, callID, pcm, ws, cs, bargeInEnabled, bargeInRMS)
+					sendAudioPaced(apiBase, apiToken, callID, pcm, ws, cs, bargeInEnabled && !noBarge, bargeInRMS)
 					ttsPlayingCh <- false
 				}
 				// 放音结束后再执行终止动作，保证时序（先说完再挂断/转接）
@@ -910,8 +1022,23 @@ func handleCall(
 		case "say":
 			fmt.Printf("[ai_agent] LLM say: %s\n", reply.Text)
 
-			// ★ 先 Synthesize 再启动 goroutine（Synthesize 本身是同步的，
-			//   但只花 ~1s，放在主循环尾部没问题，之后 sendAudioPaced 异步）
+			// ★ 优先流式 TTS：首包到达即开播，避免等整句合成完（实测 ~2.3s）
+			if streamer, ok := tts.(StreamTTS); ok {
+				go func() {
+					ttsPlayingCh <- true // 通知主循环：TTS 开始
+					t0 := time.Now()
+					var n int
+					fmt.Printf("[ai_agent] ★ TTS 流式开始: %s\n", reply.Text)
+					err := streamTTSPlayback(streamer, reply.Text, apiBase, apiToken, callID,
+						ws, cs, bargeInEnabled, bargeInRMS, &n)
+					fmt.Printf("[ai_agent] ← TTS 流式结束 err=%v bytes=%d 首包后耗时=%dms\n",
+						err, n, time.Since(t0).Milliseconds())
+					ttsPlayingCh <- false // 通知主循环：TTS 结束
+				}()
+				return
+			}
+
+			// 回退：阻塞式合成 + 定速推送
 			pcmu := tts.Synthesize(reply.Text)
 			if len(pcmu) == 0 {
 				return
@@ -975,7 +1102,11 @@ func handleCall(
 		case <-vadTicker.C:
 			vad := aiVadState(apiBase, apiToken, callID)
 			var nowVadSpeech bool
-			if vad.aState == "SPEECH" || vad.bState == "SPEECH" {
+			// rms 极低的 SPEECH 是 WebRTC VAD 在静音段的误判（日志实测 rms=0 也报
+			// SPEECH），用它维持 sentenceActive 会让切句点漂移、句子被切成碎片。
+			const vadMinRms = 100
+			if (vad.aState == "SPEECH" && vad.aRms >= vadMinRms) ||
+				(vad.bState == "SPEECH" && vad.bRms >= vadMinRms) {
 				nowVadSpeech = true
 			}
 
@@ -1008,8 +1139,6 @@ func handleCall(
 				}
 			}
 
-		default:
-			// 非 ticker 路径 — 处理 pending flush + 拉音频帧
 		}
 
 		// ★ 异步 flush（主循环尾部，永不阻塞 VAD ticker）
@@ -1019,44 +1148,62 @@ func handleCall(
 		}
 
 		// --- 拉用户语音帧 ---
-		var rx []byte
-		if ws != nil {
-			select {
-			case rx = <-wsRxCh:
-			case err := <-wsErrCh:
-				fmt.Fprintf(stderr, "[ai_agent] WS 断开: %v\n", err)
-				return
-			case <-time.After(100 * time.Millisecond):
-				continue
+		// http 模式必须一次把 C 侧 ring 拉空：主循环只在 100ms ticker 唤醒，
+		// 若每轮只取 320B（20ms），实际只拿到实时速率的 1/5，ring 被覆盖丢弃。
+		// ws 模式首帧阻塞等待，随后非阻塞排空。
+		first := true
+		drained := 0
+		for {
+			var rx []byte
+			if ws != nil {
+				if first {
+					select {
+					case rx = <-wsRxCh:
+					case err := <-wsErrCh:
+						fmt.Fprintf(stderr, "[ai_agent] WS 断开: %v\n", err)
+						return
+					case <-time.After(100 * time.Millisecond):
+					}
+				} else {
+					select {
+					case rx = <-wsRxCh:
+					default:
+					}
+				}
+			} else {
+				rx = aiGetRx(apiBase, apiToken, callID, chunkBytes)
 			}
-		} else {
-			rx = aiGetRx(apiBase, apiToken, callID, chunkBytes)
 			if len(rx) == 0 {
-				time.Sleep(50 * time.Millisecond)
-				continue
+				break
 			}
-		}
+			first = false
 
-		// --- sentenceBuf 累积 ---
-		// external 模式：C 侧 VAD SPEECH 期间才累积（sentenceActive 门控）
-		// passthrough 模式：Provider 自带 VAD，Go 端全量 stream 无条件累积
-		if vadMode == "passthrough" || sentenceActive {
+			// --- sentenceBuf 累积 ---
+			// C 侧 gate 已按 VAD 门控，并在 SPEECH 起点补发 800ms pre-roll
+			// （低能量字头如「不」依赖它）。Go 侧若再用 sentenceActive 二次过滤，
+			// 补发的字头会在门控打开前被丢弃 → 「不是的」被切成「是的」，语义反转。
 			sentenceBuf = append(sentenceBuf, rx...)
-		}
 
-		// --- 全通话录音落盘（★ PCM16 LE 8kHz，全程都录）---
-		if recPCM16 != nil {
-			recPCM16.Write(rx)
-			recAllPCM16 = append(recAllPCM16, rx...)
-		}
+			// --- 全通话录音落盘（★ PCM16 LE 8kHz，全程都录）---
+			if recPCM16 != nil {
+				recPCM16.Write(rx)
+				recAllPCM16 = append(recAllPCM16, rx...)
+			}
 
-		// safety limit（两种模式都检查）
-		if len(sentenceBuf) >= asrBufMaxBytes {
-			needFlush = true
-			flushReason = "max-len"
+			// safety limit（两种模式都检查）
+			if len(sentenceBuf) >= asrBufMaxBytes {
+				needFlush = true
+				flushReason = "max-len"
+				break
+			}
+
+			// 单轮最多拉 400 帧（8s），防止极端情况长时间占用主循环
+			drained++
+			if drained >= 400 {
+				break
+			}
 		}
 	}
-
 }
 
 // =============================================================================
@@ -1070,7 +1217,8 @@ func main() {
 	sseURL := flag.String("sse-url", "", "SSE stream URL（默认 {api_base}/api/v1/calls/stream）")
 	transferDest := flag.String("transfer-dest", "1001", "transfer 默认目标")
 	bargeInEnabled := flag.Bool("vad-barge-in", true, "启用 barge-in")
-	bargeInRMS := flag.Int("barge-in-rms", 800, "barge-in VAD RMS 阈值")
+	bargeInRMS := flag.Int("barge-in-rms", 1400, "barge-in VAD RMS 阈值（低于此值视为噪声/呼吸声，默认 1400）")
+	bargeInHits := flag.Int("barge-in-hits", 3, "连续 VAD 命中次数才判定插话（每次轮询 200ms，默认 3=600ms）")
 	chunkBytes := flag.Int("chunk-bytes", 320, "ai-get-rx 每次拉多少字节（PCM16 20ms = 320B）")
 	transport := flag.String("transport", "auto", "http | ws | auto")
 	insecure := flag.Bool("insecure", false, "跳过 TLS 证书验证（自签证书部署需显式开启）")
@@ -1078,7 +1226,7 @@ func main() {
 
 	// Provider flags
 	asrName := flag.String("asr", "mock", "mock | whisper | nway")
-	llmName := flag.String("llm", "mock", "mock | ollama | openai_chat")
+	llmName := flag.String("llm", "mock", "mock | ollama | openai_chat | deepseek | intent(nQwen :18880)")
 	ttsName := flag.String("tts", "mock", "mock | elevenlabs | nway")
 
 	apiKeyWhisper := flag.String("api-key-whisper", os.Getenv("NSBC_WHISPER_API_KEY"), "")
@@ -1095,6 +1243,19 @@ func main() {
 	flowPath := flag.String("flow", "", "话术模板 YAML 路径（留空=走 LLM 对话模式；none=显式关闭话术引擎）")
 
 	flag.Parse()
+
+	// ★ 单实例约束：C 侧 ai-get-rx 是单消费者，ai_agent / ai_agent_cpm /
+	// admin console 同机只能有一个在跑，否则会同时抢音频导致识别丢字。
+	instLock, err := singleton.Acquire("ai_media")
+	if err != nil {
+		fmt.Fprintf(stderr, "[fatal] %v\n", err)
+		os.Exit(98)
+	}
+	defer instLock.Release()
+
+	if *bargeInHits > 0 {
+		bargeHitsNeeded = *bargeInHits
+	}
 
 	if *apiToken == "" {
 		flag.Usage()

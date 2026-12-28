@@ -63,12 +63,34 @@ typedef struct ai_cfg {
      * 从对端回流后被当成用户输入送进 ASR（实测会污染转写结果）。
      * 客户腿 = 1 - tx_leg：呼入(tx_leg=1) → leg 0；单腿外呼(tx_leg=0) → leg 1。*/
     int cust_leg_only;
-    /* 送给 ASR 的音频取点（默认 1 = DSP 之前）。
-     * 0 = 老行为：ring 吃 AECM+NS+AGC 之后的音频；
-     * 1 = 取 HPF 之后、AECM/NS/AGC 之前的原始解码 PCM。
-     * 实测 DSP 后处理会把客户语音推成满幅削顶（峰值 32767/32768、ZCR 0.20），
-     * 听起来基本是噪声，而录音文件里同一段是清晰语音 → ASR 应吃原始 PCM。*/
+    /* 送给 ASR 的音频取点（默认 0 = DSP 之后，实际值在 ai_init 里设定）。
+     * 0 = ring 吃 AECM+NS(+AGC) 之后的音频（默认，VAD/ASR 同吃一条干净流）；
+     * 1 = 取 HPF 之后、AECM/NS/AGC 之前的原始解码 PCM（排查基线 / 回退用）。
+     * 历史：早期 DSP 后会满幅削顶，根因是 AGC compressionGain=12dB；
+     * 该原因已消除（增益 0dB + 默认不建 AGC），不再需要整链关闭。*/
     int asr_tap;
+    /* DSP 链分量开关 —— 仅 asr_tap=0 时生效。
+     * 2026-12-27：整链被关掉的历史原因是 AGC(+12dB) 把 G.711 话务顶到满幅削顶；
+     * 现在 AGC 压缩增益已降到 0dB，但仍默认不参与 ASR 路径：
+     * 免提场景只需要「去回声 + 去噪」，多一级增益只会放大残余噪声。*/
+    int dsp_aec;        /* 1 = AECM 回声消除（默认 1，免提回音的唯一解）*/
+    int dsp_ns;         /* 1 = WebRTC NS 降噪（默认 1，压风扇/键盘/环境噪声）*/
+    int dsp_agc;        /* 1 = WebRTC AGC 真自动增益（默认 1）*/
+    /* AGC 参数（仅 dsp_agc=1 生效）。
+     * 关键：WebRtcAgc_CalculateGainTable() 里 digCompGaindB 就是增益曲线的
+     * 最大压缩增益（maxGain），填 0 等于「最高只到 0dB」——看起来开了 AGC
+     * 其实一点不放大。要真自动增益必须给正数，6dB 是温和档：
+     *   小音量抬起来，大音量由曲线衰减压到 targetLevelDbfs(-3dBFS)；
+     *   不要回到早期的 12dB（G.711 必然过冲削顶）。
+     * limiterEnable=1 只是「增益曲线上限」，对突发瞬态仍会过冲，
+     * 因此 ai_dsp_near 末尾另有 AI_AGC_CLIP 硬钳位兜底。*/
+    int agc_target_dbfs;  /* 默认 3（即 -3dBFS）*/
+    int agc_gain_db;      /* 默认 6；建议范围 3~9，硬上限 12 */
+    /* AECM 期望的「回声往返延迟」ms：从我们喂 far 参考（发 TTS）到收到回声的间隔，
+     * ≈ 2×单向网络时延 + 手机抖动缓冲。AECM 用它决定 farend 历史深度，
+     * 配小了就只能补偿很短的回声 → 免提 + 网络场景等于没开 AEC。*/
+    int aec_delay_ms;   /* 默认 120 */
+    int ns_policy;      /* WebRTC NS 强度：0=Mild(6dB) 1=Low(12dB) 2=Moderate(18dB) 3=High(21dB) */
 } ai_cfg_t;
 
 /* ================================================================== */
@@ -113,31 +135,41 @@ extern int   WebRtcAgc_Process(void *agcInst, const int16_t *const *inNear,
                                uint8_t *saturationWarning);
 
 #define AI_DSP_FRAME      80    /* 10ms @8kHz —— AECM/NS/AGC 统一块长 */
-#define AI_NOISE_GATE     80    /* 噪声门阈值（样本绝对值），放在 AGC 之前：
-                                 * 静音样本 ±8 直接归零，避免 30~50 残噪被 AGC 放大成 200+ 嘶声 */
-#define AI_GATE_PREROLL   1600  /* 200ms @8kHz：静音期预录，VAD 判 SPEECH 时补发（防丢字头）*/
-#define AI_GATE_HANGOVER  1600  /* 200ms @8kHz：SPEECH 结束后继续放行（防丢字尾）*/
+#define AI_AGC_CLIP      30000  /* AGC 之后硬钳位（≈ -0.8dBFS）。WebRTC AGC 的 limiter
+                                 * 只约束增益曲线，突发瞬态仍会过冲（历史上出现过
+                                 * 峰值 32767/32768 满幅削顶）。这一级是确定性兜底，
+                                 * 保证进 G.711 编码前永远留 0.8dB 余量。*/
+#define AI_NOISE_GATE     80    /* 噪声门阈值（样本绝对值，80 ≈ -52dBFS），放在 AGC 之前：
+                                 * 低于该值的样本直接归零，避免残噪被 AGC 放大成嘶声。
+                                 * 阈值刻意取得很低 —— NS 之后仍保留弱辅音（否则丢字头）。*/
+#define AI_GATE_PREROLL   6400  /* 800ms @8kHz：静音期预录，VAD 判 SPEECH 时补发。
+                                 * 低能量字头（如「不」/b/、/p/ 起音）常被判 SILENCE，
+                                 * 200ms 不够覆盖，实测会丢掉首字导致语义反转。*/
+#define AI_GATE_HANGOVER  4800  /* 600ms @8kHz：SPEECH 结束后继续放行（防丢字尾）*/
 /* 客户腿自动纠正门限：期望的客户腿一帧 RTP 都没有、另一条腿累计到该帧数（≈2s @20ms）
  * 时，判定腿假设反了并切换 —— 保证呼入 / 单腿外呼都能采到客户音频。*/
 #define AI_CUST_LEG_LEARN_FRAMES 100u
-/* AECM 启动门限提示：AECM 启动阶段要求 farend 缓冲达到
- * bufSizeStart = 3*(delay+10)/40 块（80 样本/块）才结束 startup。
- * 我们的 farend 是「发一包 TTS 补一块」的实时流，缓冲深度 = TX 分包长度
- * （Go 侧 640B/40ms → 4 块）。取 20ms → bufSizeStart=2，20ms/40ms 分包都
- * 能过启动门限；调大反而可能永远进不了回声消除。真实回声延迟由 AECM
- * 内部的二进制延迟估计器（最长 100×PART_LEN ≈ 800ms）自己搜。*/
-#define AI_AECM_DELAY_MS  20
+/* AECM 延迟参数的兜底默认值：**仅当 ai_dialog.aec_delay_ms 配成 0 时使用**。
+ * 正常路径走配置默认 120ms（≈ 2×单向网络时延 + 手机抖动缓冲）。
+ * AECM 用 msInSndCardBuf 决定 farend 历史深度：bufSizeStart = 3*(delay+10)/40 块，
+ * 120ms → ≈9 块（约 90ms）才结束 startup，这也是短 TTS（"好的"）期间回声抑制偏弱的
+ * 原因（AECM 固有限制，不是 bug）。放大到 200~300ms 只对跨洲/大抖动链路有意义；
+ * 注意：调小这个值只减少启动所需块数、**不会**加快收敛，真实回声延迟仍由
+ * AECM 内部的二进制延迟估计器（最长 100×PART_LEN ≈ 800ms）自己搜。*/
+#define AI_AECM_DELAY_MS_DEFAULT  120
 
 typedef struct ai_dsp {
     void     *aecm;         /* WebRtcAecm 实例（8kHz）；NULL = 不可用 */
     void     *agc;          /* WebRtcAgc 实例（8kHz adaptive digital）；NULL = 不可用 */
     NsHandle *ns;           /* WebRTC NS 实例（8kHz）；NULL = 不可用 */
     int32_t   mic_level;    /* AGC 虚拟 mic 电平（adaptive digital 初值 127）*/
+    int       aec_delay_ms; /* AECM 期望回声往返延迟（init 时从配置快照）*/
     int       far_ever;     /* 是否收到过下行 TTS（没收到过就不跑 AECM）*/
     int       far_pending;  /* 已 BufferFarend 但尚未被 near 消费的 80 样本块数 */
     uint32_t  far_blocks;   /* DIAG：累计喂入 AECM 的 far 块数（0 = 本通没跑过 AECM）*/
     /* DIAG：逐级能量累计（avg|sample|），用于分别量化 AECM / NS / 噪声门 / AGC 的作用 */
-    uint64_t  st_aec_sum;   /* AECM 之后 */
+    uint64_t  st_aec_sum;   /* AECM 之后（仅 AECM 真跑过的块才累加）*/
+    uint64_t  st_aec_samples; /* AECM 真跑过的样本数 —— aec_avg 的分母 */
     uint64_t  st_ns_sum;    /* NS 之后 */
     uint64_t  st_gate_sum;  /* 噪声门之后（AGC 之前）*/
     uint64_t  st_samples;   /* 累计样本数 */
@@ -455,34 +487,54 @@ static void ai_dsp_init(ai_dsp_t *d)
 {
     memset(d, 0, sizeof(*d));
     d->mic_level = 127;   /* WebRtcAgc_Init 在 adaptive digital 下的 mid-point */
+    d->aec_delay_ms = g_ai.cfg.aec_delay_ms > 0
+                    ? g_ai.cfg.aec_delay_ms : AI_AECM_DELAY_MS_DEFAULT;
 
-    /* AECM：8kHz 窄带回声消除 */
-    d->aecm = WebRtcAecm_Create();
-    if (d->aecm && WebRtcAecm_Init(d->aecm, 8000) != 0) {
-        WebRtcAecm_Free(d->aecm);
-        d->aecm = NULL;
+    /* AECM：8kHz 窄带回声消除（ai_dialog.dsp_aec=1 才建）*/
+    if (g_ai.cfg.dsp_aec) {
+        d->aecm = WebRtcAecm_Create();
+        if (d->aecm && WebRtcAecm_Init(d->aecm, 8000) != 0) {
+            WebRtcAecm_Free(d->aecm);
+            d->aecm = NULL;
+        }
     }
 
     /* AGC：adaptive digital，目标 -3dBFS / 压缩增益 0dB / 开 limiter。
      * compressionGaindB 由 12 降到 0（2026-12-26）：G.711 话务本身峰值已到 30k+，
      * +12dB 会把它推到满幅削顶（实测 dump 峰值 32767/32768，听感是噪声），
-     * 而录音文件（DSP 之前）同一段清晰可辨。AECM/NS 保留，AGC 不再猛推电平。*/
-    d->agc = WebRtcAgc_Create();
-    if (d->agc) {
-        ai_agc_cfg_t cfg = { 3, 0, 1 };
-        if (WebRtcAgc_Init(d->agc, 0, 255, 2 /* kAgcModeAdaptiveDigital */, 8000) != 0 ||
-            WebRtcAgc_set_config(d->agc, cfg) != 0) {
-            WebRtcAgc_Free(d->agc);
-            d->agc = NULL;
+     * 而录音文件（DSP 之前）同一段清晰可辨。AECM/NS 保留，AGC 不再猛推电平。
+     * 2026-12-27：默认不建（dsp_agc=0）—— ASR 路径只要去回声去噪。*/
+    if (g_ai.cfg.dsp_agc) {
+        int target = g_ai.cfg.agc_target_dbfs;
+        int gain   = g_ai.cfg.agc_gain_db;
+        /* target=0 语义是 -0dBFS（满幅目标），AGC 会把语音尽量推到满幅反而制造削顶，
+         * 所以 0 视为非法值，回落到 -3dBFS。*/
+        if (target < 1 || target > 31) target = 3;
+        if (gain < 0) gain = 0;
+        if (gain > 12) gain = 12;      /* 硬上限：再高 G.711 必削顶 */
+        d->agc = WebRtcAgc_Create();
+        if (d->agc) {
+            ai_agc_cfg_t cfg = { target, gain, 1 /* limiter on：防削顶 */ };
+            if (WebRtcAgc_Init(d->agc, 0, 255, 2 /* kAgcModeAdaptiveDigital */, 8000) != 0 ||
+                WebRtcAgc_set_config(d->agc, cfg) != 0) {
+                WebRtcAgc_Free(d->agc);
+                d->agc = NULL;
+            }
         }
     }
 
-    /* NS：8kHz / Mild(6dB) */
-    d->ns = WebRtcNs_Create();
-    if (d->ns && (WebRtcNs_Init(d->ns, 8000) != 0 ||
-                  WebRtcNs_set_policy(d->ns, 0) != 0)) {
-        WebRtcNs_Free(d->ns);
-        d->ns = NULL;
+    /* NS：8kHz，强度由 ai_dialog.ns_policy 决定（默认 1 = 12dB）
+     * 免提场景环境噪声（风扇/键盘/街道）用 Mild(6dB) 压不干净，
+     * 但 High(21dB) 会把辅音削掉影响识别，默认取中间档。*/
+    if (g_ai.cfg.dsp_ns) {
+        int policy = g_ai.cfg.ns_policy;
+        if (policy < 0 || policy > 3) policy = 1;
+        d->ns = WebRtcNs_Create();
+        if (d->ns && (WebRtcNs_Init(d->ns, 8000) != 0 ||
+                      WebRtcNs_set_policy(d->ns, policy) != 0)) {
+            WebRtcNs_Free(d->ns);
+            d->ns = NULL;
+        }
     }
 }
 
@@ -501,7 +553,10 @@ static uint64_t ai_sum_abs(const int16_t *b, size_t n)
     return s;
 }
 
-/* 下行（我们发给话机的 TTS）作为 AECM 远端参考，只在注入腿（leg 0）调用。
+/* 下行（我们发给话机的 TTS）作为 AECM 远端参考。
+ * ★ 实例必须与 near 侧同腿：调用方传 s->dsp[far_leg]，
+ *   far_leg = cust_leg_fixed ? cust_leg : (1 - tx_leg)，即「客户腿」。
+ *   写死 leg 0 只在呼入成立，单腿外呼(cust_leg=1)会让 AECM 永不启用。
  * AECM 只接受 80/160 样本块，不足一块的尾巴丢弃（G.711 帧恒为 160 样本）。*/
 static void ai_dsp_far(ai_dsp_t *d, const int16_t *buf, size_t n)
 {
@@ -526,18 +581,29 @@ static void ai_dsp_near(ai_dsp_t *d, int16_t *buf, size_t n)
         int16_t *frame = buf + off;
 
         /* AECM：收到过下行 TTS 才启用；没有待消费的远端块时补静音，
-         * 保证 far/near 两条流按同一时间轴推进（否则延迟估计会失准）。*/
+         * 保证 far/near 两条流按同一时间轴推进（否则延迟估计会失准）。
+         * 注：far/near 是「块数 1:1 配对」而非时间戳对齐 —— 假设发出去的 far
+         * 会在后续 near 块上回来；真实回声延迟由 AECM 内部延迟估计器自己搜。*/
+        int aec_ran = 0;
         if (d->aecm && d->far_ever) {
             if (d->far_pending > 0) d->far_pending--;
             else WebRtcAecm_BufferFarend(d->aecm, silence, AI_DSP_FRAME);
 
             int16_t aec_out[AI_DSP_FRAME];
+            int delay_ms = d->aec_delay_ms > 0 ? d->aec_delay_ms
+                                              : AI_AECM_DELAY_MS_DEFAULT;
             if (WebRtcAecm_Process(d->aecm, frame, NULL, aec_out,
-                                   AI_DSP_FRAME, AI_AECM_DELAY_MS) >= 0) {
+                                   AI_DSP_FRAME, (int16_t)delay_ms) >= 0) {
                 memcpy(frame, aec_out, sizeof(aec_out));
+                aec_ran = 1;
             }
         }
-        d->st_aec_sum += ai_sum_abs(frame, AI_DSP_FRAME);
+        /* 只有真的跑过 AECM 才累加，否则 aec_avg 恒等于 pre_avg，
+         * 会被误读成「AEC 无效」。判断是否真跑过请看 DIAG 的 aec_blk。*/
+        if (aec_ran) {
+            d->st_aec_sum     += ai_sum_abs(frame, AI_DSP_FRAME);
+            d->st_aec_samples += AI_DSP_FRAME;
+        }
 
         /* NS：Analyze 必须先喂同一块（噪声底估计在 Analyze 内）*/
         if (d->ns) {
@@ -557,16 +623,27 @@ static void ai_dsp_near(ai_dsp_t *d, int16_t *buf, size_t n)
         d->st_gate_sum += ai_sum_abs(frame, AI_DSP_FRAME);
         d->st_samples += AI_DSP_FRAME;
 
-        /* AGC：AddMic 先统计包络，Process 再按增益表输出（in/out 可同缓冲）*/
+        /* AGC：AddMic 先统计包络，Process 再按增益表输出（in/out 可同缓冲）。
+         * echo 参数：只有「这一块 AECM 真的跑成功了」才置 1，让 AGC 用更保守的
+         * 增益（避免把残余回声一起放大）。用 aec_ran 而不是「aecm && far_ever」：
+         * Process 失败时回声并未被消掉，但保守增益也无从谈起，语义以实际为准。*/
         if (d->agc) {
             int16_t *mic[1] = { frame };
             int32_t out_level = d->mic_level;
             uint8_t saturation = 0;
+            int16_t echo = aec_ran ? 1 : 0;
             WebRtcAgc_AddMic(d->agc, mic, 1, AI_DSP_FRAME);
             if (WebRtcAgc_Process(d->agc, (const int16_t *const *)mic, 1,
                                   AI_DSP_FRAME, mic, d->mic_level, &out_level,
-                                  (int16_t)(d->aecm && d->far_ever), &saturation) == 0) {
+                                  echo, &saturation) == 0) {
                 d->mic_level = out_level;
+                /* 硬钳位兜底：AGC 的 limiter 只约束增益曲线，对突发瞬态仍会过冲。
+                 * 满了就让 G.711 编码器去截，那里是硬削顶（听起来是爆音），
+                 * 这里先做一次软余量钳位，代价是 80 次比较。*/
+                for (size_t i = 0; i < AI_DSP_FRAME; i++) {
+                    if (frame[i] > AI_AGC_CLIP)       frame[i] =  AI_AGC_CLIP;
+                    else if (frame[i] < -AI_AGC_CLIP) frame[i] = -AI_AGC_CLIP;
+                }
             }
         }
     }
@@ -603,25 +680,31 @@ static void ai_dsp_diag(ai_session_t *s, void *call_key, int leg,
 
     uint32_t n = s->dsp_frames[leg];
     uint64_t sm = s->dsp[leg].st_samples;
-    uint32_t aec_avg  = sm ? (uint32_t)(s->dsp[leg].st_aec_sum  / sm) : 0;
+    /* aec_avg 的分母必须是「AECM 真跑过的样本数」，不能用总样本数：
+     * 没有 far 参考时 AECM 不跑，用总样本数会把 aec_avg 压小，看起来像"AEC 很有效"。*/
+    uint64_t asm_ = s->dsp[leg].st_aec_samples;
+    uint32_t aec_avg  = asm_ ? (uint32_t)(s->dsp[leg].st_aec_sum / asm_) : 0;
     uint32_t ns_avg   = sm ? (uint32_t)(s->dsp[leg].st_ns_sum   / sm) : 0;
     uint32_t gate_avg = sm ? (uint32_t)(s->dsp[leg].st_gate_sum / sm) : 0;
     uint64_t fsm = s->dsp[leg].st_far_samples;
     uint32_t far_avg = fsm ? (uint32_t)(s->dsp[leg].st_far_sum / fsm) : 0;
     llog(LOG_INFO, "ai",
          "DIAG dsp call=%p leg=%d pre_avg=%u aec_avg=%u ns_avg=%u gate_avg=%u post_avg=%u"
-         " pre_max=%u post_max=%u far=%u far_avg=%u gate=%d drop=%u frames=%u",
+         " pre_max=%u post_max=%u far=%u far_avg=%u aec_blk=%u gate=%d drop=%u frames=%u",
          call_key, leg,
          s->dsp_pre_sum[leg] / n, aec_avg, ns_avg, gate_avg,
          s->dsp_post_sum[leg] / n, s->dsp_pre_max[leg], s->dsp_post_max[leg],
-         s->dsp[leg].far_blocks, far_avg, s->gate_on[leg], s->gate_drop[leg], n);
+         s->dsp[leg].far_blocks, far_avg,
+         (uint32_t)(s->dsp[leg].st_aec_samples / AI_DSP_FRAME),
+         s->gate_on[leg], s->gate_drop[leg], n);
     s->dsp_frames[leg]    = 0;
     s->dsp_pre_sum[leg]   = 0;
     s->dsp_post_sum[leg]  = 0;
     s->dsp_pre_max[leg]   = 0;
     s->dsp_post_max[leg]  = 0;
     s->gate_drop[leg]     = 0;
-    s->dsp[leg].st_aec_sum  = 0;
+    s->dsp[leg].st_aec_sum     = 0;
+    s->dsp[leg].st_aec_samples = 0;
     s->dsp[leg].st_ns_sum   = 0;
     s->dsp[leg].st_gate_sum = 0;
     s->dsp[leg].st_samples  = 0;
@@ -912,9 +995,11 @@ static void ai_rec_feed(void *ud, void *call_key,
      * 原先手写的 peak-normalization AGC 已由 WebRTC AGC 取代（避免双重增益）。 */
     int32_t dsp_pre = 0, dsp_post = 0;
     if (pcm16_samples > 0) dsp_pre = ai_rms16(pcm16_buf, pcm16_samples);
-    /* asr_tap=1（默认）：跳过 AECM/NS/AGC，ring 直接吃 HPF 后的原始 PCM。
-     * 实测 DSP 输出在 TTS 播放期会把客户语音推到满幅削顶，听感是噪声，
-     * 而同一段在录音文件里清晰可辨 → 只有 asr_tap=0 时才做 DSP 处理。*/
+    /* asr_tap=0（默认）：ring 吃 AECM+NS(+AGC) 之后的音频 —— 免提回音、环境噪声
+     *   在这里被压掉，VAD 与 ASR 看到的是同一条干净流。
+     * asr_tap=1：跳过整链，ring 直接吃 HPF 后的原始 PCM（老行为，排查基线用）。
+     * 历史教训：当初整链被关掉是因为 AGC(+12dB) 在 TTS 播放期把客户语音推到满幅削顶；
+     *   该原因已由「AGC 压缩增益 0dB + 默认不建 AGC」消除，AEC/NS 本身不放大电平。*/
     if (pcm16_samples > 0 && leg >= 0 && leg < 2 && st->cfg.asr_tap == 0) {
         ai_dsp_near(&s->dsp[leg], pcm16_buf, pcm16_samples);
     }
@@ -1178,11 +1263,18 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
             }
 
             /* AECM 远端参考：我们发给话机的 TTS 就是回声来源。
-             * 只支持窄带 8kHz；只喂注入腿（leg 0）。AECM 内部 farend 环形缓冲
-             * 与 ai_rec_feed 的 near 处理同受 s->lock 保护。 */
+             * 只支持窄带 8kHz。★ 必须喂「客户腿」的 AECM 实例：
+             * near 侧处理的是 s->dsp[cust_leg]，而 cust_leg = 1 - tx_leg。
+             * 原实现写死 dsp[0]：呼入(tx_leg=1→cust_leg=0) 恰好正确，
+             * 但单腿外呼(tx_leg=0→cust_leg=1) 时 far 进了 dsp[0]、near 走 dsp[1]，
+             * 后者 far_ever 永远为 0 → AECM 根本不启用 → 外呼免提回音全进 ASR。 */
             if (codec_rate == 8000) {
+                int far_leg = s->cust_leg_fixed
+                    ? s->cust_leg
+                    : (1 - __atomic_load_n(&s->tx_leg, __ATOMIC_RELAXED));
+                if (far_leg < 0 || far_leg > 1) far_leg = 0;
                 pthread_mutex_lock(&s->lock);
-                ai_dsp_far(&s->dsp[0], pcm_frame_buf, samples_per_frame);
+                ai_dsp_far(&s->dsp[far_leg], pcm_frame_buf, samples_per_frame);
                 pthread_mutex_unlock(&s->lock);
             }
 
@@ -1238,14 +1330,20 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
 
     /* --- format=0：PCMA → in_codec（transcode 一次或直通）---
      * 内部统一 PCMA，如果 in_codec == PCMA 则不转码直接注入 */
-    /* format=0 的 data 是 PCMA 字节流：AECM farend 需要 PCM16，先解一份喂 far */
+    /* format=0 的 data 是 PCMA 字节流：AECM farend 需要 PCM16，先解一份喂 far。
+     * ★ far 必须进「客户腿」的 AECM 实例（与 near 侧 s->dsp[cust_leg] 对应，
+     * cust_leg = 1 - tx_leg），不能写死 leg 0 —— 见 format=1 分支同处注释。 */
     {
         int16_t far_pcm[1024];
         size_t  far_n = (len < sizeof(far_pcm) / 2) ? len : sizeof(far_pcm) / 2;
         size_t  got = g711_alaw_decode(data, far_n, far_pcm);
         if (got > 0) {
+            int far_leg = s->cust_leg_fixed
+                ? s->cust_leg
+                : (1 - __atomic_load_n(&s->tx_leg, __ATOMIC_RELAXED));
+            if (far_leg < 0 || far_leg > 1) far_leg = 0;
             pthread_mutex_lock(&s->lock);
-            ai_dsp_far(&s->dsp[0], far_pcm, got);
+            ai_dsp_far(&s->dsp[far_leg], far_pcm, got);
             pthread_mutex_unlock(&s->lock);
         }
     }
@@ -1729,7 +1827,18 @@ static int ai_init(struct nsbc_ctx *ctx)
      * 带 layer 诊断：如果被更高优先级层 overlay，log 会揭示来源。*/
     g_ai.cfg.enabled   = 1;      /* 默认启用 */
     g_ai.cfg.cust_leg_only = 1;  /* 默认只抓客户腿（过滤 AI 自己 TTS 的回流）*/
-    g_ai.cfg.asr_tap = 1;        /* 默认取 DSP 之前的原始 PCM 送 ASR */
+    g_ai.cfg.asr_tap = 0;        /* 默认吃 DSP 之后的音频：AEC+NS+AGC 去免提回音/噪声。
+                                  * 历史默认 1 的根因是 AGC(+12dB) 把 G.711 顶到削顶；
+                                  * 现在增益压到 6dB 并在链尾加了硬钳位，该原因已消除。
+                                  * 需要退回原始 PCM 时配 asr_tap=1。*/
+    /* DSP 链分量默认值：AEC + NS + AGC 全开，AECM 延迟按公网往返估 120ms */
+    g_ai.cfg.dsp_aec      = 1;
+    g_ai.cfg.dsp_ns       = 1;
+    g_ai.cfg.dsp_agc      = 1;   /* 真自动增益：compressionGain>0 才有效 */
+    g_ai.cfg.aec_delay_ms = 120;
+    g_ai.cfg.ns_policy    = 1;   /* 1 = Low(12dB)，比 Mild 更适合免提环境噪声 */
+    g_ai.cfg.agc_target_dbfs = 3; /* -3dBFS */
+    g_ai.cfg.agc_gain_db     = 6; /* +6dB 温和自动增益（0dB 等于不放大）*/
 
     long tmp = 0;
     cfg_layer_t got_layer = CFG_L__COUNT;
@@ -1770,6 +1879,51 @@ static int ai_init(struct nsbc_ctx *ctx)
         }
         llog(LOG_INFO, "ai", "asr_tap=%d (1=DSP前原始PCM，0=DSP后AECM+NS+AGC)",
              g_ai.cfg.asr_tap);
+    }
+
+    /* DSP 链分量开关（仅 asr_tap=0 生效）。免提降回音/降噪的调参入口：
+     *   ai_dialog.dsp_aec=0/1       AECM 回声消除（默认 1）
+     *   ai_dialog.dsp_ns=0/1        WebRTC NS 降噪（默认 1）
+     *   ai_dialog.dsp_agc=0/1       WebRTC AGC 数字增益（默认 0，防 G.711 削顶）
+     *   ai_dialog.aec_delay_ms=N    AECM 期望回声往返延迟（默认 120ms）
+     *   ai_dialog.ns_policy=0..3    NS 强度 0=6dB 1=12dB 2=18dB 3=21dB（默认 1）*/
+    {
+        long v = 0;
+        cfg_layer_t l = CFG_L__COUNT;
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.dsp_aec", &v, &l) == 0) {
+            g_ai.cfg.dsp_aec = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.dsp_aec=%ld (layer=%s)", v, cfg_layer_name(l));
+        }
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.dsp_ns", &v, &l) == 0) {
+            g_ai.cfg.dsp_ns = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.dsp_ns=%ld (layer=%s)", v, cfg_layer_name(l));
+        }
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.dsp_agc", &v, &l) == 0) {
+            g_ai.cfg.dsp_agc = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.dsp_agc=%ld (layer=%s)", v, cfg_layer_name(l));
+        }
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.aec_delay_ms", &v, &l) == 0) {
+            g_ai.cfg.aec_delay_ms = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.aec_delay_ms=%ld (layer=%s)", v, cfg_layer_name(l));
+        }
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.ns_policy", &v, &l) == 0) {
+            g_ai.cfg.ns_policy = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.ns_policy=%ld (layer=%s)", v, cfg_layer_name(l));
+        }
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.agc_target_dbfs", &v, &l) == 0) {
+            g_ai.cfg.agc_target_dbfs = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.agc_target_dbfs=%ld (layer=%s)", v, cfg_layer_name(l));
+        }
+        if (cfg_get_int(g_cfg_ptr, "ai_dialog.agc_gain_db", &v, &l) == 0) {
+            g_ai.cfg.agc_gain_db = (int)v;
+            llog(LOG_INFO, "ai", "cfg ai_dialog.agc_gain_db=%ld (layer=%s)", v, cfg_layer_name(l));
+        }
+        llog(LOG_INFO, "ai",
+             "dsp: aec=%d ns=%d(policy=%d) agc=%d(target=-%ddBFS gain=%ddB limiter=on)"
+             " aec_delay=%dms (仅 asr_tap=0 生效)",
+             g_ai.cfg.dsp_aec, g_ai.cfg.dsp_ns, g_ai.cfg.ns_policy,
+             g_ai.cfg.dsp_agc, g_ai.cfg.agc_target_dbfs, g_ai.cfg.agc_gain_db,
+             g_ai.cfg.aec_delay_ms);
     }
 
     /* 拿 bridge_mgr —— REQUIRED signaling 先 init，这里桥一定已建 */

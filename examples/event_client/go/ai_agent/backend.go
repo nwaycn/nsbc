@@ -280,6 +280,17 @@ func (r *agentBackendResolver) buildLLM(b *aiBackendCfg, transferDest string) LL
 		return buildLLM("openai_chat", transferDest, key,
 			chatEndpoint(b.LLMEndpoint, "openai", r.d.llmEndpoint), model, agentTransferKeywords)
 
+	case "intent", "intent_svc", "nqwen":
+		// testing环境.md — nQwen/dist/intent-svc POST :18880/classify
+		ep := strings.TrimSpace(b.LLMEndpoint)
+		if ep == "" {
+			ep = r.d.llmEndpoint
+		}
+		if ep == "" {
+			ep = "http://127.0.0.1:18880/classify"
+		}
+		return buildLLM("intent", transferDest, key, ep, model, agentTransferKeywords)
+
 	case "", "mock":
 		// 保持启动驱动，但转人工目标要跟着本通配置走
 

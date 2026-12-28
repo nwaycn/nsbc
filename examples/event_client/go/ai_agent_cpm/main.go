@@ -48,6 +48,7 @@ import (
 	"syscall"
 	"time"
 
+	"event_client/internal/singleton"
 	"event_client/nsbc_sdk"
 )
 
@@ -1231,6 +1232,15 @@ func main() {
 	applyINIToFlags(ini)
 
 	flag.Parse()
+
+	// ★ 单实例约束：与 ai_agent / admin console 互斥。
+	// C 侧 ai-get-rx 是单消费者，多进程并存会各拿到一部分音频，识别必然丢字。
+	instLock, lerr := singleton.Acquire("ai_media")
+	if lerr != nil {
+		fmt.Fprintf(os.Stderr, "[fatal] %v\n", lerr)
+		os.Exit(98)
+	}
+	defer instLock.Release()
 
 	if ini.loaded {
 		fmt.Printf("[config] %s（%d 项，命令行参数优先）\n", ini.path, ini.count())

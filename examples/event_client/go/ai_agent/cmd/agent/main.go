@@ -47,6 +47,7 @@ import (
 	"event_client/ai_agent/internal/pg"
 	"event_client/ai_agent/internal/provider"
 	"event_client/ai_agent/internal/session"
+	"event_client/internal/singleton"
 	"event_client/ai_agent/internal/skill"
 	"event_client/ai_agent/internal/tenant"
 	"event_client/nsbc_sdk"
@@ -109,6 +110,23 @@ func main() {
 	}
 
 	flag.Parse()
+
+	// ★ 单实例约束：只有会消费通话音频（SSE gateway）时才需要 ai_media 锁。
+	// --nsbc-api-token 为空 = 纯 Admin API 模式（只提供 :18080 管理界面），
+	// 不碰 ai-get-rx，可与 ai_agent / ai_agent_cpm 同时运行。
+	var instLock *singleton.Lock
+	if strings.TrimSpace(*nsbcAPIToken) != "" {
+		var lerr error
+		instLock, lerr = singleton.Acquire("ai_media")
+		if lerr != nil {
+			slog.Error("single-instance check failed", "err", lerr)
+			fmt.Fprintf(os.Stderr, "[fatal] %v\n", lerr)
+			os.Exit(98)
+		}
+		defer instLock.Release()
+	} else {
+		slog.Warn("nsbc-api-token 为空：纯 Admin API 模式，不消费通话音频，跳过 ai_media 锁")
+	}
 
 	// ASR 输入缓存：开启时确保目录存在（不建则 dumpASRInput 静默跳过）
 	asrDumpDirValue := strings.TrimSpace(*asrDumpDir)
