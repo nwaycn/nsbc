@@ -99,6 +99,10 @@ type SessionDeps struct {
 	ASRRecognize    func(ctx context.Context, audio []byte) (string, error)
 	LLMChat         func(ctx context.Context, systemPrompt, userText string, history []ChatTurn) (string, bool, error)
 	TTSSynthesize   func(ctx context.Context, text string) ([]byte, error)
+	// TTSStream — 可选真流式合成。非 nil 时 speak() 优先走它：TTS 每产出一块
+	// PCM16_LE 8kHz 就立即推给播放器，首音延迟从「整段合成」降到「首包」。
+	// 为 nil（或想强制批处理）时回退 TTSSynthesize。
+	TTSStream       func(ctx context.Context, text string, onChunk func(pcm []byte) error) error
 	TransferRequest func(ctx context.Context, callID, dest string) error
 	// TransferDefaultDest — 节点/边界都没给目标时的兜底转接目标（AI Backend 的
 	// transfer_dest，或环境变量 TRANSFER_DEST）。空串表示未配置：转接前会先报
@@ -1000,6 +1004,11 @@ func (s *Session) speak(text string) error {
 		}
 	}
 
+	// 真流式优先：TTS 边合成边推给播放器，首音延迟 ≈ 首包合成时间
+	if s.deps.TTSStream != nil {
+		return s.speakStream(text)
+	}
+
 	audio, err := s.deps.TTSSynthesize(s.ctx, text)
 	if err != nil {
 		return fmt.Errorf("tts: %w", err)
@@ -1008,6 +1017,71 @@ func (s *Session) speak(text string) error {
 		greetingCache.Store(greetingText, audio)
 	}
 	return s.playPCM(audio)
+}
+
+// speakStream — 真流式播报：TTS 每产出一块 PCM 就立刻推给播放器。
+// 播放器在收到 nil（流结束）并把缓冲播完后调 MarkPlaybackDone 复位播放态。
+// 看门狗兜底：TTS 中途卡死（长时间无新 chunk）时也必须复位，否则会话变"聋"。
+func (s *Session) speakStream(text string) error {
+	s.mu.Lock()
+	s.Sess.State = StateSpeaking
+	s.mu.Unlock()
+
+	s.bargeIn.Store(false)
+	s.ttsPlaying.Store(true)
+	s.lastTTSBytes.Store(0)
+
+	var wdMu sync.Mutex
+	var wd *time.Timer
+	armWd := func() {
+		wdMu.Lock()
+		defer wdMu.Unlock()
+		if wd != nil {
+			wd.Stop()
+		}
+		// 10s 无新数据视为 TTS 卡死；正常时每收到一块都会重置
+		wd = time.AfterFunc(10*time.Second, func() { s.MarkPlaybackDone(false) })
+	}
+	disarmWd := func() {
+		wdMu.Lock()
+		defer wdMu.Unlock()
+		if wd != nil {
+			wd.Stop()
+			wd = nil
+		}
+	}
+	armWd()
+
+	total := 0
+	err := s.deps.TTSStream(s.ctx, text, func(pcm []byte) error {
+		if len(pcm) == 0 {
+			return nil
+		}
+		armWd()
+		total += len(pcm)
+		s.lastTTSBytes.Store(int64(total))
+		select {
+		case s.OutAudio <- pcm:
+			return nil
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-s.End:
+			return s.ctx.Err()
+		}
+	})
+
+	// 无论成功/失败/中断，都发流结束标记，让播放器把已缓冲音频播完并复位
+	select {
+	case s.OutAudio <- nil:
+	case <-s.ctx.Done():
+	case <-s.End:
+	}
+	disarmWd()
+
+	if err != nil && s.ctx.Err() == nil {
+		return fmt.Errorf("tts stream: %w", err)
+	}
+	return nil
 }
 
 // playPCM — 把一整段 PCM16_LE 8kHz 交给 daemon 播放器，并进入"播放中"态
@@ -1028,11 +1102,19 @@ func (s *Session) playPCM(audio []byte) error {
 
 	select {
 	case s.OutAudio <- audio:
-		return nil
 	case <-s.ctx.Done():
 		s.MarkPlaybackDone(true)
 		return nil
 	}
+
+	// 流结束标记：统一播放器语义（非空 chunk = 数据，nil = 本段结束）。
+	// 批处理路径只有一段音频，发完即标记结束，播放器播完缓冲后复位播放态。
+	select {
+	case s.OutAudio <- nil:
+	case <-s.ctx.Done():
+	case <-s.End:
+	}
+	return nil
 }
 
 // MarkPlaybackDone — daemon 播放器播完（或被打断）后调用，复位播放态并落 tts_done 事件。

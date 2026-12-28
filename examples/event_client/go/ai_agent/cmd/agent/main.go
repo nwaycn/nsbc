@@ -648,6 +648,21 @@ func main() {
 					}
 					return tts.Synthesize(ctx, text)
 				},
+				// 真流式：nway-tts 逐包推送，首音延迟 ≈ 首包时间；其他 Provider 回退一次性合成
+				TTSStream: func(ctx context.Context, text string, onChunk func(pcm []byte) error) error {
+					tts, err := pool2.GetTTS(ctx)
+					if err != nil {
+						return fmt.Errorf("no TTS provider: %w", err)
+					}
+					if st, ok := tts.(provider.TTSStreamer); ok {
+						return st.SynthesizeStream(ctx, text, onChunk)
+					}
+					pcm, err := tts.Synthesize(ctx, text)
+					if err != nil {
+						return err
+					}
+					return onChunk(pcm)
+				},
 				TransferRequest: func(ctx context.Context, callID, dest string) error {
 					return apiClient.Transfer(callID, dest)
 				},

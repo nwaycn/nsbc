@@ -67,6 +67,14 @@ type TTSProvider interface {
 	Synthesize(ctx context.Context, text string) ([]byte, error)
 }
 
+// TTSStreamer — 可选流式合成能力。实现该接口的 Provider 可边合成边把 PCM16_LE
+// 8kHz 分块推给 onChunk，让播放器在首包到达时就开始出声，而不是等整段合成完。
+// onChunk 返回非 nil 错误表示消费方要求中止（barge-in / 会话结束），实现应立即停。
+// 未实现该接口的 Provider 由调用方回退到 Synthesize 一次性合成。
+type TTSStreamer interface {
+	SynthesizeStream(ctx context.Context, text string, onChunk func(pcm []byte) error) error
+}
+
 // =============================================================================
 // ProviderPool
 // =============================================================================

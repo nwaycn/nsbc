@@ -495,41 +495,108 @@ const (
 	ttsFrameMs    = 40  // 每帧对应时长
 )
 
-// playLoop — 串行消费 Session.OutAudio 的整段 TTS 音频。
+// playLoop — 串行消费 Session.OutAudio 的 TTS 音频流。
+// 统一语义：非空 chunk = PCM 数据（追加播放），nil/空 chunk = 一段话术结束。
+// 边收边播：缓冲凑够一帧（40ms）就推给 C 侧，不必等整段合成完 → 首音延迟 ≈ 首包时间。
 // 串行是刻意的：同一时刻只允许一段 AI 语音在播，避免多轮回复叠音。
 func (g *SseGateway) playLoop(ctx context.Context, callID string, sess *session.Session, ws *wsTransport, q <-chan []byte) {
+	var buf []byte       // 待播 PCM 缓冲
+	streaming := false   // 当前是否处于一段播报中
+	var nextAt time.Time // 下一帧最早发送时刻（40ms 节拍）
+	sentFrames := 0
+
+	// drainQ — 打断后丢弃队列里排着的剩余音频（属于上一轮被打断的回复）
+	drainQ := func() {
+		for {
+			select {
+			case _, ok := <-q:
+				if !ok {
+					return
+				}
+			case <-ctx.Done():
+				return
+			case <-sess.End:
+				return
+			default:
+				return
+			}
+		}
+	}
+
+	// abortStream — 播放被打断（barge-in / 发送失败）
+	abortStream := func(reason bool) {
+		if reason {
+			slog.Info("barge-in → TTS 播放中断", "call", callID, "sent_frames", sentFrames)
+		}
+		buf = nil
+		sess.MarkPlaybackDone(true)
+		streaming = false
+		sentFrames = 0
+		drainQ()
+	}
+
 	for {
+		// 1) 缓冲够一帧 → 按 40ms 节拍发一帧
+		if len(buf) >= ttsFrameBytes {
+			if sess.ConsumeBargeIn() {
+				abortStream(true)
+				continue
+			}
+			frame := buf[:ttsFrameBytes]
+			buf = buf[ttsFrameBytes:]
+			if !ws.SendAudio(frame) {
+				slog.Warn("ws send audio failed", "call", callID, "sent_frames", sentFrames)
+				abortStream(false)
+				continue
+			}
+			sentFrames++
+			if sentFrames == 1 {
+				// 首帧真正推给 C 侧的时刻 —— 用户开始听到 AI 声音
+				slog.Info("tts first frame sent", "call", callID, "buf_bytes", len(buf)+ttsFrameBytes)
+				nextAt = time.Now().Add(ttsFrameMs * time.Millisecond)
+			} else {
+				nextAt = nextAt.Add(ttsFrameMs * time.Millisecond)
+			}
+			if d := time.Until(nextAt); d > 0 {
+				time.Sleep(d)
+			} else if d < -200*time.Millisecond {
+				// 供数不足导致落后：重置节拍，避免突发补发
+				nextAt = time.Now()
+			}
+			continue
+		}
+
+		// 2) 缓冲不足一帧 → 等新数据或结束标记
 		select {
 		case <-ctx.Done():
 			return
 		case <-sess.End:
 			return
-		case audio, ok := <-q:
+		case chunk, ok := <-q:
 			if !ok {
 				return
 			}
-			aborted := g.sendPaced(ctx, callID, sess, ws, audio)
-			sess.MarkPlaybackDone(aborted)
-			if aborted {
-				// 打断后丢弃队列里排着的剩余音频（属于上一轮被打断的回复）
-			drain:
-				for {
-					select {
-					case _, ok := <-q:
-						if !ok {
-							// ★ 队列已关闭：closed channel 在 select 里永远立即可读，
-							//   不在这里退出会让 default 永不命中 → 死循环空转 100% CPU。
-							break drain
-						}
-					case <-ctx.Done():
-						break drain
-					case <-sess.End:
-						break drain
-					default:
-						break drain
+			if len(chunk) == 0 {
+				// 一段话术结束：把剩余不足一帧的尾巴发完，然后复位
+				if len(buf) > 0 {
+					if !ws.SendAudio(buf) {
+						slog.Warn("ws send audio tail failed", "call", callID)
 					}
+					buf = nil
 				}
+				if streaming {
+					sess.MarkPlaybackDone(false)
+					streaming = false
+					sentFrames = 0
+				}
+				continue
 			}
+			if !streaming {
+				streaming = true
+				sentFrames = 0
+				nextAt = time.Now()
+			}
+			buf = append(buf, chunk...)
 		}
 	}
 }
