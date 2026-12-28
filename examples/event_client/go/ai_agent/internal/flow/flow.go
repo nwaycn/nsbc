@@ -28,10 +28,15 @@ import (
 
 // Action — 节点动作（flow_nodes.action_json）
 type Action struct {
-	Type   string // repeat | hangup | transfer | next
-	Dest   string
-	URL    string
-	Method string
+	Type   string // repeat | hangup | transfer | seat_group | next
+	Dest   string // 分机号 / queue:<队列名> / SIP URI
+	// DestKind — extension | group | manual（空串时按 Dest 内容自动判别）
+	// C 侧 ai_request_transfer 只认「分机号 / queue:<name> / sip URI」三种编码，
+	// 见 internal/nsbc/transfer.go ResolveTransferDest。
+	DestKind  string
+	DestGroup string // 历史字段：seat_group 动作单独存座席组名
+	URL       string
+	Method    string
 }
 
 // Key — 关键词路由（flow_node_keys）
@@ -120,10 +125,12 @@ func FromTree(tree *pg.FlowTemplateTree) (*Flow, error) {
 			Scene: n.Scene,
 			Retry: int(n.Retry),
 			Action: Action{
-				Type:   strOf(n.ActionJSON, "type"),
-				Dest:   strOf(n.ActionJSON, "dest"),
-				URL:    strOf(n.ActionJSON, "url"),
-				Method: strOf(n.ActionJSON, "method"),
+				Type:      strOf(n.ActionJSON, "type"),
+				Dest:      strOf(n.ActionJSON, "dest"),
+				DestKind:  strOf(n.ActionJSON, "dest_kind"),
+				DestGroup: strOf(n.ActionJSON, "dest_group"),
+				URL:       strOf(n.ActionJSON, "url"),
+				Method:    strOf(n.ActionJSON, "method"),
 			},
 			After: strOf(n.FallbackJSON, "after"),
 		}

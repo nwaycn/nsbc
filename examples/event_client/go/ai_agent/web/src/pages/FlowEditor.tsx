@@ -3,6 +3,7 @@ import type { ChangeEvent as ReactChangeEvent, MouseEvent as ReactMouseEvent, Re
 import {
   Alert,
   App,
+  AutoComplete,
   Button,
   Card,
   Checkbox,
@@ -73,6 +74,10 @@ interface FlowAction {
   type: string
   target?: string
   dest?: string
+  /** 转人工目标类型：extension 分机 / group 座席组（queue:<名>）/ manual 手工 SIP URI */
+  dest_kind?: 'extension' | 'group' | 'manual' | string
+  /** 历史字段：座席组名（seat_group 动作） */
+  dest_group?: string
   url?: string
   method?: string
 }
@@ -642,6 +647,43 @@ export default function FlowEditor() {
   zoomRef.current = zoom
   const [viewMode, setViewMode] = useState<'canvas' | 'list'>('canvas')
 
+  // ===== 转人工目标候选（NSBC 同步来的分机 / 座席组）=====
+  // 只是下拉候选，允许手输；保存时后端不会因为目标不存在而拒绝，只运行期兜底。
+  const [dirGroups, setDirGroups] = useState<{ name: string; memberCount: number }[]>([])
+  const [dirExts, setDirExts] = useState<{ extension: string; description: string }[]>([])
+  useEffect(() => {
+    if (!tid) return
+    let alive = true
+    const base = `${tenantBase(tid)}/directory`
+    api
+      .get<{ items: { name: string; enabled: boolean; members?: unknown[] }[] }>(
+        `${base}/agent-groups${qs({ enabled: true })}`,
+      )
+      .then((r) => {
+        if (!alive) return
+        setDirGroups(
+          (r.items || []).map((g) => ({ name: g.name, memberCount: (g.members || []).length })),
+        )
+      })
+      .catch(() => {
+        /* 目录未同步时静默：下拉为空，仍可手输 */
+      })
+    api
+      .get<{ items: { extension: string; description?: string }[] }>(
+        `${base}/extensions${qs({ enabled: true })}`,
+      )
+      .then((r) => {
+        if (!alive) return
+        setDirExts(
+          (r.items || []).map((e) => ({ extension: e.extension, description: e.description || '' })),
+        )
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [tid])
+
   /** 自动排列：入口在最左，按出边逐层向右分层；单列超过 8 个自动拆子列 */
   const autoLayout = () => {
     setTree((prev) => ({
@@ -1164,6 +1206,25 @@ export default function FlowEditor() {
   const patchAction = (patch: Partial<FlowAction>) => {
     if (!cur) return
     patchNode({ action_json: { ...cur.action_json, ...patch } })
+  }
+
+  /** 转人工目标类型（兼容旧数据：seat_group 或 queue: 前缀都算座席组） */
+  const transferDestKind = (a: FlowAction): 'extension' | 'group' | 'manual' => {
+    const k = String(a.dest_kind || '')
+    if (k === 'group' || k === 'extension' || k === 'manual') return k
+    if (a.type === 'seat_group') return 'group'
+    const d = String(a.dest || '')
+    if (d.startsWith('queue:')) return 'group'
+    if (d.includes('sip:') || d.includes('@')) return 'manual'
+    return 'extension'
+  }
+
+  /** 按目标类型重写存储格式：座席组统一存 queue:<名>，分机存裸号码 */
+  const withDestKind = (kind: 'extension' | 'group' | 'manual', raw: string): string => {
+    const v = raw.trim()
+    if (!v) return ''
+    const bare = v.startsWith('queue:') ? v.slice('queue:'.length) : v
+    return kind === 'group' ? `queue:${bare}` : v
   }
 
   const patchFallback = (patch: Partial<FlowFallback>) => {
@@ -3214,17 +3275,96 @@ export default function FlowEditor() {
                       />
                     </Field>
                   ) : null}
-                  {cur.action_json.type === 'transfer' || cur.action_json.type === 'seat_group' ? (
-                    <Field label="转接分机 / 座席组">
-                      <Input
-                        size="small"
-                        value={cur.action_json.dest || ''}
-                        disabled={ro}
-                        placeholder="如 1001"
-                        onChange={(e) => patchAction({ dest: e.target.value })}
-                      />
-                    </Field>
-                  ) : null}
+                  {cur.action_json.type === 'transfer' || cur.action_json.type === 'seat_group' ? (() => {
+                    // 转人工目标：分机 / 座席组（NSBC 分机队列）/ 手工 SIP URI
+                    // 座席组存 queue:<名>，运行期由 C 侧按队列策略挑一个可振铃座席直转
+                    const kind = transferDestKind(cur.action_json)
+                    const rawDest = String(cur.action_json.dest || '')
+                    const shown = kind === 'group' ? rawDest.replace(/^queue:/, '') : rawDest
+                    const groupOptions = dirGroups.map((g) => ({
+                      value: g.name,
+                      label: `${g.name}（${g.memberCount} 人）`,
+                    }))
+                    const extOptions = dirExts.map((e) => ({
+                      value: e.extension,
+                      label: e.description ? `${e.extension}（${e.description}）` : e.extension,
+                    }))
+                    const unknownGroup =
+                      kind === 'group' && shown !== '' &&
+                      dirGroups.length > 0 && !dirGroups.some((g) => g.name === shown)
+                    const unknownExt =
+                      kind === 'extension' && shown !== '' &&
+                      dirExts.length > 0 && !dirExts.some((e) => e.extension === shown)
+                    return (
+                      <>
+                        <Field label="转人工目标" hint="留空 = 用后台默认转接目标（TRANSFER_DEST / AI Backend transfer_dest）">
+                          <Radio.Group
+                            size="small"
+                            value={kind}
+                            disabled={ro}
+                            onChange={(e) =>
+                              patchAction({
+                                dest_kind: e.target.value,
+                                dest: withDestKind(e.target.value, rawDest),
+                              })
+                            }
+                          >
+                            <Radio.Button value="extension">分机</Radio.Button>
+                            <Radio.Button value="group">座席组</Radio.Button>
+                            <Radio.Button value="manual">手工输入</Radio.Button>
+                          </Radio.Group>
+                        </Field>
+                        <Field
+                          label={
+                            kind === 'group'
+                              ? '座席组（NSBC 分机队列）'
+                              : kind === 'manual'
+                                ? 'SIP URI'
+                                : '分机号'
+                          }
+                        >
+                          {kind === 'manual' ? (
+                            <Input
+                              size="small"
+                              value={shown}
+                              disabled={ro}
+                              placeholder="sip:agent@10.0.0.50"
+                              onChange={(e) => patchAction({ dest: e.target.value })}
+                            />
+                          ) : (
+                            <AutoComplete
+                              size="small"
+                              style={{ width: '100%' }}
+                              allowClear
+                              disabled={ro}
+                              value={shown}
+                              options={kind === 'group' ? groupOptions : extOptions}
+                              placeholder={
+                                kind === 'group'
+                                  ? '选择或输入座席组名，如 sales_team'
+                                  : '选择或输入分机号，如 1001'
+                              }
+                              filterOption={(input, opt) =>
+                                String(opt?.value ?? '')
+                                  .toLowerCase()
+                                  .includes(input.toLowerCase())
+                              }
+                              onChange={(v: string) => patchAction({ dest: withDestKind(kind, v) })}
+                            />
+                          )}
+                        </Field>
+                        {unknownGroup || unknownExt ? (
+                          <Alert
+                            type="warning"
+                            showIcon
+                            style={{ marginBottom: 8 }}
+                            message={unknownGroup ? 'NSBC 中未找到该座席组' : 'NSBC 中未找到该分机'}
+                            description="可能尚未同步或已在 NSBC 删除；运行期转接会失败并播兜底话术。可在「分机与座席组」页点「立即同步」后重试。"
+                          />
+                        ) : null}
+                      </>
+                    )
+                  })() : null}
                   {cur.action_json.type === 'api_call' ? (
                     <>
                       <Field label="请求地址">

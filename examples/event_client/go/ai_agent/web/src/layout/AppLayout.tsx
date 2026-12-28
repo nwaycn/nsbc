@@ -76,6 +76,8 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       { key: '/line-groups', label: '线路组', icon: <ClusterOutlined />, minRole: 'tenant_admin' },
       { key: '/number-groups', label: '号码管理', icon: <ProfileOutlined />, minRole: 'operator' },
       { key: '/routes', label: '呼入路由', icon: <NodeIndexOutlined />, minRole: 'tenant_admin' },
+      // 分机与座席组：NSBC 同步目录，转人工节点的候选来源
+      { key: '/directory', label: '分机与座席组', icon: <TeamOutlined />, minRole: 'tenant_admin' },
       { key: '/call-tasks', label: '呼叫任务', icon: <PhoneOutlined />, minRole: 'operator' },
       { key: '/call-records', label: '通话记录', icon: <CustomerServiceOutlined />, minRole: 'viewer' },
       { key: '/campaign-monitor', label: '任务监控', icon: <BarChartOutlined />, minRole: 'viewer' },

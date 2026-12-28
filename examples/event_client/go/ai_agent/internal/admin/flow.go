@@ -564,8 +564,8 @@ func ValidateFlowTree(tree *pg.FlowTemplateTree) []FlowValidationError {
 			}
 		}
 
-		// V6 终止节点
-		if at := jsonStr(n.ActionJSON, "type"); at == "hangup" || at == "transfer" {
+		// V6 终止节点（seat_group 是「转座席组」的历史动作，同样是终止动作）
+		if at := jsonStr(n.ActionJSON, "type"); at == "hangup" || at == "transfer" || at == "seat_group" {
 			hasTerminal = true
 		}
 	}
@@ -832,10 +832,14 @@ type rtKey struct {
 }
 
 type rtAction struct {
-	Type   string `yaml:"type"`
-	Dest   string `yaml:"dest,omitempty"`
-	URL    string `yaml:"url,omitempty"`
-	Method string `yaml:"method,omitempty"`
+	Type string `yaml:"type"`
+	// Dest / DestKind / DestGroup — 转人工目标（分机 / 座席组 / SIP URI）。
+	// 缺了 dest_kind / dest_group，编辑器的「座席组」选择往返就丢字段。
+	Dest      string `yaml:"dest,omitempty"`
+	DestKind  string `yaml:"dest_kind,omitempty"`
+	DestGroup string `yaml:"dest_group,omitempty"`
+	URL       string `yaml:"url,omitempty"`
+	Method    string `yaml:"method,omitempty"`
 }
 
 type rtFallback struct {
@@ -982,10 +986,12 @@ func treeToRuntimeYAML(tree *pg.FlowTemplateTree) ([]byte, error) {
 		// 动作：仅导出有意义的（next 是默认，省略）
 		if at := strOf(n.ActionJSON, "type"); at != "" && at != "next" {
 			rn.Action = &rtAction{
-				Type:   at,
-				Dest:   strOf(n.ActionJSON, "dest"),
-				URL:    strOf(n.ActionJSON, "url"),
-				Method: strOf(n.ActionJSON, "method"),
+				Type:      at,
+				Dest:      strOf(n.ActionJSON, "dest"),
+				DestKind:  strOf(n.ActionJSON, "dest_kind"),
+				DestGroup: strOf(n.ActionJSON, "dest_group"),
+				URL:       strOf(n.ActionJSON, "url"),
+				Method:    strOf(n.ActionJSON, "method"),
 			}
 		}
 		// 兜底

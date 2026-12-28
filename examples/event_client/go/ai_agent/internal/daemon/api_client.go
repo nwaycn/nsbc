@@ -147,10 +147,15 @@ func (c *ApiClient) VadState(callID string) VadState {
 }
 
 // Transfer — 触发转接人工 (ai-request-transfer)。
+// 注意：C 侧业务失败也回 HTTP 200 + "ERR ..."（见 docs/ai/call-control.md §1），
+// 只判 rc 会把「座席组不存在 / 组内无可振铃座席」当成功，所以必须同时看 body。
 func (c *ApiClient) Transfer(callID, dest string) error {
 	rc, out := c.rawCmd(fmt.Sprintf("ai-request-transfer %s %s", callID, dest), 10*time.Second)
 	if rc != 0 {
-		return fmt.Errorf("transfer %s → %s: rc=%d out=%s", callID, dest, rc, out)
+		return fmt.Errorf("transfer %s → %s: rc=%d out=%s", callID, dest, rc, truncate(out, 200))
+	}
+	if strings.Contains(out, "ERR") || !strings.Contains(out, "OK") {
+		return fmt.Errorf("transfer %s → %s 被核心拒绝: %s", callID, dest, truncate(out, 200))
 	}
 	slog.Info("transfer OK", "call", callID, "dest", dest)
 	return nil

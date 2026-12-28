@@ -41,6 +41,7 @@ import (
 	"syscall"
 	"time"
 
+	"event_client/ai_agent/internal/nsbc"
 	"event_client/internal/singleton"
 	"event_client/nsbc_sdk"
 )
@@ -290,14 +291,16 @@ func streamTTSPlayback(st StreamTTS, text, apiBase, apiToken, callID string,
 	return err
 }
 
-func aiRequestTransfer(apiBase, apiToken, callID, dest string) bool {
+func aiRequestTransfer(apiBase, apiToken, callID, dest string) (bool, string) {
 	rc, out := cmd(apiBase, apiToken, fmt.Sprintf("ai-request-transfer %s %s", callID, dest), 10*time.Second)
 	fmt.Printf("[ai] ★ request_transfer call=%s dest=%s → %s\n", callID, dest, truncate(out, 120))
-	return checkOK(rc, out)
+	return checkOK(rc, out), out
 }
 
 func aiHangup(apiBase, apiToken, callID string) bool {
-	rc, out := cmd(apiBase, apiToken, fmt.Sprintf("uuid-kill %s", callID), 10*time.Second)
+	// C 侧只注册了下划线版 uuid_kill（src/oam/call_commands.c L2462），
+	// uuid-kill 是审计日志标签，不是命令名。
+	rc, out := cmd(apiBase, apiToken, fmt.Sprintf("uuid_kill %s", callID), 10*time.Second)
 	fmt.Printf("[ai] ★ hangup call=%s → %s\n", callID, truncate(out, 120))
 	return checkOK(rc, out)
 }
@@ -990,12 +993,23 @@ func handleCall(
 						fmt.Printf("[ai_agent] ★ flow → hangup\n")
 						aiHangup(apiBase, apiToken, callID)
 					case "transfer", "seat_group":
-						dest := action.Dest
-						if dest == "" {
-							dest = transferDest
+						// 分机 / 座席组 / SIP URI 统一归一化（queue:<name> 由 C 侧挑空闲座席）
+						kind, d0 := action.DestKind, action.Dest
+						if d0 == "" && action.DestGroup != "" {
+							kind, d0 = nsbc.TransferKindGroup, action.DestGroup
+						}
+						if action.Type == "seat_group" && kind == "" {
+							kind = nsbc.TransferKindGroup
+						}
+						dest, derr := nsbc.ResolveTransferDest(kind, d0, transferDest)
+						if derr != nil {
+							fmt.Printf("[ai_agent] ★ flow → transfer 目标非法: %v\n", derr)
+							return
 						}
 						fmt.Printf("[ai_agent] ★ flow → transfer dest=%s\n", dest)
-						aiRequestTransfer(apiBase, apiToken, callID, dest)
+						if ok, out := aiRequestTransfer(apiBase, apiToken, callID, dest); !ok {
+							fmt.Printf("[ai_agent] ★ transfer 失败 dest=%s out=%s\n", dest, truncate(out, 160))
+						}
 					}
 				}
 			}()
@@ -1006,12 +1020,15 @@ func handleCall(
 		reply := llm.Chat(transcript)
 		switch reply.Action {
 		case "transfer":
-			dest := reply.Dest
-			if dest == "" {
-				dest = transferDest
+			dest, derr := nsbc.ResolveTransferDest("", reply.Dest, transferDest)
+			if derr != nil {
+				fmt.Printf("[ai_agent] ★ LLM → transfer 目标非法: %v\n", derr)
+				return
 			}
 			fmt.Printf("[ai_agent] ★ LLM → transfer dest=%s reason=%s\n", dest, reply.Reason)
-			aiRequestTransfer(apiBase, apiToken, callID, dest)
+			if ok, out := aiRequestTransfer(apiBase, apiToken, callID, dest); !ok {
+				fmt.Printf("[ai_agent] ★ transfer 失败 dest=%s out=%s\n", dest, truncate(out, 160))
+			}
 			return
 
 		case "hangup":

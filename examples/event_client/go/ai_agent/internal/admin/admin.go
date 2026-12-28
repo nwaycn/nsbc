@@ -298,6 +298,9 @@ func NewRouter(svc *Services) *gin.Engine {
 			NewRouteRoutes(protected, svc.PgPool)
 			// 线路组辅助 API（从 NSBC 拉可用中继）
 			NewLineGroupRoutes(protected)
+			// NSBC 分机 / 座席组只读目录（转人工目标候选 + 存量脏目标体检 + 5min 定时同步）
+			dirSync := NewDirectoryRoutes(protected, svc.PgPool)
+			go dirSync.Run(context.Background())
 			// 号码组与号码导入 API
 			NewNumberRoutes(protected, svc.PgPool)
 			// 通话记录：整通列表 + 逐轮对话 + 录音播放（微信式会话详情）

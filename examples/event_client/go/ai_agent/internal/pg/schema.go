@@ -1646,6 +1646,57 @@ ALTER TABLE route_rules ADD COLUMN IF NOT EXISTS profile_name VARCHAR(16) NOT NU
 
 
 -- =====================================================================
+-- 10d. NSBC 转人工目录（REQ-AI-DIRECTORY-001）
+--   从 nsbc-web /ext/v1/extensions、/ext/v1/queues 同步的只读目录：
+--     分机      → dest = <extension>
+--     座席组    → dest = queue:<name>（C 侧按队列策略挑一个可振铃座席直转）
+--   仅做缓存 + 编辑器候选 + 保存时软校验；运行期以 C 侧为准。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS nsbc_extensions (
+    id              BIGSERIAL PRIMARY KEY,
+    tenant_id       VARCHAR(64)  NOT NULL,
+    nsbc_tenant_id  BIGINT       NOT NULL DEFAULT 1,
+    extension       VARCHAR(32)  NOT NULL,
+    realm           VARCHAR(128) NOT NULL,
+    enabled         BOOLEAN      NOT NULL DEFAULT TRUE,
+    ext_type        VARCHAR(16)  NOT NULL DEFAULT 'internal',
+    clip            VARCHAR(64)  NOT NULL DEFAULT '',
+    description     VARCHAR(255) NOT NULL DEFAULT '',
+    synced_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, realm, extension)
+);
+CREATE INDEX IF NOT EXISTS idx_nsbc_ext_tenant ON nsbc_extensions(tenant_id, extension);
+
+CREATE TABLE IF NOT EXISTS nsbc_agent_groups (
+    id              BIGSERIAL PRIMARY KEY,
+    tenant_id       VARCHAR(64)  NOT NULL,
+    nsbc_tenant_id  BIGINT       NOT NULL DEFAULT 1,
+    name            VARCHAR(64)  NOT NULL,
+    enabled         BOOLEAN      NOT NULL DEFAULT TRUE,
+    ring_strategy   VARCHAR(24)  NOT NULL DEFAULT 'ringall',
+    max_wait_sec    INTEGER      NOT NULL DEFAULT 600,
+    wrap_time_s     INTEGER      NOT NULL DEFAULT 30,
+    require_skill   VARCHAR(128) NOT NULL DEFAULT '',
+    overflow        VARCHAR(64)  NOT NULL DEFAULT '',
+    moh_sound       VARCHAR(64)  NOT NULL DEFAULT 'default',
+    description     VARCHAR(255) NOT NULL DEFAULT '',
+    members_json    JSONB        NOT NULL DEFAULT '[]',
+    synced_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_nsbc_grp_tenant ON nsbc_agent_groups(tenant_id, name);
+
+-- 每个租户最近一次目录同步的结果（页面「立即同步」后的时效/错误展示）
+CREATE TABLE IF NOT EXISTS nsbc_directory_sync (
+    tenant_id       VARCHAR(64) PRIMARY KEY,
+    synced_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ext_count       INTEGER     NOT NULL DEFAULT 0,
+    group_count     INTEGER     NOT NULL DEFAULT 0,
+    last_error      TEXT        NOT NULL DEFAULT ''
+);
+
+
+-- =====================================================================
 -- 11. Seed: 默认 admin 用户
 -- =====================================================================
 -- =====================================================================

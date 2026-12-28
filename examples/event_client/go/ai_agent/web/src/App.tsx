@@ -16,6 +16,7 @@ import Lines from './pages/Lines'
 import LineGroups from './pages/LineGroups'
 import NumberGroups from './pages/NumberGroups'
 import RouteList from './pages/RouteList'
+import Directory from './pages/Directory'
 import CallRecords from './pages/CallRecords'
 import CallTasks from './pages/CallTasks'
 import CampaignMonitor from './pages/CampaignMonitor'
@@ -74,6 +75,7 @@ export default function App() {
                 <Route path="/line-groups" element={<LineGroups />} />
                 <Route path="/number-groups" element={<NumberGroups />} />
                 <Route path="/routes" element={<RouteList />} />
+                <Route path="/directory" element={<Directory />} />
                 <Route path="/call-tasks" element={<CallTasks />} />
                 <Route path="/call-records" element={<CallRecords />} />
                 <Route path="/campaign-monitor" element={<CampaignMonitor />} />

@@ -227,6 +227,9 @@ fn ext_router<C: CoreApi + Clone + 'static>(st: Arc<AppState<C>>) -> Router {
         .merge(routes::dialplan_rules::router::<C>())
         // REQ-AI-LINE-001: 中继列表以 ext_key 暴露，供 AI Agent 线路组页面勾选绑定。
         .merge(routes::trunks::router::<C>())
+        // REQ-AI-DIRECTORY-001: 分机 / 分机队列（座席组）只读目录，供 AI Agent 转人工选目标。
+        // 独立 handler（字段白名单，绝不下发 password/ha1），不复用 /api/v1/extensions。
+        .merge(routes::ext_directory::router::<C>())
         .layer(axmw::from_fn_with_state(st.clone(), middleware::ext_key::require_ext_key::<C>))
         .layer(axmw::from_fn_with_state(st.clone(), middleware::ratelimit::enforce::<C>))
         .with_state(st)

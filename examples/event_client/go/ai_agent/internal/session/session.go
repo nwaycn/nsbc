@@ -21,6 +21,7 @@ import (
 	"event_client/ai_agent/internal/boundary"
 	"event_client/ai_agent/internal/flow"
 	"event_client/ai_agent/internal/intent"
+	"event_client/ai_agent/internal/nsbc"
 )
 
 // =============================================================================
@@ -99,6 +100,10 @@ type SessionDeps struct {
 	LLMChat         func(ctx context.Context, systemPrompt, userText string, history []ChatTurn) (string, bool, error)
 	TTSSynthesize   func(ctx context.Context, text string) ([]byte, error)
 	TransferRequest func(ctx context.Context, callID, dest string) error
+	// TransferDefaultDest — 节点/边界都没给目标时的兜底转接目标（AI Backend 的
+	// transfer_dest，或环境变量 TRANSFER_DEST）。空串表示未配置：转接前会先报
+	// 「未配置默认转接目标」并播兜底话术，而不是把空 dest 发给 C 侧。
+	TransferDefaultDest string
 
 	// --- C 侧 VAD 检测（可选，nil 则 passthrough 模式） ---
 	// 返回: (aLegSpeech bool, aLegRMS int, bLegSpeech bool, bLegRMS int, err error)
@@ -230,6 +235,10 @@ const flowReplayGap = 3 * time.Second
 
 // flowRepromptText — 连续未匹配、不再重播整段话术时的提示语
 const flowRepromptText = "抱歉，我没有听清，请您再说一遍好吗？"
+
+// transferUnavailableText — 转人工失败（目标不存在 / 组内无空闲座席）时的兜底话术。
+// 注意：这里不挂断，让对话继续，避免客户听到「正在为您转接」后直接静音。
+const transferUnavailableText = "不好意思，人工坐席暂时无法接通，我先帮您记录，请问您方便再说一下需求吗？"
 
 // vadGracePeriod 静音后多少 ms 真正切句 flush（简易版 400ms）
 const vadGracePeriod = 400 * time.Millisecond
@@ -762,12 +771,18 @@ func (s *Session) executeBoundaryAction(bd boundary.BoundaryResult, originalRepl
 	case "transfer":
 		dest := bd.Dest
 		if dest == "" {
-			dest = s.Sess.TransferDest
+			dest = s.deps.TransferDefaultDest
 		}
-		slog.Info("boundary → transfer", "call", s.Sess.CallID, "dest", dest)
-		if err := s.Transfer(dest); err != nil {
-			slog.Error("transfer failed", "call", s.Sess.CallID, "err", err)
-			return err
+		normalized, rerr := nsbc.ResolveTransferDest("", dest, s.deps.TransferDefaultDest)
+		if rerr != nil {
+			slog.Error("boundary → transfer 目标非法", "call", s.Sess.CallID, "dest", dest, "err", rerr)
+			return s.speak(transferUnavailableText)
+		}
+		slog.Info("boundary → transfer", "call", s.Sess.CallID, "dest", normalized)
+		if err := s.Transfer(normalized); err != nil {
+			slog.Error("transfer failed", "call", s.Sess.CallID, "dest", normalized, "err", err)
+			s.revertTransferState()
+			return s.speak(transferUnavailableText)
 		}
 		return nil
 
@@ -865,18 +880,51 @@ func (s *Session) RunFlowTurn(userText string) error {
 	return s.applyFlowAction(step.Action)
 }
 
-// applyFlowAction — 节点动作：hangup 等播完再挂；transfer 直接转人工
+// applyFlowAction — 节点动作：hangup 等播完再挂；transfer/seat_group 归一化后转人工
 func (s *Session) applyFlowAction(a flow.Action) error {
 	switch a.Type {
 	case "hangup":
 		slog.Info("flow → hangup", "call", s.Sess.CallID)
 		s.hangupAfterPlayback()
 		return nil
-	case "transfer":
-		slog.Info("flow → transfer", "call", s.Sess.CallID, "dest", a.Dest)
-		return s.Transfer(a.Dest)
+	case "transfer", "seat_group":
+		// 目标的三种历史写法统一归一化（见 internal/nsbc/transfer.go）：
+		//   dest_kind=group    → queue:<组名>
+		//   dest_kind=extension→ 分机号
+		//   dest_group 单独存组名（seat_group 老数据）
+		kind, dest := a.DestKind, a.Dest
+		if dest == "" && a.DestGroup != "" {
+			kind, dest = nsbc.TransferKindGroup, a.DestGroup
+		}
+		if a.Type == "seat_group" && kind == "" {
+			kind = nsbc.TransferKindGroup
+		}
+		normalized, rerr := nsbc.ResolveTransferDest(kind, dest, s.deps.TransferDefaultDest)
+		if rerr != nil {
+			slog.Error("flow → transfer 目标非法", "call", s.Sess.CallID,
+				"type", a.Type, "dest", dest, "err", rerr)
+			return s.speak(transferUnavailableText)
+		}
+		slog.Info("flow → transfer", "call", s.Sess.CallID, "type", a.Type, "dest", normalized)
+		if err := s.Transfer(normalized); err != nil {
+			slog.Error("flow → transfer failed", "call", s.Sess.CallID, "dest", normalized, "err", err)
+			s.revertTransferState()
+			return s.speak(transferUnavailableText)
+		}
+		return nil
 	}
 	return nil
+}
+
+// revertTransferState — 转接被 C 侧拒绝后把状态退回可继续对话。
+// 不退回的话 terminationReason 会被写成 "transfer"，话单与实际不符。
+func (s *Session) revertTransferState() {
+	s.mu.Lock()
+	if s.Sess.State == StateTransferring {
+		s.Sess.State = StateListening
+	}
+	s.Sess.TransferDest = ""
+	s.mu.Unlock()
 }
 
 // hangupAfterPlayback — 等 TTS 播放结束再挂断。

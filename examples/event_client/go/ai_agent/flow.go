@@ -172,8 +172,9 @@ type FlowKey struct {
 // FlowAction 节点动作
 type FlowAction struct {
 	Type      string `yaml:"type"`
-	Dest      string `yaml:"dest"`       // transfer 目标分机
-	DestGroup string `yaml:"dest_group"` // transfer 座席组
+	Dest      string `yaml:"dest"`       // transfer 目标：分机号 / queue:<队列名> / SIP URI
+	DestKind  string `yaml:"dest_kind"`  // extension / group / manual（空=按 dest 自动判别）
+	DestGroup string `yaml:"dest_group"` // 历史字段：座席组名（seat_group 动作）
 	URL       string `yaml:"url"`        // api_call
 	Method    string `yaml:"method"`     // api_call method
 	Params    string `yaml:"params"`     // api_call params

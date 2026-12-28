@@ -12,6 +12,7 @@ pub mod dialplan_apps;
 pub mod dialplan_rules;
 pub mod ext;
 pub mod ext_admin;
+pub mod ext_directory;
 pub mod extensions;
 pub mod gateways;
 pub mod ha_groups;

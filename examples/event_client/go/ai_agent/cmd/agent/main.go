@@ -651,6 +651,10 @@ func main() {
 				TransferRequest: func(ctx context.Context, callID, dest string) error {
 					return apiClient.Transfer(callID, dest)
 				},
+				// 兜底转接目标：话术节点/边界检查都没给 dest 时用它。
+				// 可写分机号（1001）、座席组（queue:sales_team）或 SIP URI。
+				// 空串 = 未配置 → 运行期播兜底话术，不会把空 dest 发下去。
+				TransferDefaultDest: env("TRANSFER_DEST", ""),
 				DefaultSystemPrompt: "你是电话里的智能客服。说话必须口语化、短句，一次回复不超过 60 字；" +
 					"不要使用列表、编号、markdown、表情符号；不要编造信息，不确定时引导客户转人工；" +
 					"每次回复尽量以一个问题结尾，推动对话继续。",
