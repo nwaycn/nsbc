@@ -21,6 +21,7 @@ import Directory from './pages/Directory'
 import CallRecords from './pages/CallRecords'
 import CampaignMonitor from './pages/CampaignMonitor'
 import FlowEditor from './pages/FlowEditor'
+import LlmProfiles from './pages/LlmProfiles'
 import Observe from './pages/Observe'
 import Safety from './pages/Safety'
 import Tenants from './pages/Tenants'
@@ -82,6 +83,7 @@ export default function App() {
                 <Route path="/call-records" element={<CallRecords />} />
                 <Route path="/campaign-monitor" element={<CampaignMonitor />} />
                 <Route path="/flow-editor" element={<FlowEditor />} />
+                <Route path="/llm-profiles" element={<LlmProfiles />} />
                 <Route path="/observe" element={<Observe />} />
                 <Route path="/safety" element={<Safety />} />
                 <Route path="/tenants" element={<Tenants />} />

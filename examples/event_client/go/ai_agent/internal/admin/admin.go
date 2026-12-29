@@ -294,6 +294,13 @@ func NewRouter(svc *Services) *gin.Engine {
 			NewDBRoutes(protected, svc.PgPool)
 			// 话术模板专用 API（整棵树读写 / 发布 / 校验 / YAML 导入导出）
 			NewFlowRoutes(protected, svc.PgPool)
+			// AI 话术生成器：模型配置 + SSE 生成 + 落库（AI话术生成器设计.md）
+			NewLLMRoutes(protected, svc.PgPool, svc.Auth)
+			NewFlowGenerateRoutes(protected, svc.PgPool, svc.Auth)
+			// 话术 AI 调整：基于现有话术节点按指令改写（不重新生成整棵）
+			NewFlowAdjustRoutes(protected, svc.PgPool, svc.Auth)
+			// 业务类型字典专用 API（编码/路径治理 + 引用反查 + 删除保护）
+			NewBizTypeRoutes(protected, svc.PgPool)
 			// 呼入路由专用 API（CRUD + NSBC dialplan 自动同步）
 			NewRouteRoutes(protected, svc.PgPool)
 			// 线路组辅助 API（从 NSBC 拉可用中继）

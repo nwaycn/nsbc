@@ -79,6 +79,24 @@ BEGIN
         ALTER TABLE scenarios ADD COLUMN IF NOT EXISTS enabled BOOLEAN DEFAULT TRUE;
         ALTER TABLE scenarios ADD COLUMN IF NOT EXISTS created_by_user_id BIGINT;
     END IF;
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='biz_types') THEN
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS path VARCHAR(255);              -- 父级编码路径 edu.k12
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS direction VARCHAR(16) DEFAULT 'outbound'; -- outbound|inbound|both
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS purpose VARCHAR(32);            -- marketing|notify|callback|invite|collection|survey|service
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS is_marketing BOOLEAN DEFAULT FALSE;
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS need_consent BOOLEAN DEFAULT TRUE;  -- 是否需授权（营销/敏感）
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS compliance_level VARCHAR(16) DEFAULT 'low'; -- low|medium|high
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS tags JSONB DEFAULT '[]';         -- 合规/敏感标签
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS channels JSONB DEFAULT '["voice"]'; -- voice|sms|wechat|human
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS call_window VARCHAR(32);         -- 默认外呼时段 09:00-20:00
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS max_calls_per_day INTEGER DEFAULT 3;
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS redial_interval_min INTEGER DEFAULT 240;
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS optout_policy VARCHAR(16) DEFAULT 'global'; -- global|category|none
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS default_transfer VARCHAR(64);    -- 默认转人工目标
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS fallback_strategy VARCHAR(16) DEFAULT 'transfer'; -- transfer|hangup|callback
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS scope VARCHAR(16) DEFAULT 'tenant'; -- system(系统预置)|tenant(租户自建)
+        ALTER TABLE biz_types ADD COLUMN IF NOT EXISTS created_by VARCHAR(64);
+    END IF;
     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='agent_sessions') THEN
         ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS origin_number VARCHAR(32);
         ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS trunk_id VARCHAR(64);
@@ -385,16 +403,49 @@ CREATE TABLE IF NOT EXISTS biz_types (
     name        VARCHAR(64) NOT NULL,                          -- 大类 / 细分名称
     parent_id   VARCHAR(64) REFERENCES biz_types(biz_id) ON DELETE CASCADE,
     level       INTEGER DEFAULT 1,                             -- 1 = 业务大类，2 = 业务细分
-    code        VARCHAR(64),                                   -- 可选编码（对外接口用）
+    code        VARCHAR(64),                                   -- 对外编码：大类 edu，细分 edu.k12
+    path        VARCHAR(255),                                  -- 父级路径：edu / edu.k12（接口/权限判断用）
+    direction   VARCHAR(16) DEFAULT 'outbound',                -- outbound | inbound | both
+    purpose     VARCHAR(32),                                   -- marketing|notify|callback|invite|collection|survey|service
+    is_marketing BOOLEAN DEFAULT FALSE,                        -- 是否营销（影响频次/时段/退订）
+    need_consent BOOLEAN DEFAULT TRUE,                         -- 是否需要客户授权
+    compliance_level VARCHAR(16) DEFAULT 'low',                -- low | medium | high
+    tags        JSONB DEFAULT '[]',                            -- 合规/敏感标签：催收/医疗/政务/反欺诈...
+    channels    JSONB DEFAULT '["voice"]',                     -- voice | sms | wechat | human
+    call_window VARCHAR(32),                                   -- 默认外呼时段 09:00-20:00
+    max_calls_per_day INTEGER DEFAULT 3,                       -- 默认频次（每天最多呼叫次数）
+    redial_interval_min INTEGER DEFAULT 240,                   -- 默认重呼间隔（分钟）
+    optout_policy VARCHAR(16) DEFAULT 'global',                -- 退订/拒呼策略 global|category|none
+    default_transfer VARCHAR(64),                              -- 默认转人工目标（座席组/分机）
+    fallback_strategy VARCHAR(16) DEFAULT 'transfer',          -- 兜底策略 transfer|hangup|callback
+    scope       VARCHAR(16) DEFAULT 'tenant',                  -- system(系统预置) | tenant(租户自建)
     sort_order  INTEGER DEFAULT 100,
     enabled     BOOLEAN DEFAULT TRUE,
     remark      TEXT,
+    created_by  VARCHAR(64),
     created_at  TIMESTAMPTZ DEFAULT NOW(),
     updated_at  TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_biz_types_tenant ON biz_types(tenant_id, level, sort_order);
+CREATE INDEX IF NOT EXISTS idx_biz_types_path   ON biz_types(tenant_id, path);
 -- 同一上级下名称唯一（大类 parent_id 为空，用 '' 占位避免 NULL 让唯一约束失效）
 CREATE UNIQUE INDEX IF NOT EXISTS uq_biz_types_name ON biz_types(tenant_id, COALESCE(parent_id, ''), name);
+-- 编码唯一：细分编码是场景引用/统计的稳定锚点，老库存量重复编码不能阻塞启动，失败只告警
+DO $$
+BEGIN
+    BEGIN
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_biz_types_code ON biz_types(tenant_id, code) WHERE code IS NOT NULL;
+    EXCEPTION WHEN OTHERS THEN
+        RAISE NOTICE 'biz_types code index skipped (duplicate codes exist?): %', SQLERRM;
+    END;
+END $$;
+
+-- 系统种子版本表：保证「补种子数据」只跑一次，不会把用户删掉的内置类型反复加回来
+CREATE TABLE IF NOT EXISTS seed_state (
+    seed_key    VARCHAR(64) PRIMARY KEY,
+    version     INTEGER NOT NULL DEFAULT 0,
+    updated_at  TIMESTAMPTZ DEFAULT NOW()
+);
 
 -- 注意：flow_nodes 表在第 10b 节（话术编排）定义，不要重复定义
 
@@ -1643,6 +1694,44 @@ CREATE TABLE IF NOT EXISTS flow_node_keys (
 );
 CREATE INDEX IF NOT EXISTS idx_flow_keys_node ON flow_node_keys(node_id);
 
+-- 10d. AI 话术生成器（AI话术生成器设计.md §7.2 / §10）
+--   llm_profiles        — 生成器可用的模型配置（OpenAI 兼容网关；api_key 只存 AES-GCM 密文）
+--   llm_generation_logs — 生成审计（谁、用哪个模型、耗时、校验结果、是否落库）
+CREATE TABLE IF NOT EXISTS llm_profiles (
+    profile_id     BIGSERIAL PRIMARY KEY,
+    tenant_id      VARCHAR(64)  NOT NULL,
+    name           VARCHAR(64)  NOT NULL,                      -- 显示名：DeepSeek 主力
+    provider       VARCHAR(24)  NOT NULL DEFAULT 'openai_compat', -- deepseek | qwen | openai_compat
+    endpoint       VARCHAR(256) NOT NULL,                      -- 完整 chat completions URL
+    model          VARCHAR(64)  NOT NULL,                      -- deepseek-chat / qwen-plus ...
+    api_key_enc    BYTEA        NOT NULL DEFAULT ''::bytea,     -- AES-256-GCM 密文（nonce||ct）
+    api_key_hint   VARCHAR(16)  NOT NULL DEFAULT '',            -- 后 4 位，用于展示 sk-****abcd
+    temperature    NUMERIC(3,2) NOT NULL DEFAULT 0.30,
+    max_tokens     INTEGER      NOT NULL DEFAULT 4096,
+    enabled        BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_profiles_tenant ON llm_profiles(tenant_id, enabled);
+
+CREATE TABLE IF NOT EXISTS llm_generation_logs (
+    log_id       BIGSERIAL PRIMARY KEY,
+    tenant_id    VARCHAR(64) NOT NULL,
+    operator     VARCHAR(64) NOT NULL DEFAULT '',               -- 操作人（claims.username）
+    profile_id   BIGINT      NOT NULL DEFAULT 0,
+    outline_hash VARCHAR(64) NOT NULL DEFAULT '',               -- sha256(大纲)：同大纲可复用/比对
+    node_count   INTEGER     NOT NULL DEFAULT 0,
+    cost_ms      INTEGER     NOT NULL DEFAULT 0,
+    error_count  INTEGER     NOT NULL DEFAULT 0,
+    warn_count   INTEGER     NOT NULL DEFAULT 0,
+    applied      BOOLEAN     NOT NULL DEFAULT FALSE,            -- 是否已落库为 draft
+    scenario_id  VARCHAR(64) NOT NULL DEFAULT '',
+    detail       TEXT        NOT NULL DEFAULT '',               -- 失败原因 / 修复轮次等
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_llm_gen_logs_tenant ON llm_generation_logs(tenant_id, created_at DESC);
+
 
 -- =====================================================================
 -- 10c. 呼入路由（M3）— 与 NSBC dialplan rule 双向关联
@@ -1798,5 +1887,6 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_flow_templates_updated_at')     THEN CREATE TRIGGER trg_flow_templates_updated_at     BEFORE UPDATE ON flow_templates     FOR EACH ROW EXECUTE FUNCTION touch_updated_at(); END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_flow_nodes_updated_at')         THEN CREATE TRIGGER trg_flow_nodes_updated_at         BEFORE UPDATE ON flow_nodes         FOR EACH ROW EXECUTE FUNCTION touch_updated_at(); END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_route_rules_updated_at')        THEN CREATE TRIGGER trg_route_rules_updated_at        BEFORE UPDATE ON route_rules        FOR EACH ROW EXECUTE FUNCTION touch_updated_at(); END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_llm_profiles_updated_at')       THEN CREATE TRIGGER trg_llm_profiles_updated_at       BEFORE UPDATE ON llm_profiles       FOR EACH ROW EXECUTE FUNCTION touch_updated_at(); END IF;
 END $$;
 `

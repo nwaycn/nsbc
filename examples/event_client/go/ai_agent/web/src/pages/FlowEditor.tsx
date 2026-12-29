@@ -43,10 +43,11 @@ import {
   PlusOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
+  RobotOutlined,
   SaveOutlined,
   SettingOutlined,
 } from '@ant-design/icons'
-import { api, getToken, qs, tenantBase } from '../lib/api'
+import { api, getToken, qs, streamSSE, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
 import { useSearchParams } from 'react-router-dom'
@@ -171,6 +172,29 @@ interface ValError {
   code: string
   node_key?: string
   message: string
+}
+
+/** AI 调整：单个节点的改动方案 */
+interface AiAdjustChange {
+  node_key: string
+  op: 'rewrite' | 'add' | 'remove' | 'keep' | string
+  reason?: string
+}
+
+/** AI 调整：SSE 进度事件 */
+interface AiAdjustStage {
+  stage: string
+  done: number
+  total: number
+  message: string
+}
+
+/** AI 调整：可选模型 */
+interface AiLlmProfile {
+  profile_id: number
+  name: string
+  model: string
+  enabled?: boolean
 }
 
 /** 对话模拟响应 */
@@ -637,6 +661,22 @@ export default function FlowEditor() {
   const [simNodeKey, setSimNodeKey] = useState('')
   const [simBusy, setSimBusy] = useState(false)
 
+  // ===== AI 调整（基于当前已保存的话术按指令改写）=====
+  const [aiOpen, setAiOpen] = useState(false)
+  const [aiInstruction, setAiInstruction] = useState('')
+  const [aiScope, setAiScope] = useState<'all' | 'nodes'>('all')
+  const [aiNodeKeys, setAiNodeKeys] = useState<string[]>([])
+  const [aiKeepStructure, setAiKeepStructure] = useState(false)
+  const [aiProfiles, setAiProfiles] = useState<AiLlmProfile[]>([])
+  const [aiProfileId, setAiProfileId] = useState<number | undefined>(undefined)
+  const [aiBusy, setAiBusy] = useState(false)
+  const [aiStage, setAiStage] = useState<AiAdjustStage | null>(null)
+  const [aiSummary, setAiSummary] = useState('')
+  const [aiChanges, setAiChanges] = useState<AiAdjustChange[]>([])
+  const [aiResult, setAiResult] = useState<FlowTree | null>(null)
+  const [aiErrors, setAiErrors] = useState<ValError[]>([])
+  const [aiIssues, setAiIssues] = useState<{ code: string; node_key?: string; message: string }[]>([])
+
   // 画布拖拽
   const canvasRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<{ index: number; dx: number; dy: number } | null>(null)
@@ -1101,6 +1141,118 @@ export default function FlowEditor() {
     } catch (e: unknown) {
       message.error(`发布失败：${errText(e)}`)
     }
+  }
+
+  // ===== AI 调整（基于当前话术按指令改写，结果只进编辑器，需人工保存草稿）=====
+  const loadAiProfiles = async () => {
+    if (!tid) return
+    try {
+      const r = await api.get<{ items: AiLlmProfile[] }>(`${tenantBase(tid)}/llm/profiles`)
+      const list = (r.items || []).filter((p) => p.enabled !== false)
+      setAiProfiles(list)
+      if (!aiProfileId && list.length > 0) setAiProfileId(list[0].profile_id)
+    } catch {
+      setAiProfiles([])
+    }
+  }
+
+  const openAiAdjust = () => {
+    if (!tree.template.template_id) {
+      message.warning('请先保存草稿：AI 调整以已保存的话术为基准')
+      return
+    }
+    setAiOpen(true)
+    setAiStage(null)
+    setAiSummary('')
+    setAiChanges([])
+    setAiResult(null)
+    setAiErrors([])
+    setAiNodeKeys([])
+    void loadAiProfiles()
+  }
+
+  const runAiAdjust = async () => {
+    if (!flow || !tid) return
+    const templateId = tree.template.template_id
+    if (!templateId) {
+      message.warning('请先保存草稿')
+      return
+    }
+    if (!aiInstruction.trim()) {
+      message.warning('请填写调整要求')
+      return
+    }
+    if (!aiProfileId) {
+      message.warning('请先选择模型（模型配置页可新增）')
+      return
+    }
+    setAiBusy(true)
+    setAiResult(null)
+    setAiSummary('')
+    setAiChanges([])
+    setAiErrors([])
+    setAiIssues([])
+    setAiStage({ stage: 'analyze', done: 0, total: 1, message: '正在分析现有话术' })
+    try {
+      await streamSSE(
+        `${flow}/adjust`,
+        {
+          template_id: templateId,
+          instruction: aiInstruction.trim(),
+          scope: aiScope,
+          node_keys: aiScope === 'nodes' ? aiNodeKeys : [],
+          keep_structure: aiKeepStructure,
+          llm_profile_id: aiProfileId,
+          temperature: 0,
+        },
+        (ev) => {
+          let data: Record<string, unknown> = {}
+          try {
+            data = ev.data ? (JSON.parse(ev.data) as Record<string, unknown>) : {}
+          } catch {
+            return
+          }
+          if (ev.event === 'stage') {
+            setAiStage(data as unknown as AiAdjustStage)
+          } else if (ev.event === 'plan') {
+            setAiSummary(String(data.summary || ''))
+            setAiChanges((data.changes as AiAdjustChange[]) || [])
+          } else if (ev.event === 'tree') {
+            setAiResult(normalizeTree(data as unknown as FlowTree))
+          } else if (ev.event === 'done') {
+            setAiSummary(String(data.summary || ''))
+            setAiChanges((data.changes as AiAdjustChange[]) || [])
+            setAiIssues((data.issues as { code: string; node_key?: string; message: string }[]) || [])
+          } else if (ev.event === 'error') {
+            setAiErrors([{ level: 'ERROR', code: 'AI', message: String(data.message || 'AI 调整失败') }])
+          }
+        },
+      )
+    } catch (e: unknown) {
+      message.error(`AI 调整失败：${errText(e)}`)
+    } finally {
+      setAiBusy(false)
+      setAiStage(null)
+    }
+  }
+
+  const applyAiResult = () => {
+    if (!aiResult) return
+    setTree(aiResult)
+    setDirty(true)
+    setValErrors([])
+    setAiOpen(false)
+    message.success('已应用到编辑器，确认无误后点「保存草稿」生效')
+  }
+
+  /** 取节点当前的台词（用于改动预览） */
+  const aiTextOf = (key: string): string => {
+    const src = aiResult || tree
+    const n = src.nodes.find((x) => x.node_key === key)
+    return (n?.contents || [])
+      .filter((c) => c.ctype === 'tts_text')
+      .map((c) => c.text)
+      .join(' / ')
   }
 
   // ===== 对话模拟器 =====
@@ -2374,6 +2526,11 @@ export default function FlowEditor() {
           <Button size="small" icon={<CheckCircleOutlined />} onClick={() => void validateTree()}>
             校验
           </Button>
+          <Tooltip title="基于当前已保存的话术，按你的要求做改写/增删节点">
+            <Button size="small" icon={<RobotOutlined />} onClick={openAiAdjust}>
+              AI 调整
+            </Button>
+          </Tooltip>
           <Button size="small" type="primary" ghost icon={<PlayCircleOutlined />} onClick={() => void openSim()}>
             试运行
           </Button>
@@ -3675,6 +3832,132 @@ export default function FlowEditor() {
           </div>
         ) : null}
       </Modal>
+
+      {/* AI 调整：基于当前已保存的话术按指令改写 */}
+      <Drawer
+        title="AI 调整话术"
+        open={aiOpen}
+        onClose={() => setAiOpen(false)}
+        width={680}
+        footer={
+          <Space>
+            <Button onClick={() => setAiOpen(false)}>关闭</Button>
+            <Button type="primary" loading={aiBusy} onClick={() => void runAiAdjust()}>
+              开始调整
+            </Button>
+            <Button type="primary" ghost disabled={!aiResult} onClick={applyAiResult}>
+              应用到编辑器
+            </Button>
+          </Space>
+        }
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Alert
+            type="info"
+            showIcon
+            message="以「已保存」的话术为基准，只改你要求的节点；结果先回到编辑器，确认后再保存草稿。"
+          />
+          <div>
+            <div style={{ fontSize: 12, color: '#64748b', marginBottom: 4 }}>调整要求</div>
+            <Input.TextArea
+              rows={4}
+              value={aiInstruction}
+              onChange={(e) => setAiInstruction(e.target.value)}
+              placeholder="例如：整体语气更亲切、少用书面语；价格异议多给一轮挽留；新增一个转人工节点"
+            />
+          </div>
+          <Space wrap>
+            <Radio.Group value={aiScope} onChange={(e) => setAiScope(e.target.value as 'all' | 'nodes')}>
+              <Radio value="all">整篇调整</Radio>
+              <Radio value="nodes">只调指定节点</Radio>
+            </Radio.Group>
+            {aiScope === 'nodes' ? (
+              <Select
+                mode="multiple"
+                style={{ minWidth: 280 }}
+                placeholder="选择要调整的节点"
+                value={aiNodeKeys}
+                onChange={(v: string[]) => setAiNodeKeys(v)}
+                options={tree.nodes
+                  .filter((n) => !n.inherited)
+                  .map((n) => ({ value: n.node_key, label: `${n.node_key} · ${n.name || ''}` }))}
+              />
+            ) : null}
+          </Space>
+          <Space wrap>
+            <span style={{ fontSize: 12, color: '#64748b' }}>结构</span>
+            <Switch
+              checked={aiKeepStructure}
+              onChange={setAiKeepStructure}
+              checkedChildren="只改台词"
+              unCheckedChildren="允许增删节点"
+            />
+            <span style={{ fontSize: 12, color: '#64748b', marginLeft: 8 }}>模型</span>
+            <Select
+              style={{ minWidth: 220 }}
+              placeholder="选择模型"
+              value={aiProfileId}
+              onChange={(v: number) => setAiProfileId(v)}
+              options={aiProfiles.map((p) => ({ value: p.profile_id, label: `${p.name}（${p.model}）` }))}
+            />
+          </Space>
+          {aiStage ? <Alert type="info" showIcon message={aiStage.message} /> : null}
+          {aiErrors.length > 0 ? <Alert type="error" showIcon message={aiErrors[0].message} /> : null}
+          {aiIssues.length > 0 ? (
+            <Alert
+              type="warning"
+              showIcon
+              message={`调整结果还有 ${aiIssues.length} 处校验提醒，建议应用后手工确认`}
+              description={aiIssues.slice(0, 3).map((i) => `${i.node_key || '全局'}：${i.message}`).join('；')}
+            />
+          ) : null}
+          {aiSummary ? (
+            <div>
+              <Tag color="blue">调整摘要</Tag>
+              <span style={{ marginLeft: 6 }}>{aiSummary}</span>
+            </div>
+          ) : null}
+          {aiChanges.filter((c) => c.op !== 'keep').length > 0 ? (
+            <Table<AiAdjustChange>
+              size="small"
+              rowKey="node_key"
+              pagination={false}
+              dataSource={aiChanges.filter((c) => c.op !== 'keep')}
+              columns={[
+                { title: '节点', dataIndex: 'node_key', width: 150 },
+                {
+                  title: '动作',
+                  dataIndex: 'op',
+                  width: 80,
+                  render: (v: string) => (
+                    <Tag color={v === 'add' ? 'green' : v === 'remove' ? 'red' : 'orange'}>
+                      {v === 'add' ? '新增' : v === 'remove' ? '删除' : v === 'rewrite' ? '改写' : v}
+                    </Tag>
+                  ),
+                },
+                {
+                  title: '说明 / 新台词',
+                  render: (_: unknown, row: AiAdjustChange) => (
+                    <div style={{ fontSize: 12 }}>
+                      <div style={{ color: '#64748b' }}>{row.reason || '—'}</div>
+                      {row.op !== 'remove' && aiResult ? (
+                        <div style={{ color: '#1f2937' }}>{aiTextOf(row.node_key).slice(0, 120) || '（未返回台词）'}</div>
+                      ) : null}
+                    </div>
+                  ),
+                },
+              ]}
+            />
+          ) : null}
+          {aiResult ? (
+            <Alert
+              type="success"
+              showIcon
+              message={`已生成调整结果：${aiResult.nodes.length} 个节点，点「应用到编辑器」查看并保存草稿`}
+            />
+          ) : null}
+        </Space>
+      </Drawer>
 
       {/* 对话模拟器 */}
       <Drawer

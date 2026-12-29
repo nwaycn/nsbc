@@ -11,6 +11,7 @@ import {
   Form,
   Input,
   InputNumber,
+  Progress,
   Row,
   Select,
   Space,
@@ -18,21 +19,26 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
+  Tree,
+  Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
+import type { DataNode } from 'antd/es/tree'
 import {
   DeleteOutlined,
   EditOutlined,
   PlusOutlined,
   ReloadOutlined,
+  RobotOutlined,
   SaveOutlined,
   SearchOutlined,
   ApartmentOutlined,
   BookOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons'
-import { Link } from 'react-router-dom'
-import { api, dbBase, qs } from '../lib/api'
+import { Link, useNavigate } from 'react-router-dom'
+import { api, dbBase, qs, streamSSE, tenantBase } from '../lib/api'
 import { useTenantId } from '../lib/auth'
 import type { PageResult } from '../lib/types'
 
@@ -128,6 +134,74 @@ const MODE_OPTIONS: Option[] = [
   { value: 'two_way', label: '双向' },
 ]
 
+// ===== AI 话术生成器（AI话术生成器设计.md §4 / §8） =====
+
+/** 模型配置（GET /llm/profiles 脱敏返回） */
+interface LlmProfileOption {
+  profile_id: number
+  name: string
+  model: string
+  provider: string
+  enabled: boolean
+}
+
+/** AI 参数表单（不入 scenarios 表，只作为生成入参） */
+interface AiForm {
+  outline: string
+  preset: string
+  constraints?: string
+  llm_profile_id: number
+  temperature: number
+  max_nodes: number
+  /** 不匹配 / 静音各生成几条候选（运行时随机选一条） */
+  fallback_count: number
+  /** 是否生成全局兜底节点（不匹配 / 静音） */
+  ensure_fallback: boolean
+}
+
+/** 生成进度（SSE stage 事件） */
+interface AiStage {
+  stage: string
+  done: number
+  total: number
+  message: string
+}
+
+/** 生成结果的节点（FlowTemplateTree.nodes 子集） */
+interface GenNode {
+  node_key: string
+  name: string
+  description?: string
+  contents?: { ctype: string; text: string }[]
+  keys?: { match_re: string; goto_key: string; weight?: number }[]
+  action_json?: Record<string, unknown>
+}
+
+interface GenTree {
+  template?: {
+    entry_node?: string
+    /** 全局兜底：不匹配 / 静音候选节点（单条字符串或多条数组） */
+    globals_json?: { mismatch?: string | string[]; silence?: string | string[] }
+  }
+  nodes: GenNode[]
+}
+
+/** 约束预设（与后端 presetOf 对应） */
+const PRESET_OPTIONS = [
+  { value: 'education_invite', label: '教育邀约标准（推荐）' },
+  { value: 'finance', label: '金融分期 / 续保' },
+  { value: 'medical', label: '体检 / 门诊预约' },
+  { value: 'custom', label: '通用外呼（仅用大纲）' },
+]
+
+const AI_STAGE_LABEL: Record<string, string> = {
+  outline: '结构大纲',
+  fill: '台词填充',
+  fallback: '全局兜底',
+  repair: '自动修复',
+  generate: '生成',
+}
+
 function labelOf(options: Option[], value?: string | null): string {
   if (!value) return '—'
   return options.find((o) => o.value === value)?.label || value
@@ -137,6 +211,16 @@ function fmtTime(value?: string | null): string {
   if (!value) return '—'
   const d = new Date(value)
   return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('zh-CN', { hour12: false })
+}
+
+/**
+ * 列表里的长文本截断：压平换行 → 超过 n 个字用 … 代替。
+ * 只用于列表展示，编辑表单里仍是完整内容。
+ */
+function ellipsisText(text?: string | null, n = 40): string {
+  const s = (text || '').replace(/\s+/g, ' ').trim()
+  if (!s) return '—'
+  return s.length > n ? `${s.slice(0, n)}…` : s
 }
 
 /** scenarios.skills 是 JSONB 数组，历史数据可能是字符串数组或对象数组 */
@@ -216,8 +300,9 @@ export default function Scenes() {
     if (!base) return
     const [skills, bizTypes, kbs] = await Promise.all([
       api.get<PageResult<SkillRow>>(`${base}/skills${qs({ page: 1, page_size: 200 })}`).catch(() => null),
+      // 业务类型走专用接口（带治理字段与引用计数），与业务类型管理页同源
       api
-        .get<PageResult<BizTypeRow>>(`${base}/biz-types${qs({ page: 1, page_size: 200, order_by: 'sort_order ASC' })}`)
+        .get<{ items: BizTypeRow[] }>(`${tenantBase(tenantId)}/biz-types`)
         .catch(() => null),
       api.get<PageResult<KbRow>>(`${base}/knowledge-bases${qs({ page: 1, page_size: 200 })}`).catch(() => null),
     ])
@@ -226,11 +311,237 @@ export default function Scenes() {
     )
     setBizTypeRows((bizTypes?.items || []).filter((b) => b.enabled !== false))
     setKbOptions((kbs?.items || []).map((k) => ({ value: k.kb_id, label: k.name || k.kb_id })))
-  }, [base])
+  }, [base, tenantId])
 
   useEffect(() => {
     void loadRefs()
   }, [loadRefs])
+
+  // ===== AI 话术生成（新建/编辑抽屉内的「AI 自动生成」Tab） =====
+  const navigate = useNavigate()
+  const [aiForm] = Form.useForm<AiForm>()
+  const [aiProfiles, setAiProfiles] = useState<LlmProfileOption[]>([])
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiStage, setAiStage] = useState<AiStage | null>(null)
+  const [aiTree, setAiTree] = useState<GenTree | null>(null)
+  const [aiLogId, setAiLogId] = useState(0)
+  const [aiSaveBusy, setAiSaveBusy] = useState(false)
+
+  // 抽屉头部展示的场景元数据（AI 生成 prompt 的输入）
+  const aiDisplayName = Form.useWatch('display_name', form)
+  const aiKind = Form.useWatch('kind', form)
+  const aiMode = Form.useWatch('mode', form)
+  const aiBizCategory = Form.useWatch('biz_category', form)
+  const aiBizGrade = Form.useWatch('biz_grade', form)
+
+  const loadAiProfiles = useCallback(async () => {
+    if (!tenantId) return
+    try {
+      const res = await api.get<{ items: LlmProfileOption[] }>(`${tenantBase(tenantId)}/llm/profiles`)
+      setAiProfiles((res.items || []).filter((p) => p.enabled !== false))
+    } catch {
+      setAiProfiles([])
+    }
+  }, [tenantId])
+
+  useEffect(() => {
+    void loadAiProfiles()
+  }, [loadAiProfiles])
+
+  /** 组装生成/落库用的场景元数据 */
+  const sceneMeta = () => {
+    const v = form.getFieldsValue()
+    return {
+      display_name: (v.display_name || '').trim(),
+      name: (v.name || '').trim(),
+      description: v.description || '',
+      kind: v.kind || 'telemarketing',
+      mode: v.mode || 'outbound',
+      biz_category: v.biz_category || '',
+      biz_grade: v.biz_grade || '',
+      greeting: v.greeting || '',
+    }
+  }
+
+  /** SSE 生成话术树 */
+  const generateAiFlow = async () => {
+    if (!tenantId) return
+    let ai: AiForm
+    try {
+      ai = await aiForm.validateFields()
+    } catch {
+      return
+    }
+    const meta = sceneMeta()
+    if (!meta.display_name) {
+      setActiveTab('basic')
+      message.warning('请先在「基本设置」填写场景名称')
+      return
+    }
+    setAiLoading(true)
+    setAiTree(null)
+    setAiLogId(0)
+    setAiStage({ stage: 'outline', done: 0, total: 1, message: '正在生成结构大纲' })
+    try {
+      await streamSSE(
+        `${tenantBase(tenantId)}/flow/generate`,
+        {
+          scene: meta,
+          outline: ai.outline,
+          preset: ai.preset,
+          constraints: ai.constraints || '',
+          llm_profile_id: ai.llm_profile_id,
+          temperature: ai.temperature,
+          max_nodes: ai.max_nodes,
+          fallback_count: ai.fallback_count || 3,
+          no_fallback: ai.ensure_fallback === false,
+        },
+        (ev) => {
+          let data: Record<string, unknown> = {}
+          try {
+            data = ev.data ? (JSON.parse(ev.data) as Record<string, unknown>) : {}
+          } catch {
+            return
+          }
+          if (ev.event === 'stage') {
+            setAiStage({
+              stage: String(data.stage || ''),
+              done: Number(data.done || 0),
+              total: Number(data.total || 0),
+              message: String(data.message || ''),
+            })
+          } else if (ev.event === 'outline') {
+            const nodes = Array.isArray(data.nodes) ? data.nodes.length : 0
+            setAiStage((prev) => (prev ? { ...prev, message: `结构大纲完成：${nodes} 个节点` } : prev))
+          } else if (ev.event === 'tree') {
+            const tree = data as unknown as GenTree
+            setAiTree(tree)
+            setAiStage((prev) => (prev ? { ...prev, message: `已生成 ${tree.nodes?.length || 0} 个节点，正在校验…` } : prev))
+          } else if (ev.event === 'done') {
+            setAiLogId(Number(data.log_id || 0))
+            message.success(
+              `生成完成：${data.nodes ?? 0} 个节点，${data.warnings ?? 0} 条提醒，耗时 ${Math.round(
+                Number(data.cost_ms || 0) / 1000,
+              )}s`,
+            )
+          } else if (ev.event === 'error') {
+            message.error(String(data.message || '生成失败'))
+          }
+        },
+      )
+    } catch (e) {
+      message.error((e as Error).message || '生成失败')
+    } finally {
+      setAiLoading(false)
+      setAiStage(null)
+    }
+  }
+
+  /** 落库为 draft：创建/绑定话术模板 + 场景，跳转编排 */
+  const saveAiDraft = async () => {
+    if (!tenantId || !aiTree) return
+    setAiSaveBusy(true)
+    try {
+      const meta = sceneMeta()
+      const res = await api.post<{ scenario_id: string; template_id: number; nodes: number }>(
+        `${tenantBase(tenantId)}/flow/generate/apply`,
+        {
+          scenario_id: editing?.scenario_id || '',
+          scene: meta,
+          tree: aiTree,
+          llm_profile_id: aiForm.getFieldValue('llm_profile_id') || 0,
+          log_id: aiLogId,
+        },
+      )
+      if (editing) {
+        // 已有场景：同步本次在「基本设置」里改动的字段（apply 只回填绑定）
+        await api
+          .patch(`${base}/scenarios/${encodeURIComponent(editing.scenario_id)}`, {
+            display_name: meta.display_name,
+            description: meta.description,
+            kind: meta.kind,
+            mode: meta.mode,
+            biz_category: meta.biz_category || null,
+            biz_grade: meta.biz_grade || null,
+          })
+          .catch(() => message.warning('话术已保存，但场景基础字段同步失败，请回「基本设置」再保存一次'))
+      }
+      message.success('已保存为草稿（未发布），正在打开话术编排…')
+      setOpen(false)
+      navigate(`/flow-editor?scenario=${encodeURIComponent(res.scenario_id)}`)
+    } catch (e) {
+      message.error((e as Error).message || '保存失败')
+    } finally {
+      setAiSaveBusy(false)
+    }
+  }
+
+  /** 预览树：按 keys.goto_key 展开（带环检测，避免话术自环无限递归） */
+  const aiTreeData = useMemo<DataNode[]>(() => {
+    if (!aiTree) return []
+    const byKey = new Map<string, GenNode>()
+    aiTree.nodes.forEach((n) => byKey.set(n.node_key, n))
+    const build = (key: string, path: string, depth: number): DataNode | null => {
+      const n = byKey.get(key)
+      if (!n || depth > 12) return null
+      const children: DataNode[] = []
+      const seen = new Set<string>()
+      ;(n.keys || []).forEach((k) => {
+        if (!k.goto_key || seen.has(k.goto_key) || path.includes(`|${k.goto_key}|`)) return
+        seen.add(k.goto_key)
+        const child = build(k.goto_key, `${path}${k.goto_key}|`, depth + 1)
+        if (child) children.push(child)
+      })
+      const text = (n.contents || [])
+        .filter((c) => c.ctype === 'tts_text')
+        .map((c) => c.text)
+        .join('。')
+      const action = n.action_json && typeof n.action_json.type === 'string' ? String(n.action_json.type) : ''
+      return {
+        key: `${path}${key}`,
+        title: (
+          <div style={{ padding: '2px 0' }}>
+            <Space size={6} wrap>
+              <span style={{ fontWeight: 600 }}>{n.name || n.node_key}</span>
+              <span className="mono muted">{n.node_key}</span>
+              {action ? <Tag color={action === 'hangup' ? 'default' : 'orange'}>{action}</Tag> : null}
+              <Tag color="blue">关键词 {(n.keys || []).length}</Tag>
+            </Space>
+            <div className="muted" style={{ fontSize: 12 }}>
+              {text.length > 70 ? `${text.slice(0, 70)}…` : text || '（无台词）'}
+            </div>
+          </div>
+        ),
+        children,
+      }
+    }
+    const entry = aiTree.template?.entry_node || 'node_0'
+    const root = build(entry, '|', 0)
+    return root ? [root] : []
+  }, [aiTree])
+
+  const aiPercent = aiStage
+    ? aiStage.total > 0
+      ? Math.min(100, Math.round((aiStage.done / aiStage.total) * 100))
+      : 0
+    : 0
+
+  /** 全局兜底节点（不匹配 / 静音，运行时随机选一条播放）——不在主流程分支上，预览单独列出 */
+  const aiFallback = useMemo(() => {
+    const g = aiTree?.template?.globals_json
+    const pick = (v?: string | string[]) => (Array.isArray(v) ? v : v ? [v] : [])
+    const byKey = new Map<string, GenNode>((aiTree?.nodes || []).map((n) => [n.node_key, n]))
+    const mk = (keys: string[]) =>
+      keys.map((k) => {
+        const n = byKey.get(k)
+        const text = (n?.contents || [])
+          .filter((c) => c.ctype === 'tts_text')
+          .map((c) => c.text)
+          .join('。')
+        return { key: k, text }
+      })
+    return { mismatch: mk(pick(g?.mismatch)), silence: mk(pick(g?.silence)) }
+  }, [aiTree])
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -287,6 +598,12 @@ export default function Scenes() {
       safety_config_text: '',
       version: 1,
     })
+    // AI 面板复位（避免上一轮生成结果串场），并刷新可用模型列表
+    aiForm.resetFields()
+    setAiTree(null)
+    setAiLogId(0)
+    setAiStage(null)
+    void loadAiProfiles()
     setActiveTab('basic')
     setOpen(true)
   }
@@ -315,6 +632,11 @@ export default function Scenes() {
         row.safety_config && Object.keys(row.safety_config).length ? JSON.stringify(row.safety_config, null, 2) : '',
       version: row.version ?? 1,
     })
+    aiForm.resetFields()
+    setAiTree(null)
+    setAiLogId(0)
+    setAiStage(null)
+    void loadAiProfiles()
     setActiveTab('basic')
     setOpen(true)
   }
@@ -416,7 +738,11 @@ export default function Scenes() {
       render: (_: unknown, row) => (
         <div>
           <div style={{ fontWeight: 600 }}>{row.display_name || row.name}</div>
-          <div className="muted">{row.description || '—'}</div>
+          <Tooltip title={row.description || '—'} placement="topLeft">
+            <div className="muted" style={{ maxWidth: 360, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {ellipsisText(row.description, 40)}
+            </div>
+          </Tooltip>
         </div>
       ),
     },
@@ -621,6 +947,223 @@ export default function Scenes() {
             activeKey={activeTab}
             onChange={setActiveTab}
             items={[
+              {
+                key: 'ai',
+                label: (
+                  <span>
+                    <RobotOutlined /> AI 自动生成
+                  </span>
+                ),
+                forceRender: true,
+                children: (
+                  <>
+                    <Alert
+                      type="info"
+                      showIcon
+                      style={{ marginBottom: 12 }}
+                      message="AI 按需求大纲生成整棵话术树，结果一律保存为草稿，需人工复核后再发布"
+                      description={
+                        <Space size={6} wrap>
+                          <span>场景：{aiDisplayName || '（未填写）'}</span>
+                          <Tag color="blue">{labelOf(KIND_OPTIONS, aiKind)}</Tag>
+                          <Tag>{labelOf(MODE_OPTIONS, aiMode)}</Tag>
+                          {aiBizCategory ? <Tag color="geekblue">{aiBizCategory}</Tag> : null}
+                          {aiBizGrade ? <Tag color="purple">{aiBizGrade}</Tag> : null}
+                          <Button type="link" size="small" onClick={() => setActiveTab('basic')}>
+                            去修改基本设置
+                          </Button>
+                        </Space>
+                      }
+                    />
+
+                    <Form
+                      form={aiForm}
+                      layout="vertical"
+                      size="small"
+                      // 外层已有 <form>（场景表单），这里只借 Form 的字段上下文，不再渲染 form 元素
+                      component={false}
+                      initialValues={{
+                        preset: 'education_invite',
+                        temperature: 0.3,
+                        max_nodes: 30,
+                        fallback_count: 3,
+                        ensure_fallback: true,
+                      }}
+                    >
+                      <Form.Item
+                        name="outline"
+                        label="需求大纲（建议用一、二、三、四编号）"
+                        rules={[{ required: true, message: '请填写需求大纲' }]}
+                        extra="一行一个环节，AI 会据此拆出节点与分支；越具体，生成越贴合业务"
+                      >
+                        <Input.TextArea
+                          rows={6}
+                          placeholder={
+                            '一、开场自报家门，说明是XX教育课程中心\n二、了解孩子年级与家长关注点\n三、介绍课程与价格，处理嫌贵异议\n四、邀约到店试听，确认时间并收尾'
+                          }
+                        />
+                      </Form.Item>
+
+                      <Row gutter={12}>
+                        <Col span={9}>
+                          <Form.Item name="preset" label="约束预设">
+                            <Select options={PRESET_OPTIONS} />
+                          </Form.Item>
+                        </Col>
+                        <Col span={15}>
+                          <Form.Item
+                            name="constraints"
+                            label="自定义约束（可空）"
+                            extra="例如：不要提具体折扣数字 / 必须转人工"
+                          >
+                            <Input maxLength={500} placeholder="补充约束，会追加到预设约束之后" />
+                          </Form.Item>
+                        </Col>
+                      </Row>
+
+                      <Row gutter={12}>
+                        <Col span={24}>
+                          <Form.Item
+                            name="llm_profile_id"
+                            label="模型"
+                            rules={[{ required: true, message: '请选择模型配置' }]}
+                            extra={aiProfiles.length === 0 ? '暂无可用模型，请先到「模型配置」添加' : undefined}
+                          >
+                            <Select
+                              placeholder="选择模型配置"
+                              options={aiProfiles.map((p) => ({
+                                value: p.profile_id,
+                                label: `${p.name} · ${p.model}`,
+                              }))}
+                              notFoundContent="暂无可用模型"
+                            />
+                          </Form.Item>
+                        </Col>
+                      </Row>
+
+                      <Row gutter={12}>
+                        <Col span={7}>
+                          <Form.Item name="max_nodes" label="节点上限">
+                            <InputNumber min={5} max={80} style={{ width: '100%' }} />
+                          </Form.Item>
+                        </Col>
+                        <Col span={7}>
+                          <Form.Item name="temperature" label="温度" extra="话术建议 0.2–0.4">
+                            <InputNumber min={0} max={1.5} step={0.1} style={{ width: '100%' }} />
+                          </Form.Item>
+                        </Col>
+                        <Col span={10}>
+                          <Form.Item
+                            name="ensure_fallback"
+                            label="全局兜底（不匹配 / 静音）"
+                            valuePropName="checked"
+                            extra="开启后会生成「不匹配」「静音」两组应答节点，写入全局兜底"
+                          >
+                            <Switch checkedChildren="生成" unCheckedChildren="不生成" />
+                          </Form.Item>
+                        </Col>
+                      </Row>
+
+                      <Row gutter={12}>
+                        <Col span={7}>
+                          <Form.Item
+                            name="fallback_count"
+                            label="兜底候选条数"
+                            extra="每种各生成几条，实际通话随机选一条"
+                          >
+                            <InputNumber min={2} max={5} style={{ width: '100%' }} addonAfter="条" />
+                          </Form.Item>
+                        </Col>
+                        <Col span={17}>
+                          <Alert
+                            type="info"
+                            showIcon
+                            style={{ marginTop: 4 }}
+                            message="教育邀约默认规则：逐级递进、禁止死节点、每级只推进一小步；不匹配 / 静音由全局兜底多条随机播放。"
+                          />
+                        </Col>
+                      </Row>
+
+                      <Space wrap>
+                        <Button
+                          type="primary"
+                          icon={<ThunderboltOutlined />}
+                          loading={aiLoading}
+                          disabled={aiProfiles.length === 0}
+                          onClick={() => void generateAiFlow()}
+                        >
+                          {aiTree ? '重新生成' : '生成话术'}
+                        </Button>
+                        <Link to="/llm-profiles">
+                          <Button type="link" size="small">
+                            管理模型
+                          </Button>
+                        </Link>
+                        <Button
+                          type="primary"
+                          ghost
+                          icon={<SaveOutlined />}
+                          disabled={!aiTree}
+                          loading={aiSaveBusy}
+                          onClick={() => void saveAiDraft()}
+                        >
+                          保存为草稿并打开编排
+                        </Button>
+                      </Space>
+                    </Form>
+
+                    {aiStage && (
+                      <div style={{ marginTop: 12 }}>
+                        <Progress percent={aiPercent} size="small" status="active" />
+                        <div className="muted" style={{ marginTop: 4 }}>
+                          {AI_STAGE_LABEL[aiStage.stage] || aiStage.stage}：{aiStage.message}
+                        </div>
+                      </div>
+                    )}
+
+                    {aiTree && (
+                      <div style={{ marginTop: 16 }}>
+                        <Typography.Text strong>
+                          生成预览（{aiTree.nodes.length} 个节点，草稿）
+                        </Typography.Text>
+                        <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                          校验通过即可保存；有提醒时可保存后到「话术编排」人工微调。
+                        </div>
+                        <div style={{ maxHeight: 420, overflow: 'auto', border: '1px solid #f0f0f0', borderRadius: 6, padding: 8 }}>
+                          <Tree treeData={aiTreeData} defaultExpandAll showLine />
+                        </div>
+                        {aiFallback.mismatch.length > 0 || aiFallback.silence.length > 0 ? (
+                          <div style={{ marginTop: 12 }}>
+                            <Typography.Text strong>全局兜底节点（运行时随机选一条播放）</Typography.Text>
+                            <div style={{ marginTop: 6 }}>
+                              {aiFallback.mismatch.length > 0 ? (
+                                <div style={{ marginBottom: 6 }}>
+                                  <Tag color="orange">不匹配 · {aiFallback.mismatch.length} 条</Tag>
+                                  {aiFallback.mismatch.map((x) => (
+                                    <div key={x.key} className="muted" style={{ fontSize: 12 }}>
+                                      {x.key}：{x.text || '（无台词）'}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : null}
+                              {aiFallback.silence.length > 0 ? (
+                                <div>
+                                  <Tag color="blue">静音 · {aiFallback.silence.length} 条</Tag>
+                                  {aiFallback.silence.map((x) => (
+                                    <div key={x.key} className="muted" style={{ fontSize: 12 }}>
+                                      {x.key}：{x.text || '（无台词）'}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    )}
+                  </>
+                ),
+              },
               {
                 key: 'basic',
                 label: '基本设置',

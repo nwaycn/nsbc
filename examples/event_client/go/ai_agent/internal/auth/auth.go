@@ -159,6 +159,16 @@ func NewAuthService(jwt *JWTManager, repo UserRepo) *AuthService {
 	return &AuthService{jwt: jwt, repo: repo}
 }
 
+// SecretMaterial — JWT 签名密钥原文。
+// 仅供「本地静态加密密钥派生」使用（如 llm_profiles.api_key 的 AES-GCM 主密钥），
+// 不要拿它签/验 token，也不要返回给前端。
+func (s *AuthService) SecretMaterial() []byte {
+	if s == nil || s.jwt == nil {
+		return nil
+	}
+	return s.jwt.secret
+}
+
 // Login — 登录完整流程
 // tenantID 为空 = super_admin 登录（跨租户）；非空 = 租户账号登录（锁定本租户）
 func (s *AuthService) Login(ctx context.Context, tenantID, username, password string) (*LoginResponse, error) {

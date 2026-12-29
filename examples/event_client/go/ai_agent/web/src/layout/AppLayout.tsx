@@ -88,6 +88,8 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     title: '编排与质量',
     items: [
       { key: '/flow-editor', label: '话术编排', icon: <DeploymentUnitOutlined />, minRole: 'operator' },
+      // AI 话术生成器的模型配置（租户级基础配置，不单独占「AI 生成器」一级菜单）
+      { key: '/llm-profiles', label: '模型配置', icon: <ApiOutlined />, minRole: 'tenant_admin' },
       { key: '/observe', label: '对话观察', icon: <AudioOutlined />, minRole: 'viewer' },
       { key: '/safety', label: '质量监控', icon: <SafetyOutlined />, minRole: 'tenant_admin' },
     ],

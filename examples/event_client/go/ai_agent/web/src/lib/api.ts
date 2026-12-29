@@ -124,3 +124,83 @@ export function dbBase(tenantId: string): string {
 export function tenantBase(tenantId: string): string {
   return `/admin/v1/tenants/${encodeURIComponent(tenantId)}`
 }
+
+/** 单条 SSE 事件（event 名 + data 原文） */
+export interface SSEEvent {
+  event: string
+  data: string
+}
+
+/** 解析一屏 SSE 文本（event:/data: 多行） */
+function parseSSEChunk(chunk: string): SSEEvent | null {
+  let event = 'message'
+  const dataLines: string[] = []
+  chunk.split(/\r?\n/).forEach((line) => {
+    if (line.startsWith('event:')) {
+      event = line.slice(6).trim()
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''))
+    }
+  })
+  if (dataLines.length === 0) return null
+  return { event, data: dataLines.join('\n') }
+}
+
+/**
+ * 流式 POST（SSE over fetch）。
+ *
+ * AI 话术生成接口一次要跑几十秒，普通 request() 会把整段卡住；
+ * 这里按 \n\n 切帧，逐条回调，UI 可以做进度条。
+ */
+export async function streamSSE(
+  path: string,
+  body: unknown,
+  onEvent: (ev: SSEEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const headers: Record<string, string> = {
+    Accept: 'text/event-stream',
+    'Content-Type': 'application/json',
+  }
+  const token = getToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+
+  const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body), signal })
+  if (res.status === 401) {
+    setToken('')
+    if (!location.pathname.startsWith('/login')) location.replace('/login')
+    throw new ApiError(401, '登录已过期，请重新登录')
+  }
+  if (!res.ok || !res.body) {
+    let msg = `HTTP ${res.status}`
+    try {
+      const text = await res.text()
+      const data = JSON.parse(text)
+      msg = data?.error || data?.message || msg
+    } catch {
+      /* 保持 HTTP 状态文本 */
+    }
+    throw new ApiError(res.status, msg)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += decoder.decode(value, { stream: true })
+    let idx = buf.indexOf('\n\n')
+    while (idx >= 0) {
+      const chunk = buf.slice(0, idx)
+      buf = buf.slice(idx + 2)
+      const ev = parseSSEChunk(chunk)
+      if (ev) onEvent(ev)
+      idx = buf.indexOf('\n\n')
+    }
+  }
+  if (buf.trim()) {
+    const ev = parseSSEChunk(buf)
+    if (ev) onEvent(ev)
+  }
+}
