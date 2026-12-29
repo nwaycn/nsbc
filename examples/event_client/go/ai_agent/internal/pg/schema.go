@@ -130,6 +130,11 @@ BEGIN
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS retry_intervals_min VARCHAR(64) DEFAULT '5,30,120';
         -- 频次控制：同一号码 N 天内被别的任务拨过就跳过（0 = 不限）
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS dedup_days INTEGER DEFAULT 0;
+        -- 整体起止日期：NULL = 不限（老任务行为不变）
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS start_date DATE;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS end_date DATE;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ;
+        ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS stop_reason VARCHAR(32) DEFAULT '';
         ALTER TABLE campaigns ALTER COLUMN scenario_id DROP NOT NULL;
     END IF;
     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='number_records') THEN
@@ -370,6 +375,26 @@ CREATE TABLE IF NOT EXISTS scenarios (
 CREATE INDEX IF NOT EXISTS idx_scenarios_tenant ON scenarios(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_scenarios_kind   ON scenarios(kind);
 CREATE INDEX IF NOT EXISTS idx_scenarios_biz     ON scenarios(biz_category, biz_grade);
+
+-- 2.3.1 业务类型字典（两级：业务大类 → 业务细分）
+-- 场景表单里的「业务大类 / 业务细分」不再自由填写，下拉取值来自本表；
+-- 场景仍按名称引用（scenarios.biz_category / biz_grade 存名称），改字典名不影响历史数据。
+CREATE TABLE IF NOT EXISTS biz_types (
+    biz_id      VARCHAR(64) PRIMARY KEY,
+    tenant_id   VARCHAR(64) NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    name        VARCHAR(64) NOT NULL,                          -- 大类 / 细分名称
+    parent_id   VARCHAR(64) REFERENCES biz_types(biz_id) ON DELETE CASCADE,
+    level       INTEGER DEFAULT 1,                             -- 1 = 业务大类，2 = 业务细分
+    code        VARCHAR(64),                                   -- 可选编码（对外接口用）
+    sort_order  INTEGER DEFAULT 100,
+    enabled     BOOLEAN DEFAULT TRUE,
+    remark      TEXT,
+    created_at  TIMESTAMPTZ DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_biz_types_tenant ON biz_types(tenant_id, level, sort_order);
+-- 同一上级下名称唯一（大类 parent_id 为空，用 '' 占位避免 NULL 让唯一约束失效）
+CREATE UNIQUE INDEX IF NOT EXISTS uq_biz_types_name ON biz_types(tenant_id, COALESCE(parent_id, ''), name);
 
 -- 注意：flow_nodes 表在第 10b 节（话术编排）定义，不要重复定义
 
@@ -933,6 +958,10 @@ CREATE TABLE IF NOT EXISTS campaigns (
     dedup_days       INTEGER DEFAULT 0,                        -- 频次控制：同号码 N 天内不重复呼叫
     daily_call_limit INTEGER,                                  -- 单号码每日呼叫上限（NULL=平台默认）
     dnc_on_refuse    BOOLEAN DEFAULT TRUE,                      -- 客户明确拒绝时自动加入 DNC
+    start_date       DATE,                                     -- 整体区间：首个可拨日（NULL=不限，启动即拨）
+    end_date         DATE,                                     -- 整体区间：最后可拨日（含当天；NULL=不限）
+    paused_at        TIMESTAMPTZ,                              -- 暂停时刻（审计）
+    stop_reason      VARCHAR(32) DEFAULT '',                   -- manual | end_date | exhausted
     scheduled_at     TIMESTAMPTZ,                              -- 定时启动时间（status=scheduled 时生效）
     started_at       TIMESTAMPTZ,
     finished_at      TIMESTAMPTZ,

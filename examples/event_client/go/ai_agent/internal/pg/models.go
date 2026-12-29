@@ -183,6 +183,21 @@ type Scenario struct {
 	UpdatedAt          time.Time      `json:"updated_at"`
 }
 
+// BizType — 表 biz_types（业务类型字典：level=1 大类，level=2 细分）
+type BizType struct {
+	BizID     string    `json:"biz_id"`
+	TenantID  string    `json:"tenant_id"`
+	Name      string    `json:"name"`
+	ParentID  *string   `json:"parent_id,omitempty"`
+	Level     int64     `json:"level"`
+	Code      *string   `json:"code,omitempty"`
+	SortOrder int64     `json:"sort_order"`
+	Enabled   bool      `json:"enabled"`
+	Remark    *string   `json:"remark,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // ScenarioVersion — 表 scenario_versions
 type ScenarioVersion struct {
 	VersionID   int64          `json:"version_id"`

@@ -2,9 +2,9 @@ import { useMemo, useState } from 'react'
 import { Avatar, Dropdown, Layout, Menu, Select, Space, Tag, Typography, message } from 'antd'
 import {
   ApiOutlined,
+  AppstoreAddOutlined,
   AppstoreOutlined,
   AudioOutlined,
-  BarChartOutlined,
   ClusterOutlined,
   CustomerServiceOutlined,
   DashboardOutlined,
@@ -63,6 +63,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       { key: '/', label: '工作台', icon: <DashboardOutlined />, minRole: 'viewer' },
       // 话术技能 / 知识库随场景走：入口在「场景管理」每行的技能/知识库按钮，不再单独占菜单
       { key: '/scenes', label: '场景管理', icon: <AppstoreOutlined />, minRole: 'operator' },
+      { key: '/biz-types', label: '业务类型管理', icon: <AppstoreAddOutlined />, minRole: 'operator' },
       { key: '/contacts', label: '联系人', icon: <TeamOutlined />, minRole: 'operator' },
       { key: '/customers', label: '客户库', icon: <SolutionOutlined />, minRole: 'operator' },
       { key: '/tenants', label: '租户管理', icon: <WalletOutlined />, adminOnly: true },
@@ -78,9 +79,9 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       { key: '/routes', label: '呼入路由', icon: <NodeIndexOutlined />, minRole: 'tenant_admin' },
       // 分机与座席组：NSBC 同步目录，转人工节点的候选来源
       { key: '/directory', label: '分机与座席组', icon: <TeamOutlined />, minRole: 'tenant_admin' },
-      { key: '/call-tasks', label: '呼叫任务', icon: <PhoneOutlined />, minRole: 'operator' },
+      // 呼叫任务 = 任务监控（同一页：4 步向导 + 任务列表 + 号码池），不再拆成两个入口
+      { key: '/campaign-monitor', label: '呼叫任务', icon: <PhoneOutlined />, minRole: 'operator' },
       { key: '/call-records', label: '通话记录', icon: <CustomerServiceOutlined />, minRole: 'viewer' },
-      { key: '/campaign-monitor', label: '任务监控', icon: <BarChartOutlined />, minRole: 'viewer' },
     ],
   },
   {

@@ -579,6 +579,11 @@ func AllTableMetas() map[string]TableMeta {
 			SelectCols: []string{"version_id", "scenario_id", "version_no", "snapshot", "change_log", "created_by", "created_at"},
 			WriteCols:  []string{"scenario_id", "version_no", "snapshot", "change_log", "created_by"},
 		},
+		"biz_types": {
+			TableName: "biz_types", DisplayName: "业务类型", Module: "话术技能", PKColumn: "biz_id", IDKind: IDKindString, TenantColumn: "tenant_id",
+			SelectCols: []string{"biz_id", "tenant_id", "name", "parent_id", "level", "code", "sort_order", "enabled", "remark", "created_at", "updated_at"},
+			WriteCols:  []string{"tenant_id", "name", "parent_id", "level", "code", "sort_order", "enabled", "remark"},
+		},
 		"phrase_libraries": {
 			TableName: "phrase_libraries", DisplayName: "触发词库", Module: "话术技能", PKColumn: "phrase_id", IDKind: IDKindInt64, TenantColumn: "tenant_id",
 			SelectCols: []string{"phrase_id", "tenant_id", "scenario_id", "category", "phrase", "weight", "enabled", "created_at", "updated_at"},

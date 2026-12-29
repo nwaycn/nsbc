@@ -8,6 +8,7 @@ import { AuthProvider, useAuth } from './lib/auth'
 import Login from './pages/Login'
 import Workbench from './pages/Workbench'
 import Scenes from './pages/Scenes'
+import BizTypes from './pages/BizTypes'
 import Skills from './pages/Skills'
 import Knowledge from './pages/Knowledge'
 import Contacts from './pages/Contacts'
@@ -18,7 +19,6 @@ import NumberGroups from './pages/NumberGroups'
 import RouteList from './pages/RouteList'
 import Directory from './pages/Directory'
 import CallRecords from './pages/CallRecords'
-import CallTasks from './pages/CallTasks'
 import CampaignMonitor from './pages/CampaignMonitor'
 import FlowEditor from './pages/FlowEditor'
 import Observe from './pages/Observe'
@@ -67,6 +67,7 @@ export default function App() {
               <Route element={<Protected />}>
                 <Route path="/" element={<Workbench />} />
                 <Route path="/scenes" element={<Scenes />} />
+                <Route path="/biz-types" element={<BizTypes />} />
                 <Route path="/skills" element={<Skills />} />
                 <Route path="/knowledge" element={<Knowledge />} />
                 <Route path="/contacts" element={<Contacts />} />
@@ -76,7 +77,8 @@ export default function App() {
                 <Route path="/number-groups" element={<NumberGroups />} />
                 <Route path="/routes" element={<RouteList />} />
                 <Route path="/directory" element={<Directory />} />
-                <Route path="/call-tasks" element={<CallTasks />} />
+                {/* 呼叫任务与任务监控已合并为同一页（4 步向导 + 任务列表），旧路径保留跳转 */}
+                <Route path="/call-tasks" element={<Navigate to="/campaign-monitor" replace />} />
                 <Route path="/call-records" element={<CallRecords />} />
                 <Route path="/campaign-monitor" element={<CampaignMonitor />} />
                 <Route path="/flow-editor" element={<FlowEditor />} />

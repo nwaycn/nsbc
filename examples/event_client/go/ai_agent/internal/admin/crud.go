@@ -301,6 +301,8 @@ func NewDBRoutes(protected *gin.RouterGroup, pool *pgxpool.Pool) {
 	registerDBRoutes[pg.Skill](tenantGroup, pool, allMetas["skills"], "skills", ":id")
 	registerDBRoutes[pg.SkillVersion](globalGroup, pool, allMetas["skill_versions"], "skill-versions", ":id")
 	registerDBRoutes[pg.Scenario](tenantGroup, pool, allMetas["scenarios"], "scenarios", ":id")
+	// 业务类型字典（业务大类 / 业务细分）：场景表单下拉的取值来源
+	registerDBRoutes[pg.BizType](tenantGroup, pool, allMetas["biz_types"], "biz-types", ":id")
 	registerDBRoutes[pg.ScenarioVersion](globalGroup, pool, allMetas["scenario_versions"], "scenario-versions", ":id")
 	registerDBRoutes[pg.PhraseLibrary](tenantGroup, pool, allMetas["phrase_libraries"], "phrase-libraries", ":id")
 	registerDBRoutes[pg.KnowledgeBase](tenantGroup, pool, allMetas["knowledge_bases"], "knowledge-bases", ":id")

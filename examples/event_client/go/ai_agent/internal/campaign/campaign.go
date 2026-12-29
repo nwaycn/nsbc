@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,37 @@ var ErrAlreadyRunning = errors.New("campaign already running")
 
 // idleFinishTicks 连续多少个 tick 无号可拨 → 判定任务结束
 const idleFinishTicks = 3
+
+// 任务结束原因（campaigns.stop_reason）
+const (
+	StopReasonManual    = "manual"    // 手工停止
+	StopReasonEndDate   = "end_date"  // 超过 end_date 自动收尾
+	StopReasonExhausted = "exhausted" // 号码池耗尽
+)
+
+// 并发配额：任务级硬上限 / 平台级默认值
+const (
+	maxTaskConcurrent            = 2000
+	defaultPlatformMaxConcurrent = 4000
+	hardPlatformMaxConcurrent    = 100000
+)
+
+// platformMaxConcurrent 平台级（单机）并发上限：环境变量 PLATFORM_MAX_CONCURRENT，默认 4000。
+// 这是唯一的「全平台总呼出路数」闸门，避免多任务叠加打爆单机。
+func platformMaxConcurrent() int {
+	v := strings.TrimSpace(os.Getenv("PLATFORM_MAX_CONCURRENT"))
+	if v == "" {
+		return defaultPlatformMaxConcurrent
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return defaultPlatformMaxConcurrent
+	}
+	if n > hardPlatformMaxConcurrent {
+		return hardPlatformMaxConcurrent
+	}
+	return n
+}
 
 // =============================================================================
 // Data Structures
@@ -64,6 +96,10 @@ type CampaignConfig struct {
 	TimeWindows     []TimeWindow `json:"time_windows"`
 	TimeWindowStart string       `json:"time_window_start"`
 	TimeWindowEnd   string       `json:"time_window_end"`
+	// 整体区间（YYYY-MM-DD，本地日期）：空 = 不限。
+	// start_date 未到 → 空转不拨；end_date 已过 → 自动 finish(StopReasonEndDate)
+	StartDate string `json:"start_date"`
+	EndDate   string `json:"end_date"`
 	// DedupDays 频次控制：同一号码 N 天内被别的任务拨过就跳过（0 = 不限）
 	DedupDays   int         `json:"dedup_days"`
 	Policy      DialPolicy  `json:"policy"`
@@ -113,8 +149,8 @@ type DialFn func(ctx context.Context, campaign *CampaignConfig, record *NumberRe
 // StatsSink 统计上报（每 3s 一次 + 结束时一次）
 type StatsSink func(stats Stats)
 
-// FinishHook 任务自然结束/被停止时回调（落库 finished + 刷新统计）
-type FinishHook func(campaignID string, stats Stats)
+// FinishHook 任务自然结束/被停止时回调（落库 finished + stop_reason + 刷新统计）
+type FinishHook func(campaignID string, stats Stats, reason string)
 
 // NumberSource 号码池接口（pg.NumberRepo 实现）
 type NumberSource interface {
@@ -154,6 +190,10 @@ type CampaignScheduler struct {
 	sink   StatsSink
 	onDone FinishHook
 
+	// global 平台级并发全局信号量（cap = PLATFORM_MAX_CONCURRENT，默认 4000）。
+	// 所有任务共用同一组槽位：先抢全局再抢任务，任一失败就本 tick 跳过，不报错、不改状态。
+	global chan struct{}
+
 	mu     sync.Mutex
 	active map[string]*campaignRuntime
 }
@@ -190,6 +230,7 @@ func NewCampaignScheduler(
 		dialFn:   dialFn,
 		numbers:  numbers,
 		dnc:      dnc,
+		global:   make(chan struct{}, platformMaxConcurrent()),
 		active:   make(map[string]*campaignRuntime),
 	}
 }
@@ -213,8 +254,8 @@ func (s *CampaignScheduler) Start(ctx context.Context, cfg *CampaignConfig) erro
 	if cfg.ConcurrentLimit <= 0 {
 		cfg.ConcurrentLimit = 10
 	}
-	if cfg.ConcurrentLimit > 500 {
-		cfg.ConcurrentLimit = 500
+	if cfg.ConcurrentLimit > maxTaskConcurrent {
+		cfg.ConcurrentLimit = maxTaskConcurrent
 	}
 	if cfg.Status == "" {
 		cfg.Status = "running"
@@ -277,7 +318,7 @@ func (s *CampaignScheduler) StopAndRemove(campaignID string) {
 		rt.cancel()
 	}
 	if s.onDone != nil {
-		s.onDone(campaignID, rt.stats())
+		s.onDone(campaignID, rt.stats(), StopReasonManual)
 	}
 }
 
@@ -318,6 +359,30 @@ func (s *CampaignScheduler) ActiveCount() int {
 		rt.mu.Unlock()
 	}
 	return n
+}
+
+// PlatformMax 平台级并发上限（全局信号量容量）
+func (s *CampaignScheduler) PlatformMax() int { return cap(s.global) }
+
+// GlobalInflight 当前全局在用路数（已占用的全局槽）
+func (s *CampaignScheduler) GlobalInflight() int { return len(s.global) }
+
+// tryAcquireGlobal 非阻塞抢全局槽；失败表示平台并发已饱和
+func (s *CampaignScheduler) tryAcquireGlobal() bool {
+	select {
+	case s.global <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseGlobal 归还全局槽（幂等：空槽时调用安全）
+func (s *CampaignScheduler) releaseGlobal() {
+	select {
+	case <-s.global:
+	default:
+	}
 }
 
 // ActiveCampaigns 内存中所有任务（legacy /tenants/:tid/campaigns 用）
@@ -366,7 +431,7 @@ func (s *CampaignScheduler) runLoop(ctx context.Context, rt *campaignRuntime) {
 	}
 }
 
-// tick 一次调度：未接回收 → 时间窗 → 取号 → 起拨号 goroutine → 空闲检测
+// tick 一次调度：未接回收 → 整体区间 → 时间窗 → 取号 → 抢全局/任务配额 → 起拨号 goroutine → 空闲检测
 func (s *CampaignScheduler) tick(ctx context.Context, rt *campaignRuntime) {
 	if !rt.isRunning() {
 		return
@@ -374,10 +439,25 @@ func (s *CampaignScheduler) tick(ctx context.Context, rt *campaignRuntime) {
 	if s.numbers != nil {
 		s.reapNoAnswer(ctx, rt)
 	}
-	if !rt.inWindow(time.Now()) {
+	now := time.Now()
+	// ① 整体区间：未到起始日 → 空转（状态由 admin 侧维持 scheduled）
+	if today := now.Format("2006-01-02"); rt.cfg.StartDate != "" && today < rt.cfg.StartDate {
+		return
+	}
+	// ② 整体区间：已过结束日（end_date 当天仍按作息拨到最后一个时段结束）→ 自动收尾
+	if today := now.Format("2006-01-02"); rt.cfg.EndDate != "" && today > rt.cfg.EndDate {
+		s.finish(rt, StopReasonEndDate)
+		return
+	}
+	// ③ 每日作息（含午休）
+	if !rt.inWindow(now) {
 		return // 窗外（含午休）空转，不取号
 	}
 	if s.numbers == nil || s.dialFn == nil {
+		return
+	}
+	// ④ 平台级全局槽已满 → 本 tick 不取号，避免空转消耗号码
+	if s.GlobalInflight() >= s.PlatformMax() {
 		return
 	}
 
@@ -409,7 +489,7 @@ func (s *CampaignScheduler) tick(ctx context.Context, rt *campaignRuntime) {
 			idle := rt.idle
 			rt.mu.Unlock()
 			if idle >= idleFinishTicks {
-				s.finish(rt)
+				s.finish(rt, StopReasonExhausted)
 			}
 		}
 		return
@@ -418,14 +498,21 @@ func (s *CampaignScheduler) tick(ctx context.Context, rt *campaignRuntime) {
 
 	for i := range recs {
 		rec := recs[i]
-		select {
-		case rt.sem <- struct{}{}:
-			rt.inFlight.Add(1)
-			go s.dialOne(ctx, rt, &rec)
-		default:
-			// 槽位竞态（极少）：退回重试队列，不计失败
-			_ = s.numbers.ScheduleRetry(ctx, rec.RecordID, rec.Attempt, time.Now().Add(time.Minute))
+		// 先抢全局，再抢任务配额；任一失败都退回号码等下一个 tick（不计 attempt、不报错）
+		if !s.tryAcquireGlobal() {
+			for j := i; j < len(recs); j++ {
+				_ = s.numbers.ScheduleRetry(ctx, recs[j].RecordID, recs[j].Attempt, time.Now().Add(30*time.Second))
+			}
+			// 全局饱和不报错、不改任务状态：号码已退回待拨，下个 tick 重试
+			return
 		}
+		if !rt.tryAcquireTask() {
+			s.releaseGlobal()
+			_ = s.numbers.ScheduleRetry(ctx, rec.RecordID, rec.Attempt, time.Now().Add(30*time.Second))
+			continue
+		}
+		rt.inFlight.Add(1)
+		go s.dialOne(ctx, rt, &rec)
 	}
 }
 
@@ -457,10 +544,17 @@ func (s *CampaignScheduler) reapNoAnswer(ctx context.Context, rt *campaignRuntim
 }
 
 // dialOne 单号码：DNC 过滤 → 线路组并发 → 外呼 → 结果落库（失败按策略重试）
+// 全局槽在整通呼叫期间占用：呼叫结束时由 ReleaseCall 归还（TTL 10 分钟兜底），
+// 因此全局信号量的语义是「同时在线的呼出路数」，而不是「同时发起的 originate 数」。
 func (s *CampaignScheduler) dialOne(ctx context.Context, rt *campaignRuntime, rec *NumberRecord) {
+	// globalInDefer 为 false 表示全局槽已交给通话释放钩子，defer 不再归还
+	globalInDefer := true
 	defer func() {
 		<-rt.sem
 		rt.inFlight.Add(-1)
+		if globalInDefer {
+			s.releaseGlobal()
+		}
 	}()
 
 	// --- DNC 过滤 ---
@@ -516,12 +610,17 @@ func (s *CampaignScheduler) dialOne(ctx context.Context, rt *campaignRuntime, re
 	// 拨出成功 ≠ 接通：先把号码停在 dialing 等会话/未接回收，
 	// 会话建立时回写 connected，会话结束回写 success + 时长 + 意向。
 	rt.success.Add(1)
-	if acquired {
-		if callID != "" {
-			RegisterCallRelease(callID, releaseLine)
-		} else {
-			releaseLine()
-		}
+	// 全局槽跟着通话生命周期走：有 call_id 就交给释放钩子，否则立即归还
+	if callID != "" {
+		globalInDefer = false
+		RegisterCallRelease(callID, func() {
+			if acquired {
+				releaseLine()
+			}
+			s.releaseGlobal()
+		})
+	} else if acquired {
+		releaseLine()
 	}
 	_ = s.numbers.MarkResult(ctx, rec.RecordID, "dialing", "originated", callID)
 	// 记一次通话尝试：单号码每日频次（跨任务、跨重试）按这张流水统计
@@ -530,8 +629,8 @@ func (s *CampaignScheduler) dialOne(ctx context.Context, rt *campaignRuntime, re
 	}
 }
 
-// finish 自然结束：停循环 + 回调
-func (s *CampaignScheduler) finish(rt *campaignRuntime) {
+// finish 自然结束：停循环 + 回调（reason 落 campaigns.stop_reason）
+func (s *CampaignScheduler) finish(rt *campaignRuntime, reason string) {
 	rt.mu.Lock()
 	if !rt.running {
 		rt.mu.Unlock()
@@ -550,7 +649,7 @@ func (s *CampaignScheduler) finish(rt *campaignRuntime) {
 		rt.cancel()
 	}
 	if s.onDone != nil {
-		s.onDone(rt.cfg.CampaignID, rt.stats())
+		s.onDone(rt.cfg.CampaignID, rt.stats(), reason)
 	}
 }
 
@@ -569,6 +668,16 @@ func (rt *campaignRuntime) isRunning() bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	return rt.running
+}
+
+// tryAcquireTask 非阻塞抢任务级并发槽（concurrent_limit）
+func (rt *campaignRuntime) tryAcquireTask() bool {
+	select {
+	case rt.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
 }
 
 // inWindow 当前是否可拨：优先多时段作息，未配置则退化为旧的单时间窗

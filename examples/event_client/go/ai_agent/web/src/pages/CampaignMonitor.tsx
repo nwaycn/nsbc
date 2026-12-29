@@ -80,6 +80,7 @@ interface OptionsResp {
   line_groups?: LineGroupOption[] | null
   number_groups?: NumberGroupOption[] | null
   outbound_app?: string
+  concurrency?: { platform_max: number; reserved: number; inflight: number; available: number } | null
 }
 
 interface TaskListItem {
@@ -303,6 +304,8 @@ interface WizardForm {
   import_group_now: boolean
   csv: string
   time_windows: WizardWindow[]
+  /** 整体区间：哪几天呼（留空 = 不限日期） */
+  date_range: [Dayjs, Dayjs] | null
   scheduled_at: Dayjs | null
   retry_max_attempts: number
   retry_intervals_min: string
@@ -325,6 +328,7 @@ const EMPTY_WIZARD: WizardForm = {
   import_group_now: false,
   csv: '',
   time_windows: [],
+  date_range: null,
   scheduled_at: null,
   retry_max_attempts: 3,
   retry_intervals_min: '5,30,120',
@@ -343,7 +347,7 @@ function hm(hour: number, minute: number): Dayjs {
 function defaultWindows(): WizardWindow[] {
   return [
     { start: hm(9, 0), end: hm(12, 0) },
-    { start: hm(13, 30), end: hm(18, 0) },
+    { start: hm(13, 0), end: hm(18, 0) },
   ]
 }
 
@@ -393,7 +397,8 @@ export default function CampaignMonitor() {
     line_groups: LineGroupOption[]
     number_groups: NumberGroupOption[]
     outbound_app: string
-  }>({ templates: [], line_groups: [], number_groups: [], outbound_app: '' })
+    concurrency: { platform_max: number; reserved: number; inflight: number; available: number } | null
+  }>({ templates: [], line_groups: [], number_groups: [], outbound_app: '', concurrency: null })
 
   /* ---------------- 向导 ---------------- */
   const [wizardOpen, setWizardOpen] = useState(false)
@@ -462,6 +467,7 @@ export default function CampaignMonitor() {
         line_groups: r.line_groups || [],
         number_groups: r.number_groups || [],
         outbound_app: r.outbound_app || '',
+        concurrency: r.concurrency || null,
       })
     } catch (e) {
       message.error(`加载下拉数据失败：${errText(e)}`)
@@ -676,6 +682,29 @@ export default function CampaignMonitor() {
     }
   }
 
+  /** 继续（从 paused 恢复）：保留本轮进度，不清零 dialed_count */
+  const resumeTask = async (t: CampaignTask) => {
+    if (!base) return
+    try {
+      const r = await api.post<{ status?: string; message?: string }>(
+        `${base}/tasks/${encodeURIComponent(t.campaign_id)}/resume`,
+      )
+      message.success(r?.message || `已继续：${t.display_name || t.name}`)
+      await loadTasks(true)
+      if (detailOpen && detailTask && detailTask.campaign_id === t.campaign_id) await loadLive()
+    } catch (e) {
+      modal.error({
+        title: '继续失败',
+        width: 560,
+        content: (
+          <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontSize: 12 }}>
+            {errText(e)}
+          </div>
+        ),
+      })
+    }
+  }
+
   const stopTask = (t: CampaignTask) => {
     if (!base) return
     modal.confirm({
@@ -794,6 +823,9 @@ export default function CampaignMonitor() {
         import_group_now: false,
         csv: '',
         time_windows: wins,
+        date_range: full.start_date
+          ? ([dayjs(full.start_date), dayjs(full.end_date || full.start_date)] as [Dayjs, Dayjs])
+          : null,
         scheduled_at: parseDT(full.scheduled_at),
         retry_max_attempts: Number(full.retry_max_attempts) || 0,
         retry_intervals_min: full.retry_intervals_min || '',
@@ -820,8 +852,8 @@ export default function CampaignMonitor() {
         message.error('请填写任务名称')
         return
       }
-      if (!wf.concurrent_limit || wf.concurrent_limit < 1 || wf.concurrent_limit > 500) {
-        message.error('并发上限需在 1-500 之间')
+      if (!wf.concurrent_limit || wf.concurrent_limit < 1 || wf.concurrent_limit > 2000) {
+        message.error('并发上限需在 1-2000 之间')
         return
       }
     }
@@ -888,6 +920,9 @@ export default function CampaignMonitor() {
         .split(/[\s,，;；]+/)
         .map((s) => s.trim())
         .filter(Boolean),
+      // 整体区间：RangePicker 只取日期，后端存 DATE（空 = 不限）
+      start_date: wf.date_range?.[0] ? wf.date_range[0].format('YYYY-MM-DD') : '',
+      end_date: wf.date_range?.[1] ? wf.date_range[1].format('YYYY-MM-DD') : '',
       scheduled_at: wf.scheduled_at ? wf.scheduled_at.format('YYYY-MM-DDTHH:mm') : '',
     }
 
@@ -992,10 +1027,15 @@ export default function CampaignMonitor() {
       ),
     },
     {
-      title: '线路组',
+      title: '号码组 / 线路组',
       key: 'line_group',
-      width: 110,
-      render: (_v, r) => <span style={{ fontSize: 12 }}>{r.task.line_group || '默认'}</span>,
+      width: 150,
+      render: (_v, r) => (
+        <div style={{ fontSize: 12 }}>
+          <div>{r.task.number_group_id || '—'}</div>
+          <div style={{ fontSize: 11, color: '#8c8c8c' }}>{r.task.line_group || '默认线路'}</div>
+        </div>
+      ),
     },
     {
       title: '状态',
@@ -1011,9 +1051,10 @@ export default function CampaignMonitor() {
     {
       title: '进度',
       key: 'progress',
-      width: 190,
+      width: 210,
       render: (_v, r) => {
         const p = progressOf(r.task)
+        const rate = answerRate(r.task)
         return (
           <div>
             <Progress
@@ -1023,7 +1064,8 @@ export default function CampaignMonitor() {
               strokeColor={barColor(r.task.status)}
             />
             <div style={{ fontSize: 10, color: '#8c8c8c' }}>
-              {p}% · 已拨 {r.task.dialed_count || 0}/{r.task.pool_total || 0}
+              已拨 {r.task.dialed_count || 0}/{r.task.pool_total || 0} · 接通 {r.task.pool_answered || 0} ·
+              成功率 {rate.toFixed(1)}%
             </div>
           </div>
         )
@@ -1059,12 +1101,18 @@ export default function CampaignMonitor() {
       },
     },
     {
-      title: '时间窗',
+      title: '时间',
       key: 'window',
-      width: 130,
+      width: 150,
       align: 'center',
       render: (_v, r) => (
         <div style={{ fontSize: 11 }}>
+          {r.task.start_date || r.task.end_date ? (
+            <div className="mono" style={{ color: '#1677ff' }}>
+              {r.task.start_date ? r.task.start_date.slice(5) : '不限'} ~{' '}
+              {r.task.end_date ? r.task.end_date.slice(5) : '不限'}
+            </div>
+          ) : null}
           <span className="mono">{windowsText(r.task)}</span>
           {r.task.scheduled_at ? (
             <div style={{ fontSize: 10, color: '#8c8c8c' }}>定时 {fmtDT(r.task.scheduled_at)}</div>
@@ -1092,7 +1140,17 @@ export default function CampaignMonitor() {
             >
               编辑
             </Button>
-            {t.status !== 'running' ? (
+            {t.status === 'paused' ? (
+              <Button
+                type="link"
+                size="small"
+                style={{ color: '#389e0d' }}
+                icon={<UndoOutlined />}
+                onClick={() => void resumeTask(t)}
+              >
+                继续
+              </Button>
+            ) : t.status !== 'running' ? (
               <Button
                 type="link"
                 size="small"
@@ -1413,11 +1471,14 @@ export default function CampaignMonitor() {
                 </Field>
               </Col>
               <Col span={12}>
-                <Field label="并发上限" hint="同时拨打的最大路数（1-500）">
+                <Field
+                  label="并发上限"
+                  hint={`同时拨打的最大路数（1-2000）；平台剩余可用 ${options.concurrency?.available ?? '-'} / ${options.concurrency?.platform_max ?? '-'} 路`}
+                >
                   <InputNumber
                     style={{ width: '100%' }}
                     min={1}
-                    max={500}
+                    max={2000}
                     value={wf.concurrent_limit}
                     onChange={(v) => setField('concurrent_limit', Number(v) || 1)}
                   />
@@ -1558,8 +1619,25 @@ export default function CampaignMonitor() {
             <Row gutter={12}>
               <Col span={24}>
                 <Field
+                  label="整体区间（哪几天呼）"
+                  hint="留空 = 不限日期（启动即拨，直到号码拨完或手工停止）；到结束日期当天最后一个时段结束即自动收尾"
+                >
+                  <DatePicker.RangePicker
+                    style={{ width: '100%' }}
+                    format="YYYY-MM-DD"
+                    value={wf.date_range}
+                    onChange={(v) => {
+                      if (v && v[0] && v[1]) setField('date_range', [v[0], v[1]])
+                      else setField('date_range', null)
+                    }}
+                    placeholder={['起始日期', '结束日期（含当天）']}
+                  />
+                </Field>
+              </Col>
+              <Col span={24}>
+                <Field
                   label="允许拨打时段"
-                  hint="可配置多段，段与段之间即休息时间（如上午 09:00-12:00、下午 13:30-18:00）；全部留空表示全天可拨"
+                  hint="可配置多段，段与段之间即休息时间（如上午 09:00-12:00、下午 13:00-18:00）；全部留空表示全天可拨"
                 >
                   <Space direction="vertical" size={6} style={{ width: '100%' }}>
                     {wf.time_windows.length === 0 ? (
@@ -1776,7 +1854,16 @@ export default function CampaignMonitor() {
         extra={
           detailTask ? (
             <Space size={6}>
-              {detailTask.status !== 'running' ? (
+              {detailTask.status === 'paused' ? (
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<UndoOutlined />}
+                  onClick={() => void resumeTask(detailTask)}
+                >
+                  继续
+                </Button>
+              ) : detailTask.status !== 'running' ? (
                 <Button
                   size="small"
                   type="primary"

@@ -51,7 +51,6 @@ interface ScenarioRow {
   skills?: unknown
   default_skill_id?: string | null
   fallback_skill_id?: string | null
-  default_line_group?: string | null
   knowledge_base_id?: string | null
   /** JSONB 对象：安全策略 */
   safety_config?: Record<string, unknown> | null
@@ -75,9 +74,12 @@ interface SkillRow {
   display_name?: string | null
 }
 
-interface LineGroupRow {
-  group_id: string
+interface BizTypeRow {
+  biz_id: string
   name: string
+  parent_id?: string | null
+  sort_order?: number | null
+  enabled?: boolean | null
 }
 
 interface KbRow {
@@ -94,7 +96,6 @@ interface ScenarioForm {
   mode: string
   biz_category?: string
   biz_grade?: string
-  default_line_group?: string
   knowledge_base_id?: string
   greeting?: string
   enabled: boolean
@@ -183,7 +184,7 @@ export default function Scenes() {
   const [saving, setSaving] = useState(false)
 
   const [skillOptions, setSkillOptions] = useState<Option[]>([])
-  const [lineGroupOptions, setLineGroupOptions] = useState<Option[]>([])
+  const [bizTypeRows, setBizTypeRows] = useState<BizTypeRow[]>([])
   const [kbOptions, setKbOptions] = useState<Option[]>([])
 
   // ===== 列表：服务端分页 =====
@@ -210,20 +211,20 @@ export default function Scenes() {
     void load()
   }, [load])
 
-  // ===== 下拉引用数据：技能 / 线路组 / 知识库 =====
+  // ===== 下拉引用数据：技能 / 业务类型字典 / 知识库 =====
   const loadRefs = useCallback(async () => {
     if (!base) return
-    const [skills, groups, kbs] = await Promise.all([
+    const [skills, bizTypes, kbs] = await Promise.all([
       api.get<PageResult<SkillRow>>(`${base}/skills${qs({ page: 1, page_size: 200 })}`).catch(() => null),
-      api.get<PageResult<LineGroupRow>>(`${base}/line-groups${qs({ page: 1, page_size: 200 })}`).catch(() => null),
+      api
+        .get<PageResult<BizTypeRow>>(`${base}/biz-types${qs({ page: 1, page_size: 200, order_by: 'sort_order ASC' })}`)
+        .catch(() => null),
       api.get<PageResult<KbRow>>(`${base}/knowledge-bases${qs({ page: 1, page_size: 200 })}`).catch(() => null),
     ])
     setSkillOptions(
       (skills?.items || []).map((s) => ({ value: s.skill_id, label: s.display_name || s.name || s.skill_id })),
     )
-    setLineGroupOptions(
-      (groups?.items || []).map((g) => ({ value: g.group_id, label: g.name || g.group_id })),
-    )
+    setBizTypeRows((bizTypes?.items || []).filter((b) => b.enabled !== false))
     setKbOptions((kbs?.items || []).map((k) => ({ value: k.kb_id, label: k.name || k.kb_id })))
   }, [base])
 
@@ -245,14 +246,28 @@ export default function Scenes() {
     })
   }, [rows, search, kindFilter, bizFilter, statusFilter])
 
-  /** 业务大类候选（当前页去重） */
-  const bizCategoryOptions = useMemo(() => {
-    const set = new Set<string>()
-    rows.forEach((r) => {
-      if (r.biz_category) set.add(r.biz_category)
-    })
-    return Array.from(set).map((v) => ({ value: v, label: v }))
-  }, [rows])
+  /** 业务大类（字典 level=1）/ 业务细分（level=2，按所选大类过滤） */
+  const bizCategories = useMemo(
+    () => bizTypeRows.filter((b) => !b.parent_id).sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0)),
+    [bizTypeRows],
+  )
+
+  const bizCategoryOptions: Option[] = useMemo(
+    () => bizCategories.map((b) => ({ value: b.name, label: b.name })),
+    [bizCategories],
+  )
+
+  const bizCategory = Form.useWatch('biz_category', form) as string | undefined
+
+  const bizGradeOptions: Option[] = useMemo(() => {
+    if (!bizCategory) return []
+    const parent = bizCategories.find((b) => b.name === bizCategory)
+    if (!parent) return []
+    return bizTypeRows
+      .filter((b) => b.parent_id && b.parent_id === parent.biz_id)
+      .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
+      .map((b) => ({ value: b.name, label: b.name }))
+  }, [bizCategory, bizCategories, bizTypeRows])
 
   // ===== 打开设计器 =====
   const openCreate = () => {
@@ -285,7 +300,6 @@ export default function Scenes() {
       description: row.description || '',
       kind: row.kind || 'customer_service',
       mode: row.mode || 'outbound',
-      default_line_group: row.default_line_group || undefined,
       knowledge_base_id: row.knowledge_base_id || undefined,
       biz_category: row.biz_category || undefined,
       biz_grade: row.biz_grade || undefined,
@@ -341,7 +355,6 @@ export default function Scenes() {
       skills: values.skill_branches || [],
       default_skill_id: values.default_skill_id || null,
       fallback_skill_id: values.fallback_skill_id || null,
-      default_line_group: values.default_line_group || null,
       knowledge_base_id: values.knowledge_base_id || null,
       biz_category: values.biz_category || null,
       biz_grade: values.biz_grade || null,
@@ -652,23 +665,38 @@ export default function Scenes() {
                         </Form.Item>
                       </Col>
                       <Col span={12}>
-                        <Form.Item name="biz_category" label="业务大类" extra="如：教育 / 金融 / 医疗（同一类场景不同客户话术不同）">
-                          <Input placeholder="如：教育" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={12}>
-                        <Form.Item name="biz_grade" label="业务细分" extra="如：小学二年级 / 初中三年级">
-                          <Input placeholder="如：小学二年级" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={12}>
-                        <Form.Item name="default_line_group" label="默认线路组" extra="决定 AI 从哪条 SIP 线路呼出">
+                        <Form.Item
+                          name="biz_category"
+                          label="业务大类"
+                          extra="下拉取值来自「业务类型管理」，如：教育 / 金融 / 医疗"
+                        >
                           <Select
                             allowClear
                             showSearch
                             optionFilterProp="label"
-                            placeholder="不指定（使用租户默认）"
-                            options={lineGroupOptions}
+                            placeholder="选择业务大类"
+                            options={bizCategoryOptions}
+                            notFoundContent="暂无业务大类，请先到「业务类型管理」创建"
+                            onChange={() => form.setFieldValue('biz_grade', undefined)}
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col span={12}>
+                        <Form.Item
+                          name="biz_grade"
+                          label="业务细分"
+                          extra="按所选业务大类联动，如：小学二年级 / 初中三年级"
+                        >
+                          <Select
+                            allowClear
+                            showSearch
+                            optionFilterProp="label"
+                            placeholder={bizCategory ? '选择业务细分' : '请先选择业务大类'}
+                            options={bizGradeOptions}
+                            disabled={!bizCategory}
+                            notFoundContent={
+                              bizCategory ? '该大类下暂无细分，请到「业务类型管理」添加' : '请先选择业务大类'
+                            }
                           />
                         </Form.Item>
                       </Col>

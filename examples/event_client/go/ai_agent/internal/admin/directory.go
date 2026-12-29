@@ -152,12 +152,12 @@ func (d *DirectorySync) SyncTenant(ctx context.Context, tenantID string) (*Direc
 
 	exts, err := client.ListExtensions(ctx, nsbcTenantID)
 	if err != nil {
-		_ = d.repo.SetSyncResult(ctx, tenantID, 0, 0, "拉取 NSBC 分机失败: "+err.Error())
+		_ = d.repo.SetSyncResult(ctx, tenantID, 0, 0, nsbcFetchErrText("分机", err))
 		return nil, err
 	}
 	groups, err := client.ListQueues(ctx, nsbcTenantID)
 	if err != nil {
-		_ = d.repo.SetSyncResult(ctx, tenantID, 0, 0, "拉取 NSBC 座席组失败: "+err.Error())
+		_ = d.repo.SetSyncResult(ctx, tenantID, 0, 0, nsbcFetchErrText("座席组", err))
 		return nil, err
 	}
 
@@ -344,6 +344,22 @@ func (d *DirectorySync) syncAllTenants(ctx context.Context) {
 			continue
 		}
 	}
+}
+
+// nsbcFetchErrText 目录同步失败文案：带上实际使用的 NSBC_BASE，
+// 并对「连接被拒绝」这类错误给出可操作提示（nsbc-web 没起 / 端口不符）。
+// 说明：目录同步本身有自动重试（启动后每 5 分钟一次），上游恢复后会自行补齐，无需手工干预。
+func nsbcFetchErrText(what string, err error) string {
+	base := strings.TrimRight(os.Getenv("NSBC_BASE"), "/")
+	msg := "拉取 NSBC " + what + "失败"
+	if base != "" {
+		msg += "（NSBC_BASE=" + base + "）"
+	}
+	msg += ": " + err.Error()
+	if strings.Contains(err.Error(), "connection refused") || strings.Contains(err.Error(), "connect: ") {
+		msg += "；目标端口没有服务在监听，请确认 nsbc-web 已启动（conf/nsbc.yaml 中 web.bind），恢复后系统会在 5 分钟内自动重连同步"
+	}
+	return msg
 }
 
 // nsbcTenantIDFromEnv — NSBC 侧租户 id（与 linegroup.go / route.go 保持一致）

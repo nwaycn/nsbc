@@ -91,6 +91,13 @@ export interface CampaignTask {
   intent_d: number
   intent_e: number
   scheduled_at?: string | null
+  /** 整体区间起始日（YYYY-MM-DD，空 = 不限） */
+  start_date: string
+  /** 整体区间结束日（含当天，空 = 不限） */
+  end_date: string
+  paused_at?: string | null
+  /** manual | end_date | exhausted */
+  stop_reason: string
   started_at?: string | null
   finished_at?: string | null
   created_at: string
