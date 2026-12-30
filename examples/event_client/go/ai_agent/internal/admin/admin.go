@@ -74,6 +74,9 @@ type Services struct {
 	BadcaseAggregate func(ctx context.Context, tenantID string, since time.Duration) ([]map[string]any, error)
 	LLMChat          func(ctx context.Context, systemPrompt, userText string) (string, error)
 	PgPool           *pgxpool.Pool // 供 NewDBRoutes 注册 51 张表的 PG CRUD 路由
+	// OnSkillChanged — 技能/场景绑定变更后的运行期热重载回调（文档 §3.3.5 F5）。
+	// 单实例部署下直接调运行时内存重载；nil 表示未注入（保存照常成功，仅 TTL 兜底）。
+	OnSkillChanged func(ctx context.Context, tenantID string)
 	// RecordingDir — nsbcd 录音根目录（recording.path）。通话记录详情靠它定位 wav。
 	// 空表示未配置：录音接口返回 404，通话记录页只展示文本。
 	RecordingDir string
@@ -292,6 +295,14 @@ func NewRouter(svc *Services) *gin.Engine {
 		// ===== PostgreSQL CRUD — 51 张表自动注册 RESTful 路由 =====
 		if svc.PgPool != nil {
 			NewDBRoutes(protected, svc.PgPool)
+			// 技能 / 场景绑定业务端点（事务 + 版本快照 + bind/unbind + 热重载）
+			NewSkillRoutes(protected, svc.PgPool, svc)
+			// 知识库业务端点（文档 / FAQ / 索引闭环 / 删除级联）
+			NewKBRoutes(protected, svc.PgPool, svc)
+			// 样例数据一键导入（P1 §H：空库开箱即用）
+			NewSampleRoutes(protected, svc.PgPool, svc)
+			// AI 生成：技能 system_prompt（G1）+ 文档抽 FAQ（G2）
+			NewAIGenerateRoutes(protected, svc.PgPool, svc.Auth)
 			// 话术模板专用 API（整棵树读写 / 发布 / 校验 / YAML 导入导出）
 			NewFlowRoutes(protected, svc.PgPool)
 			// AI 话术生成器：模型配置 + SSE 生成 + 落库（AI话术生成器设计.md）
@@ -453,18 +464,30 @@ func NewRouter(svc *Services) *gin.Engine {
 				if patches == nil {
 					patches = map[string]any{}
 				}
-				patches["scenario_id"] = sid
-				patches["tenant_id"] = tid
-				repo := pg.NewRepo[pg.Scenario](svc.PgPool, pg.AllTableMetas()["scenarios"])
-				if err := repo.Patch(c.Request.Context(), sid, patches, tid); err != nil {
-					c.JSON(500, gin.H{"error": err.Error()})
-					return
+				// 场景保存改业务端点（文档 §10 / 审计 N3、S5）：
+				//   - skills 走三路 diff（toAdd/toRemove），避免把 Skills 页刚绑定的覆盖掉
+				//   - 携带 scenario_updated_at 时做乐观锁，不一致 409
+				//   - 保存成功后 bump tenant_cfg_version 并触发热重载
+				input := pg.ScenarioSaveInput{Patches: patches}
+				if v, ok := patches["base_skills"]; ok {
+					input.BaseSkills = toStringList(v)
 				}
-				sc, err := repo.Get(c.Request.Context(), sid, tid)
+				if v, ok := patches["scenario_updated_at"]; ok {
+					if s, ok := v.(string); ok {
+						input.BaseUpdatedAt = s
+					}
+				}
+				delete(patches, "base_skills")
+				delete(patches, "scenario_updated_at")
+				delete(patches, "scenario_id")
+				delete(patches, "tenant_id")
+
+				sc, err := pg.SaveScenario(c.Request.Context(), svc.PgPool, tid, sid, input)
 				if err != nil {
-					c.JSON(200, gin.H{"status": "updated"})
+					respondBizErr(c, err)
 					return
 				}
+				bumpAndReload(c.Request.Context(), svc, tid)
 				c.JSON(200, sc)
 			})
 
@@ -480,42 +503,66 @@ func NewRouter(svc *Services) *gin.Engine {
 					c.JSON(404, gin.H{"error": "scenario not found"})
 					return
 				}
+				// 场景删除同样影响运行期绑定（§3.3.5 触发清单）
+				bumpAndReload(c.Request.Context(), svc, tid)
 				c.JSON(200, gin.H{"status": "deleted", "scenario_id": sid})
 			})
 
-			// ============== Skills (扁平化列出所有 scenario 下的 skill) ==============
+			// ============== Skills（PG 为唯一数据源；含平台级技能） ==============
+			// v7 §3.3.2 F1：控制台与运行时统一读 PG skills 表，YAML 技能段已废弃。
 			tenants.GET("/skills", func(c *gin.Context) {
-				cfg, ok := getTenantConfig(c, svc)
-				if !ok {
+				if svc.PgPool == nil {
+					c.JSON(503, gin.H{"error": "pg pool not configured"})
+					return
+				}
+				tid := c.Param("tenant_id")
+				skills, err := pg.ListSkills(c.Request.Context(), svc.PgPool, tid)
+				if err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
+					return
+				}
+				bindings, err := pg.LoadScenarioBindings(c.Request.Context(), svc.PgPool, tid)
+				if err != nil {
+					c.JSON(500, gin.H{"error": err.Error()})
 					return
 				}
 				type skillWithScenario struct {
-					ScenarioID string             `json:"scenario_id"`
-					Skill      tenant.SkillConfig `json:"skill"`
+					ScenarioID     string   `json:"scenario_id"`
+					BoundScenarios []string `json:"bound_scenarios"`
+					Skill          pg.Skill `json:"skill"`
 				}
-				var list []skillWithScenario
-				for sid, sc := range cfg.Scenarios {
-					for _, sk := range sc.Skills {
-						list = append(list, skillWithScenario{ScenarioID: sid, Skill: sk})
+				list := make([]skillWithScenario, 0, len(skills))
+				for _, sk := range skills {
+					var bound []string
+					for sid, b := range bindings {
+						for _, id := range b.Skills {
+							if id == sk.SkillID {
+								bound = append(bound, sid)
+								break
+							}
+						}
 					}
+					row := skillWithScenario{ScenarioID: "", BoundScenarios: bound, Skill: sk}
+					if len(bound) > 0 {
+						row.ScenarioID = bound[0]
+					}
+					list = append(list, row)
 				}
 				c.JSON(200, gin.H{"skills": list, "total": len(list)})
 			})
 
-			// 按 skill_id 查（跨 scenario 全局唯一时方便）
+			// 按 skill_id 查（含平台级）
 			tenants.GET("/skills/:skill_id", func(c *gin.Context) {
-				cfg, ok := getTenantConfig(c, svc)
-				if !ok {
+				if svc.PgPool == nil {
+					c.JSON(503, gin.H{"error": "pg pool not configured"})
 					return
 				}
-				skid := c.Param("skill_id")
-				for sid, sc := range cfg.Scenarios {
-					if sk, exists := sc.Skills[skid]; exists {
-						c.JSON(200, gin.H{"scenario_id": sid, "skill": sk})
-						return
-					}
+				sk, err := pg.GetSkillVisible(c.Request.Context(), svc.PgPool, c.Param("tenant_id"), c.Param("skill_id"))
+				if err != nil {
+					respondBizErr(c, err)
+					return
 				}
-				c.JSON(404, gin.H{"error": "skill not found"})
+				c.JSON(200, gin.H{"skill": sk})
 			})
 
 			// ============== Safety ==============

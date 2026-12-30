@@ -80,10 +80,24 @@ func registerDBRoutes[T any](group *gin.RouterGroup, pool *pgxpool.Pool, meta pg
 		if meta.TenantColumn != "" {
 			opts.TenantID = c.Param("tenant_id")
 		}
-		// 简单 WHERE 过滤: ?status=active&enabled=true
-		if f := c.QueryArray("filter"); len(f) > 0 {
-			// 简化: 支持 ?col=val&col2=val2 格式, 从 URL query 里取除了 page/page_size/order_by 之外的
-			// 所有 query 参数作为等值过滤
+		// 通用等值过滤：除分页/排序外的 query 参数，且列名必须在 SelectCols 白名单内。
+		// 例：/db/knowledge-bases?scenario_id=scene-xxx → 只返回该场景的库，total 同步过滤。
+		allowed := make(map[string]bool, len(meta.SelectCols))
+		for _, col := range meta.SelectCols {
+			allowed[col] = true
+		}
+		for k, vs := range c.Request.URL.Query() {
+			switch k {
+			case "page", "page_size", "order_by", "filter":
+				continue
+			}
+			if !allowed[k] || len(vs) == 0 {
+				continue
+			}
+			if opts.Where == nil {
+				opts.Where = map[string]any{}
+			}
+			opts.Where[k] = vs[0]
 		}
 		pageResult, err := repo.List(c.Request.Context(), opts)
 		if err != nil {

@@ -23,18 +23,23 @@ import {
 import type { ColumnsType } from 'antd/es/table'
 import {
   ArrowLeftOutlined,
+  CopyOutlined,
   DeleteOutlined,
   EditOutlined,
+  HistoryOutlined,
+  ImportOutlined,
   LinkOutlined,
   PlusOutlined,
   ReloadOutlined,
+  RobotOutlined,
   SaveOutlined,
   SearchOutlined,
 } from '@ant-design/icons'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api, dbBase, qs } from '../lib/api'
+import { api, dbBase } from '../lib/api'
+import { aiGenApi, bindingApi, samplesApi, skillsApi } from '../lib/aiAssets'
+import type { SkillVersion } from '../lib/aiAssets'
 import { useTenantId } from '../lib/auth'
-import type { PageResult } from '../lib/types'
 
 /** 技能行（后端 skills 表：主键 skill_id，租户级） */
 interface SkillRow {
@@ -56,6 +61,8 @@ interface SkillRow {
   priority?: number | null
   max_duration_sec?: number | null
   enabled?: boolean | null
+  /** manual | ai | imported（后端 origin 列） */
+  origin?: string | null
   created_at?: string | null
   updated_at?: string | null
 }
@@ -152,7 +159,6 @@ export default function Skills() {
   const scenarioId = searchParams.get('scenario') || ''
 
   const [rows, setRows] = useState<SkillRow[]>([])
-  const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [loading, setLoading] = useState(false)
@@ -164,35 +170,84 @@ export default function Skills() {
   /** 场景信息 + 已绑定技能集合（scenarios.skills JSONB） */
   const [scenarioName, setScenarioName] = useState('')
   const [boundIds, setBoundIds] = useState<string[]>([])
-  const [onlyBound, setOnlyBound] = useState(false)
+  // 技能随场景：从场景进入时默认只看本场景已绑定的技能，避免混入其它场景/公共技能
+  const [onlyBound, setOnlyBound] = useState(!!scenarioId)
 
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<SkillRow | null>(null)
   const [saving, setSaving] = useState(false)
+  // 样例导入
+  const [importingSample, setImportingSample] = useState(false)
+  // AI 生成技能草稿
+  const [aiOutline, setAiOutline] = useState('')
+  const [aiLoading, setAiLoading] = useState(false)
 
-  // ===== 列表：服务端分页 =====
+  // ===== 列表：业务端点（PG 为唯一数据源，含平台级技能）；分页在前端做 =====
   const load = useCallback(async () => {
-    if (!base) return
+    if (!tenantId) return
     setLoading(true)
     setErr('')
     try {
-      const res = await api.get<PageResult<SkillRow>>(
-        `${base}/skills${qs({ page, page_size: pageSize, order_by: 'created_at DESC' })}`,
-      )
-      setRows(res.items || [])
-      setTotal(res.total || 0)
+      const res = await skillsApi.list(tenantId)
+      const flat = (res.skills || []).map((it) => it.skill)
+      setRows(flat)
     } catch (e) {
       setRows([])
-      setTotal(0)
       setErr((e as Error).message || '加载技能列表失败')
     } finally {
       setLoading(false)
     }
-  }, [base, page, pageSize])
+  }, [tenantId])
 
   useEffect(() => {
     void load()
   }, [load])
+
+  // ===== 样例导入（P1 §H）：一键预置上海宁卫客服的技能+知识库+文档+FAQ =====
+  const applySample = async () => {
+    if (!tenantId) return
+    setImportingSample(true)
+    try {
+      const res = await samplesApi.apply(tenantId, scenarioId || undefined)
+      message.success(res.message || `导入完成：新建 ${res.created}，跳过 ${res.skipped}`)
+      await load()
+    } catch (e) {
+      message.error((e as Error).message || '导入样例失败')
+    } finally {
+      setImportingSample(false)
+    }
+  }
+
+  // ===== AI 生成技能草稿：回填表单，由人审计修改后再保存 =====
+  const generateSkillDraft = async () => {
+    if (!tenantId || !aiOutline.trim()) return
+    setAiLoading(true)
+    try {
+      const res = await aiGenApi.generateFullSkill(tenantId, aiOutline.trim(), form.getFieldValue('display_name'))
+      if (!res.skill) {
+        message.warning(res.note || 'AI 未返回可解析的技能草稿，请重试或手工填写')
+        return
+      }
+      const s = res.skill
+      form.setFieldsValue({
+        display_name: s.display_name || form.getFieldValue('display_name'),
+        description: s.description || '',
+        category: s.category || 'general',
+        system_prompt: s.system_prompt || '',
+        trigger_words: Array.isArray(s.trigger_words) ? s.trigger_words : [],
+        priority: typeof s.priority === 'number' ? s.priority : 100,
+        confidence_threshold: typeof s.confidence_threshold === 'number' ? s.confidence_threshold : 0.6,
+      })
+      if (!form.getFieldValue('name')) {
+        form.setFieldsValue({ name: `skill_${Date.now().toString(36)}` })
+      }
+      message.success('AI 草稿已填入表单，请核对修改后保存')
+    } catch (e) {
+      message.error((e as Error).message || 'AI 生成失败')
+    } finally {
+      setAiLoading(false)
+    }
+  }
 
   // ===== 场景上下文：读场景详情拿到已绑定技能 =====
   useEffect(() => {
@@ -215,18 +270,22 @@ export default function Skills() {
       })
   }, [base, scenarioId])
 
-  /** 绑定/解绑：PATCH scenarios.skills */
+  /** 绑定/解绑：走原子端点（bind/unbind），后端保证归属校验 + ≤5 + 热重载 */
+  const [bindingId, setBindingId] = useState('')
   const toggleBind = async (row: SkillRow) => {
-    if (!scenarioId) return
-    const next = boundIds.includes(row.skill_id)
-      ? boundIds.filter((id) => id !== row.skill_id)
-      : [...boundIds, row.skill_id]
+    if (!tenantId || !scenarioId || bindingId) return
+    const bound = boundIds.includes(row.skill_id)
+    setBindingId(row.skill_id)
     try {
-      await api.patch(`${base}/scenarios/${encodeURIComponent(scenarioId)}`, { skills: next })
-      setBoundIds(next)
-      message.success(boundIds.includes(row.skill_id) ? '已解绑' : '已绑定到当前场景')
+      const res = bound
+        ? await bindingApi.unbind(tenantId, scenarioId, row.skill_id)
+        : await bindingApi.bind(tenantId, scenarioId, row.skill_id)
+      setBoundIds(res.skills || [])
+      message.success(bound ? '已解绑' : '已绑定到当前场景')
     } catch (e) {
       message.error((e as Error).message || '绑定失败')
+    } finally {
+      setBindingId('')
     }
   }
 
@@ -299,9 +358,9 @@ export default function Skills() {
     setOpen(true)
   }
 
-  // ===== 保存：新建走 POST /db/skills，编辑走 PUT /db/skills/{id} =====
+  // ===== 保存：业务端点（事务内 version+1 并写 skill_versions 快照） =====
   const submit = async () => {
-    if (!base) return
+    if (!tenantId) return
     let values: SkillForm
     try {
       values = await form.validateFields()
@@ -309,13 +368,9 @@ export default function Skills() {
       return
     }
 
-    const payload = (id: string, version: number) => ({
-      skill_id: id,
-      // skills.tenant_id 是 *string，后端 injectTenantID 只处理值类型字段，这里显式带上
-      tenant_id: tenantId || null,
+    const payload = () => ({
       name: (values.name || '').trim(),
       display_name: (values.display_name || '').trim() || (values.name || '').trim(),
-      version,
       description: values.description || '',
       category: values.category,
       system_prompt: values.system_prompt || '',
@@ -333,18 +388,15 @@ export default function Skills() {
     setSaving(true)
     try {
       if (editing) {
-        const nextVersion = (editing.version ?? 1) + 1
-        await api.put(`${base}/skills/${encodeURIComponent(editing.skill_id)}`, payload(editing.skill_id, nextVersion))
-        message.success(`技能已保存（v${nextVersion}）`)
+        const saved = await skillsApi.update(tenantId, editing.skill_id, payload())
+        message.success(`技能已保存（v${saved.version ?? (editing.version ?? 1) + 1}）`)
       } else {
-        const id = `skill-${Date.now().toString(36)}`
-        await api.post(`${base}/skills`, payload(id, 1))
-        // 场景上下文中新建技能 → 自动绑定到该场景（上限 5）
+        const created = await skillsApi.create(tenantId, payload())
+        // 场景上下文中新建技能 → 自动绑定（后端端点保证 ≤5 与归属校验）
         if (scenarioId && boundIds.length < 5) {
           try {
-            const next = [...boundIds, id]
-            await api.patch(`${base}/scenarios/${encodeURIComponent(scenarioId)}`, { skills: next })
-            setBoundIds(next)
+            const res = await bindingApi.bind(tenantId, scenarioId, created.skill_id)
+            setBoundIds(res.skills || [])
           } catch {
             message.warning('技能已创建，但自动绑定到场景失败，请在列表里手动绑定')
           }
@@ -369,8 +421,9 @@ export default function Skills() {
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: async () => {
+        if (!tenantId) return
         try {
-          await api.del(`${base}/skills/${encodeURIComponent(row.skill_id)}`)
+          await skillsApi.remove(tenantId, row.skill_id)
           message.success('已删除')
           if (editing?.skill_id === row.skill_id) {
             setOpen(false)
@@ -378,10 +431,73 @@ export default function Skills() {
           }
           await load()
         } catch (e) {
+          // 409 = 被场景/技能引用，后端给的是可直接展示的中文原因
           message.error((e as Error).message || '删除失败')
         }
       },
     })
+  }
+
+  // ===== 版本历史抽屉 =====
+  const [versionSkill, setVersionSkill] = useState<SkillRow | null>(null)
+  const [versions, setVersions] = useState<SkillVersion[]>([])
+  const [versionsLoading, setVersionsLoading] = useState(false)
+  const [rollingBack, setRollingBack] = useState(0)
+
+  const loadVersions = useCallback(
+    async (skillId: string) => {
+      if (!tenantId) return
+      setVersionsLoading(true)
+      try {
+        const res = await skillsApi.versions(tenantId, skillId)
+        setVersions(res.items || [])
+      } catch (e) {
+        setVersions([])
+        message.error((e as Error).message || '加载版本历史失败')
+      } finally {
+        setVersionsLoading(false)
+      }
+    },
+    [tenantId, message],
+  )
+
+  const openVersions = (row: SkillRow) => {
+    setVersionSkill(row)
+    setVersions([])
+    void loadVersions(row.skill_id)
+  }
+
+  const rollback = (versionNo: number) => {
+    if (!tenantId || !versionSkill) return
+    modal.confirm({
+      title: `回滚到 v${versionNo}？`,
+      content: '会用该版本内容覆盖当前技能（保留启用/停用状态），并生成一个新版本记录。',
+      okText: '回滚',
+      cancelText: '取消',
+      onOk: async () => {
+        setRollingBack(versionNo)
+        try {
+          const saved = await skillsApi.rollback(tenantId, versionSkill.skill_id, versionNo)
+          message.success(`已回滚，当前版本 v${saved.version}`)
+          await Promise.all([loadVersions(versionSkill.skill_id), load()])
+        } catch (e) {
+          message.error((e as Error).message || '回滚失败')
+        } finally {
+          setRollingBack(0)
+        }
+      },
+    })
+  }
+
+  const copySkill = async (row: SkillRow) => {
+    if (!tenantId) return
+    try {
+      const copied = await skillsApi.copy(tenantId, row.skill_id)
+      message.success(`已复制为租户级技能「${copied.display_name || copied.name}」（默认停用）`)
+      await load()
+    } catch (e) {
+      message.error((e as Error).message || '复制失败')
+    }
   }
 
   const columns: ColumnsType<SkillRow> = [
@@ -390,7 +506,19 @@ export default function Skills() {
       dataIndex: 'display_name',
       render: (_: unknown, row) => (
         <div>
-          <div style={{ fontWeight: 600 }}>{row.display_name || row.name}</div>
+          <div style={{ fontWeight: 600 }}>
+            {row.display_name || row.name}
+            {!row.tenant_id && (
+              <Tag color="geekblue" style={{ marginLeft: 6 }}>
+                平台级
+              </Tag>
+            )}
+            {row.origin === 'ai' && (
+              <Tag color="cyan" style={{ marginLeft: 6 }}>
+                AI 生成
+              </Tag>
+            )}
+          </div>
           <div className="muted">{row.description || '—'}</div>
         </div>
       ),
@@ -457,36 +585,41 @@ export default function Skills() {
     },
     {
       title: '操作',
-      width: scenarioId ? 230 : 150,
-      render: (_: unknown, row) =>
-        scenarioId ? (
-          <Space size={0}>
-            {boundIds.includes(row.skill_id) ? (
-              <Button type="link" size="small" danger onClick={() => void toggleBind(row)}>
-                解绑
-              </Button>
-            ) : (
-              <Button type="link" size="small" icon={<LinkOutlined />} onClick={() => void toggleBind(row)}>
-                绑定
+      width: scenarioId ? 300 : 230,
+      render: (_: unknown, row) => {
+        const platform = !row.tenant_id
+        return (
+          <Space size={0} wrap>
+            {scenarioId && !platform && (
+              <Button
+                type="link"
+                size="small"
+                icon={<LinkOutlined />}
+                loading={bindingId === row.skill_id}
+                onClick={() => void toggleBind(row)}
+              >
+                {boundIds.includes(row.skill_id) ? '解绑' : '绑定'}
               </Button>
             )}
-            <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
-              编辑
+            <Button type="link" size="small" icon={<HistoryOutlined />} onClick={() => openVersions(row)}>
+              历史
             </Button>
-            <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(row)}>
-              删除
+            <Button type="link" size="small" icon={<CopyOutlined />} onClick={() => void copySkill(row)}>
+              复制
             </Button>
+            {!platform && (
+              <>
+                <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
+                  编辑
+                </Button>
+                <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(row)}>
+                  删除
+                </Button>
+              </>
+            )}
           </Space>
-        ) : (
-          <Space size={0}>
-            <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
-              编辑
-            </Button>
-            <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => remove(row)}>
-              删除
-            </Button>
-          </Space>
-        ),
+        )
+      },
     },
   ]
 
@@ -552,7 +685,10 @@ export default function Skills() {
         >
           新建技能
         </Button>
-        <span className="muted">分页与排序走服务端；其他条件只过滤当前页。</span>
+        <Button icon={<ImportOutlined />} disabled={!base} loading={importingSample} onClick={() => void applySample()}>
+          导入样例
+        </Button>
+        <span className="muted">数据来自 PG（技能/绑定同源），保存后 ≤30s 内对通话生效。</span>
       </Space>
 
       {!base && <Alert type="warning" showIcon message="当前没有可用租户，请先在右上角选择租户" style={{ marginBottom: 12 }} />}
@@ -563,14 +699,14 @@ export default function Skills() {
         rowKey="skill_id"
         loading={loading}
         columns={columns}
-        dataSource={filtered}
+        dataSource={filtered.slice((page - 1) * pageSize, (page - 1) * pageSize + pageSize)}
         locale={{
           emptyText: <Empty description={search || category ? '当前页没有匹配的技能' : '暂无技能，点击「新建技能」创建'} />,
         }}
         pagination={{
           current: page,
           pageSize,
-          total,
+          total: filtered.length,
           showSizeChanger: true,
           pageSizeOptions: [10, 20, 50, 100],
           showTotal: (t) => `共 ${t} 条技能`,
@@ -597,6 +733,30 @@ export default function Skills() {
         }
       >
         <Form form={form} layout="vertical" size="small">
+          {!editing && (
+            <Card size="small" style={{ marginBottom: 12, background: '#fafafa' }}>
+              <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                <div>
+                  <RobotOutlined /> <b>AI 生成技能草稿</b>
+                  <span className="muted"> · 描述业务需求，AI 生成后填入下方表单，人工核对修改再保存</span>
+                </div>
+                <Input.TextArea
+                  rows={3}
+                  value={aiOutline}
+                  onChange={(e) => setAiOutline(e.target.value)}
+                  placeholder="例如：处理退换货、保修与投诉；7 天无理由退货，主机保修 1 年，退款 3 个工作日到账"
+                />
+                <Button
+                  icon={<RobotOutlined />}
+                  loading={aiLoading}
+                  disabled={!aiOutline.trim()}
+                  onClick={() => void generateSkillDraft()}
+                >
+                  AI 生成
+                </Button>
+              </Space>
+            </Card>
+          )}
           <Row gutter={12}>
             <Col span={12}>
               <Form.Item name="display_name" label="技能名称" rules={[{ required: true, message: '请输入技能名称' }]}>
@@ -698,6 +858,84 @@ export default function Skills() {
             <InputNumber min={1} style={{ width: '100%' }} disabled />
           </Form.Item>
         </Form>
+      </Drawer>
+
+      {/* 版本历史（skill_versions 快照，可回滚） */}
+      <Drawer
+        open={!!versionSkill}
+        width={720}
+        title={versionSkill ? `版本历史 · ${versionSkill.display_name || versionSkill.name}` : '版本历史'}
+        onClose={() => setVersionSkill(null)}
+        extra={
+          <Space>
+            <Button icon={<ReloadOutlined />} loading={versionsLoading} onClick={() => versionSkill && void loadVersions(versionSkill.skill_id)}>
+              刷新
+            </Button>
+            {versionSkill && (
+              <Button icon={<CopyOutlined />} onClick={() => void copySkill(versionSkill)}>
+                复制为租户级
+              </Button>
+            )}
+          </Space>
+        }
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="每次保存/回滚都会写入一条快照。回滚只覆盖业务字段，不会改变启用/停用状态。"
+        />
+        <Table<SkillVersion>
+          size="small"
+          rowKey="version_id"
+          loading={versionsLoading}
+          dataSource={versions}
+          pagination={{ pageSize: 10, showSizeChanger: false }}
+          columns={[
+            {
+              title: '版本',
+              dataIndex: 'version_no',
+              width: 80,
+              render: (_: unknown, r) => <Tag>v{r.version_no}</Tag>,
+            },
+            {
+              title: '类型',
+              dataIndex: 'change_type',
+              width: 90,
+              render: (_: unknown, r) =>
+                r.change_type === 'rollback' ? <Tag color="orange">回滚</Tag> : <Tag color="blue">保存</Tag>,
+            },
+            {
+              title: '说明',
+              dataIndex: 'change_log',
+              render: (_: unknown, r) => <span className="muted">{r.change_log || '—'}</span>,
+            },
+            {
+              title: '时间',
+              dataIndex: 'created_at',
+              width: 170,
+              render: (_: unknown, r) => <span className="muted">{fmtTime(r.created_at)}</span>,
+            },
+            {
+              title: '操作',
+              width: 110,
+              render: (_: unknown, r) =>
+                versionSkill && r.version_no === (versionSkill.version ?? 0) ? (
+                  <Tag color="green">当前</Tag>
+                ) : (
+                  <Button
+                    type="link"
+                    size="small"
+                    loading={rollingBack === r.version_no}
+                    onClick={() => rollback(r.version_no)}
+                  >
+                    回滚
+                  </Button>
+                ),
+            },
+          ]}
+          locale={{ emptyText: <Empty description="暂无版本记录（旧数据可能只有 v1）" /> }}
+        />
       </Drawer>
     </Card>
   )

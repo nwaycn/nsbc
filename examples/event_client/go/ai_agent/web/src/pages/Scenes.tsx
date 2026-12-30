@@ -299,7 +299,8 @@ export default function Scenes() {
   const loadRefs = useCallback(async () => {
     if (!base) return
     const [skills, bizTypes, kbs] = await Promise.all([
-      api.get<PageResult<SkillRow>>(`${base}/skills${qs({ page: 1, page_size: 200 })}`).catch(() => null),
+      // 技能来自 PG 业务端点（含平台级），返回 { skills: [{ scenario_id, bound_scenarios, skill }] }
+      api.get<{ skills: Array<{ skill: SkillRow }> }>(`${tenantBase(tenantId)}/skills`).catch(() => null),
       // 业务类型走专用接口（带治理字段与引用计数），与业务类型管理页同源
       api
         .get<{ items: BizTypeRow[] }>(`${tenantBase(tenantId)}/biz-types`)
@@ -307,7 +308,10 @@ export default function Scenes() {
       api.get<PageResult<KbRow>>(`${base}/knowledge-bases${qs({ page: 1, page_size: 200 })}`).catch(() => null),
     ])
     setSkillOptions(
-      (skills?.items || []).map((s) => ({ value: s.skill_id, label: s.display_name || s.name || s.skill_id })),
+      (skills?.skills || []).map((s) => ({
+        value: s.skill.skill_id,
+        label: s.skill.display_name || s.skill.name || s.skill.skill_id,
+      })),
     )
     setBizTypeRows((bizTypes?.items || []).filter((b) => b.enabled !== false))
     setKbOptions((kbs?.items || []).map((k) => ({ value: k.kb_id, label: k.name || k.kb_id })))
@@ -691,7 +695,13 @@ export default function Scenes() {
     try {
       if (editing) {
         const nextVersion = (editing.version ?? 1) + 1
-        await api.put(`${base}/scenarios/${encodeURIComponent(editing.scenario_id)}`, payload(editing.scenario_id, nextVersion))
+        // P0 场景保存：后端按 base_skills 做三路 diff（只增删差异项），
+        // 并用 scenario_updated_at 做乐观锁；不一致返回 409，避免覆盖 Skills 页刚做的绑定。
+        await api.put(`${base}/scenarios/${encodeURIComponent(editing.scenario_id)}`, {
+          ...payload(editing.scenario_id, nextVersion),
+          base_skills: parseSkillBranches(editing.skills),
+          scenario_updated_at: editing.updated_at || null,
+        })
         message.success(`场景已保存（v${nextVersion}）`)
       } else {
         const id = `scene-${Date.now().toString(36)}`

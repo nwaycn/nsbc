@@ -48,14 +48,14 @@ type ChatTurn struct {
 
 // SessionContext — 给 boundary/boundary + intent/skill 用的核心结构
 type SessionContext struct {
-	SessionID   string
-	TenantID    string
-	CallID      string
-	ScenarioID  string
-	Direction     string // inbound|outbound
-	OriginNumber  string // 主叫号码（inbound=客户号码, outbound=外呼显示主叫）
-	Destination   string // 被叫号码（inbound=路由号码, outbound=客户号码）
-	LineGroup     string
+	SessionID    string
+	TenantID     string
+	CallID       string
+	ScenarioID   string
+	Direction    string // inbound|outbound
+	OriginNumber string // 主叫号码（inbound=客户号码, outbound=外呼显示主叫）
+	Destination  string // 被叫号码（inbound=路由号码, outbound=客户号码）
+	LineGroup    string
 
 	// 对话
 	CurrentSkill string
@@ -78,8 +78,8 @@ type SessionContext struct {
 	// --- 呼入路由 / 话术流程（route_rules → scenarios → flow_templates 解析后注入）---
 	// Greeting 非空时替代固定欢迎语；Flow 非空时整通电话走节点话术流程（不再走 LLM）。
 	// Flow 是 per-call 实例（游标状态），由 cmd/agent 的 inboundRouter 每通新建。
-	Greeting string         `json:"-"`
-	Flow     *flow.Flow     `json:"-"`
+	Greeting string     `json:"-"`
+	Flow     *flow.Flow `json:"-"`
 }
 
 // Provider 依赖（由 daemon.SseGateway 组装注入）
@@ -96,9 +96,9 @@ type SessionContext struct {
 //   - VadCheck=nil → passthrough 模式（Provider 自带 VAD，Go 端全量累积）
 type SessionDeps struct {
 	// --- 核心 Provider 接口（必需） ---
-	ASRRecognize    func(ctx context.Context, audio []byte) (string, error)
-	LLMChat         func(ctx context.Context, systemPrompt, userText string, history []ChatTurn) (string, bool, error)
-	TTSSynthesize   func(ctx context.Context, text string) ([]byte, error)
+	ASRRecognize  func(ctx context.Context, audio []byte) (string, error)
+	LLMChat       func(ctx context.Context, systemPrompt, userText string, history []ChatTurn) (string, bool, error)
+	TTSSynthesize func(ctx context.Context, text string) ([]byte, error)
 	// TTSStream — 可选真流式合成。非 nil 时 speak() 优先走它：TTS 每产出一块
 	// PCM16_LE 8kHz 就立即推给播放器，首音延迟从「整段合成」降到「首包」。
 	// 为 nil（或想强制批处理）时回退 TTSSynthesize。
@@ -117,10 +117,19 @@ type SessionDeps struct {
 
 	// --- Skill 路由（可选，nil 时跳过） ---
 	SkillRouter *intent.SkillRouter
+	// SkillRouterForScenario — 按场景返回只包含该场景绑定技能的路由器（F2）。
+	// 返回 nil 时退回 SkillRouter（租户级全量技能），保证场景未绑定技能时行为不退化。
+	SkillRouterForScenario func(scenarioID string) *intent.SkillRouter
+	// ScenarioDefaultSkill — 场景 default_skill_id：首轮无命中时激活（F2）
+	ScenarioDefaultSkill func(scenarioID string) string
 	// SkillSystemPrompt 根据 skill_id + scenario_id 返回 SystemPrompt
 	// 若 SkillRouter=nil 或没匹配到 skill，会 fallback 到 DefaultSystemPrompt
 	SkillSystemPrompt   func(skillID, scenarioID string) string
 	DefaultSystemPrompt string // 兜底 prompt（默认值: "你是 AI 客服助手..."）
+
+	// --- RAG 检索（F3，可选，nil 时跳过） ---
+	// 返回拼好的知识块 prompt（空串=未命中）与命中的 FAQ/切片 id（写 agent_session_events.data）
+	RetrieveKnowledge func(ctx context.Context, scenarioID, query string) (prompt string, faqIDs, chunkIDs []int64)
 
 	// --- 边界检查（可选，nil 时跳过） ---
 	BoundaryChecker *boundary.BoundaryChecker
@@ -599,8 +608,15 @@ func (s *Session) RunTurn(userText string) error {
 	skillID := ""
 	confidence := 0.0
 	routeMethod := ""
-	if s.deps.SkillRouter != nil {
-		r := s.deps.SkillRouter.Route(s.ctx, userText)
+	// F2：优先用「本场景绑定的技能」路由（场景未绑定则退回租户级全量）
+	router := s.deps.SkillRouter
+	if s.deps.SkillRouterForScenario != nil {
+		if r := s.deps.SkillRouterForScenario(s.Sess.ScenarioID); r != nil {
+			router = r
+		}
+	}
+	if router != nil {
+		r := router.Route(s.ctx, userText)
 		skillID = r.SkillID
 		confidence = r.Confidence
 		routeMethod = r.Method
@@ -608,6 +624,13 @@ func (s *Session) RunTurn(userText string) error {
 
 		s.mu.Lock()
 		prevSkill := s.Sess.CurrentSkill
+		// 首轮没命中任何技能时，用场景 default_skill_id 激活（F2）
+		if skillID == "" && s.deps.ScenarioDefaultSkill != nil && len(s.Sess.ChatHistory) == 0 {
+			if def := s.deps.ScenarioDefaultSkill(s.Sess.ScenarioID); def != "" {
+				skillID = def
+				routeMethod = "default"
+			}
+		}
 		s.Sess.CurrentSkill = skillID
 		s.Sess.Confidence = confidence
 		s.mu.Unlock()
@@ -625,6 +648,21 @@ func (s *Session) RunTurn(userText string) error {
 	if skillID != "" && s.deps.SkillSystemPrompt != nil {
 		if sp := s.deps.SkillSystemPrompt(skillID, s.Sess.ScenarioID); sp != "" {
 			systemPrompt = sp
+		}
+	}
+
+	// --- Step 2.5: RAG 检索（F3）---
+	// 命中知识块时拼在 systemPrompt 前面；未命中保持原 prompt 并保留「引导转人工」兜底指令。
+	var (
+		ragPrompt   string
+		ragFAQIDs   []int64
+		ragChunkIDs []int64
+	)
+	if s.deps.RetrieveKnowledge != nil {
+		p, fids, cids := s.deps.RetrieveKnowledge(s.ctx, s.Sess.ScenarioID, userText)
+		if p != "" {
+			ragPrompt, ragFAQIDs, ragChunkIDs = p, fids, cids
+			systemPrompt = p + "\n\n" + systemPrompt
 		}
 	}
 
@@ -646,20 +684,27 @@ func (s *Session) RunTurn(userText string) error {
 		bdHistory[i] = boundary.ChatTurn{Role: h.Role, Content: h.Content}
 	}
 
-	reply, ragUsed, err := s.deps.LLMChat(s.ctx, systemPrompt, userText, history)
+	reply, llmRagUsed, err := s.deps.LLMChat(s.ctx, systemPrompt, userText, history)
 	if err != nil {
 		slog.Error("llm chat failed", "call", s.Sess.CallID, "err", err)
 		return fmt.Errorf("llm chat: %w", err)
 	}
+	// RAG 是否使用据实上报：LLM 层标记 或 本轮确实拼入了知识块
+	ragUsed := llmRagUsed || ragPrompt != ""
 
 	// DB: llm_done（reply 全文 — 逐轮对话表 call_logs 的 bot 消息就是它）
-	s.fireEvent("llm_done", "SYS", map[string]any{
+	eventData := map[string]any{
 		"skill":      skillID,
 		"confidence": confidence,
 		"rag_used":   ragUsed,
 		"reply_len":  len(reply),
 		"reply":      reply,
-	})
+	}
+	if ragUsed {
+		eventData["retrieved_faq_ids"] = ragFAQIDs
+		eventData["retrieved_chunk_ids"] = ragChunkIDs
+	}
+	s.fireEvent("llm_done", "SYS", eventData)
 
 	// --- Step 4: Boundary Check ---
 	// boundary.SessionContext 和 session.SessionContext 独立定义（避免循环依赖），做字段映射
@@ -675,8 +720,8 @@ func (s *Session) RunTurn(userText string) error {
 		ScenarioID:     s.Sess.ScenarioID,
 	}
 	// 防线 6 检测 Skill 越权需要 SkillIDs + SkillTriggerWords
-	if s.deps.SkillRouter != nil {
-		bdSess.SkillIDs, bdSess.SkillTriggerWords = s.deps.SkillRouter.SkillsSummary()
+	if router != nil {
+		bdSess.SkillIDs, bdSess.SkillTriggerWords = router.SkillsSummary()
 	}
 
 	// 置信度门控只看"真实路由到某个 skill"的那一轮：
@@ -684,7 +729,7 @@ func (s *Session) RunTurn(userText string) error {
 	// AI 回复不可信 —— 此时走的是 DefaultSystemPrompt 的通用回答，若仍按 0.6 门槛拦，
 	// 每句都会被换成"抱歉我没能理解您"，语音客服直接废掉。所以 fallback/none 传 1.0。
 	boundaryConfidence := confidence
-	if routeMethod == "fallback" || routeMethod == "none" || skillID == "" {
+	if routeMethod == "fallback" || routeMethod == "none" || routeMethod == "default" || skillID == "" {
 		boundaryConfidence = 1.0
 	}
 
@@ -1193,9 +1238,10 @@ func (s *Session) pushPreRoll(pcm []byte) {
 // ASRDumpDir 为空 → 直接返回（零开销）。任何写盘错误只记日志，不影响主链路。
 //
 // 文件命名约定：
-//   <dir>/<callID>_sentence_NNN.wav   44B WAV header + PCM16 LE 8kHz
-//   <dir>/<callID>_sentence_NNN.txt   ASR 转写文字（UTF-8，可能为空或带 asr_error 标记）
-//   <dir>/<callID>_asr_index.tsv      会话结束时汇总的索引（seq \t ms \t bytes \t reason \t text）
+//
+//	<dir>/<callID>_sentence_NNN.wav   44B WAV header + PCM16 LE 8kHz
+//	<dir>/<callID>_sentence_NNN.txt   ASR 转写文字（UTF-8，可能为空或带 asr_error 标记）
+//	<dir>/<callID>_asr_index.tsv      会话结束时汇总的索引（seq \t ms \t bytes \t reason \t text）
 func (s *Session) dumpASRInput(pcm []byte, reason, text, failTag string) {
 	dir := s.deps.ASRDumpDir
 	if dir == "" || len(pcm) == 0 {
@@ -1222,7 +1268,7 @@ func (s *Session) dumpASRInput(pcm []byte, reason, text, failTag string) {
 	if failTag != "" {
 		txt = failTag + "\t" + text
 	}
-	txtPath := filepath.Join(dir, name + ".txt")
+	txtPath := filepath.Join(dir, name+".txt")
 	if err := os.WriteFile(txtPath, []byte(txt), 0o644); err != nil {
 		slog.Warn("asr dump txt write failed", "call", callID, "path", txtPath, "err", err)
 	}

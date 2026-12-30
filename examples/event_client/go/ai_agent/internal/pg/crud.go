@@ -73,11 +73,11 @@ type Page[T any] struct {
 // =============================================================================
 
 type ListOptions struct {
-	TenantID  string            // 空 = 全局表，不按 tenant 过滤
-	Page      int               // 从 1 开始
-	PageSize  int               // 默认 20，最大 200
-	Where     map[string]any    // key=列名, value=值，AND 连接
-	OrderBy   string            // "created_at DESC" 之类
+	TenantID string         // 空 = 全局表，不按 tenant 过滤
+	Page     int            // 从 1 开始
+	PageSize int            // 默认 20，最大 200
+	Where    map[string]any // key=列名, value=值，AND 连接
+	OrderBy  string         // "created_at DESC" 之类
 }
 
 func (r *Repo[T]) List(ctx context.Context, opts ListOptions) (*Page[T], error) {
@@ -552,15 +552,15 @@ func AllTableMetas() map[string]TableMeta {
 			SelectCols: []string{"skill_id", "tenant_id", "name", "display_name", "version", "description",
 				"category", "system_prompt", "trigger_words", "trigger_pattern", "overflow_check_llm",
 				"transfer_to", "transfer_to_skill_id", "confidence_threshold", "priority", "max_duration_sec",
-				"enabled", "created_by_user_id", "created_at", "updated_at"},
+				"enabled", "origin", "created_by_user_id", "created_at", "updated_at"},
 			WriteCols: []string{"tenant_id", "name", "display_name", "version", "description", "category",
 				"system_prompt", "trigger_words", "trigger_pattern", "overflow_check_llm", "transfer_to",
 				"transfer_to_skill_id", "confidence_threshold", "priority", "max_duration_sec", "enabled", "created_by_user_id"},
 		},
 		"skill_versions": {
 			TableName: "skill_versions", DisplayName: "技能版本", Module: "话术技能", PKColumn: "version_id", IDKind: IDKindInt64, TenantColumn: "",
-			SelectCols: []string{"version_id", "skill_id", "version_no", "snapshot", "change_log", "created_by", "created_at"},
-			WriteCols:  []string{"skill_id", "version_no", "snapshot", "change_log", "created_by"},
+			SelectCols: []string{"version_id", "skill_id", "version_no", "snapshot", "change_log", "change_type", "created_by", "created_at"},
+			WriteCols:  []string{"skill_id", "version_no", "snapshot", "change_log", "change_type", "created_by"},
 		},
 		"scenarios": {
 			TableName: "scenarios", DisplayName: "对话场景", Module: "话术技能", PKColumn: "scenario_id", IDKind: IDKindString, TenantColumn: "tenant_id",
@@ -591,16 +591,17 @@ func AllTableMetas() map[string]TableMeta {
 		},
 		"knowledge_bases": {
 			TableName: "knowledge_bases", DisplayName: "知识库", Module: "话术技能", PKColumn: "kb_id", IDKind: IDKindString, TenantColumn: "tenant_id",
-			SelectCols: []string{"kb_id", "tenant_id", "name", "description", "category", "embedding_model",
+			SelectCols: []string{"kb_id", "tenant_id", "scenario_id", "name", "description", "category", "embedding_model",
 				"chunk_size", "chunk_overlap", "chunk_count", "doc_count", "index_status", "last_indexed_at",
-				"enabled", "created_at", "updated_at"},
-			WriteCols: []string{"tenant_id", "name", "description", "category", "embedding_model", "chunk_size",
+				"index_error", "enabled", "created_at", "updated_at"},
+			WriteCols: []string{"tenant_id", "scenario_id", "name", "description", "category", "embedding_model", "chunk_size",
 				"chunk_overlap", "chunk_count", "doc_count", "index_status", "last_indexed_at", "enabled"},
 		},
 		"knowledge_documents": {
 			TableName: "knowledge_documents", DisplayName: "知识文档", Module: "话术技能", PKColumn: "doc_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"doc_id", "kb_id", "title", "source_type", "source_url", "mime_type", "file_size",
-				"content_hash", "content", "metadata", "chunk_count", "index_status", "indexed_at", "created_at", "updated_at"},
+				"content_hash", "content", "metadata", "chunk_count", "index_status", "index_error", "indexed_at",
+				"updated_by", "created_at", "updated_at"},
 			WriteCols: []string{"kb_id", "title", "source_type", "source_url", "mime_type", "file_size", "content_hash",
 				"content", "metadata", "chunk_count", "index_status", "indexed_at"},
 		},
@@ -614,7 +615,7 @@ func AllTableMetas() map[string]TableMeta {
 		"knowledge_questions": {
 			TableName: "knowledge_questions", DisplayName: "意图问答", Module: "话术技能", PKColumn: "kq_id", IDKind: IDKindInt64, TenantColumn: "",
 			SelectCols: []string{"kq_id", "kb_id", "question", "answer", "keywords", "hits", "good_answer",
-				"bad_answer", "created_at", "updated_at"},
+				"bad_answer", "origin", "updated_by", "created_at", "updated_at"},
 			WriteCols: []string{"kb_id", "question", "answer", "keywords", "hits", "good_answer", "bad_answer"},
 		},
 

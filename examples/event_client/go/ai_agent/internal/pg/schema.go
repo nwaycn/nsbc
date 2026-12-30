@@ -121,6 +121,8 @@ BEGIN
         ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS speaker VARCHAR(8);
         ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS started_ms INTEGER;
         ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS ended_ms INTEGER;
+        -- P1：本轮 bot 回复是否命中 RAG（FAQ/切片），用于事后统计知识库命中率
+        ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS rag_used BOOLEAN NOT NULL DEFAULT FALSE;
     END IF;
     IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='campaigns') THEN
         ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS display_name VARCHAR(128);
@@ -518,6 +520,7 @@ CREATE TABLE IF NOT EXISTS knowledge_documents (
 CREATE INDEX IF NOT EXISTS idx_knowledge_documents_kb ON knowledge_documents(kb_id);
 
 -- 2.8 知识块（向量化）
+--    维度需与 pg.EmbeddingDim 一致（当前 ollama qwen2.5-coder:7b = 3584）。
 CREATE TABLE IF NOT EXISTS knowledge_chunks (
     chunk_id   BIGSERIAL PRIMARY KEY,
     kb_id      VARCHAR(64) NOT NULL REFERENCES knowledge_bases(kb_id) ON DELETE CASCADE,
@@ -525,10 +528,29 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
     chunk_seq  INTEGER,
     content    TEXT NOT NULL,
     metadata   JSONB DEFAULT '{}',
-    embedding  vector(1024),
+    embedding  vector(3584),
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_kb ON knowledge_chunks(kb_id);
+
+-- 2.8.1 旧库维度迁移：老版本建的是 vector(1024)，与当前向量模型不兼容。
+--       仅在「没有已写入的向量」时自动改列维度；若有数据则保留并提示重索引。
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute a
+         WHERE a.attrelid = 'knowledge_chunks'::regclass
+           AND a.attname = 'embedding'
+           AND format_type(a.atttypid, a.atttypmod) = 'vector(1024)'
+    ) THEN
+        IF EXISTS (SELECT 1 FROM knowledge_chunks WHERE embedding IS NOT NULL) THEN
+            RAISE NOTICE 'knowledge_chunks.embedding 仍为 vector(1024) 且已有向量数据，跳过迁移（请清空后重建索引）';
+        ELSE
+            ALTER TABLE knowledge_chunks ALTER COLUMN embedding TYPE vector(3584);
+            RAISE NOTICE 'knowledge_chunks.embedding 已迁移为 vector(3584)';
+        END IF;
+    END IF;
+END $$;
 
 -- 2.9 FAQ 问答对（直接可检索 + 可作为 LLM few-shot 示例）
 CREATE TABLE IF NOT EXISTS knowledge_questions (
@@ -815,6 +837,7 @@ BEGIN
             speaker     VARCHAR(8),                             -- user | bot
             started_ms  INTEGER,                                -- 相对本通开头的毫秒偏移
             ended_ms    INTEGER,
+            rag_used    BOOLEAN NOT NULL DEFAULT FALSE,           -- 本轮 bot 回复是否命中 RAG
             created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY (log_id, created_at),
             UNIQUE (session_id, seq, created_at)
@@ -1889,4 +1912,36 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_route_rules_updated_at')        THEN CREATE TRIGGER trg_route_rules_updated_at        BEFORE UPDATE ON route_rules        FOR EACH ROW EXECUTE FUNCTION touch_updated_at(); END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_llm_profiles_updated_at')       THEN CREATE TRIGGER trg_llm_profiles_updated_at       BEFORE UPDATE ON llm_profiles       FOR EACH ROW EXECUTE FUNCTION touch_updated_at(); END IF;
 END $$;
+
+-- =====================================================================
+-- 13. AI 智能技能与知识库管理 v7 §3.4 — P0 增量迁移（全部幂等）
+-- =====================================================================
+-- 13.1 租户配置单调版本：热重载判定用（替代 MAX(updated_at)，删除/解绑也能被感知）
+CREATE TABLE IF NOT EXISTS tenant_cfg_version (
+    tenant_id   VARCHAR(64) PRIMARY KEY REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    version     BIGINT      NOT NULL DEFAULT 0,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- 已有租户补 0（新租户由租户创建流程 / BumpTenantCfgVersion 的 UPSERT 兜底）
+INSERT INTO tenant_cfg_version(tenant_id)
+SELECT tenant_id FROM tenants
+ON CONFLICT (tenant_id) DO NOTHING;
+
+-- 13.2 索引失败原因（前端展示 + 排障）
+ALTER TABLE knowledge_documents ADD COLUMN IF NOT EXISTS index_error TEXT;
+ALTER TABLE knowledge_bases     ADD COLUMN IF NOT EXISTS index_error TEXT;
+
+-- 13.3 内容来源标记（manual 人工 / ai 生成 / imported 样例导入）
+ALTER TABLE skills              ADD COLUMN IF NOT EXISTS origin VARCHAR(16) DEFAULT 'manual';
+ALTER TABLE knowledge_questions ADD COLUMN IF NOT EXISTS origin VARCHAR(16) DEFAULT 'manual';
+
+-- 13.4 技能版本区分 save / rollback
+ALTER TABLE skill_versions ADD COLUMN IF NOT EXISTS change_type VARCHAR(16) DEFAULT 'save';
+
+-- 13.5 操作审计（FAQ / 文档缺操作人）
+ALTER TABLE knowledge_questions ADD COLUMN IF NOT EXISTS updated_by BIGINT;
+ALTER TABLE knowledge_documents ADD COLUMN IF NOT EXISTS updated_by BIGINT;
+
+-- 13.6 AI 生成分类计数（flow | skill | faq）
+ALTER TABLE llm_generation_logs ADD COLUMN IF NOT EXISTS kind VARCHAR(16) DEFAULT 'flow';
 `

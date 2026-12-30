@@ -29,44 +29,44 @@ import "time"
 
 // Tenant — 表 tenants
 type Tenant struct {
-	TenantID       string    `json:"tenant_id"`
-	Name           string    `json:"name"`
-	DisplayName    *string   `json:"display_name,omitempty"`
-	Industry       *string   `json:"industry,omitempty"`
-	APIKey         string    `json:"api_key"`
-	MaxConcurrent  int64     `json:"max_concurrent"`
-	SeatLimit      int64     `json:"seat_limit"`
-	TimeZone       string    `json:"time_zone"`
-	Locale         string    `json:"locale"`
-	Enabled        bool      `json:"enabled"`
-	Status         string    `json:"status"`
-	Plan           string    `json:"plan"`
-	TrialEndsAt    *time.Time `json:"trial_ends_at,omitempty"`
-	SignedUpAt     *time.Time `json:"signed_up_at,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	TenantID      string     `json:"tenant_id"`
+	Name          string     `json:"name"`
+	DisplayName   *string    `json:"display_name,omitempty"`
+	Industry      *string    `json:"industry,omitempty"`
+	APIKey        string     `json:"api_key"`
+	MaxConcurrent int64      `json:"max_concurrent"`
+	SeatLimit     int64      `json:"seat_limit"`
+	TimeZone      string     `json:"time_zone"`
+	Locale        string     `json:"locale"`
+	Enabled       bool       `json:"enabled"`
+	Status        string     `json:"status"`
+	Plan          string     `json:"plan"`
+	TrialEndsAt   *time.Time `json:"trial_ends_at,omitempty"`
+	SignedUpAt    *time.Time `json:"signed_up_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // AdminUserDB — 表 admin_users（auth.AdminUser 的完整 DB 映射）
 type AdminUserDB struct {
-	UserID        int64     `json:"user_id"`
-	Username      string    `json:"username"`
-	Password      string    `json:"password"`
-	Email         *string   `json:"email,omitempty"`
-	Phone         *string   `json:"phone,omitempty"`
-	DisplayName   *string   `json:"display_name,omitempty"`
-	AvatarURL     *string   `json:"avatar_url,omitempty"`
-	Role          string    `json:"role"`
-	TenantID      *string   `json:"tenant_id,omitempty"`
-	Department    *string   `json:"department,omitempty"`
-	Status        string    `json:"status"`
-	MustChangePW  bool      `json:"must_change_pw"`
+	UserID        int64      `json:"user_id"`
+	Username      string     `json:"username"`
+	Password      string     `json:"password"`
+	Email         *string    `json:"email,omitempty"`
+	Phone         *string    `json:"phone,omitempty"`
+	DisplayName   *string    `json:"display_name,omitempty"`
+	AvatarURL     *string    `json:"avatar_url,omitempty"`
+	Role          string     `json:"role"`
+	TenantID      *string    `json:"tenant_id,omitempty"`
+	Department    *string    `json:"department,omitempty"`
+	Status        string     `json:"status"`
+	MustChangePW  bool       `json:"must_change_pw"`
 	LastLogin     *time.Time `json:"last_login,omitempty"`
-	LastLoginIP   *string   `json:"last_login_ip,omitempty"`
-	LoginAttempts int64     `json:"login_attempts"`
+	LastLoginIP   *string    `json:"last_login_ip,omitempty"`
+	LoginAttempts int64      `json:"login_attempts"`
 	LockedUntil   *time.Time `json:"locked_until,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // Role — 表 roles
@@ -84,35 +84,35 @@ type Role struct {
 
 // UserSessionDB — 表 user_sessions（auth.UserSession 的完整 DB 映射）
 type UserSessionDB struct {
-	SessionID         string         `json:"session_id"`
-	UserID            int64          `json:"user_id"`
-	TenantID          *string        `json:"tenant_id,omitempty"`
-	DeviceInfo        map[string]any `json:"device_info"`
-	AccessTokenHash   *string        `json:"access_token_hash,omitempty"`
-	AccessExpiresAt   time.Time      `json:"access_expires_at"`
-	RefreshExpiresAt  *time.Time     `json:"refresh_expires_at,omitempty"`
-	RevokedAt         *time.Time     `json:"revoked_at,omitempty"`
-	RevokedReason     *string        `json:"revoked_reason,omitempty"`
-	IP                *string        `json:"ip,omitempty"`
-	UserAgent         *string        `json:"user_agent,omitempty"`
-	CreatedAt         time.Time      `json:"created_at"`
+	SessionID        string         `json:"session_id"`
+	UserID           int64          `json:"user_id"`
+	TenantID         *string        `json:"tenant_id,omitempty"`
+	DeviceInfo       map[string]any `json:"device_info"`
+	AccessTokenHash  *string        `json:"access_token_hash,omitempty"`
+	AccessExpiresAt  time.Time      `json:"access_expires_at"`
+	RefreshExpiresAt *time.Time     `json:"refresh_expires_at,omitempty"`
+	RevokedAt        *time.Time     `json:"revoked_at,omitempty"`
+	RevokedReason    *string        `json:"revoked_reason,omitempty"`
+	IP               *string        `json:"ip,omitempty"`
+	UserAgent        *string        `json:"user_agent,omitempty"`
+	CreatedAt        time.Time      `json:"created_at"`
 }
 
 // APIKey — 表 api_keys
 type APIKey struct {
-	KeyID        int64     `json:"key_id"`
-	TenantID     string    `json:"tenant_id"`
-	UserID       *int64    `json:"user_id,omitempty"`
-	Name         *string   `json:"name,omitempty"`
-	KeyHash      string    `json:"key_hash"`
-	Last8Chars   string    `json:"last_8_chars"`
-	Scopes       []string  `json:"scopes"`
-	Enabled      bool      `json:"enabled"`
-	RateLimit    int64     `json:"rate_limit"`
-	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
-	LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	KeyID      int64      `json:"key_id"`
+	TenantID   string     `json:"tenant_id"`
+	UserID     *int64     `json:"user_id,omitempty"`
+	Name       *string    `json:"name,omitempty"`
+	KeyHash    string     `json:"key_hash"`
+	Last8Chars string     `json:"last_8_chars"`
+	Scopes     []string   `json:"scopes"`
+	Enabled    bool       `json:"enabled"`
+	RateLimit  int64      `json:"rate_limit"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
 }
 
 // =============================================================================
@@ -138,6 +138,7 @@ type Skill struct {
 	Priority            int64     `json:"priority"`
 	MaxDurationSec      int64     `json:"max_duration_sec"`
 	Enabled             bool      `json:"enabled"`
+	Origin              *string   `json:"origin,omitempty"` // manual | ai | imported
 	CreatedByUserID     *int64    `json:"created_by_user_id,omitempty"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
@@ -145,42 +146,43 @@ type Skill struct {
 
 // SkillVersion — 表 skill_versions
 type SkillVersion struct {
-	VersionID   int64          `json:"version_id"`
-	SkillID     string         `json:"skill_id"`
-	VersionNo   int64          `json:"version_no"`
-	Snapshot    map[string]any `json:"snapshot"`
-	ChangeLog   *string        `json:"change_log,omitempty"`
-	CreatedBy   *int64         `json:"created_by,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
+	VersionID  int64          `json:"version_id"`
+	SkillID    string         `json:"skill_id"`
+	VersionNo  int64          `json:"version_no"`
+	Snapshot   map[string]any `json:"snapshot"`
+	ChangeLog  *string        `json:"change_log,omitempty"`
+	ChangeType *string        `json:"change_type,omitempty"` // save | rollback
+	CreatedBy  *int64         `json:"created_by,omitempty"`
+	CreatedAt  time.Time      `json:"created_at"`
 }
 
 // Scenario — 表 scenarios
 type Scenario struct {
-	ScenarioID         string         `json:"scenario_id"`
-	TenantID           string         `json:"tenant_id"`
-	Name               string         `json:"name"`
-	DisplayName        *string        `json:"display_name,omitempty"`
-	Description        *string        `json:"description,omitempty"`
-	Kind               string         `json:"kind"`
-	Mode               string         `json:"mode"`
-	Version            int64          `json:"version"`
-	Greeting           *string        `json:"greeting,omitempty"`
-	Skills             []any          `json:"skills"`
-	DefaultSkillID     *string        `json:"default_skill_id,omitempty"`
-	FallbackSkillID    *string        `json:"fallback_skill_id,omitempty"`
-	DefaultLineGroup   *string        `json:"default_line_group,omitempty"`
-	KnowledgeBaseID    *string        `json:"knowledge_base_id,omitempty"`
-	SafetyConfig       map[string]any `json:"safety_config"`
-	SilenceTimeoutSec  int64          `json:"silence_timeout_sec"`
-	MaxTurns           int64          `json:"max_turns"`
-	EndSkillID         *string        `json:"end_skill_id,omitempty"`
-	BizCategory        *string        `json:"biz_category,omitempty"`
-	BizGrade           *string        `json:"biz_grade,omitempty"`
-	FlowTemplateID     *int64         `json:"flow_template_id,omitempty"`
-	Enabled            bool           `json:"enabled"`
-	CreatedByUserID    *int64         `json:"created_by_user_id,omitempty"`
-	CreatedAt          time.Time      `json:"created_at"`
-	UpdatedAt          time.Time      `json:"updated_at"`
+	ScenarioID        string         `json:"scenario_id"`
+	TenantID          string         `json:"tenant_id"`
+	Name              string         `json:"name"`
+	DisplayName       *string        `json:"display_name,omitempty"`
+	Description       *string        `json:"description,omitempty"`
+	Kind              string         `json:"kind"`
+	Mode              string         `json:"mode"`
+	Version           int64          `json:"version"`
+	Greeting          *string        `json:"greeting,omitempty"`
+	Skills            []any          `json:"skills"`
+	DefaultSkillID    *string        `json:"default_skill_id,omitempty"`
+	FallbackSkillID   *string        `json:"fallback_skill_id,omitempty"`
+	DefaultLineGroup  *string        `json:"default_line_group,omitempty"`
+	KnowledgeBaseID   *string        `json:"knowledge_base_id,omitempty"`
+	SafetyConfig      map[string]any `json:"safety_config"`
+	SilenceTimeoutSec int64          `json:"silence_timeout_sec"`
+	MaxTurns          int64          `json:"max_turns"`
+	EndSkillID        *string        `json:"end_skill_id,omitempty"`
+	BizCategory       *string        `json:"biz_category,omitempty"`
+	BizGrade          *string        `json:"biz_grade,omitempty"`
+	FlowTemplateID    *int64         `json:"flow_template_id,omitempty"`
+	Enabled           bool           `json:"enabled"`
+	CreatedByUserID   *int64         `json:"created_by_user_id,omitempty"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
 // BizType — 表 biz_types（业务类型字典：level=1 大类，level=2 细分）
@@ -200,45 +202,47 @@ type BizType struct {
 
 // ScenarioVersion — 表 scenario_versions
 type ScenarioVersion struct {
-	VersionID   int64          `json:"version_id"`
-	ScenarioID  string         `json:"scenario_id"`
-	VersionNo   int64          `json:"version_no"`
-	Snapshot    map[string]any `json:"snapshot"`
-	ChangeLog   *string        `json:"change_log,omitempty"`
-	CreatedBy   *int64         `json:"created_by,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
+	VersionID  int64          `json:"version_id"`
+	ScenarioID string         `json:"scenario_id"`
+	VersionNo  int64          `json:"version_no"`
+	Snapshot   map[string]any `json:"snapshot"`
+	ChangeLog  *string        `json:"change_log,omitempty"`
+	CreatedBy  *int64         `json:"created_by,omitempty"`
+	CreatedAt  time.Time      `json:"created_at"`
 }
 
 // PhraseLibrary — 表 phrase_libraries
 type PhraseLibrary struct {
-	PhraseID    int64     `json:"phrase_id"`
-	TenantID    string    `json:"tenant_id"`
-	ScenarioID  *string   `json:"scenario_id,omitempty"`
-	Category    string    `json:"category"`
-	Phrase      string    `json:"phrase"`
-	Weight      int64     `json:"weight"`
-	Enabled     bool      `json:"enabled"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	PhraseID   int64     `json:"phrase_id"`
+	TenantID   string    `json:"tenant_id"`
+	ScenarioID *string   `json:"scenario_id,omitempty"`
+	Category   string    `json:"category"`
+	Phrase     string    `json:"phrase"`
+	Weight     int64     `json:"weight"`
+	Enabled    bool      `json:"enabled"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // KnowledgeBase — 表 knowledge_bases
 type KnowledgeBase struct {
-	KBID           string    `json:"kb_id"`
-	TenantID       string    `json:"tenant_id"`
-	Name           string    `json:"name"`
-	Description    *string   `json:"description,omitempty"`
-	Category       *string   `json:"category,omitempty"`
-	EmbeddingModel string    `json:"embedding_model"`
-	ChunkSize      int64     `json:"chunk_size"`
-	ChunkOverlap   int64     `json:"chunk_overlap"`
-	ChunkCount     int64     `json:"chunk_count"`
-	DocCount       int64     `json:"doc_count"`
-	IndexStatus    string    `json:"index_status"`
+	KBID           string     `json:"kb_id"`
+	TenantID       string     `json:"tenant_id"`
+	ScenarioID     *string    `json:"scenario_id,omitempty"` // 归属话术（空=平台公共库）
+	Name           string     `json:"name"`
+	Description    *string    `json:"description,omitempty"`
+	Category       *string    `json:"category,omitempty"`
+	EmbeddingModel string     `json:"embedding_model"`
+	ChunkSize      int64      `json:"chunk_size"`
+	ChunkOverlap   int64      `json:"chunk_overlap"`
+	ChunkCount     int64      `json:"chunk_count"`
+	DocCount       int64      `json:"doc_count"`
+	IndexStatus    string     `json:"index_status"`
 	LastIndexedAt  *time.Time `json:"last_indexed_at,omitempty"`
-	Enabled        bool      `json:"enabled"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	IndexError     *string    `json:"index_error,omitempty"`
+	Enabled        bool       `json:"enabled"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 // KnowledgeDocument — 表 knowledge_documents
@@ -255,35 +259,39 @@ type KnowledgeDocument struct {
 	Metadata    map[string]any `json:"metadata"`
 	ChunkCount  int64          `json:"chunk_count"`
 	IndexStatus string         `json:"index_status"`
+	IndexError  *string        `json:"index_error,omitempty"`
 	IndexedAt   *time.Time     `json:"indexed_at,omitempty"`
+	UpdatedBy   *int64         `json:"updated_by,omitempty"`
 	CreatedAt   time.Time      `json:"created_at"`
 	UpdatedAt   time.Time      `json:"updated_at"`
 }
 
 // KnowledgeChunk — 表 knowledge_chunks
 type KnowledgeChunk struct {
-	ChunkID    int64          `json:"chunk_id"`
-	KBID       string         `json:"kb_id"`
-	DocID      *int64         `json:"doc_id,omitempty"`
-	ChunkSeq   *int64         `json:"chunk_seq,omitempty"`
-	Content    string         `json:"content"`
-	Metadata   map[string]any `json:"metadata"`
-	Embedding  []float32      `json:"embedding,omitempty"`
-	CreatedAt  time.Time      `json:"created_at"`
+	ChunkID   int64          `json:"chunk_id"`
+	KBID      string         `json:"kb_id"`
+	DocID     *int64         `json:"doc_id,omitempty"`
+	ChunkSeq  *int64         `json:"chunk_seq,omitempty"`
+	Content   string         `json:"content"`
+	Metadata  map[string]any `json:"metadata"`
+	Embedding []float32      `json:"embedding,omitempty"`
+	CreatedAt time.Time      `json:"created_at"`
 }
 
 // KnowledgeQuestion — 表 knowledge_questions
 type KnowledgeQuestion struct {
-	KQID        int64     `json:"kq_id"`
-	KBID        string    `json:"kb_id"`
-	Question    string    `json:"question"`
-	Answer      string    `json:"answer"`
-	Keywords    []string  `json:"keywords"`
-	Hits        int64     `json:"hits"`
-	GoodAnswer  int64     `json:"good_answer"`
-	BadAnswer   int64     `json:"bad_answer"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	KQID       int64     `json:"kq_id"`
+	KBID       string    `json:"kb_id"`
+	Question   string    `json:"question"`
+	Answer     string    `json:"answer"`
+	Keywords   []string  `json:"keywords"`
+	Hits       int64     `json:"hits"`
+	GoodAnswer int64     `json:"good_answer"`
+	BadAnswer  int64     `json:"bad_answer"`
+	Origin     *string   `json:"origin,omitempty"` // manual | ai | imported
+	UpdatedBy  *int64    `json:"updated_by,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // =============================================================================
@@ -292,99 +300,99 @@ type KnowledgeQuestion struct {
 
 // Trunk — 表 trunks
 type Trunk struct {
-	TrunkID       string    `json:"trunk_id"`
-	TenantID      string    `json:"tenant_id"`
-	Name          string    `json:"name"`
-	Provider      *string   `json:"provider,omitempty"`
-	IP            *string   `json:"ip,omitempty"`
-	Port          int64     `json:"port"`
-	Transport     string    `json:"transport"`
-	Username      *string   `json:"username,omitempty"`
-	AuthPassword  *string   `json:"auth_password,omitempty"`
-	CallerIDPool  []string  `json:"caller_id_pool"`
-	MaxConcurrent int64     `json:"max_concurrent"`
-	Registered    bool      `json:"registered"`
+	TrunkID       string     `json:"trunk_id"`
+	TenantID      string     `json:"tenant_id"`
+	Name          string     `json:"name"`
+	Provider      *string    `json:"provider,omitempty"`
+	IP            *string    `json:"ip,omitempty"`
+	Port          int64      `json:"port"`
+	Transport     string     `json:"transport"`
+	Username      *string    `json:"username,omitempty"`
+	AuthPassword  *string    `json:"auth_password,omitempty"`
+	CallerIDPool  []string   `json:"caller_id_pool"`
+	MaxConcurrent int64      `json:"max_concurrent"`
+	Registered    bool       `json:"registered"`
 	LastRegister  *time.Time `json:"last_register,omitempty"`
-	Enabled       bool      `json:"enabled"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	Enabled       bool       `json:"enabled"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // TrunkStat — 表 trunk_stats（复合主键 trunk_id + stat_time）
 type TrunkStat struct {
-	TrunkID        string    `json:"trunk_id"`
-	StatTime       time.Time `json:"stat_time"`
-	ConcurrentCalls int64    `json:"concurrent_calls"`
-	CallsInbound   int64     `json:"calls_inbound"`
-	CallsOutbound  int64     `json:"calls_outbound"`
-	DurationSeconds int64    `json:"duration_seconds"`
-	ASRSeconds     int64     `json:"asr_seconds"`
-	TTSSeconds     int64     `json:"tts_seconds"`
-	PDDMsAvg       int64     `json:"pdd_ms_avg"`
-	RtLossPct      float64   `json:"rtp_loss_pct"`
-	CreatedAt      time.Time `json:"created_at"`
+	TrunkID         string    `json:"trunk_id"`
+	StatTime        time.Time `json:"stat_time"`
+	ConcurrentCalls int64     `json:"concurrent_calls"`
+	CallsInbound    int64     `json:"calls_inbound"`
+	CallsOutbound   int64     `json:"calls_outbound"`
+	DurationSeconds int64     `json:"duration_seconds"`
+	ASRSeconds      int64     `json:"asr_seconds"`
+	TTSSeconds      int64     `json:"tts_seconds"`
+	PDDMsAvg        int64     `json:"pdd_ms_avg"`
+	RtLossPct       float64   `json:"rtp_loss_pct"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // LineGroup — 表 line_groups
 type LineGroup struct {
-	GroupID           string    `json:"group_id"`
-	TenantID          string    `json:"tenant_id"`
-	Name              string    `json:"name"`
-	RouteGroup        *string   `json:"route_group,omitempty"`
-	TrunkIDs          []string  `json:"trunk_ids"`
-	ConcurrentLimit   int64     `json:"concurrent_limit"`
-	MaxSharePerTrunk  int64     `json:"max_share_per_trunk"`
-	Strategy          string    `json:"strategy"`
-	Enabled           bool      `json:"enabled"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	GroupID          string    `json:"group_id"`
+	TenantID         string    `json:"tenant_id"`
+	Name             string    `json:"name"`
+	RouteGroup       *string   `json:"route_group,omitempty"`
+	TrunkIDs         []string  `json:"trunk_ids"`
+	ConcurrentLimit  int64     `json:"concurrent_limit"`
+	MaxSharePerTrunk int64     `json:"max_share_per_trunk"`
+	Strategy         string    `json:"strategy"`
+	Enabled          bool      `json:"enabled"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // CarrierRoute — 表 carrier_routes
 type CarrierRoute struct {
-	RouteID    string    `json:"route_id"`
-	TenantID   string    `json:"tenant_id"`
-	Name       string    `json:"name"`
-	Pattern    string    `json:"pattern"`
-	LineGroup  string    `json:"line_group"`
-	Priority   int64     `json:"priority"`
-	Direction  string    `json:"direction"`
-	Enabled    bool      `json:"enabled"`
-	HitCount   int64     `json:"hit_count"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	RouteID   string    `json:"route_id"`
+	TenantID  string    `json:"tenant_id"`
+	Name      string    `json:"name"`
+	Pattern   string    `json:"pattern"`
+	LineGroup string    `json:"line_group"`
+	Priority  int64     `json:"priority"`
+	Direction string    `json:"direction"`
+	Enabled   bool      `json:"enabled"`
+	HitCount  int64     `json:"hit_count"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // PhoneNumber — 表 phone_numbers
 type PhoneNumber struct {
-	NumberID   int64     `json:"number_id"`
-	TenantID   string    `json:"tenant_id"`
-	Phone      string    `json:"phone"`
-	Type       string    `json:"type"`
-	Carrier    *string   `json:"carrier,omitempty"`
-	TrunkID    *string   `json:"trunk_id,omitempty"`
-	LineGroup  *string   `json:"line_group,omitempty"`
-	Purpose    *string   `json:"purpose,omitempty"`
-	InUse      bool      `json:"in_use"`
-	Status     string    `json:"status"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	NumberID  int64      `json:"number_id"`
+	TenantID  string     `json:"tenant_id"`
+	Phone     string     `json:"phone"`
+	Type      string     `json:"type"`
+	Carrier   *string    `json:"carrier,omitempty"`
+	TrunkID   *string    `json:"trunk_id,omitempty"`
+	LineGroup *string    `json:"line_group,omitempty"`
+	Purpose   *string    `json:"purpose,omitempty"`
+	InUse     bool       `json:"in_use"`
+	Status    string     `json:"status"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // SIPCredential — 表 sip_credentials
 type SIPCredential struct {
-	SIPID       int64      `json:"sip_id"`
-	TenantID    string     `json:"tenant_id"`
-	TrunkID     *string    `json:"trunk_id,omitempty"`
-	Username    string     `json:"username"`
-	Password    string     `json:"password"`
-	Domain      *string    `json:"domain,omitempty"`
-	Proxy       *string    `json:"proxy,omitempty"`
-	Registered  bool       `json:"registered"`
+	SIPID        int64      `json:"sip_id"`
+	TenantID     string     `json:"tenant_id"`
+	TrunkID      *string    `json:"trunk_id,omitempty"`
+	Username     string     `json:"username"`
+	Password     string     `json:"password"`
+	Domain       *string    `json:"domain,omitempty"`
+	Proxy        *string    `json:"proxy,omitempty"`
+	Registered   bool       `json:"registered"`
 	LastRegister *time.Time `json:"last_register,omitempty"`
-	Enabled     bool       `json:"enabled"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	Enabled      bool       `json:"enabled"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 // =============================================================================
@@ -425,38 +433,38 @@ type AgentSession struct {
 
 // AgentSessionEvent — 表 agent_session_events
 type AgentSessionEvent struct {
-	EventID    int64          `json:"event_id"`
-	SessionID  string         `json:"session_id"`
-	TenantID   string         `json:"tenant_id"`
-	CallID     string         `json:"call_id"`
-	Seq        int64          `json:"seq"`
-	EventType  string         `json:"event_type"`
-	Leg        *string        `json:"leg,omitempty"`
-	Data       map[string]any `json:"data"`
-	CreatedAt  time.Time      `json:"created_at"`
+	EventID   int64          `json:"event_id"`
+	SessionID string         `json:"session_id"`
+	TenantID  string         `json:"tenant_id"`
+	CallID    string         `json:"call_id"`
+	Seq       int64          `json:"seq"`
+	EventType string         `json:"event_type"`
+	Leg       *string        `json:"leg,omitempty"`
+	Data      map[string]any `json:"data"`
+	CreatedAt time.Time      `json:"created_at"`
 }
 
 // CallLog — 表 call_logs
 type CallLog struct {
-	LogID          int64     `json:"log_id"`
-	SessionID      string    `json:"session_id"`
-	TenantID       string    `json:"tenant_id"`
-	CallID         string    `json:"call_id"`
-	Seq            int64     `json:"seq"`
-	Leg            string    `json:"leg"`
-	Direction      *string   `json:"direction,omitempty"`
-	AudioText      *string   `json:"audio_text,omitempty"`
-	LLMReply       *string   `json:"llm_reply,omitempty"`
-	TTSText        *string   `json:"tts_text,omitempty"`
-	SkillID        *string   `json:"skill_id,omitempty"`
-	Intent         *string   `json:"intent,omitempty"`
-	Confidence     *float64  `json:"confidence,omitempty"`
-	DurationMS     *int64    `json:"duration_ms,omitempty"`
-	LLMLatencyMS   *int64    `json:"llm_latency_ms,omitempty"`
-	TTSLatencyMS   *int64    `json:"tts_latency_ms,omitempty"`
-	ASRLatencyMS   *int64    `json:"asr_latency_ms,omitempty"`
-	AudioURL       *string   `json:"audio_url,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
+	LogID        int64     `json:"log_id"`
+	SessionID    string    `json:"session_id"`
+	TenantID     string    `json:"tenant_id"`
+	CallID       string    `json:"call_id"`
+	Seq          int64     `json:"seq"`
+	Leg          string    `json:"leg"`
+	Direction    *string   `json:"direction,omitempty"`
+	AudioText    *string   `json:"audio_text,omitempty"`
+	LLMReply     *string   `json:"llm_reply,omitempty"`
+	TTSText      *string   `json:"tts_text,omitempty"`
+	SkillID      *string   `json:"skill_id,omitempty"`
+	Intent       *string   `json:"intent,omitempty"`
+	Confidence   *float64  `json:"confidence,omitempty"`
+	DurationMS   *int64    `json:"duration_ms,omitempty"`
+	LLMLatencyMS *int64    `json:"llm_latency_ms,omitempty"`
+	TTSLatencyMS *int64    `json:"tts_latency_ms,omitempty"`
+	ASRLatencyMS *int64    `json:"asr_latency_ms,omitempty"`
+	AudioURL     *string   `json:"audio_url,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // ASRSegment — 表 asr_segments
@@ -476,20 +484,20 @@ type ASRSegment struct {
 
 // LLMMessage — 表 llm_messages
 type LLMMessage struct {
-	MsgID             int64          `json:"msg_id"`
-	SessionID         string         `json:"session_id"`
-	Seq               int64          `json:"seq"`
-	Role              string         `json:"role"`
-	SkillID           *string        `json:"skill_id,omitempty"`
-	PromptTokens      *int64         `json:"prompt_tokens,omitempty"`
-	CompletionTokens  *int64         `json:"completion_tokens,omitempty"`
-	TotalTokens       *int64         `json:"total_tokens,omitempty"`
-	LatencyMS         *int64         `json:"latency_ms,omitempty"`
-	ModelName         *string        `json:"model_name,omitempty"`
-	Temperature       *float64       `json:"temperature,omitempty"`
-	Content           string         `json:"content"`
-	ToolCalls         map[string]any `json:"tool_calls,omitempty"`
-	CreatedAt         time.Time      `json:"created_at"`
+	MsgID            int64          `json:"msg_id"`
+	SessionID        string         `json:"session_id"`
+	Seq              int64          `json:"seq"`
+	Role             string         `json:"role"`
+	SkillID          *string        `json:"skill_id,omitempty"`
+	PromptTokens     *int64         `json:"prompt_tokens,omitempty"`
+	CompletionTokens *int64         `json:"completion_tokens,omitempty"`
+	TotalTokens      *int64         `json:"total_tokens,omitempty"`
+	LatencyMS        *int64         `json:"latency_ms,omitempty"`
+	ModelName        *string        `json:"model_name,omitempty"`
+	Temperature      *float64       `json:"temperature,omitempty"`
+	Content          string         `json:"content"`
+	ToolCalls        map[string]any `json:"tool_calls,omitempty"`
+	CreatedAt        time.Time      `json:"created_at"`
 }
 
 // IntentResult — 表 intent_results
@@ -516,117 +524,117 @@ type IntentResult struct {
 
 // Campaign — 表 campaigns
 type Campaign struct {
-	CampaignID       string     `json:"campaign_id"`
-	TenantID         string     `json:"tenant_id"`
-	Name             string     `json:"name"`
-	DisplayName      *string    `json:"display_name,omitempty"`
-	ScenarioID       *string    `json:"scenario_id,omitempty"` // M6 起可为空（改用 flow_template_id）
-	FlowTemplateID   *int64     `json:"flow_template_id,omitempty"`
-	NumberGroupID    *string    `json:"number_group_id,omitempty"`
-	LineGroup        string     `json:"line_group"`
-	ConcurrentLimit  int64      `json:"concurrent_limit"`
-	CallerID         *string    `json:"caller_id,omitempty"`
-	CallerIDPool     []string   `json:"caller_id_pool"`
-	Status           string     `json:"status"`
-	Priority         int64      `json:"priority"`
-	TotalCount       int64      `json:"total_count"`
-	DialedCount      int64      `json:"dialed_count"`
-	ConnectedCount   int64      `json:"connected_count"`
-	SuccessCount     int64      `json:"success_count"`
-	FailureCount     int64      `json:"failure_count"`
-	AnswerRate       float64    `json:"answer_rate"`
-	IntentA          int64      `json:"intent_a"`
-	IntentB          int64      `json:"intent_b"`
-	IntentC          int64      `json:"intent_c"`
-	IntentD          int64      `json:"intent_d"`
-	IntentE          int64      `json:"intent_e"`
-	TimeWindowStart  *string    `json:"time_window_start,omitempty"`
-	TimeWindowEnd    *string    `json:"time_window_end,omitempty"`
-	VoicemailStrategy *string   `json:"voicemail_strategy,omitempty"`
-	DNCEnabled       bool       `json:"dnc_enabled"`
-	RetryMaxAttempts int64      `json:"retry_max_attempts"`
-	RetryIntervalsMin *string   `json:"retry_intervals_min,omitempty"`
-	ScheduledAt      *time.Time `json:"scheduled_at,omitempty"`
-	StartedAt        *time.Time `json:"started_at,omitempty"`
-	FinishedAt       *time.Time `json:"finished_at,omitempty"`
-	CreatedByUserID  *int64     `json:"created_by_user_id,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	CampaignID        string     `json:"campaign_id"`
+	TenantID          string     `json:"tenant_id"`
+	Name              string     `json:"name"`
+	DisplayName       *string    `json:"display_name,omitempty"`
+	ScenarioID        *string    `json:"scenario_id,omitempty"` // M6 起可为空（改用 flow_template_id）
+	FlowTemplateID    *int64     `json:"flow_template_id,omitempty"`
+	NumberGroupID     *string    `json:"number_group_id,omitempty"`
+	LineGroup         string     `json:"line_group"`
+	ConcurrentLimit   int64      `json:"concurrent_limit"`
+	CallerID          *string    `json:"caller_id,omitempty"`
+	CallerIDPool      []string   `json:"caller_id_pool"`
+	Status            string     `json:"status"`
+	Priority          int64      `json:"priority"`
+	TotalCount        int64      `json:"total_count"`
+	DialedCount       int64      `json:"dialed_count"`
+	ConnectedCount    int64      `json:"connected_count"`
+	SuccessCount      int64      `json:"success_count"`
+	FailureCount      int64      `json:"failure_count"`
+	AnswerRate        float64    `json:"answer_rate"`
+	IntentA           int64      `json:"intent_a"`
+	IntentB           int64      `json:"intent_b"`
+	IntentC           int64      `json:"intent_c"`
+	IntentD           int64      `json:"intent_d"`
+	IntentE           int64      `json:"intent_e"`
+	TimeWindowStart   *string    `json:"time_window_start,omitempty"`
+	TimeWindowEnd     *string    `json:"time_window_end,omitempty"`
+	VoicemailStrategy *string    `json:"voicemail_strategy,omitempty"`
+	DNCEnabled        bool       `json:"dnc_enabled"`
+	RetryMaxAttempts  int64      `json:"retry_max_attempts"`
+	RetryIntervalsMin *string    `json:"retry_intervals_min,omitempty"`
+	ScheduledAt       *time.Time `json:"scheduled_at,omitempty"`
+	StartedAt         *time.Time `json:"started_at,omitempty"`
+	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	CreatedByUserID   *int64     `json:"created_by_user_id,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // CampaignSchedule — 表 campaign_schedules
 type CampaignSchedule struct {
-	ScheduleID         string     `json:"schedule_id"`
-	CampaignID         string     `json:"campaign_id"`
-	ScheduleType       string     `json:"schedule_type"`
-	ScheduledAt        *time.Time `json:"scheduled_at,omitempty"`
-	CronExpression     *string    `json:"cron_expression,omitempty"`
-	RetryOnFail        bool       `json:"retry_on_fail"`
-	RetryMax           int64      `json:"retry_max"`
-	RetryIntervalMin   int64      `json:"retry_interval_min"`
-	WindowStartHour    int64      `json:"window_start_hour"`
-	WindowEndHour      int64      `json:"window_end_hour"`
-	Enabled            bool       `json:"enabled"`
-	LastRunAt          *time.Time `json:"last_run_at,omitempty"`
-	NextRunAt          *time.Time `json:"next_run_at,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	ScheduleID       string     `json:"schedule_id"`
+	CampaignID       string     `json:"campaign_id"`
+	ScheduleType     string     `json:"schedule_type"`
+	ScheduledAt      *time.Time `json:"scheduled_at,omitempty"`
+	CronExpression   *string    `json:"cron_expression,omitempty"`
+	RetryOnFail      bool       `json:"retry_on_fail"`
+	RetryMax         int64      `json:"retry_max"`
+	RetryIntervalMin int64      `json:"retry_interval_min"`
+	WindowStartHour  int64      `json:"window_start_hour"`
+	WindowEndHour    int64      `json:"window_end_hour"`
+	Enabled          bool       `json:"enabled"`
+	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // CallRule — 表 call_rules
 type CallRule struct {
-	RuleID              int64     `json:"rule_id"`
-	TenantID            string    `json:"tenant_id"`
-	CampaignID          *string   `json:"campaign_id,omitempty"`
-	Name                string    `json:"name"`
-	RetryMax            int64     `json:"retry_max"`
-	RetryIntervalsMin   *int64    `json:"retry_intervals_min,omitempty"`
-	CallAfterDNC        bool      `json:"call_after_dnc"`
-	CallBlockedHours    []string  `json:"call_blocked_hours"`
-	Timezone            string    `json:"timezone"`
-	Enabled             bool      `json:"enabled"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	RuleID            int64     `json:"rule_id"`
+	TenantID          string    `json:"tenant_id"`
+	CampaignID        *string   `json:"campaign_id,omitempty"`
+	Name              string    `json:"name"`
+	RetryMax          int64     `json:"retry_max"`
+	RetryIntervalsMin *int64    `json:"retry_intervals_min,omitempty"`
+	CallAfterDNC      bool      `json:"call_after_dnc"`
+	CallBlockedHours  []string  `json:"call_blocked_hours"`
+	Timezone          string    `json:"timezone"`
+	Enabled           bool      `json:"enabled"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // NumberRecordDB — 表 number_records（campaign.NumberRecord 的完整 DB 映射）
 type NumberRecordDB struct {
-	RecordID        int64     `json:"record_id"`
-	CampaignID      string    `json:"campaign_id"`
-	Phone           string    `json:"phone"`
-	Name            *string   `json:"name,omitempty"`
-	Company         *string   `json:"company,omitempty"`
-	Title           *string   `json:"title,omitempty"`
-	Email           *string   `json:"email,omitempty"`
-	ExtJSON         map[string]any `json:"ext_json"`
-	Status          string    `json:"status"`
-	Attempt         int64     `json:"attempt"`
-	MaxAttempts     int64     `json:"max_attempts"`
-	LastDialAt      *time.Time `json:"last_dial_at,omitempty"`
-	NextDialAt      *time.Time `json:"next_dial_at,omitempty"`
-	LastResult      *string   `json:"last_result,omitempty"`
-	DurationMS      int64     `json:"duration_ms"`
-	SessionID       *string   `json:"session_id,omitempty"`
-	IntentLabel     *string   `json:"intent_label,omitempty"`
-	CallBackNeeded  bool      `json:"call_back_needed"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	RecordID       int64          `json:"record_id"`
+	CampaignID     string         `json:"campaign_id"`
+	Phone          string         `json:"phone"`
+	Name           *string        `json:"name,omitempty"`
+	Company        *string        `json:"company,omitempty"`
+	Title          *string        `json:"title,omitempty"`
+	Email          *string        `json:"email,omitempty"`
+	ExtJSON        map[string]any `json:"ext_json"`
+	Status         string         `json:"status"`
+	Attempt        int64          `json:"attempt"`
+	MaxAttempts    int64          `json:"max_attempts"`
+	LastDialAt     *time.Time     `json:"last_dial_at,omitempty"`
+	NextDialAt     *time.Time     `json:"next_dial_at,omitempty"`
+	LastResult     *string        `json:"last_result,omitempty"`
+	DurationMS     int64          `json:"duration_ms"`
+	SessionID      *string        `json:"session_id,omitempty"`
+	IntentLabel    *string        `json:"intent_label,omitempty"`
+	CallBackNeeded bool           `json:"call_back_needed"`
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
 }
 
 // ImportTask — 表 import_tasks
 type ImportTask struct {
-	ImportID     int64     `json:"import_id"`
-	TenantID     string    `json:"tenant_id"`
-	CampaignID   *string   `json:"campaign_id,omitempty"`
-	Filename     string    `json:"filename"`
-	Format       string    `json:"format"`
-	TotalRows    int64     `json:"total_rows"`
-	SuccessRows  int64     `json:"success_rows"`
-	FailedRows   int64     `json:"failed_rows"`
-	Status       string    `json:"status"`
-	ErrorMsg     *string   `json:"error_msg,omitempty"`
-	CreatedBy    *int64    `json:"created_by,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
+	ImportID    int64     `json:"import_id"`
+	TenantID    string    `json:"tenant_id"`
+	CampaignID  *string   `json:"campaign_id,omitempty"`
+	Filename    string    `json:"filename"`
+	Format      string    `json:"format"`
+	TotalRows   int64     `json:"total_rows"`
+	SuccessRows int64     `json:"success_rows"`
+	FailedRows  int64     `json:"failed_rows"`
+	Status      string    `json:"status"`
+	ErrorMsg    *string   `json:"error_msg,omitempty"`
+	CreatedBy   *int64    `json:"created_by,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // =============================================================================
@@ -635,42 +643,42 @@ type ImportTask struct {
 
 // BoundaryEvent — 表 boundary_events（注意: boundary 包也有同名 domain struct，此处是 DB 层）
 type BoundaryEvent struct {
-	EventID       int64          `json:"event_id"`
-	SessionID     string         `json:"session_id"`
-	TenantID      string         `json:"tenant_id"`
-	CallID        string         `json:"call_id"`
-	BoundaryType  string         `json:"boundary_type"`
-	Severity      string         `json:"severity"`
-	Details       map[string]any `json:"details"`
-	Action        string         `json:"action"`
-	ActionDest    string         `json:"action_dest"`
-	OriginalText  string         `json:"original_text"`
-	SafeText      string         `json:"safe_text"`
-	RuleID        string         `json:"rule_id"`
-	CreatedAt     time.Time      `json:"created_at"`
+	EventID      int64          `json:"event_id"`
+	SessionID    string         `json:"session_id"`
+	TenantID     string         `json:"tenant_id"`
+	CallID       string         `json:"call_id"`
+	BoundaryType string         `json:"boundary_type"`
+	Severity     string         `json:"severity"`
+	Details      map[string]any `json:"details"`
+	Action       string         `json:"action"`
+	ActionDest   string         `json:"action_dest"`
+	OriginalText string         `json:"original_text"`
+	SafeText     string         `json:"safe_text"`
+	RuleID       string         `json:"rule_id"`
+	CreatedAt    time.Time      `json:"created_at"`
 }
 
 // Badcase — 表 badcases
 type Badcase struct {
-	BadcaseID       int64      `json:"badcase_id"`
-	SessionID       string     `json:"session_id"`
-	TenantID        string     `json:"tenant_id"`
-	CallID          string     `json:"call_id"`
-	Category        string     `json:"category"`
-	Severity        string     `json:"severity"`
-	AgentReply      *string    `json:"agent_reply,omitempty"`
-	CustomerText    *string    `json:"customer_text,omitempty"`
-	ExpectedReply   *string    `json:"expected_reply,omitempty"`
-	RootCause       *string    `json:"root_cause,omitempty"`
-	FixSuggestion   *string    `json:"fix_suggestion,omitempty"`
-	FixApplied      bool       `json:"fix_applied"`
-	Status          string     `json:"status"`
-	AssigneeID      *int64     `json:"assignee_id,omitempty"`
-	ReviewerID      *int64     `json:"reviewer_id,omitempty"`
-	ReviewedAt      *time.Time `json:"reviewed_at,omitempty"`
-	ClosedAt        *time.Time `json:"closed_at,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	BadcaseID     int64      `json:"badcase_id"`
+	SessionID     string     `json:"session_id"`
+	TenantID      string     `json:"tenant_id"`
+	CallID        string     `json:"call_id"`
+	Category      string     `json:"category"`
+	Severity      string     `json:"severity"`
+	AgentReply    *string    `json:"agent_reply,omitempty"`
+	CustomerText  *string    `json:"customer_text,omitempty"`
+	ExpectedReply *string    `json:"expected_reply,omitempty"`
+	RootCause     *string    `json:"root_cause,omitempty"`
+	FixSuggestion *string    `json:"fix_suggestion,omitempty"`
+	FixApplied    bool       `json:"fix_applied"`
+	Status        string     `json:"status"`
+	AssigneeID    *int64     `json:"assignee_id,omitempty"`
+	ReviewerID    *int64     `json:"reviewer_id,omitempty"`
+	ReviewedAt    *time.Time `json:"reviewed_at,omitempty"`
+	ClosedAt      *time.Time `json:"closed_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // BadcaseComment — 表 badcase_comments
@@ -689,21 +697,21 @@ type BadcaseComment struct {
 
 // Contact — 表 contacts
 type Contact struct {
-	ContactID      int64      `json:"contact_id"`
-	TenantID       string     `json:"tenant_id"`
-	Phone          *string    `json:"phone,omitempty"`
-	Name           *string    `json:"name,omitempty"`
-	Company        *string    `json:"company,omitempty"`
-	Title          *string    `json:"title,omitempty"`
-	Email          *string    `json:"email,omitempty"`
-	Address        *string    `json:"address,omitempty"`
-	Source         *string    `json:"source,omitempty"`
-	SourceRef      *string    `json:"source_ref,omitempty"`
-	Tags           []string   `json:"tags"`
-	Interest       string     `json:"interest"`
-	LastContactAt  *time.Time `json:"last_contact_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ContactID     int64      `json:"contact_id"`
+	TenantID      string     `json:"tenant_id"`
+	Phone         *string    `json:"phone,omitempty"`
+	Name          *string    `json:"name,omitempty"`
+	Company       *string    `json:"company,omitempty"`
+	Title         *string    `json:"title,omitempty"`
+	Email         *string    `json:"email,omitempty"`
+	Address       *string    `json:"address,omitempty"`
+	Source        *string    `json:"source,omitempty"`
+	SourceRef     *string    `json:"source_ref,omitempty"`
+	Tags          []string   `json:"tags"`
+	Interest      string     `json:"interest"`
+	LastContactAt *time.Time `json:"last_contact_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // ContactGroup — 表 contact_groups
@@ -719,20 +727,20 @@ type ContactGroup struct {
 
 // LeadRecord — 表 lead_records
 type LeadRecord struct {
-	LeadID           int64      `json:"lead_id"`
-	TenantID         string     `json:"tenant_id"`
-	SessionID        *string    `json:"session_id,omitempty"`
-	ContactID        *int64     `json:"contact_id,omitempty"`
-	IntentLabel      string     `json:"intent_label"`
-	InterestLevel    *string    `json:"interest_level,omitempty"`
-	ContactMethod    *string    `json:"contact_method,omitempty"`
-	ProductMentioned *string    `json:"product_mentioned,omitempty"`
-	PriceRange       *string    `json:"price_range,omitempty"`
-	FollowUpNeeded   bool       `json:"follow_up_needed"`
-	FollowUpNotes    *string    `json:"follow_up_notes,omitempty"`
-	Status           string     `json:"status"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	LeadID           int64     `json:"lead_id"`
+	TenantID         string    `json:"tenant_id"`
+	SessionID        *string   `json:"session_id,omitempty"`
+	ContactID        *int64    `json:"contact_id,omitempty"`
+	IntentLabel      string    `json:"intent_label"`
+	InterestLevel    *string   `json:"interest_level,omitempty"`
+	ContactMethod    *string   `json:"contact_method,omitempty"`
+	ProductMentioned *string   `json:"product_mentioned,omitempty"`
+	PriceRange       *string   `json:"price_range,omitempty"`
+	FollowUpNeeded   bool      `json:"follow_up_needed"`
+	FollowUpNotes    *string   `json:"follow_up_notes,omitempty"`
+	Status           string    `json:"status"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // =============================================================================
@@ -741,48 +749,48 @@ type LeadRecord struct {
 
 // LLMModel — 表 llm_models
 type LLMModel struct {
-	ModelID           string    `json:"model_id"`
-	TenantID          *string   `json:"tenant_id,omitempty"`
-	Provider          string    `json:"provider"`
-	Name              string    `json:"name"`
-	DisplayName       *string   `json:"display_name,omitempty"`
-	ModelCode         string    `json:"model_code"`
-	ContextLen        int64     `json:"context_len"`
-	CostPer1KTokens   float64   `json:"cost_per_1k_tokens"`
-	LatencyMsAvg      int64     `json:"latency_ms_avg"`
-	Enabled           bool      `json:"enabled"`
-	Capabilities      []string  `json:"capabilities"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
-}
-
-// ASRModel — 表 asr_models
-type ASRModel struct {
 	ModelID         string    `json:"model_id"`
 	TenantID        *string   `json:"tenant_id,omitempty"`
 	Provider        string    `json:"provider"`
 	Name            string    `json:"name"`
+	DisplayName     *string   `json:"display_name,omitempty"`
 	ModelCode       string    `json:"model_code"`
-	Languages       []string  `json:"languages"`
-	CostPer1KSec    float64   `json:"cost_per_1k_sec"`
+	ContextLen      int64     `json:"context_len"`
+	CostPer1KTokens float64   `json:"cost_per_1k_tokens"`
+	LatencyMsAvg    int64     `json:"latency_ms_avg"`
 	Enabled         bool      `json:"enabled"`
+	Capabilities    []string  `json:"capabilities"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+// ASRModel — 表 asr_models
+type ASRModel struct {
+	ModelID      string    `json:"model_id"`
+	TenantID     *string   `json:"tenant_id,omitempty"`
+	Provider     string    `json:"provider"`
+	Name         string    `json:"name"`
+	ModelCode    string    `json:"model_code"`
+	Languages    []string  `json:"languages"`
+	CostPer1KSec float64   `json:"cost_per_1k_sec"`
+	Enabled      bool      `json:"enabled"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
 // TTSModel — 表 tts_models
 type TTSModel struct {
-	ModelID       string    `json:"model_id"`
-	TenantID      *string   `json:"tenant_id,omitempty"`
-	Provider      string    `json:"provider"`
-	Name          string    `json:"name"`
-	VoiceCode     string    `json:"voice_code"`
-	SampleRate    int64     `json:"sample_rate"`
-	Codec         string    `json:"codec"`
-	CostPer1KSec  float64   `json:"cost_per_1k_sec"`
-	Enabled       bool      `json:"enabled"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ModelID      string    `json:"model_id"`
+	TenantID     *string   `json:"tenant_id,omitempty"`
+	Provider     string    `json:"provider"`
+	Name         string    `json:"name"`
+	VoiceCode    string    `json:"voice_code"`
+	SampleRate   int64     `json:"sample_rate"`
+	Codec        string    `json:"codec"`
+	CostPer1KSec float64   `json:"cost_per_1k_sec"`
+	Enabled      bool      `json:"enabled"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // ProviderCredential — 表 provider_credentials
@@ -903,15 +911,15 @@ type BillingRecord struct {
 
 // RateLimit — 表 rate_limits
 type RateLimit struct {
-	LimitID        int64      `json:"limit_id"`
-	TenantID       string     `json:"tenant_id"`
-	Scope          string     `json:"scope"`
-	MaxValue       int64      `json:"max_value"`
-	TimeWindowSec  int64      `json:"time_window_sec"`
-	CurrentValue   int64      `json:"current_value"`
-	ResetAt        *time.Time `json:"reset_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	LimitID       int64      `json:"limit_id"`
+	TenantID      string     `json:"tenant_id"`
+	Scope         string     `json:"scope"`
+	MaxValue      int64      `json:"max_value"`
+	TimeWindowSec int64      `json:"time_window_sec"`
+	CurrentValue  int64      `json:"current_value"`
+	ResetAt       *time.Time `json:"reset_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 // =============================================================================
@@ -950,21 +958,21 @@ type AuditLog struct {
 
 // Webhook — 表 webhooks
 type Webhook struct {
-	WebhookID     int64      `json:"webhook_id"`
-	TenantID      string     `json:"tenant_id"`
-	UserID        *int64     `json:"user_id,omitempty"`
-	Name          *string    `json:"name,omitempty"`
-	URL           string     `json:"url"`
-	Secret        *string    `json:"secret,omitempty"`
-	Events        []string   `json:"events"`
-	RetryMax      int64      `json:"retry_max"`
-	RetryIntervalSec int64    `json:"retry_interval_sec"`
-	TimeoutSec    int64      `json:"timeout_sec"`
-	Enabled       bool       `json:"enabled"`
-	LastFiredAt   *time.Time `json:"last_fired_at,omitempty"`
-	LastStatus    *int64     `json:"last_status,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	WebhookID        int64      `json:"webhook_id"`
+	TenantID         string     `json:"tenant_id"`
+	UserID           *int64     `json:"user_id,omitempty"`
+	Name             *string    `json:"name,omitempty"`
+	URL              string     `json:"url"`
+	Secret           *string    `json:"secret,omitempty"`
+	Events           []string   `json:"events"`
+	RetryMax         int64      `json:"retry_max"`
+	RetryIntervalSec int64      `json:"retry_interval_sec"`
+	TimeoutSec       int64      `json:"timeout_sec"`
+	Enabled          bool       `json:"enabled"`
+	LastFiredAt      *time.Time `json:"last_fired_at,omitempty"`
+	LastStatus       *int64     `json:"last_status,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // FeatureFlag — 表 feature_flags
@@ -1098,13 +1106,13 @@ type NumberGroup struct {
 
 // RouteRule — 表 route_rules，呼入路由规则（M3，与 NSBC dialplan rule 关联）
 type RouteRule struct {
-	RouteID      int64     `json:"route_id"`
-	TenantID     string    `json:"tenant_id"`
-	MatchRe      string    `json:"match_re"`
-	DetailName   string    `json:"detail_name"`
-	RouteName    string    `json:"route_name"`
-	TemplateID   int64     `json:"template_id"`
-	BackendName  string    `json:"backend_name"`
+	RouteID     int64  `json:"route_id"`
+	TenantID    string `json:"tenant_id"`
+	MatchRe     string `json:"match_re"`
+	DetailName  string `json:"detail_name"`
+	RouteName   string `json:"route_name"`
+	TemplateID  int64  `json:"template_id"`
+	BackendName string `json:"backend_name"`
 	// ProfileName — NSBC sip_profile：internal(5060) / external(5080)。
 	// dialplan 按 profile 分区匹配，所以同一号码可以在两个入口进不同场景。
 	ProfileName  string    `json:"profile_name"`

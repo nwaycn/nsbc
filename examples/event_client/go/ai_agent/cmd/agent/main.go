@@ -47,9 +47,9 @@ import (
 	"event_client/ai_agent/internal/pg"
 	"event_client/ai_agent/internal/provider"
 	"event_client/ai_agent/internal/session"
-	"event_client/internal/singleton"
 	"event_client/ai_agent/internal/skill"
 	"event_client/ai_agent/internal/tenant"
+	"event_client/internal/singleton"
 	"event_client/nsbc_sdk"
 
 	"github.com/spf13/viper"
@@ -273,6 +273,19 @@ func main() {
 	slog.Info("tenant manager ready", "tenant_count", len(tm.ListTenantIDs()))
 
 	// =========================================================================
+	// 2b. 运行时断链修复（P0）：YAML 技能一次性迁移 PG + 残留索引状态复位
+	// =========================================================================
+	// 迁移失败只告警：技能段回退读 YAML（AGENT_SKILL_SOURCE=yaml），不能让技能全丢
+	if err := migrateYamlSkills(ctx, pool, tm, *configDir); err != nil {
+		slog.Error("yaml skill migration failed — fallback to yaml skills",
+			"err", err, "hint", "可设置 AGENT_SKILL_SOURCE=yaml 回退")
+	}
+	// 进程重启后残留 building 的 kb/文档置 pending，避免永久卡住（§4.5）
+	if err := pg.ResetStaleIndexStates(ctx, pool); err != nil {
+		slog.Warn("reset stale index states failed", "err", err)
+	}
+
+	// =========================================================================
 	// 3. ProviderPool — ASR/LLM/TTS 多实例 + 熔断
 	// =========================================================================
 	pool2 := provider.NewProviderPool()
@@ -454,6 +467,34 @@ func main() {
 		},
 	}
 
+	// =========================================================================
+	// 7b. 运行期租户依赖（技能 / 场景绑定 / RAG 均来自 PG）+ 热重载注入
+	// =========================================================================
+	// 文档 §3.3.5：admin 与运行时同进程，保存成功后直接调 ReloadTenant（近实时）。
+	depStore := newDepStore(pool, tm, env("AGENT_SKILL_SOURCE", "pg"),
+		func(cfg *tenant.TenantConfig) (*boundary.BoundaryChecker, boundary.SafetyConfig) {
+			textOnlyChat := func(c context.Context, systemPrompt, userText string) (string, error) {
+				llm, err := pool2.GetLLM(c)
+				if err != nil {
+					return "", fmt.Errorf("no LLM provider: %w", err)
+				}
+				return llm.Chat(c, systemPrompt, userText, nil, 0.2)
+			}
+			llmAudit := boundary.NewLLMAuditFactory(textOnlyChat)
+			llmClassify := boundary.NewLLMClassifyFactory(textOnlyChat)
+			bc := boundary.NewBoundaryChecker(llmAudit, llmClassify)
+			safety := convertSafetyConfig(cfg.Safety)
+			bc.ReloadProhibitedTopics(safety.ProhibitedTopics)
+			return bc, safety
+		})
+	depStore.ReloadAll(ctx)
+	svcs.OnSkillChanged = func(c context.Context, tenantID string) {
+		if err := depStore.Reload(c, tenantID); err != nil {
+			// 保留旧配置继续服务，TTL 兜底（文档 §3.3.5）
+			slog.Error("hot reload failed, keep old deps (TTL fallback)", "tenant", tenantID, "err", err)
+		}
+	}
+
 	// 线路组管理器 → 外呼任务（并发硬控 + 出局 route_group）
 	if lineMgr != nil {
 		svcs.LineMgr = lineMgr
@@ -536,75 +577,12 @@ func main() {
 
 		apiClient := daemon.NewApiClient(*nsbcAPIBase, *nsbcAPIToken)
 
-		// --- 构建 tenant → 依赖组的映射表 ---
-		// 每个 tenant 有自己的 skills / scenarios / safety config
-		type tenantDeps struct {
-			skills          map[string]tenant.SkillConfig    // skill_id → SkillConfig
-			skillList       []intent.SkillDef                // 扁平化给 SkillRouter
-			scenarios       map[string]tenant.ScenarioConfig // scenario_id → ScenarioConfig
-			boundaryChecker *boundary.BoundaryChecker
-			safetyCfg       boundary.SafetyConfig // 默认（tenant 级）
-		}
-		tdMap := make(map[string]*tenantDeps)
-		for _, tid := range tm.ListTenantIDs() {
-			cfg := tm.GetConfig(tid)
-			if cfg == nil {
-				continue
-			}
-			td := &tenantDeps{
-				skills:    make(map[string]tenant.SkillConfig),
-				scenarios: cfg.Scenarios,
-			}
-			// 扁平化: Scenarios[*].Skills[*] → SkillConfig + SkillDef
-			for _, sc := range cfg.Scenarios {
-				for _, sk := range sc.Skills {
-					if _, exists := td.skills[sk.SkillID]; exists {
-						continue // 同名 skill 只取第一个
-					}
-					td.skills[sk.SkillID] = sk
-					td.skillList = append(td.skillList, intent.SkillDef{
-						SkillID:          sk.SkillID,
-						Name:             sk.Name,
-						SystemPrompt:     sk.SystemPrompt,
-						TriggerWords:     sk.TriggerWords,
-						ConfidenceBoost:  sk.ConfidenceThreshold,
-						OverflowCheckLLM: sk.OverflowCheckLLM,
-						TransferTo:       sk.TransferTo,
-					})
-				}
-			}
-
-			// BoundaryChecker — LLM audit + classify 接入
-			// 从 ProviderPool 取 LLM → 适配成 boundary.LLMTextOnlyChat → factory 包装
-			textOnlyChat := func(ctx context.Context, systemPrompt, userText string) (string, error) {
-				llm, err := pool2.GetLLM(ctx)
-				if err != nil {
-					return "", fmt.Errorf("no LLM provider: %w", err)
-				}
-				// provider.LLMProvider.Chat: (ctx, system, user, [][]string history, temp float64)
-				// boundary.LLMTextOnlyChat:  (ctx, system, user)
-				return llm.Chat(ctx, systemPrompt, userText, nil, 0.2)
-			}
-			llmAudit := boundary.NewLLMAuditFactory(textOnlyChat)
-			llmClassify := boundary.NewLLMClassifyFactory(textOnlyChat)
-			td.boundaryChecker = boundary.NewBoundaryChecker(llmAudit, llmClassify)
-			// 把 tenant.SafetyConfig 转成 boundary.SafetyConfig
-			td.safetyCfg = convertSafetyConfig(cfg.Safety)
-			td.boundaryChecker.ReloadProhibitedTopics(td.safetyCfg.ProhibitedTopics)
-
-			tdMap[tid] = td
-			slog.Info("tenant deps built", "tenant", tid, "skills", len(td.skills), "scenarios", len(td.scenarios))
-		}
+		// 租户依赖（技能 / 场景绑定 / BoundaryChecker）由 depStore 统一管理：
+		// 启动时已 ReloadAll，技能保存后由 OnSkillChanged → Reload 近实时替换。
 
 		// BuildSessionDeps — 每通电话按 tenantID 取 deps 注入
 		buildSessionDeps := func(callID, tenantID string) session.SessionDeps {
-			td, ok := tdMap[tenantID]
-			if !ok {
-				td = tdMap["default-tenant"] // 兜底
-				if td == nil {
-					td = &tenantDeps{}
-				}
-			}
+			td := depStore.Get(tenantID)
 
 			deps := session.SessionDeps{
 				// --- ASR 输入缓存目录（人工对照「这段音频=这句文字」用） ---
@@ -674,13 +652,29 @@ func main() {
 					"不要使用列表、编号、markdown、表情符号；不要编造信息，不确定时引导客户转人工；" +
 					"每次回复尽量以一个问题结尾，推动对话继续。",
 
-				// --- Skill 路由 ---
-				SkillRouter: intent.NewSkillRouter(td.skillList, nil), // LLM 分类暂时 nil
+				// --- Skill 路由（F1/F2：技能与绑定来自 PG，场景级路由优先） ---
+				SkillRouter:            intent.NewSkillRouter(td.skillList, nil), // LLM 分类暂时 nil
+				SkillRouterForScenario: td.SkillRouterFor,
+				ScenarioDefaultSkill:   td.DefaultSkillFor,
 				SkillSystemPrompt: func(skillID, scenarioID string) string {
 					if sk, ok := td.skills[skillID]; ok {
 						return sk.SystemPrompt
 					}
 					return ""
+				},
+
+				// --- RAG 检索（F3：场景 knowledge_base_id → FAQ + chunks；无 kb 直接跳过） ---
+				RetrieveKnowledge: func(ctx context.Context, scenarioID, query string) (string, []int64, []int64) {
+					kbID := td.KBFor(scenarioID)
+					if kbID == "" {
+						return "", nil, nil
+					}
+					res, rerr := pg.Retrieve(ctx, pool, kbID, query)
+					if rerr != nil {
+						slog.Warn("rag retrieve failed", "tenant", tenantID, "kb", kbID, "err", rerr)
+						return "", nil, nil
+					}
+					return res.Prompt, res.FAQIDs, res.ChunkIDs
 				},
 
 				// --- 边界检查 ---
@@ -754,16 +748,16 @@ func main() {
 						lineGrpPtr = &lg
 					}
 					_ = sessionRepo.UpsertSession(ctx, &pg.AgentSession{
-						SessionID:     sess.SessionID,
-						TenantID:      sess.TenantID,
-						CallID:        sess.CallID,
-						ScenarioID:    scenarioPtr,
-						Direction:     sess.Direction,
-						OriginNumber:  originPtr,
-						Destination:   destPtr,
-						LineGroup:     lineGrpPtr,
-						Status:        "listening",
-						StartAt:       sess.StartTime,
+						SessionID:    sess.SessionID,
+						TenantID:     sess.TenantID,
+						CallID:       sess.CallID,
+						ScenarioID:   scenarioPtr,
+						Direction:    sess.Direction,
+						OriginNumber: originPtr,
+						Destination:  destPtr,
+						LineGroup:    lineGrpPtr,
+						Status:       "listening",
+						StartAt:      sess.StartTime,
 					})
 					// 会话建立即代表已接通：号码池 dialing → connected（未接回收不会误杀这通）
 					if numberRepo != nil && sess.CallID != "" {

@@ -13,13 +13,14 @@ import (
 // =============================================================================
 
 type SkillDef struct {
-	SkillID         string
-	Name            string
-	SystemPrompt    string
-	TriggerWords    []string   // 快速关键词触发
-	NegativeWords   []string   // 出现这些词就排除本 skill
-	ConfidenceBoost float64    // 关键词命中后给的置信度加分
-	TransferTo      string
+	SkillID          string
+	Name             string
+	SystemPrompt     string
+	TriggerWords     []string // 快速关键词触发
+	TriggerPattern   string   // 正则触发（文档 §3.3.2 字段全集；非法正则忽略）
+	NegativeWords    []string // 出现这些词就排除本 skill
+	ConfidenceBoost  float64  // 关键词命中后给的置信度加分
+	TransferTo       string
 	OverflowCheckLLM bool
 }
 
@@ -30,12 +31,24 @@ type RouteResult struct {
 }
 
 type SkillRouter struct {
-	skills []SkillDef
-	llm    func(ctx context.Context, text string, candidates []string) (string, float64)
+	skills   []SkillDef
+	patterns map[string]*regexp.Regexp // skill_id → 预编译 trigger_pattern（避免每轮重复编译）
+	llm      func(ctx context.Context, text string, candidates []string) (string, float64)
 }
 
 func NewSkillRouter(skills []SkillDef, llm func(ctx context.Context, text string, candidates []string) (string, float64)) *SkillRouter {
-	return &SkillRouter{skills: skills, llm: llm}
+	patterns := make(map[string]*regexp.Regexp, len(skills))
+	for _, s := range skills {
+		if s.TriggerPattern == "" {
+			continue
+		}
+		re, err := regexp.Compile(s.TriggerPattern)
+		if err != nil {
+			continue // 非法正则忽略，不阻塞路由
+		}
+		patterns[s.SkillID] = re
+	}
+	return &SkillRouter{skills: skills, patterns: patterns, llm: llm}
 }
 
 // SkillsSummary 把 SkillRouter 内部的 skill 列表扁平化给 boundary.Check 用。
@@ -75,6 +88,10 @@ func (r *SkillRouter) Route(ctx context.Context, transcript string) RouteResult 
 			if tw != "" && strings.Contains(transcript, tw) {
 				hits++
 			}
+		}
+		// trigger_pattern 正则命中（等价一次关键词命中）
+		if re := r.patterns[s.SkillID]; re != nil && re.MatchString(transcript) {
+			hits++
 		}
 		if hits > 0 {
 			conf := s.ConfidenceBoost * float64(hits)
