@@ -49,7 +49,10 @@ typedef struct {
     char        tenant[CDR_TENANT_MAX];
     char        from[CDR_NUM_MAX];
     char        to[CDR_NUM_MAX];
-    char        trunk[CDR_TRUNK_MAX];  /* 出局/入局中继组名 */
+    char        trunk[CDR_TRUNK_MAX];  /* 历史混用列：新代码只保留在 metadata，DB 列冻结 */
+    char        trunk_in[CDR_TRUNK_MAX];  /* 入中继名（新写入；呼入才有值） */
+    char        trunk_out[CDR_TRUNK_MAX]; /* 出中继名（新写入；呼出才有值） */
+    int64_t     rule_id;               /* 命中的拨号规则 id；0 = 未命中（落库转 NULL） */
     char        rec_path[CDR_REC_MAX]; /* 录音文件（无录音为空） */
     cdr_dir_t   dir;
     cdr_phase_t phase;
@@ -85,7 +88,7 @@ typedef struct {
     char        account_key[64];         /* 计费账户（规则/中继配置） */
     char        matched_prefix[24];      /* 命中的费率前缀 */
     int64_t     rate_plan_id;            /* 计费用费率组 */
-    uint8_t     bill_inbound;            /* 1 = 账户来自入中继（呼入计费） */
+    int8_t      bill_inbound;            /* 1 = 入中继账户计费；0 = 出中继计费；-1 = 未知/内部/历史 */
     int         billing_unit;            /* 计费步长 6 / 60 */
     int64_t     unit_price_uc;           /* 每周期单价 */
     int         cycles;                  /* 计费周期数 */

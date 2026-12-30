@@ -3,6 +3,7 @@
 use sqlx::{Any, Pool, Row};
 
 use super::builder::{like_contains, Filters, SqlParam};
+use super::dialect::fix_ph;
 
 /// CDR record (SELECT output structure).
 #[derive(Clone, Debug, sqlx::FromRow, serde::Serialize)]
@@ -35,6 +36,16 @@ pub struct CdrRow {
     pub unit_price_uc: Option<i64>,
     pub cycles: Option<i64>,
     pub charge_uc: Option<i64>,
+    /* ---- 需求 V1.2：时间轴 / 来源方向 / 中继分列 / 命中规则 / 计费归属腿 ---- */
+    pub start_ms: Option<i64>,
+    /// 来源方向（四个值：inbound/outbound/internal/unknown），不是中继方向
+    pub dir: Option<String>,
+    pub rule_id: Option<i64>,
+    pub rule_name: Option<String>,
+    pub trunk_in: Option<String>,
+    pub trunk_out: Option<String>,
+    /// 计费归属腿：1=入中继、0=出中继、NULL=历史/内部/未知
+    pub bill_inbound: Option<i64>,
 }
 
 /// Pagination parameters.
@@ -59,6 +70,25 @@ pub struct CdrQuery {
     /// 排序：默认 start_time DESC；可选 ("duration"|"answer_time") ("asc"|"desc")
     pub sort_by: Option<String>,
     pub sort_dir: Option<String>,
+    /* ---- 需求 V1.2 §7.2 增量筛选 ---- */
+    /// 按 start_ms 过滤（左闭右开 [from_ms, to_ms)）
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    /// 计费账户精确匹配
+    pub account_key: Option<String>,
+    /// 来源方向：只接受 inbound / outbound（internal / unknown 通过不传看到）
+    pub dir: Option<String>,
+    /// 入/出中继：新列段 + 历史回推段（trunk + dir 常量）两段 OR，禁止 COALESCE
+    pub trunk_in: Option<String>,
+    pub trunk_out: Option<String>,
+    /// 命中规则 id；0 = 未命中（用 COALESCE(rule_id,0) 覆盖 NULL/0 两种历史形态）
+    pub rule_id: Option<i64>,
+    pub rate_plan_id: Option<i64>,
+    /// 费用闭区间（微元）
+    pub charge_min_uc: Option<i64>,
+    pub charge_max_uc: Option<i64>,
+    /// 是否接通三态：None=全部、Some(true)=billsec>0、Some(false)=billsec=0
+    pub answered: Option<bool>,
     /* ★ P1-32: None=不过滤（L0 平台管理员跨租户）；Some(id)=租户内账号必须匹配 */
     pub tenant_id: Option<i64>,
 }
@@ -66,7 +96,8 @@ pub struct CdrQuery {
 impl CdrQuery {
     pub fn normalized(self) -> Self {
         Self {
-            limit: self.limit.clamp(1, 500),
+            // 上限放到导出档（默认 10 万），列表分页由路由层传 20/50/100 控制
+            limit: self.limit.clamp(1, 200_000),
             offset: self.offset.max(0),
             ..self
         }
@@ -109,6 +140,58 @@ pub async fn query_cdrs(
     }
     if let Some(t) = &q.to {
         filters.and("start_time <= ?", t);
+    }
+    /* ---- 需求 V1.2 §7.2：start_ms 左闭右开 + 多维筛选 ---- */
+    if let Some(v) = q.from_ms {
+        filters.and("start_ms >= ?", v);
+    }
+    if let Some(v) = q.to_ms {
+        filters.and("start_ms < ?", v);
+    }
+    if let Some(v) = &q.account_key {
+        filters.and("account_key = ?", v);
+    }
+    if let Some(v) = &q.dir {
+        filters.and("dir = ?", v);
+    }
+    if let Some(v) = q.rule_id {
+        /* 0 = 未命中规则，NULL 与 0 都算未命中（历史行 rule_id 为 NULL） */
+        filters.and("COALESCE(rule_id, 0) = ?", v);
+    }
+    if let Some(v) = q.rate_plan_id {
+        filters.and("rate_plan_id = ?", v);
+    }
+    if let Some(v) = q.charge_min_uc {
+        filters.and("charge_uc >= ?", v);
+    }
+    if let Some(v) = q.charge_max_uc {
+        filters.and("charge_uc <= ?", v);
+    }
+    match q.answered {
+        Some(true) => { filters.raw("billsec > 0"); }
+        Some(false) => { filters.raw("billsec = 0"); }
+        None => {}
+    }
+    /* 中继筛选 = 新列段 OR 历史回推段（§7.2）：
+     *   新列段走 idx_cdr_trunk_in_ms / idx_cdr_trunk_out_ms；
+     *   历史段 dir 是常量（inbound/outbound），走 idx_cdr_trunk_ms；
+     *   两段各自可索引，禁止在 WHERE 里写 COALESCE（不走索引）。
+     *   优先级 1（两侧都非空）与优先级 7（无中继名）都不匹配任何 trunk_* 搜索。 */
+    if let Some(v) = &q.trunk_in {
+        filters.and2(
+            "((trunk_in = ? AND trunk_out IS NULL) \
+              OR (trunk_in IS NULL AND trunk_out IS NULL AND trunk = ? AND dir = 'inbound'))",
+            v.clone(),
+            v.clone(),
+        );
+    }
+    if let Some(v) = &q.trunk_out {
+        filters.and2(
+            "((trunk_out = ? AND trunk_in IS NULL) \
+              OR (trunk_in IS NULL AND trunk_out IS NULL AND trunk = ? AND dir = 'outbound'))",
+            v.clone(),
+            v.clone(),
+        );
     }
     /* REQ-SEC-005: disposition filter — cause_text 列就是 "answered"/"failed"/"busy" */
     if let Some(d) = &q.disposition {
@@ -180,7 +263,10 @@ pub async fn query_cdrs(
         .fetch_one(pool)
         .await?;
 
-    /* ---- 动态 ORDER BY（编译期 &'static str 白名单）---- */
+    /* ---- 动态 ORDER BY（编译期 &'static str 白名单）----
+     * 默认排序 §FR-CDR-13：start_ms DESC NULLS LAST, id DESC。
+     * PG 的 DESC 默认 NULLS FIRST，异常行（start_ms 为 NULL）会顶到首屏，必须显式写；
+     * MySQL 不支持 `NULLS LAST` 语法，用 `start_ms IS NULL` 升序等价表达。 */
     let order_limit: &'static str = match (q.sort_by.as_deref(), q.sort_dir.as_deref()) {
         (Some("duration" | "duration_sec"), Some("asc")) => {
             "ORDER BY duration_sec ASC, start_time DESC LIMIT ? OFFSET ?"
@@ -194,12 +280,24 @@ pub async fn query_cdrs(
         (Some("answer" | "answer_time"), _) => {
             "ORDER BY answer_time DESC, start_time DESC LIMIT ? OFFSET ?"
         }
+        (Some("billsec"), Some("asc")) => "ORDER BY billsec ASC, start_time DESC LIMIT ? OFFSET ?",
+        (Some("billsec"), _) => "ORDER BY billsec DESC, start_time DESC LIMIT ? OFFSET ?",
+        (Some("charge_uc"), Some("asc")) => "ORDER BY charge_uc ASC, start_time DESC LIMIT ? OFFSET ?",
+        (Some("charge_uc"), _) => "ORDER BY charge_uc DESC, start_time DESC LIMIT ? OFFSET ?",
         (Some("caller"), Some("asc")) => "ORDER BY caller ASC, start_time DESC LIMIT ? OFFSET ?",
         (Some("caller"), _) => "ORDER BY caller DESC, start_time DESC LIMIT ? OFFSET ?",
         (Some("callee"), Some("asc")) => "ORDER BY callee ASC, start_time DESC LIMIT ? OFFSET ?",
         (Some("callee"), _) => "ORDER BY callee DESC, start_time DESC LIMIT ? OFFSET ?",
-        (_, Some("asc")) => "ORDER BY start_time ASC LIMIT ? OFFSET ?",
-        _ => "ORDER BY start_time DESC LIMIT ? OFFSET ?",
+        (Some("start_time"), Some("asc")) => "ORDER BY start_time ASC, id ASC LIMIT ? OFFSET ?",
+        (Some("start_time"), _) => "ORDER BY start_time DESC, id DESC LIMIT ? OFFSET ?",
+        (_, Some("asc")) => "ORDER BY start_ms ASC, id ASC LIMIT ? OFFSET ?",
+        _ => {
+            if backend == "mysql" {
+                "ORDER BY start_ms IS NULL ASC, start_ms DESC, id DESC LIMIT ? OFFSET ?"
+            } else {
+                "ORDER BY start_ms DESC NULLS LAST, id DESC LIMIT ? OFFSET ?"
+            }
+        }
     };
 
     let rows_sql = filters.render(
@@ -207,7 +305,8 @@ pub async fn query_cdrs(
                 start_time, answer_time, end_time, duration_sec, billsec, \
                 cause_code, cause_text, leg_a_final, leg_b_final, metadata, \
                 account_key, matched_prefix, rate_plan_id, billing_unit, \
-                unit_price_uc, cycles, charge_uc \
+                unit_price_uc, cycles, charge_uc, \
+                start_ms, dir, rule_id, trunk_in, trunk_out, bill_inbound \
          FROM cdr",
         order_limit,
         backend,
@@ -218,9 +317,22 @@ pub async fn query_cdrs(
         .fetch_all(pool)
         .await?;
 
+    /* 规则名映射（dialplan_rules 是配置小表，一次全量拉取即可）：
+     * 规则已删 → None，前端展示 `规则#<id>`；rule_id 为空/0 → 「未命中规则」。 */
+    let mut rule_names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    {
+        let sql = fix_ph("SELECT id, name FROM dialplan_rules", backend);
+        if let Ok(list) = sqlx::query_as::<_, (i64, String)>(&sql).fetch_all(pool).await {
+            for (id, name) in list {
+                rule_names.insert(id, name);
+            }
+        }
+    }
+
     let rows: Vec<CdrRow> = rows_raw.into_iter()
         .map(|raw| {
             let (is_mal, threat_reason, from_ip) = parse_meta(&raw.metadata);
+            let rule_name = raw.rule_id.and_then(|id| rule_names.get(&id).cloned());
             CdrRow {
                 call_id: raw.call_id,
                 a_call_id: raw.a_call_id,
@@ -247,6 +359,13 @@ pub async fn query_cdrs(
                 unit_price_uc: raw.unit_price_uc,
                 cycles: raw.cycles,
                 charge_uc: raw.charge_uc,
+                start_ms: raw.start_ms,
+                dir: raw.dir,
+                rule_id: raw.rule_id,
+                rule_name,
+                trunk_in: raw.trunk_in,
+                trunk_out: raw.trunk_out,
+                bill_inbound: raw.bill_inbound,
             }
         })
         .collect();
@@ -279,6 +398,12 @@ struct CdrRowRaw {
     unit_price_uc: Option<i64>,
     cycles: Option<i64>,
     charge_uc: Option<i64>,
+    start_ms: Option<i64>,
+    dir: Option<String>,
+    rule_id: Option<i64>,
+    trunk_in: Option<String>,
+    trunk_out: Option<String>,
+    bill_inbound: Option<i64>,
 }
 
 /// 从 metadata JSON 解析 is_malicious (u8) + threat_reason + from_ip。

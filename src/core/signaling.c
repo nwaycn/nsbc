@@ -595,6 +595,10 @@ static int sig_route_queue_member(sig_runtime_t *s, b2b_call_t *call,
         rt_acquire(rt, tr->name);
         if (call) {
             snprintf(call->rt_name, sizeof(call->rt_name), "%s", tr->name);
+            /* CDR 出中继分列 + 计费归属腿=0（外部分机经 trunk 外呼） */
+            snprintf(call->cdr_trunk_out, sizeof(call->cdr_trunk_out), "%s", tr->name);
+            if (call->bill_inbound != 1)
+                call->bill_inbound = 0;
             if (caller_display[0])
                 snprintf(call->effective_caller_id_num,
                          sizeof(call->effective_caller_id_num), "%s", caller_display);
@@ -883,6 +887,10 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
     if (call) {
         call->dp_matched = dp_ok ? 1 : 0;
         call->dp_rule_name[0] = '\0';  /* rule_name 可事后从 rule_id 反查，先留空 */
+        /* 命中规则 id 落进 call → CDR rule_id（0 = 未命中，落库转 NULL）。
+         * 只在命中时覆盖：预匹配（b2bua.c dp_precheck）已经记过 rule_id，
+         * 内部分机互拨的完整 resolve 可能不再走规则匹配，不能用 0 抹掉它。 */
+        if (dp_ok) call->dp_rule_id = dres.rule_id;
     }
 
     /* ---- 第一优先级：rule 级 CIDR reject + dp ACL perm 不足 ----
@@ -1043,7 +1051,7 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
     }
     /* 计费配置：命中规则的呼出账户 + 费率组 → b2b_call（CDR 事件透传给 billing）
      * 呼入通话（账户来自入中继）不被规则覆盖（一单单账）。 */
-    if (dp_ok && call && !call->bill_inbound) {
+    if (dp_ok && call && call->bill_inbound != 1) {
         snprintf(call->bill_account, sizeof(call->bill_account), "%s",
                  dres.billing_account);
         call->bill_rate_plan_id = dres.rate_plan_id;
@@ -1531,8 +1539,14 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
         if (call) snprintf(call->b_key, sizeof(call->b_key), "trunk:%s", tr->name);
         /* rt_acquire：中继 in_use++（rt_release 在 sig_on_end_cb 时） */
         rt_acquire(rt, tr->name);
-        /* 存 trunk 名 → sig_on_end_cb rt_release 用（常量 32 对齐 RT_NAME_MAX） */
-        if (call) snprintf(call->rt_name, sizeof(call->rt_name), "%s", tr->name);
+        /* 存 trunk 名 → sig_on_end_cb rt_release 用（常量 32 对齐 RT_NAME_MAX）
+         * 同时按方向存 CDR 出中继列（trunk_out）+ 计费归属腿=0（出中继计费） */
+        if (call) {
+            snprintf(call->rt_name, sizeof(call->rt_name), "%s", tr->name);
+            snprintf(call->cdr_trunk_out, sizeof(call->cdr_trunk_out), "%s", tr->name);
+            if (call->bill_inbound != 1)
+                call->bill_inbound = 0;
+        }
         llog(LOG_INFO, "sig", "dp out route: %s → trunk '%s' %s:%u",
              user, tr->name, tr->host, tr->port);
         return NSBC_OK;

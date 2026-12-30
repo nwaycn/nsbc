@@ -130,6 +130,36 @@ macro_rules! bind_sql_params {
     }};
 }
 
+/// 直接以 `SqlParam` 切片绑定到查询（供动态 SQL 模块复用，避免重复实现绑定循环）。
+pub(super) fn bind_ex<'q>(
+    sql: &'q str,
+    params: &'q [SqlParam],
+) -> sqlx::query::Query<'q, Any, AnyArguments<'q>> {
+    bind_sql_params!(sqlx::query::<Any>(sql), params.iter())
+}
+
+/// 同 [`bind_ex`]，返回 `QueryAs`。
+pub(super) fn bind_as_ex<'q, T>(
+    sql: &'q str,
+    params: &'q [SqlParam],
+) -> sqlx::query::QueryAs<'q, Any, T, AnyArguments<'q>>
+where
+    T: for<'r> FromRow<'r, sqlx::any::AnyRow> + Send + Unpin,
+{
+    bind_sql_params!(sqlx::query_as::<Any, T>(sql), params.iter())
+}
+
+/// 同 [`bind_ex`]，返回 `QueryScalar`。
+pub(super) fn bind_scalar_ex<'q, T>(
+    sql: &'q str,
+    params: &'q [SqlParam],
+) -> sqlx::query::QueryScalar<'q, Any, T, AnyArguments<'q>>
+where
+    (T,): for<'r> FromRow<'r, sqlx::any::AnyRow>,
+{
+    bind_sql_params!(sqlx::query_scalar::<Any, T>(sql), params.iter())
+}
+
 /// 极简动态 `WHERE` 收集器：只接受完整 `&'static str` 子句（保留 `?`），不切碎表达式。
 #[derive(Debug, Clone, Default)]
 pub(super) struct Filters {
@@ -161,6 +191,19 @@ impl Filters {
         );
         self.clauses.push(expr);
         self.params.push(val.into());
+        self
+    }
+
+    /// 追加带 2 个 `?` 占位符的完整静态条件（如 `(a = ? OR (b IS NULL AND c = ?))`）。
+    pub(super) fn and2(
+        &mut self,
+        expr: &'static str,
+        a: impl Into<SqlParam>,
+        b: impl Into<SqlParam>,
+    ) -> &mut Self {
+        self.clauses.push(expr);
+        self.params.push(a.into());
+        self.params.push(b.into());
         self
     }
 

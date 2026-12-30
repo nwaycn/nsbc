@@ -1094,6 +1094,11 @@ fn submit_cdr(db: &crate::db::Db, v: &serde_json::Value) -> Result<(), String> {
         b_peer_ip,
         is_malicious,
         threat_reason,
+        /* 需求 V1.2：中继分列 + 命中规则 + 计费归属腿 */
+        v.get("rule_id").and_then(|x| x.as_i64()),
+        opt_str(v, "trunk_in"),
+        opt_str(v, "trunk_out"),
+        v.get("bill_inbound").and_then(|x| x.as_i64()),
         opt_str(v, "account_key"),
         opt_str(v, "matched_prefix"),
         v.get("rate_plan_id").and_then(|x| x.as_i64()),

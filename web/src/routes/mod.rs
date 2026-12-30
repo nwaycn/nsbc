@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod queues;
 pub mod recordings;
 pub mod registrations;
+pub mod report;
 pub mod route_groups;
 pub mod security;
 pub mod sip_profiles;

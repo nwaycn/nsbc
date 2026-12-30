@@ -179,12 +179,13 @@ impl IntoResponse for ApiError {
             ApiError::Db(msg) => {
                 // Internal error details only logged, not echoed to client (REQ-WEB-018 minimalization)
                 tracing::warn!(%msg, "db query failed");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "DB_ERROR",
-                    "persistence layer query failed".to_string(),
-                    0,
-                )
+                // NSBC_DEBUG_ERRORS=1 时把 DB 原文带出（仅排查用，默认关闭，不影响安全策略）
+                let detail = if std::env::var("NSBC_DEBUG_ERRORS").as_deref() == Ok("1") {
+                    format!("persistence layer query failed: {}", msg)
+                } else {
+                    "persistence layer query failed".to_string()
+                };
+                (StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR", detail, 0)
             }
             ApiError::NotFound(d) => (
                 StatusCode::NOT_FOUND,

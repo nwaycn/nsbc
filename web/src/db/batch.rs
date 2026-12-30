@@ -36,6 +36,9 @@ pub enum DbBatchItem {
         from_ip: Option<String>, codec_a: Option<String>, codec_b: Option<String>,
         a_peer_ip: Option<String>, b_peer_ip: Option<String>,
         is_malicious: u8, threat_reason: Option<String>,
+        /* ---- 需求 V1.2：中继分列 + 命中规则 + 计费归属腿（None = 旧 C 未发送） ---- */
+        rule_id: Option<i64>, trunk_in: Option<String>,
+        trunk_out: Option<String>, bill_inbound: Option<i64>,
         /* ---- billing snapshot (END only) ---- */
         account_key: Option<String>, matched_prefix: Option<String>,
         rate_plan_id: Option<i64>, billing_unit: Option<i64>,
@@ -540,9 +543,9 @@ async fn flush_cdrs(
     let items: Vec<&DbBatchItem> = bucket.iter().collect();
     let n_rows = items.len();
 
-    // 18 列（11 原有 + 7 计费快照：account_key/matched_prefix/rate_plan_id/
-    //        billing_unit/unit_price_uc/cycles/charge_uc）
-    const CDR_COLS: usize = 18;
+    // 24 列（11 原有 + 6 需求 V1.2 新列 start_ms/dir/rule_id/trunk_in/trunk_out/
+    //        bill_inbound + 7 计费快照）
+    const CDR_COLS: usize = 24;
     let placeholders: Vec<String> = (0..n_rows)
         .map(|i| (1..=CDR_COLS).map(|c| format!("${}", i * CDR_COLS + c)).collect::<Vec<_>>().join(","))
         .collect();
@@ -556,6 +559,7 @@ async fn flush_cdrs(
             "INSERT INTO cdr \
              (call_id, caller, callee, start_time, answer_time, end_time, \
               duration_sec, billsec, cause_code, cause_text, metadata, \
+              start_ms, dir, rule_id, trunk_in, trunk_out, bill_inbound, \
               account_key, matched_prefix, rate_plan_id, billing_unit, unit_price_uc, cycles, charge_uc) \
              VALUES ({}) \
              ON DUPLICATE KEY UPDATE \
@@ -566,6 +570,12 @@ async fn flush_cdrs(
              cause_code  = VALUES(cause_code), \
              cause_text  = VALUES(cause_text), \
              metadata    = VALUES(metadata), \
+             start_ms      = COALESCE(VALUES(start_ms),      cdr.start_ms), \
+             dir           = COALESCE(VALUES(dir),           cdr.dir), \
+             rule_id       = COALESCE(VALUES(rule_id),       cdr.rule_id), \
+             trunk_in      = COALESCE(VALUES(trunk_in),      cdr.trunk_in), \
+             trunk_out     = COALESCE(VALUES(trunk_out),     cdr.trunk_out), \
+             bill_inbound  = COALESCE(VALUES(bill_inbound),  cdr.bill_inbound), \
              account_key   = COALESCE(VALUES(account_key),   cdr.account_key), \
              matched_prefix= COALESCE(VALUES(matched_prefix),cdr.matched_prefix), \
              rate_plan_id  = COALESCE(VALUES(rate_plan_id),  cdr.rate_plan_id), \
@@ -579,6 +589,7 @@ async fn flush_cdrs(
             "INSERT INTO cdr \
              (call_id, caller, callee, start_time, answer_time, end_time, \
               duration_sec, billsec, cause_code, cause_text, metadata, \
+              start_ms, dir, rule_id, trunk_in, trunk_out, bill_inbound, \
               account_key, matched_prefix, rate_plan_id, billing_unit, unit_price_uc, cycles, charge_uc) \
              VALUES ({}) \
              ON CONFLICT(call_id, start_time) DO UPDATE SET \
@@ -589,6 +600,12 @@ async fn flush_cdrs(
              cause_code  = excluded.cause_code, \
              cause_text  = excluded.cause_text, \
              metadata    = excluded.metadata, \
+             start_ms      = COALESCE(excluded.start_ms,      cdr.start_ms), \
+             dir           = COALESCE(excluded.dir,           cdr.dir), \
+             rule_id       = COALESCE(excluded.rule_id,       cdr.rule_id), \
+             trunk_in      = COALESCE(excluded.trunk_in,      cdr.trunk_in), \
+             trunk_out     = COALESCE(excluded.trunk_out,     cdr.trunk_out), \
+             bill_inbound  = COALESCE(excluded.bill_inbound,  cdr.bill_inbound), \
              account_key   = COALESCE(excluded.account_key,   cdr.account_key), \
              matched_prefix= COALESCE(excluded.matched_prefix,cdr.matched_prefix), \
              rate_plan_id  = COALESCE(excluded.rate_plan_id,  cdr.rate_plan_id), \
@@ -607,6 +624,7 @@ async fn flush_cdrs(
             call_id, tenant, from_num, to_num, trunk, rec_path, dir, phase, disposition,
             start_ms, answer_ms, end_ms, billsec, duration_s, cause, emergency,
             from_ip, codec_a, codec_b, a_peer_ip, b_peer_ip, is_malicious, threat_reason,
+            rule_id, trunk_in, trunk_out, bill_inbound,
             account_key, matched_prefix, rate_plan_id, billing_unit,
             unit_price_uc, cycles, charge_uc,
         } = item {
@@ -641,6 +659,20 @@ async fn flush_cdrs(
             if let Some(s) = b_peer_ip { if !s.is_empty() { meta_obj["b_peer_ip"] = serde_json::Value::String(s.clone()); } }
             let metadata = meta_obj.to_string();
 
+            // 兼容尚未升级的 C 侧：老事件的 cdr_event_t 只有 `trunk`（出局/入局中继组名）
+            // 和 `dir`，没有 trunk_in / trunk_out。此时按 dir 兜底映射到对应方向，
+            // 否则中继报表整片空白（只升级 web 不升级 nsbcd 的过渡期）。
+            // C 侧升级后新字段有值，自然以新字段为准。
+            let (ti, to) = if trunk_in.is_some() || trunk_out.is_some() {
+                (trunk_in.as_deref(), trunk_out.as_deref())
+            } else {
+                match (trunk.as_deref().filter(|s| !s.is_empty()), dir.as_str()) {
+                    (Some(t), "inbound") => (Some(t), None),
+                    (Some(t), "outbound") => (None, Some(t)),
+                    _ => (None, None),
+                }
+            };
+
             q = q.bind(call_id)
                  .bind(from_num)
                  .bind(to_num)
@@ -652,6 +684,12 @@ async fn flush_cdrs(
                  .bind(*cause as i64)
                  .bind(disposition)
                  .bind(metadata)
+                 .bind(if *start_ms > 0 { Some(*start_ms as i64) } else { None })
+                 .bind(dir.as_str())
+                 .bind(*rule_id)
+                 .bind(ti)
+                 .bind(to)
+                 .bind(*bill_inbound)
                  .bind(account_key)
                  .bind(matched_prefix)
                  .bind(*rate_plan_id)

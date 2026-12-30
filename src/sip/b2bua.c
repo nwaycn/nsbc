@@ -6229,9 +6229,26 @@ static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
         if (user[0])
             snprintf(ev.to, sizeof(ev.to), "%s", user);
     }
-    /* dir 判定与 SESSION_* 推送点同逻辑：originate 路设置 orig_caller_id_num，
-     * 入向 INVITE 不会 → inbound；internal（分机互拨）细分后续需要 host 域判定再补 */
-    ev.dir = c->orig_caller_id_num[0] ? CDR_DIR_OUTBOUND : CDR_DIR_INBOUND;
+    /* dir 判定（cdr_dir_t 四值）：
+     *   入中继命中            → inbound
+     *   OUT 选路命中出中继 / originate → outbound
+     *   内部分机互拨（auth_calls=1）  → internal
+     *   其余无法识别            → unknown
+     * 旧实现只用 orig_caller_id_num 二分，会把分机互拨错标成 inbound。 */
+    if (c->cdr_trunk_in[0])
+        ev.dir = CDR_DIR_INBOUND;
+    else if (c->cdr_trunk_out[0] || c->orig_caller_id_num[0])
+        ev.dir = CDR_DIR_OUTBOUND;
+    else if (c->prof != NULL && c->prof->auth_calls)
+        ev.dir = CDR_DIR_INTERNAL;
+    else
+        ev.dir = CDR_DIR_UNKNOWN;
+    /* 中继分列 + 命中规则（DB 新列；trunk 列冻结不再写） */
+    if (c->cdr_trunk_in[0])
+        snprintf(ev.trunk_in, sizeof(ev.trunk_in), "%s", c->cdr_trunk_in);
+    if (c->cdr_trunk_out[0])
+        snprintf(ev.trunk_out, sizeof(ev.trunk_out), "%s", c->cdr_trunk_out);
+    ev.rule_id = c->dp_rule_id;
     ev.phase = phase;
     /* 计费配置透传（billing 唯一来源）：空串表示未配置计费 */
     if (c->bill_account[0])
@@ -7036,6 +7053,9 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
         return;
     }
     memset(c, 0, sizeof(*c));
+    /* 计费归属腿初值必须是 -1（未知），不能依赖 zero-init 的 0：
+     * 0 会被误判成「出中继计费」，把内部直拨/未计费通话算进中继报表。 */
+    c->bill_inbound = -1;
     c->refcnt = 1;   /* P0-3：创建引用 */
     c->magic = B2B_CALL_MAGIC;
     c->core = co;
@@ -7177,6 +7197,8 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
 
             if (matched_name[0]) {
                 snprintf(c->rt_name, sizeof(c->rt_name), "%s", matched_name);
+                /* CDR 入中继分列（trunk_in）；trunk 列冻结不再写 */
+                snprintf(c->cdr_trunk_in, sizeof(c->cdr_trunk_in), "%s", matched_name);
                 /* 呼入计费配置：入中继的 billing_account + rate_plan_id */
                 {
                     const trunk_t *itr = rt_trunk_get((route_table_t *)b2b_rt(co),
@@ -7425,7 +7447,12 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
                 return;
             }
             /* dp_ok → 继续正常流程，后续 resolve_cb 会再跑完整 dp_execute
-             * （带真实 call_key，会执行 recording/rt_acquire 等副作用） */
+             * （带真实 call_key，会执行 recording/rt_acquire 等副作用）
+             *
+             * ★ 预匹配命中即记录规则 id：内部分机互拨（target 为空 / extension:）
+             *   之后不会再跑完整 dp_execute 覆盖，此处不记的话 CDR 的 rule_id
+             *   永远是 0（报表显示「未命中规则」）。 */
+            c->dp_rule_id = dres_pre.rule_id;
 
             /* ---- 计费预检（必须晚于规则命中：账户/费率组来自命中规则或入中继）----
              * 呼出：规则必须配置 billing_account（未配置 = 拒绝，静默丢弃）；

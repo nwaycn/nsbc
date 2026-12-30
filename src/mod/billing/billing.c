@@ -120,8 +120,9 @@ static int billing_wal_replay_cb(void *ud, const char *json, size_t len)
  * 计费方向由 ev->bill_inbound 区分（1=入中继账户）。 */
 static int billing_dir_billable(billing_t *bl, const cdr_event_t *ev, int *strict)
 {
-    /* 呼入计费默认关闭：outbound_only 下入中继账户不参与账单 */
-    if (ev->bill_inbound && bl != NULL && !bill_is_inbound_enabled(bl)) {
+    /* 呼入计费默认关闭：outbound_only 下入中继账户不参与账单
+     * （bill_inbound 三态：1=入中继、0=出中继、-1=未知/内部，只有 1 才是入向） */
+    if (ev->bill_inbound == 1 && bl != NULL && !bill_is_inbound_enabled(bl)) {
         *strict = 0;
         return 0;
     }
@@ -214,8 +215,8 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
          * 用不同的费率组，冲突时以"规则优先、账户兜底"。 */
         int64_t plan = ev->rate_plan_id;
         if (plan <= 0) plan = bill_account_plan(bl, ev->account_key);
-        /* 计费方向：1 = 呼出（分机/内部发起），2 = 呼入（入中继进来） */
-        int dir = ev->bill_inbound ? 2 : 1;
+        /* 计费方向：1 = 呼出（分机/内部发起），2 = 呼入（入中继进来）；-1 按呼出处理 */
+        int dir = (ev->bill_inbound == 1) ? 2 : 1;
         rc = rate_lookup_stair(bl, ev->to, tr_id, plan, hhmm, NULL,
                                tiers, &n_tiers, 8, dir);
         if (rc != NSBC_OK || n_tiers == 0) {
@@ -297,7 +298,7 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
             char hhmm[8];
             int64_t plan = bill_account_plan(bl, ev->account_key);
             if (plan <= 0) plan = ev->rate_plan_id;
-            int dir = ev->bill_inbound ? 2 : 1;
+            int dir = (ev->bill_inbound == 1) ? 2 : 1;
             billing_now_hhmm(hhmm, sizeof(hhmm));
             if (rate_lookup_stair(bl, ev->to, tr_id, plan, hhmm, NULL,
                                   tiers, &n_tiers, 8, dir) == NSBC_OK && n_tiers > 0)

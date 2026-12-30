@@ -636,6 +636,9 @@ char *cdr_event_to_json(const cdr_event_t *ev)
     cJSON_AddStringToObject(o, "from",       ev->from);
     cJSON_AddStringToObject(o, "to",         ev->to);
     if (ev->trunk[0])        cJSON_AddStringToObject(o, "trunk",      ev->trunk);
+    if (ev->trunk_in[0])     cJSON_AddStringToObject(o, "trunk_in",   ev->trunk_in);
+    if (ev->trunk_out[0])    cJSON_AddStringToObject(o, "trunk_out",  ev->trunk_out);
+    if (ev->rule_id)         cJSON_AddNumberToObject(o, "rule_id",    (double)ev->rule_id);
     if (ev->rec_path[0])     cJSON_AddStringToObject(o, "rec_path",   ev->rec_path);
     cJSON_AddStringToObject(o, "dir",        cdr_dir_name(ev->dir));
     cJSON_AddStringToObject(o, "phase",      cdr_phase_name(ev->phase));
@@ -676,7 +679,9 @@ char *cdr_event_to_json(const cdr_event_t *ev)
     if (ev->account_key[0])  cJSON_AddStringToObject(o, "account_key",   ev->account_key);
     if (ev->matched_prefix[0]) cJSON_AddStringToObject(o, "matched_prefix", ev->matched_prefix);
     if (ev->rate_plan_id)    cJSON_AddNumberToObject(o, "rate_plan_id",  (double)ev->rate_plan_id);
-    if (ev->bill_inbound)    cJSON_AddNumberToObject(o, "bill_inbound",  1);
+    /* bill_inbound：1=入中继计费、0=出中继计费、-1=未知（不落 JSON，回放得 -1） */
+    if (ev->bill_inbound >= 0)
+        cJSON_AddNumberToObject(o, "bill_inbound", (double)ev->bill_inbound);
     if (ev->billing_unit)    cJSON_AddNumberToObject(o, "billing_unit",  (double)ev->billing_unit);
     if (ev->unit_price_uc)   cJSON_AddNumberToObject(o, "unit_price_uc", (double)ev->unit_price_uc);
     if (ev->cycles)          cJSON_AddNumberToObject(o, "cycles",        (double)ev->cycles);
@@ -756,6 +761,9 @@ int cdr_event_from_json(const char *json, cdr_event_t *out)
     jcopy_str(o, "from",       out->from,     sizeof(out->from));
     jcopy_str(o, "to",         out->to,       sizeof(out->to));
     jcopy_str(o, "trunk",      out->trunk,    sizeof(out->trunk));
+    jcopy_str(o, "trunk_in",   out->trunk_in, sizeof(out->trunk_in));
+    jcopy_str(o, "trunk_out",  out->trunk_out,sizeof(out->trunk_out));
+    out->rule_id = (int64_t)jget_u64(o, "rule_id");
     jcopy_str(o, "rec_path",   out->rec_path, sizeof(out->rec_path));
 
     tmp[0] = '\0';
@@ -789,7 +797,8 @@ int cdr_event_from_json(const char *json, cdr_event_t *out)
     jcopy_str(o, "account_key",    out->account_key,    sizeof(out->account_key));
     jcopy_str(o, "matched_prefix", out->matched_prefix, sizeof(out->matched_prefix));
     out->rate_plan_id  = (int64_t)jget_u64(o, "rate_plan_id");
-    out->bill_inbound  = (uint8_t)(jget_int(o, "bill_inbound", 0) ? 1 : 0);
+    /* -1 = 未知（旧 WAL 缺该 key 时不能猜成 0，否则历史全被判成「出中继计费」） */
+    out->bill_inbound  = (int8_t)jget_int(o, "bill_inbound", -1);
     out->billing_unit  = jget_int(o, "billing_unit", 0);
     out->unit_price_uc = (int64_t)jget_u64(o, "unit_price_uc");
     out->cycles        = jget_int(o, "cycles", 0);

@@ -508,6 +508,8 @@ struct b2b_call {
      * 0=NSBC_ERR 没命中任何规则 → 扫号/未知来源 → CDR 里 is_malicious=1
      * 1=NSBC_OK 命中规则 → 合法业务。PERM_DENIED 走 silent drop 不 emit CDR。 */
     uint8_t dp_matched;
+    /* 命中的规则 id（dp_result_t.rule_id）：0 = 未命中；CDR 落库时 0 → NULL。 */
+    int64_t dp_rule_id;
     /* 命中的规则名（可选，仅日志/审计用，CDR threat 诊断时看）。空串=没命中。 */
     char dp_rule_name[64];
 
@@ -517,9 +519,15 @@ struct b2b_call {
      * 空串 = 未配置计费（严格口径：呼出 ANSWER 拆线并记审计）。 */
     char bill_account[64];
     int64_t bill_rate_plan_id;
-    /* 1 = 账户/费率组来自入中继（呼入计费）；0 = 来自命中规则（呼出计费）。
+    /* 1 = 账户/费率组来自入中继（呼入计费）；0 = 出中继计费；-1 = 未知（初值）。
      * 决定 billing.dir_mode=outbound_only 时是否跳过该通话。 */
-    uint8_t bill_inbound;
+    int8_t bill_inbound;
+    /* === CDR 中继分列（需求 V1.2 FR-DATA-04）===
+     * rt_name 是入/出混用的历史字段，无法区分方向；这里按方向各存一份，
+     * b2b_emit_cdr 直接写 ev.trunk_in / ev.trunk_out，trunk 列冻结不再写。
+     * 空串 = 该方向没有中继（内部直拨 / 未命中）。 */
+    char cdr_trunk_in[32];
+    char cdr_trunk_out[32];
 };
 typedef struct b2b_call b2b_call_t;
 

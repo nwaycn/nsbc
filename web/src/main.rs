@@ -188,6 +188,7 @@ fn api_router<C: CoreApi + Clone + 'static>(st: Arc<AppState<C>>) -> Router {
         .merge(routes::registrations::router())
         .merge(routes::metrics::router())
         .merge(routes::cdrs::router())
+        .merge(routes::report::router())
         .merge(routes::security::router())
         .merge(routes::recordings::router())
         .merge(routes::sounds::router())          // ← 声音文件管理（REQ-DP-UPLOAD）

@@ -3,7 +3,7 @@
 use sqlx::{Any, Pool};
 use tracing::{info, warn};
 
-use super::dialect::{detect_public_ip, ensure_column, ensure_index, ensure_unique_index, ha1_of};
+use super::dialect::{detect_public_ip, ensure_column, ensure_index, ensure_unique_index, fix_ph, ha1_of};
 
 /// 把 cdr 唯一键从 (call_id) 迁移到 (call_id, start_time)，跨三库幂等。
 /// 背景：话单 call_id 来自入站 SIP Call-ID，客户端可能跨通话复用同一值；
@@ -156,6 +156,188 @@ async fn migrate_cdr_unique_key(pool: &Pool<Any>, backend: &str) {
     }
 }
 
+/// YYYY-MM-DDTHH:MM:SS[.mmm][Z] → epoch 毫秒。
+/// 只认 `ms_to_iso` 生成的格式（UTC，无时区偏移）；解析失败返回 None，
+/// 由调用方记 WARN + 异常清单（查询层不做文本解析回退，避免全表扫）。
+fn iso_to_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+        return None;
+    }
+    let num = |a: usize, z: usize| -> Option<i64> { s.get(a..z)?.trim().parse::<i64>().ok() };
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) { return None; }
+    // 毫秒：仅接受 ".mmm"
+    let ms = if b.len() >= 23 && b[19] == b'.' { num(20, 23).unwrap_or(0) } else { 0 };
+    // days_from_civil（Howard Hinnant），无 chrono 依赖
+    let yy = y - if mo <= 2 { 1 } else { 0 };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400_000 + h * 3_600_000 + mi * 60_000 + sec * 1000 + ms)
+}
+
+/// 历史话单回填（需求 V1.2 §5.2，应用层、三后端一致）：
+///   ① `start_ms` ← `start_time`（RFC3339 文本，精确反解）
+///   ② `trunk` / `dir` ← `metadata` JSON 里的原值（不是推测值）
+/// 约束：
+///   - 每 1000 行一个事务；单行 SQL 失败用 SAVEPOINT 回滚该行，不污染整批
+///     （PG/MySQL 事务内一条语句失败会 abort 整个事务，不能直接 continue）
+///   - 空串一律转 NULL（`trunk=''` / `dir=''`，需求 D-21），否则报表出现「空名中继」
+///   - 解析失败/不可解析行记 WARN 并进异常清单；幂等，可反复执行
+pub(super) async fn backfill_cdr_columns(pool: &Pool<Any>, backend: &str) {
+    // ---------------- ① start_ms ----------------
+    let rows: Vec<(i64, Option<String>)> =
+        match sqlx::query_as("SELECT id, start_time FROM cdr WHERE start_ms IS NULL")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("cdr backfill: query start_ms rows failed: {}", e);
+                return;
+            }
+        };
+    if !rows.is_empty() {
+        info!("cdr backfill: {} rows need start_ms", rows.len());
+    }
+    let mut bad: Vec<i64> = Vec::new();
+    let mut done = 0usize;
+    for chunk in rows.chunks(1000) {
+        let mut tx = match pool.begin().await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("cdr backfill: begin tx failed: {}", e);
+                return;
+            }
+        };
+        for (id, start_time) in chunk {
+            let ms = start_time.as_deref().and_then(iso_to_ms);
+            let Some(ms) = ms else {
+                bad.push(*id);
+                continue;
+            };
+            let _ = sqlx::query("SAVEPOINT sp_backfill")
+                .execute(&mut *tx)
+                .await;
+            let upd = sqlx::query(&fix_ph("UPDATE cdr SET start_ms = ? WHERE id = ?", backend))
+                .bind(ms)
+                .bind(*id)
+                .execute(&mut *tx)
+                .await;
+            match upd {
+                Ok(_) => done += 1,
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_backfill")
+                        .execute(&mut *tx)
+                        .await;
+                    warn!(id = *id, err = %e, "start_ms backfill row failed");
+                }
+            }
+        }
+        if let Err(e) = tx.commit().await {
+            warn!("cdr backfill: commit failed: {}", e);
+            return;
+        }
+    }
+    if !bad.is_empty() {
+        let head: Vec<String> = bad.iter().take(20).map(|v| v.to_string()).collect();
+        warn!(
+            count = bad.len(),
+            ids = %head.join(","),
+            "start_ms backfill skipped (start_time NULL / unparsable) — 清单见上，查询层不解析文本"
+        );
+    }
+
+    // ---------------- ② trunk / dir ----------------
+    // 条件三条并列：空串待清洗、或 metadata 里有原值可补
+    let rows2: Vec<(i64, Option<String>, Option<String>, Option<String>)> = match sqlx::query_as(
+        "SELECT id, metadata, trunk, dir FROM cdr \
+         WHERE trunk = '' OR dir = '' \
+            OR ((trunk IS NULL OR dir IS NULL) AND metadata IS NOT NULL AND metadata <> '')",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("cdr backfill: query metadata rows failed: {}", e);
+            return;
+        }
+    };
+    let mut updated = 0usize;
+    let mut bad_meta: Vec<i64> = Vec::new();
+    for chunk in rows2.chunks(1000) {
+        let mut tx = match pool.begin().await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("cdr backfill: begin tx failed: {}", e);
+                return;
+            }
+        };
+        for (id, metadata, trunk, dir) in chunk {
+            let (t, d) = match metadata.as_deref() {
+                None | Some("") => (None, None),
+                Some(m) => match serde_json::from_str::<serde_json::Value>(m) {
+                    Ok(v) => (
+                        v.get("trunk").and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty()).map(str::to_string),
+                        v.get("dir").and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty()).map(str::to_string),
+                    ),
+                    Err(e) => {
+                        bad_meta.push(*id);
+                        warn!(id = *id, err = %e, "metadata parse failed, keep NULL");
+                        (None, None)
+                    }
+                },
+            };
+            // 已有非空值优先（两次独立回填、互不覆盖）；空串 → NULL
+            let nt = t.or_else(|| trunk.clone().filter(|s| !s.is_empty()));
+            let nd = d.or_else(|| dir.clone().filter(|s| !s.is_empty()));
+            let _ = sqlx::query("SAVEPOINT sp_backfill")
+                .execute(&mut *tx)
+                .await;
+            let upd = sqlx::query(&fix_ph(
+                "UPDATE cdr SET trunk = ?, dir = ? WHERE id = ?",
+                backend,
+            ))
+            .bind(nt)
+            .bind(nd)
+            .bind(*id)
+            .execute(&mut *tx)
+            .await;
+            match upd {
+                Ok(_) => updated += 1,
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_backfill")
+                        .execute(&mut *tx)
+                        .await;
+                    warn!(id = *id, err = %e, "trunk/dir backfill row failed");
+                }
+            }
+        }
+        if let Err(e) = tx.commit().await {
+            warn!("cdr backfill: commit failed: {}", e);
+            return;
+        }
+    }
+    if done > 0 || updated > 0 || !bad_meta.is_empty() {
+        info!(
+            start_ms_filled = done,
+            trunk_dir_filled = updated,
+            metadata_bad = bad_meta.len(),
+            "cdr backfill done (start_ms ← start_time, trunk/dir ← metadata JSON)"
+        );
+    }
+}
+
+
+/// Cross-backend syntax differences handled in each branch.
 /// Execute DDL (idempotent, all statements carry IF NOT EXISTS).
 /// Cross-backend syntax differences handled in each branch.
 pub(super) async fn run_migrations(pool: &Pool<Any>, backend: &str) -> Result<(), sqlx::Error> {
@@ -3495,7 +3677,7 @@ sqlx::query(acct_ddl).execute(pool).await?;
     // ADD COLUMN 在三种后端都不支持 "IF NOT EXISTS"（SQLite/MySQL），统一容错忽略。
     // ====================================================================
     {
-        let cols: [(&str, &str, &str); 23] = [
+        let cols: [(&str, &str, &str); 27] = [
             ("rate_tables", "unit_price_uc", "BIGINT NOT NULL DEFAULT 0"),
             ("rate_tables", "rate_plan_id",  "BIGINT NOT NULL DEFAULT 0"),
             ("rate_plan_entries", "unit_price_uc", "BIGINT NOT NULL DEFAULT 0"),
@@ -3511,6 +3693,11 @@ sqlx::query(acct_ddl).execute(pool).await?;
             ("cdr", "dir", "VARCHAR(16)"),
             ("cdr", "account_key", "VARCHAR(64)"),
             ("cdr", "trunk", "VARCHAR(32)"),
+            /* 需求 V1.2 P0：中继分列 + 命中规则 + 计费归属腿（trunk 列冻结，新代码不写） */
+            ("cdr", "trunk_in", "VARCHAR(32)"),
+            ("cdr", "trunk_out", "VARCHAR(32)"),
+            ("cdr", "rule_id", "BIGINT"),
+            ("cdr", "bill_inbound", "SMALLINT"),
             ("cdr", "matched_prefix", "VARCHAR(24)"),
             ("cdr", "rate_plan_id", "BIGINT"),
             ("cdr", "billing_unit", "INT"),
@@ -3546,6 +3733,26 @@ sqlx::query(acct_ddl).execute(pool).await?;
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_bt_account_call_start \
              ON billing_transactions (account_id, call_id, call_start_ms)"
         ).execute(pool).await;
+
+        // ------------------------------------------------------------------
+        // 报表索引（需求 V1.2 §5.5）：cdr 7 条 + billing_transactions 1 条 = 8 条。
+        // 全部走 ensure_index（SQLite/PG 用 IF NOT EXISTS，MySQL 查 information_schema
+        // 先判存在），复合索引必须独立语句，不能用循环拼。
+        // 第 7 条 cdr(trunk,start_ms) 专供历史回推分支（§4.4.1），禁止在 WHERE 写 COALESCE。
+        // ------------------------------------------------------------------
+        for (name, cols) in [
+            ("idx_cdr_start_ms",      "start_ms"),
+            ("idx_cdr_account_ms",    "account_key, start_ms"),
+            ("idx_cdr_trunk_in_ms",   "trunk_in, start_ms"),
+            ("idx_cdr_trunk_out_ms",  "trunk_out, start_ms"),
+            ("idx_cdr_rule_ms",       "rule_id, start_ms"),
+            ("idx_cdr_plan_prefix_ms","rate_plan_id, matched_prefix, start_ms"),
+            ("idx_cdr_trunk_ms",      "trunk, start_ms"),
+        ] {
+            ensure_index(pool, backend, name, "cdr", cols).await;
+        }
+        ensure_index(pool, backend, "idx_bt_tx_call", "billing_transactions",
+                     "tx_type, call_start_ms").await;
 
         // P0 口径收敛（D-01/D-02/D-05）：步长只允许 6/60；最小收费 0；接通费 0。
         // 历史行 unit_price_uc 保持 0 → C 侧走分钟价回退，不改变既有计费结果。
@@ -3643,6 +3850,9 @@ sqlx::query(acct_ddl).execute(pool).await?;
             tracing::info!("💰 billing: seeded placeholder trunk 'default' (disabled)");
         }
     }
+
+    // 历史话单列回填（需求 V1.2 §5.2）：幂等，无待回填行时只做一次索引命中的空查询。
+    backfill_cdr_columns(pool, backend).await;
 
     Ok(())
 }

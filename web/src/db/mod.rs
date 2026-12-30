@@ -19,6 +19,7 @@ use sqlx::{Any, Pool};
 use tracing::{info, warn};
 
 mod batch;
+pub mod billing_report;
 mod billing_sec;
 pub(super) mod builder;
 mod cdr;
@@ -269,9 +270,97 @@ impl Db {
         cdr::query_cdrs(pool, q, self.backend()).await
     }
 
-    /// 查询录音分页列表（收口入口，内部委派至 `cdr::query_recordings`）。
-    pub async fn query_recordings(
+    /// 财务报表：收入汇总（total + today/yesterday/week/month，需求 V1.2 §7.1）。
+    pub async fn report_summary(
         &self,
+        f: &billing_report::ReportFilter,
+    ) -> Result<billing_report::Summary, sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        billing_report::summary(pool, self.backend(), f, now_ms).await
+    }
+
+    /// 财务报表：时间趋势（按日）。
+    pub async fn report_trend(
+        &self,
+        f: &billing_report::ReportFilter,
+    ) -> Result<Vec<billing_report::TrendPoint>, sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        billing_report::trend(pool, self.backend(), f).await
+    }
+
+    /// 财务报表：中继排行（每方向 Top N，`trunk_dir` 必填）。
+    pub async fn report_trunk_ranking(
+        &self,
+        f: &billing_report::ReportFilter,
+        trunk_dir: &str,
+        limit: i64,
+        sort_by: &str,
+        sort_dir: &str,
+    ) -> Result<Vec<billing_report::TrunkRankRow>, sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        billing_report::trunk_ranking(pool, self.backend(), f, trunk_dir, limit, sort_by, sort_dir)
+            .await
+    }
+
+    /// 财务报表：规则排行。
+    pub async fn report_rule_ranking(
+        &self,
+        f: &billing_report::ReportFilter,
+        limit: i64,
+    ) -> Result<Vec<billing_report::RuleRankRow>, sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        billing_report::rule_ranking(pool, self.backend(), f, limit).await
+    }
+
+    /// 财务报表：账户排行（CDR 收入 + 账本充值/返还/调账 + 当前余额）。
+    pub async fn report_account_ranking(
+        &self,
+        f: &billing_report::ReportFilter,
+        limit: i64,
+    ) -> Result<Vec<billing_report::AccountRankRow>, sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        billing_report::account_ranking(pool, self.backend(), f, limit).await
+    }
+
+    /// 财务报表：费率组排行（P1）。
+    pub async fn report_rate_plan_ranking(
+        &self,
+        f: &billing_report::ReportFilter,
+        limit: i64,
+    ) -> Result<Vec<billing_report::RatePlanRankRow>, sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        billing_report::rate_plan_ranking(pool, self.backend(), f, limit).await
+    }
+
+    /// 财务报表：对账差异 + 数据质量计数。
+    pub async fn report_reconcile(
+        &self,
+        f: &billing_report::ReportFilter,
+    ) -> Result<billing_report::Reconcile, sqlx::Error> {
+        let pool = self
+            .pool()
+            .ok_or_else(|| sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
+        billing_report::reconcile(pool, self.backend(), f).await
+    }
+
+    /// 查询录音分页列表（收口入口，内部委派至 `cdr::query_recordings`）。
+    pub async fn query_recordings(        &self,
         q: &RecordingQuery,
     ) -> Result<(Vec<RecordingRow>, i64), sqlx::Error> {
         let pool = self
@@ -1169,6 +1258,12 @@ impl Db {
         b_peer_ip: Option<String>,
         is_malicious: u8,
         threat_reason: Option<String>,
+        /* ---- 需求 V1.2：中继分列 + 命中规则 + 计费归属腿（None = 旧 C 未发送） ----
+         * 约定：rule_id=0 → None（落库 NULL）；bill_inbound=-1 → None。 */
+        rule_id: Option<i64>,
+        trunk_in: Option<String>,
+        trunk_out: Option<String>,
+        bill_inbound: Option<i64>,
         /* ---- billing snapshot (END only; None = 旧 C 未发送) ---- */
         account_key: Option<String>,
         matched_prefix: Option<String>,
@@ -1179,6 +1274,9 @@ impl Db {
         charge_uc: Option<i64>,
     ) {
         let Some(batch) = self.batch.as_ref() else { return; };
+        /* 0 → NULL（rule_id）、-1 → NULL（bill_inbound）：报表分组依赖这个收敛 */
+        let rule_id = rule_id.filter(|v| *v != 0);
+        let bill_inbound = bill_inbound.filter(|v| *v >= 0);
         // ★ clone 给 move 闭包一份，原始参数移交给 DbBatchItem
         let call_id_fb = call_id.clone();
         let tenant_fb = tenant.clone();
@@ -1195,6 +1293,10 @@ impl Db {
         let a_peer_ip_fb = a_peer_ip.clone();
         let b_peer_ip_fb = b_peer_ip.clone();
         let threat_reason_fb = threat_reason.clone();
+        let trunk_in_fb = trunk_in.clone();
+        let trunk_out_fb = trunk_out.clone();
+        let account_key_fb = account_key.clone();
+        let matched_prefix_fb = matched_prefix.clone();
         let pool_clone = self.pool.clone();
         let backend_owned = self.backend().to_string();
         /* ★ P1-35 FIX: fallback 从 FnOnce() 改成 FnOnce(Arc<Semaphore>) -> bool
@@ -1241,8 +1343,11 @@ impl Db {
                         "mysql" =>
                             "INSERT INTO cdr \
                              (call_id, caller, callee, start_time, answer_time, end_time, \
-                              duration_sec, billsec, cause_code, cause_text, metadata) \
-                             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+                              duration_sec, billsec, cause_code, cause_text, metadata, \
+                              start_ms, dir, rule_id, trunk_in, trunk_out, bill_inbound, \
+                              account_key, matched_prefix, rate_plan_id, billing_unit, \
+                              unit_price_uc, cycles, charge_uc) \
+                             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) \
                              ON DUPLICATE KEY UPDATE \
                              answer_time = COALESCE(VALUES(answer_time), cdr.answer_time), \
                              end_time    = COALESCE(VALUES(end_time),    cdr.end_time), \
@@ -1250,12 +1355,28 @@ impl Db {
                              billsec     = VALUES(billsec), \
                              cause_code  = VALUES(cause_code), \
                              cause_text  = VALUES(cause_text), \
-                             metadata    = VALUES(metadata)",
+                             metadata    = VALUES(metadata), \
+                             start_ms      = COALESCE(VALUES(start_ms),      cdr.start_ms), \
+                             dir           = COALESCE(VALUES(dir),           cdr.dir), \
+                             rule_id       = COALESCE(VALUES(rule_id),       cdr.rule_id), \
+                             trunk_in      = COALESCE(VALUES(trunk_in),      cdr.trunk_in), \
+                             trunk_out     = COALESCE(VALUES(trunk_out),     cdr.trunk_out), \
+                             bill_inbound  = COALESCE(VALUES(bill_inbound),  cdr.bill_inbound), \
+                             account_key   = COALESCE(VALUES(account_key),   cdr.account_key), \
+                             matched_prefix= COALESCE(VALUES(matched_prefix),cdr.matched_prefix), \
+                             rate_plan_id  = COALESCE(VALUES(rate_plan_id),  cdr.rate_plan_id), \
+                             billing_unit  = COALESCE(VALUES(billing_unit),  cdr.billing_unit), \
+                             unit_price_uc = COALESCE(VALUES(unit_price_uc), cdr.unit_price_uc), \
+                             cycles        = COALESCE(VALUES(cycles),        cdr.cycles), \
+                             charge_uc     = COALESCE(VALUES(charge_uc),     cdr.charge_uc)",
                         _ =>
                             "INSERT INTO cdr \
                              (call_id, caller, callee, start_time, answer_time, end_time, \
-                              duration_sec, billsec, cause_code, cause_text, metadata) \
-                             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+                              duration_sec, billsec, cause_code, cause_text, metadata, \
+                              start_ms, dir, rule_id, trunk_in, trunk_out, bill_inbound, \
+                              account_key, matched_prefix, rate_plan_id, billing_unit, \
+                              unit_price_uc, cycles, charge_uc) \
+                             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) \
                              ON CONFLICT(call_id, start_time) DO UPDATE SET \
                              answer_time = COALESCE(excluded.answer_time, cdr.answer_time), \
                              end_time    = COALESCE(excluded.end_time,    cdr.end_time), \
@@ -1263,8 +1384,33 @@ impl Db {
                              billsec     = excluded.billsec, \
                              cause_code  = excluded.cause_code, \
                              cause_text  = excluded.cause_text, \
-                             metadata    = excluded.metadata",
+                             metadata    = excluded.metadata, \
+                             start_ms      = COALESCE(excluded.start_ms,      cdr.start_ms), \
+                             dir           = COALESCE(excluded.dir,           cdr.dir), \
+                             rule_id       = COALESCE(excluded.rule_id,       cdr.rule_id), \
+                             trunk_in      = COALESCE(excluded.trunk_in,      cdr.trunk_in), \
+                             trunk_out     = COALESCE(excluded.trunk_out,     cdr.trunk_out), \
+                             bill_inbound  = COALESCE(excluded.bill_inbound,  cdr.bill_inbound), \
+                             account_key   = COALESCE(excluded.account_key,   cdr.account_key), \
+                             matched_prefix= COALESCE(excluded.matched_prefix,cdr.matched_prefix), \
+                             rate_plan_id  = COALESCE(excluded.rate_plan_id,  cdr.rate_plan_id), \
+                             billing_unit  = COALESCE(excluded.billing_unit,  cdr.billing_unit), \
+                             unit_price_uc = COALESCE(excluded.unit_price_uc, cdr.unit_price_uc), \
+                             cycles        = COALESCE(excluded.cycles,        cdr.cycles), \
+                             charge_uc     = COALESCE(excluded.charge_uc,     cdr.charge_uc)",
                     };
+                    // 兼容尚未升级的 C 侧：老事件只有 trunk + dir，没有 trunk_in/trunk_out，
+                    // 按 dir 兜底映射，避免中继报表空白（同 batch.rs 的处理）。
+                    let (ti_fb, to_fb): (Option<&str>, Option<&str>) =
+                        if trunk_in_fb.is_some() || trunk_out_fb.is_some() {
+                            (trunk_in_fb.as_deref(), trunk_out_fb.as_deref())
+                        } else {
+                            match (trunk_fb.as_deref().filter(|s| !s.is_empty()), dir_fb.as_str()) {
+                                (Some(t), "inbound") => (Some(t), None),
+                                (Some(t), "outbound") => (None, Some(t)),
+                                _ => (None, None),
+                            }
+                        };
                     let sql = fix_ph(sql, &backend_owned);
                     if let Err(e) = sqlx::query(&sql)
                         .bind(&call_id_fb)
@@ -1278,6 +1424,19 @@ impl Db {
                         .bind(cause as i64)
                         .bind(&disposition_fb)
                         .bind(metadata)
+                        .bind(if start_ms > 0 { Some(start_ms as i64) } else { None })
+                        .bind(dir_fb.as_str())
+                        .bind(rule_id)
+                        .bind(ti_fb)
+                        .bind(to_fb)
+                        .bind(bill_inbound)
+                        .bind(account_key_fb.as_deref())
+                        .bind(matched_prefix_fb.as_deref())
+                        .bind(rate_plan_id)
+                        .bind(billing_unit)
+                        .bind(unit_price_uc)
+                        .bind(cycles)
+                        .bind(charge_uc)
                         .execute(pool.as_ref())
                         .await
                     {
@@ -1294,6 +1453,7 @@ impl Db {
             start_ms, answer_ms, end_ms, billsec, duration_s, cause, emergency,
             from_ip, codec_a, codec_b, a_peer_ip, b_peer_ip,
             is_malicious, threat_reason,
+            rule_id, trunk_in, trunk_out, bill_inbound,
             account_key, matched_prefix, rate_plan_id, billing_unit,
             unit_price_uc, cycles, charge_uc,
         };
