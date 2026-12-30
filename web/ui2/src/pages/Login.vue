@@ -37,7 +37,7 @@
                 <div v-else class="h-9 w-24 border border-gray-300 rounded bg-gray-100 flex items-center justify-center text-xs text-gray-400 cursor-pointer"
                   @click="refreshCaptcha" :title="captchaError || t('Loading...')">
                   <template v-if="captchaError">
-                    <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-500"></i>重试
+                    <i class="fa-solid fa-triangle-exclamation mr-1 text-amber-500"></i>{{ t('Retry') }}
                   </template>
                   <template v-else>
                     <i class="fa-solid fa-spinner fa-spin mr-1"></i>{{ t('Loading...') }}

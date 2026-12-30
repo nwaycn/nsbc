@@ -100,16 +100,16 @@
           <div class="font-bold text-blue-600 mb-2">{{ t('Step 1') }} — nsbc.yaml（{{ t('Change 4–5 lines on each node') }}）</div>
           <div class="text-xs text-gray-500 mb-2">{{ t('Minimal principle:') }}<code>heartbeat_ms</code> / <code>failover_ms</code> {{ t('Leave it out — the defaults are enough.') }}</div>
           <pre class="bg-gray-900 text-green-400 p-3 rounded text-xs overflow-x-auto">
-# node-a (主节点 10.0.0.80)
+# node-a ({{ t('primary node') }} 10.0.0.80)
 ha:
   enabled: true
   peer: "10.0.0.81:5070"
-  priority: 100          # 主高备低，避免 hostname 不确定性
+  priority: 100          # {{ t('primary higher than standby, avoids hostname nondeterminism') }}
 
-# node-b (备节点 10.0.0.81)
+# node-b ({{ t('standby node') }} 10.0.0.81)
 ha:
   enabled: true
-  peer: "10.0.0.80:5070"  # 互指对方
+  peer: "10.0.0.80:5070"  # {{ t('each points at the other') }}
   priority: 90
             </pre>
         </div>
@@ -118,8 +118,8 @@ ha:
           <div class="font-bold text-blue-600 mb-2">{{ t('Step 2') }} — {{ t('Open the firewall port (on both nodes)') }}</div>
           <pre class="bg-gray-900 text-green-400 p-3 rounded text-xs overflow-x-auto">
 firewall-cmd --permanent --add-port=5060/udp   # SIP
-firewall-cmd --permanent --add-port=5070/udp   # HA 心跳
-firewall-cmd --permanent --add-port=5071/tcp   # 状态复制（replica.enabled=true 时才需要）
+firewall-cmd --permanent --add-port=5070/udp   # {{ t('HA heartbeat') }}
+firewall-cmd --permanent --add-port=5071/tcp   # {{ t('state replication (only needed when replica.enabled=true)') }}
 firewall-cmd --reload
             </pre>
         </div>
@@ -127,17 +127,17 @@ firewall-cmd --reload
         <div class="bg-white border rounded-lg p-4 mb-3">
           <div class="font-bold text-blue-600 mb-2">{{ t('Step 3') }} — {{ t('keepalived VIP failover (optional but strongly recommended)') }}</div>
           <pre class="bg-gray-900 text-green-400 p-3 rounded text-xs overflow-x-auto">
-# node-a (MASTER) / node-b (BACKUP) — 唯一区别是 state + priority
+# node-a (MASTER) / node-b (BACKUP) — {{ t('the only difference is state + priority') }}
 global_defs { router_id NSBC_HA }
 vrrp_instance VI_1 {
-    state MASTER          # node-b 写 BACKUP
+    state MASTER          # {{ t('node-b uses BACKUP') }}
     interface eth0
     virtual_router_id 51
-    priority 150          # node-b 写 140
+    priority 150          # {{ t('node-b uses 140') }}
     advert_int 1
     authentication { auth_type PASS auth_pass nsbc_ha }
     virtual_ipaddress { 139.226.66.211/24 }
-    track_process { nsbcd }   # nsbcd 挂了自动摘 VIP
+    track_process { nsbcd }   # {{ t('drops the VIP automatically when nsbcd dies') }}
 }
             </pre>
         </div>
@@ -168,7 +168,7 @@ vrrp_instance VI_1 {
             <template #default="{ row }"><el-tag type="success" size="small">✅ {{ row.active }}</el-tag></template>
           </el-table-column>
           <el-table-column :label="t('STANDBY')" width="140">
-            <template #default="{ row }"><el-tag :type="row.standbyOk ? 'success' : 'danger'" size="small">{{ row.standbyOk ? '✅ ✅ 但跳过 reg_push' : '❌ ' + row.standby }}</el-tag></template>
+            <template #default="{ row }"><el-tag :type="row.standbyOk ? 'success' : 'danger'" size="small">{{ row.standbyOk ? '✅ ✅ ' + t('but reg_push is skipped') : '❌ ' + row.standby }}</el-tag></template>
           </el-table-column>
         </el-table>
 

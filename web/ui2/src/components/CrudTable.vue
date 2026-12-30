@@ -77,7 +77,9 @@
             </el-tag>
             <span v-else-if="c.type === 'json'" class="font-mono text-xs text-slate-500" :title="row[c.key]"
               style="max-width:200px;display:inline-block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ row[c.key] }}</span>
-            <span v-else class="text-slate-700">{{ row[c.key] != null && row[c.key] !== '' ? row[c.key] : '-' }}</span>
+            <span v-else class="text-slate-700">{{ c.format
+              ? c.format(row[c.key], row)
+              : (row[c.key] != null && row[c.key] !== '' ? row[c.key] : '-') }}</span>
           </template>
         </el-table-column>
         <el-table-column :label="t('Actions')" :width="hasRowActions ? 400 : 210" align="center" fixed="right">
@@ -323,10 +325,32 @@ async function loadAsyncOptions() {
   if (!props.asyncLoaders) return;
   await Promise.all(Object.entries(props.asyncLoaders).map(async ([key, fn]) => {
     asyncLoading[key] = true;
-    try { asyncOptions[key] = await fn(); } catch (e) { asyncOptions[key] = []; }
+    try { asyncOptions[key] = await fn(form); } catch (e) { asyncOptions[key] = []; }
     finally { asyncLoading[key] = false; }
   }));
 }
+
+/* 级联下拉：字段声明 deps:['<父字段>'] 时，父字段变化 → 清空自身并重新拉取。
+ * loader 会收到当前 form，可据此按父字段过滤（如"按账户拉费率组"）。 */
+const depSig = computed(() => {
+  const o = {};
+  (props.formSchema || []).forEach((f) => {
+    if (f.deps && f.deps.length) o[f.key] = f.deps.map((d) => form[d] ?? '').join('|');
+  });
+  return o;
+});
+watch(depSig, async (nv, ov) => {
+  if (!props.asyncLoaders) return;
+  for (const k of Object.keys(nv)) {
+    if (nv[k] === ((ov || {})[k] ?? '')) continue;
+    form[k] = '';
+    const fn = props.asyncLoaders[k];
+    if (!fn) continue;
+    asyncLoading[k] = true;
+    try { asyncOptions[k] = await fn(form); } catch (e) { asyncOptions[k] = []; }
+    finally { asyncLoading[k] = false; }
+  }
+});
 
 function snapshot() {
   initialSnapshot.value = JSON.stringify(form);
@@ -364,6 +388,8 @@ function openEdit(row) {
     //   保持 undefined 则 save() 会跳过该字段（v === undefined 直接 return），
     //   与旧版 crudTable 的行为一致。
     if (f.type === 'bool' && row[f.key] !== undefined) form[f.key] = !!row[f.key];
+    // 字段级回填转换：界面单位与后端单位不一致时（如"元 ↔ 微元"），由 fromApi 负责换算
+    if (typeof f.fromApi === 'function') form[f.key] = f.fromApi(row, f);
     if (f.editor) rawMode[f.key] = false;
   });
   editingId.value = row.id;
@@ -413,10 +439,17 @@ async function save() {
       const v = form[f.key];
       if (v === undefined) return;
       if (f.type === 'password' && v === '') return;
+      // 数字型下拉被清空时 el-select 给的是 ''，直接提交会让 Option<i64> 反序列化失败（422）。
+      // 字段声明 numberWhenEmpty 后，按声明的值提交（如 0 = 解绑费率组）。
+      if (v === '' && f.numberWhenEmpty !== undefined) { body[f.key] = f.numberWhenEmpty; return; }
       // 有的 Create DTO 把开关列声明成 i64（TenantCreate.enabled），传 JSON 布尔会被
       // serde 拒成 422；创建侧按 1/0 提交，编辑侧仍传布尔（TenantUpdate.enabled 是 bool）。
-      if (!isUpdate && f.intOnCreate && typeof v === 'boolean') body[f.key] = v ? 1 : 0;
-      else body[f.key] = v;
+      // 字段级提交转换：toApi 负责单位换算（如"元 → 微元"），apiKey 用于改名提交
+      const outVal = typeof f.toApi === 'function' ? f.toApi(v, form, f) : v;
+      const outKey = f.apiKey || f.key;
+      if (outVal === undefined) return;
+      if (!isUpdate && f.intOnCreate && typeof outVal === 'boolean') body[outKey] = outVal ? 1 : 0;
+      else body[outKey] = outVal;
     });
     if (editingId.value) await API.put(props.path + '/' + editingId.value, body);
     else await API.post(props.path, body);

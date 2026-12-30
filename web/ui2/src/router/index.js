@@ -33,7 +33,9 @@ const routes = [
   { path: '/ivr-menus', name: 'ivr-menus', component: () => import('@/pages/IvrMenus.vue') },
   { path: '/ha-groups', name: 'ha-groups', component: () => import('@/pages/HaGroups.vue') },
   { path: '/billing', name: 'billing', component: () => import('@/pages/Billing.vue') },
-  { path: '/rates', name: 'rates', component: () => import('@/pages/Rates.vue') },
+  // 费率 / 费率组全部在「账户管理」行内按钮维护（账户 → 费率组 → 明细），不再单独开页面
+  { path: '/rates', redirect: '/balances' },
+  { path: '/rate-plans', redirect: '/balances' },
   { path: '/balances', name: 'balances', component: () => import('@/pages/Balances.vue') },
   { path: '/transcode', name: 'transcode', component: () => import('@/pages/Transcode.vue') },
   { path: '/codecs', name: 'codecs', component: () => import('@/pages/Codecs.vue') },

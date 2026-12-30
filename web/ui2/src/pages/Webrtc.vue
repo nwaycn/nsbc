@@ -316,18 +316,18 @@ function tryPlayWithGesture(el) {
 
 async function ensureVideoReady(stream, timeoutMs = 2500) {
   const v = stream.getVideoTracks()[0];
-  if (!v) { pushSipLog('⚠️ 流里没有 video track'); return; }
+  if (!v) { pushSipLog(t('⚠️ no video track in the stream')); return; }
   if (v.readyState === 'live' && !v.muted) {
     pushSipLog('🎥 video track Ready (readyState=live, muted=false)');
     return;
   }
-  pushSipLog('⏳ 等待 video unmute (readyState=' + v.readyState + ', muted=' + v.muted + ')');
+  pushSipLog(t('⏳ waiting for video unmute (readyState=') + v.readyState + ', muted=' + v.muted + ')');
   await new Promise((resolve) => {
     const done = (why) => {
       pushSipLog('🎥 video track ' + why + ' (readyState=' + v.readyState + ', muted=' + v.muted + ')');
       resolve();
     };
-    const timer = setTimeout(() => done('超时'), timeoutMs);
+    const timer = setTimeout(() => done(t('timeout')), timeoutMs);
     v.addEventListener('unmute', () => { clearTimeout(timer); done('unmute'); }, { once: true });
   });
 }
@@ -425,7 +425,7 @@ function onRealmChange() {
   const v = (realm.value || '').trim();
   if (v) {
     try { localStorage.setItem('nsbc_sip_domain', v); } catch (_) {}
-    pushSipLog('🔄 Realm = ' + escapeHtml(v) + '（Tenant = SIP 域）');
+    pushSipLog(t('🔄 Realm = ') + escapeHtml(v) + t(' (Tenant = SIP domain)'));
   }
 }
 
@@ -510,11 +510,11 @@ function _attachPC(pc) {
   setTimeout(() => {
     const existing = pc.getReceivers().filter(r => r.track).length;
     const ours = remoteStream.value ? remoteStream.value.getTracks().length : 0;
-    pushSipLog('🔍 receiver 兜底: receivers=' + existing + ' remoteTracks=' + ours + ' sig=' + pc.signalingState);
+    pushSipLog(t('🔍 receiver fallback: receivers=') + existing + ' remoteTracks=' + ours + ' sig=' + pc.signalingState);
     if (existing > ours) {
       pc.getReceivers().forEach(r => {
         if (r.track && !remoteStream.value.getTrackById(r.track.id)) {
-          pushSipLog('🎬 RECOVER: 从 receiver 找回 track kind=' + r.track.kind);
+          pushSipLog(t('🎬 RECOVER: track recovered from the receiver, kind=') + r.track.kind);
           remoteStream.value.addTrack(r.track);
         }
       });
@@ -645,7 +645,7 @@ async function doRegister() {
         // session.on('peerconnection') Register太晚 → attachPC 永远不调 → ontrack 丢失
         const incomingPC = sess.connection;
         if (incomingPC) {
-          pushSipLog('📶 callee: pc 已存在 — 手动 attachPC 兜底');
+          pushSipLog(t('📶 callee: pc already exists — manual attachPC fallback'));
           _attachPC(incomingPC);
         }
       } else {
@@ -694,7 +694,7 @@ function _bindSession(sess, isCallee) {
   sess.on('failed', (e) => {
     stopRing();
     pushSipLog('<span class="text-red-500">❌ failed:</span> ' + escapeHtml(e.cause || ''));
-    onCallEnd('失败: ' + (e.cause || ''));
+    onCallEnd(t('failed: ') + (e.cause || ''));
   });
   // ★ Incoming路径也要绑 peerconnection——answer() 后 ontrack 在 confirmed 之前就触发，
   // 如果 _attachPC 晚于 ontrack → 远端 track 丢失 → 听不到对端声音。
@@ -726,7 +726,7 @@ async function doCall() {
       await ensureVideoReady(localStream.value);
       const lv = localVideo.value;
       if (lv) { lv.srcObject = localStream.value; tryPlayWithGesture(lv); }
-      pushSipLog('📺 本地流就绪');
+      pushSipLog(t('📺 local stream ready'));
     }
   } catch (e) {
     pushSipLog('<span class="text-red-500">❌ getUserMedia FAIL:</span> ' + escapeHtml(e.message));
@@ -758,7 +758,7 @@ async function doAccept() {
       await ensureVideoReady(localStream.value);
       const lv = localVideo.value;
       if (lv) { lv.srcObject = localStream.value; tryPlayWithGesture(lv); }
-      pushSipLog('📺 本地流就绪');
+      pushSipLog(t('📺 local stream ready'));
     }
   } catch (e) {
     pushSipLog('<span class="text-red-500">❌ getUserMedia FAIL:</span> ' + escapeHtml(e.message));
@@ -788,7 +788,7 @@ function doReject() {
 // ======== Hang up ========
 function doHangup() {
   stopRing();
-  if (isHangingUp.value) { pushSipLog('⚠️ Hang up进行中'); return; }
+  if (isHangingUp.value) { pushSipLog(t('⚠️ hang up in progress')); return; }
   isHangingUp.value = true;
 
   pushSipLog('📞 HANGUP REQ session=' + !!session.value + ' pending=' + !!pendingSession.value);
@@ -855,7 +855,7 @@ async function dumpMediaStats(pc, tag) {
     });
     const media = (rtpSent > 0 || rtpRecv > 0) ? '✅ MEDIA' : '❌ NO MEDIA';
     if (media === '❌ NO MEDIA' && dtlsState === 'connected' && !/-retry$/.test(tag)) {
-      pushSipLog('📊 STATS[' + tag + '] ⏳ DTLS 已建立、RTP 尚未起流，2s 后复采…');
+      pushSipLog(t('📊 STATS[') + tag + t('] ⏳ DTLS is up but RTP has not started, sampling again in 2s…'));
       setTimeout(() => { dumpMediaStats(pc, tag + '-retry'); }, 2000);
       return;
     }

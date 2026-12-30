@@ -5,6 +5,8 @@
 //   type    menu=按键菜单（缺省）/ collect=收号转接（“请输入分机号”）
 // 兼容：没有 parent 的旧数据按子菜单引用关系自动推断层级；没有 type 的按按键菜单处理。
 
+import { t } from '@/stores/i18n.js';
+
 export const DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '#'];
 
 /* 核心侧字段上限（src/include/ivr.h）：C 的 jstr 按 cap-1 静默截断、不报错，
@@ -15,20 +17,34 @@ export const MAX_URL_LEN = 191;     /* IVR_HTTP_URL_MAX=192 */
 export const MAX_PREFIX_LEN = 15;   /* collect_prefix[16] */
 
 export const ACTS = [
-  { value: 'submenu',    label: '子菜单' },
-  { value: 'collect',    label: '收号转接（输入分机号）' },
-  { value: 'transfer',   label: '转分机' },
-  { value: 'play',       label: '放音' },
-  { value: 'hangup',     label: '挂断' },
-  { value: 'voicemail',  label: '语音信箱' },
-  { value: 'http_query', label: 'HTTP 查询' },
+  { value: 'submenu' },
+  { value: 'collect' },
+  { value: 'transfer' },
+  { value: 'play' },
+  { value: 'hangup' },
+  { value: 'voicemail' },
+  { value: 'http_query' },
 ];
 export const FALLBACK_ACTS = [
-  { value: 'play',     label: '放音' },
-  { value: 'transfer', label: '转分机' },
-  { value: 'hangup',   label: '挂断' },
+  { value: 'play' },
+  { value: 'transfer' },
+  { value: 'hangup' },
 ];
-export const ACT_LABEL = ACTS.reduce((m, a) => { m[a.value] = a.label; return m; }, {});
+
+/* 动作类型 → 显示名。必须在调用点求值：模块顶层求值会把语言固化成初始值，
+   切换语言后 el-option / title 不会刷新。 */
+export function actLabel(value) {
+  switch (value) {
+    case 'submenu':    return t('Submenu');
+    case 'collect':    return t('Collect digits and transfer (enter the extension)');
+    case 'transfer':   return t('Transfer to extension');
+    case 'play':       return t('Playback');
+    case 'hangup':     return t('Hang up');
+    case 'voicemail':  return t('Voicemail');
+    case 'http_query': return t('HTTP query');
+    default:           return value || '';
+  }
+}
 
 /* 动作类型配色：按键行左侧圆点用（扫视时快速区分跳转/转接/放音/挂断） */
 export const ACT_DOT = {
@@ -43,16 +59,19 @@ export const ACT_DOT = {
 
 // 仓库自带 prompts/ivr/ 下的语音（scripts/gen_ivr_prompts.ps1 生成）。
 // 父组件传入语音库时以语音库为准，这里只作兜底/说明用。
-export const DEFAULT_PROMPTS = [
-  { value: 'ivr/welcome.wav',        label: 'ivr/welcome.wav — 主菜单欢迎语' },
-  { value: 'ivr/menu_sales.wav',     label: 'ivr/menu_sales.wav — 销售子菜单' },
-  { value: 'ivr/menu_support.wav',   label: 'ivr/menu_support.wav — 技术支持子菜单' },
-  { value: 'ivr/menu_operator.wav',  label: 'ivr/menu_operator.wav — 总机子菜单' },
-  { value: 'ivr/invalid.wav',        label: 'ivr/invalid.wav — 输入有误' },
-  { value: 'ivr/timeout.wav',        label: 'ivr/timeout.wav — 超时' },
-  { value: 'ivr/transferring.wav',   label: 'ivr/transferring.wav — 正在转接' },
-  { value: 'ivr/goodbye.wav',        label: 'ivr/goodbye.wav — 结束语' },
-];
+// 函数而非常量：标签需要跟随语言切换重新求值。
+export function defaultPrompts() {
+  return [
+    { value: 'ivr/welcome.wav',        label: 'ivr/welcome.wav — ' + t('main menu welcome') },
+    { value: 'ivr/menu_sales.wav',     label: 'ivr/menu_sales.wav — ' + t('sales submenu') },
+    { value: 'ivr/menu_support.wav',   label: 'ivr/menu_support.wav — ' + t('support submenu') },
+    { value: 'ivr/menu_operator.wav',  label: 'ivr/menu_operator.wav — ' + t('operator submenu') },
+    { value: 'ivr/invalid.wav',        label: 'ivr/invalid.wav — ' + t('invalid input') },
+    { value: 'ivr/timeout.wav',        label: 'ivr/timeout.wav — ' + t('timeout') },
+    { value: 'ivr/transferring.wav',   label: 'ivr/transferring.wav — ' + t('transferring') },
+    { value: 'ivr/goodbye.wav',        label: 'ivr/goodbye.wav — ' + t('goodbye') },
+  ];
+}
 
 let _uid = 0;
 export const nid = (p) => p + (++_uid);
@@ -155,24 +174,24 @@ export function normJson(arr) {
 }
 
 export function nodeLabel(n) {
-  return `${n.name || '(未命名)'} · ${n.kind === 1 ? '收号' : '菜单'}`;
+  return `${n.name || t('(unnamed)')} · ${n.kind === 1 ? t('collect') : t('menu')}`;
 }
 
 export function argHint(act) {
-  if (act === 'transfer') return '分机/队列，如 1000';
-  if (act === 'submenu') return '目标节点名';
-  if (act === 'collect') return '收号节点名（请输入分机号）';
-  if (act === 'play') return '音频文件，如 ivr/invalid.wav';
+  if (act === 'transfer') return t('Extension / queue, e.g. 1000');
+  if (act === 'submenu') return t('Target node name');
+  if (act === 'collect') return t('Collect node name (enter the extension)');
+  if (act === 'play') return t('Audio file, e.g. ivr/invalid.wav');
   if (act === 'http_query') return 'URL';
-  if (act === 'voicemail') return '信箱号';
+  if (act === 'voicemail') return t('Mailbox number');
   return '';
 }
 
 export function finishLabel(f) {
-  if (f === 1) return 'HTTP 后转接';
-  if (f === 2) return 'HTTP 后挂断';
-  if (f === 3) return 'HTTP 后进菜单';
-  return '转接';
+  if (f === 1) return t('Transfer after HTTP');
+  if (f === 2) return t('Hang up after HTTP');
+  if (f === 3) return t('Enter menu after HTTP');
+  return t('Transfer');
 }
 
 /* ===== 树结构 =====

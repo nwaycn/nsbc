@@ -97,6 +97,12 @@ typedef struct {
     uint8_t       ims_auto_charging;                    /* 1=自动拼 P-Charging-Function-Addresses / Vector */
     char          ims_pcfa[128];                        /* P-Charging-Function-Addresses 值，如 "ccf=a;ecf=b" */
     char          ims_pcv[64];                          /* P-Charging-Vector 值，如 "icid-xxxx;orig-ioi=ims.mnc001.mcc460.3gppnetwork.org" */
+
+    /* === 计费配置（每条中继都要计费）===
+     * 呼入命中本中继时：billing_account 为付费账户，rate_plan_id 为费率组。
+     * 仅 billing.dir_mode=inbound_too 时生效；为空表示未配置（按未配置告警）。 */
+    char          billing_account[64];                  /* 呼入计费账户 */
+    int64_t       rate_plan_id;                         /* 呼入费率组（0=全局） */
 } trunk_t;
 
 typedef struct {

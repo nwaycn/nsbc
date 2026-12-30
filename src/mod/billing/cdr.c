@@ -27,12 +27,17 @@
 #define CDR_SPOOL_MAGIC   0x43445250u  /* "CDRP" */
 #define CDR_SPOOL_VER     1
 
+/* call_id → 在通片段槽的哈希桶数（2 的幂，需 > CDR_OPEN_CAP）*/
+#define CDR_OPEN_BUCKETS  (1 << 15)
+
 /* 前向声明（下面两个 helper 仍为 static，内部用） */
 static void ring_push_locked(cdr_sink_t *s, const cdr_event_t *ev);
 static void cdr_sink_drain_inline(cdr_sink_t *s, unsigned max_batches);
 
 typedef struct {
-    int used;
+    int     used;
+    int32_t hnext;      /* 同一 call_id 哈希桶内的下一槽（-1 = 链尾）*/
+    int32_t next_free;  /* 空闲槽链表下一项（-1 = 链尾）*/
     cdr_event_t ev;
 } cdr_open_t;
 
@@ -45,6 +50,12 @@ struct cdr_sink {
     int             flush_pending;
     int             closing;
     cdr_open_t      open[CDR_OPEN_CAP];
+    /* call_id → 槽索引（链式）。原实现 open_find/open_alloc 每次都线性扫
+     * 20000 槽 × sizeof(cdr_open_t) ≈ 14MB 缓存行（≈1.4ms/事件，每通 3 次），
+     * 在通话务量一大就把呼叫线程拖死。这里改成 O(1)。*/
+    int32_t         open_buckets[CDR_OPEN_BUCKETS];
+    int32_t         open_free_head;
+    int             open_count;   /* 在通片段数（open_count 供 OAM 直接读，免遍历）*/
     cdr_event_t     ring[CDR_RING_CAP];
     int             ring_head;   /* 最旧槽位（满时被覆盖 → 自动推进）*/
     int             ring_tail;   /* 下一个写位置 */
@@ -90,6 +101,14 @@ int cdr_sink_create(const cdr_ops_t *ops, cdr_sink_t **out)
         s->ops = *ops;
     s->flush_job.fn = NULL;
     s->flush_job.arg = s;
+    /* 在通片段索引：哈希桶清空 + 空闲槽串成链表 */
+    memset(s->open_buckets, 0xFF, sizeof(s->open_buckets));
+    s->open_free_head = -1;
+    for (int i = CDR_OPEN_CAP - 1; i >= 0; --i) {
+        s->open[i].hnext = -1;
+        s->open[i].next_free = s->open_free_head;
+        s->open_free_head = i;
+    }
     *out = s;
     return NSBC_OK;
 }
@@ -112,25 +131,69 @@ void cdr_sink_destroy(cdr_sink_t *s)
 
 /* ---------- open fragment table ---------- */
 
+static inline uint32_t cdr_callid_hash(const char *call_id)
+{
+    uint32_t h = 2166136261u;   /* FNV-1a 32bit */
+    while (*call_id) {
+        h ^= (uint8_t)*call_id++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* 调用方必须已持 s->lock */
 static cdr_open_t *open_find(cdr_sink_t *s, const char *call_id)
 {
-    int i;
-    for (i = 0; i < CDR_OPEN_CAP; ++i) {
-        if (s->open[i].used &&
-            strcmp(s->open[i].ev.call_id, call_id) == 0)
-            return &s->open[i];
+    int32_t i = s->open_buckets[cdr_callid_hash(call_id) & (CDR_OPEN_BUCKETS - 1)];
+    while (i >= 0 && i < CDR_OPEN_CAP) {
+        cdr_open_t *o = &s->open[i];
+        if (o->used && strcmp(o->ev.call_id, call_id) == 0)
+            return o;
+        i = o->hnext;
     }
     return NULL;
 }
 
-static cdr_open_t *open_alloc(cdr_sink_t *s)
+/* 取空闲槽并入哈希链（O(1)）。call_id 先落进 o->ev 再算桶号，
+ * 因为链的定位键就是 o->ev.call_id（调用方随后整体覆盖 o->ev，
+ * call_id 值不变，故链键依然有效）。调用方必须已持 s->lock。*/
+static cdr_open_t *open_alloc(cdr_sink_t *s, const char *call_id)
 {
-    int i;
-    for (i = 0; i < CDR_OPEN_CAP; ++i) {
-        if (!s->open[i].used)
-            return &s->open[i];
+    int32_t i = s->open_free_head;
+    cdr_open_t *o;
+    uint32_t bk;
+
+    if (i < 0 || i >= CDR_OPEN_CAP) return NULL;
+    o = &s->open[i];
+    s->open_free_head = o->next_free;
+    o->used = 1;
+    o->next_free = -1;
+    snprintf(o->ev.call_id, sizeof(o->ev.call_id), "%s", call_id);
+    bk = cdr_callid_hash(o->ev.call_id) & (CDR_OPEN_BUCKETS - 1);
+    o->hnext = s->open_buckets[bk];
+    s->open_buckets[bk] = i;
+    ++s->open_count;
+    return o;
+}
+
+/* 归还槽：先从哈希链摘除（定位键仍是 o->ev.call_id），再挂空闲链。
+ * 调用方必须已持 s->lock。*/
+static void open_release_locked(cdr_sink_t *s, cdr_open_t *o)
+{
+    int32_t i = (int32_t)(o - s->open);
+    uint32_t bk = cdr_callid_hash(o->ev.call_id) & (CDR_OPEN_BUCKETS - 1);
+    int32_t *pp = &s->open_buckets[bk];
+
+    while (*pp >= 0) {
+        if (*pp == i) { *pp = o->hnext; break; }
+        pp = &s->open[*pp].hnext;
     }
-    return NULL;
+    o->used = 0;
+    o->hnext = -1;
+    o->ev.call_id[0] = '\0';
+    o->next_free = s->open_free_head;
+    s->open_free_head = i;
+    --s->open_count;
 }
 
 /* ---------- spool binary file ---------- */
@@ -436,18 +499,16 @@ void cdr_sink_emit(void *ud, const cdr_event_t *ev)
     case CDR_PHASE_START:
         o = open_find(s, ev->call_id);
         if (o == NULL)
-            o = open_alloc(s);
+            o = open_alloc(s, ev->call_id);
         if (o == NULL) { pthread_mutex_unlock(&s->lock); return; }
-        o->used = 1;
         o->ev = *ev;
         pthread_mutex_unlock(&s->lock);
         return;
     case CDR_PHASE_ANSWER:
         o = open_find(s, ev->call_id);
         if (o == NULL) {
-            o = open_alloc(s);
+            o = open_alloc(s, ev->call_id);
             if (o == NULL) { pthread_mutex_unlock(&s->lock); return; }
-            o->used = 1;
             o->ev = *ev;
             o->ev.phase = CDR_PHASE_START;
         }
@@ -504,17 +565,33 @@ void cdr_sink_emit(void *ud, const cdr_event_t *ev)
             snprintf(o->ev.rec_path, sizeof(o->ev.rec_path), "%s", ev->rec_path);
         if (ev->trunk[0] != '\0')
             snprintf(o->ev.trunk, sizeof(o->ev.trunk), "%s", ev->trunk);
+        /* billing snapshot filled by billing_cdr_cb at END */
+        if (ev->account_key[0] != '\0')
+            snprintf(o->ev.account_key, sizeof(o->ev.account_key), "%s", ev->account_key);
+        if (ev->matched_prefix[0] != '\0')
+            snprintf(o->ev.matched_prefix, sizeof(o->ev.matched_prefix), "%s", ev->matched_prefix);
+        o->ev.rate_plan_id  = ev->rate_plan_id;
+        o->ev.bill_inbound  = ev->bill_inbound;
+        o->ev.billing_unit  = ev->billing_unit;
+        o->ev.unit_price_uc = ev->unit_price_uc;
+        o->ev.cycles        = ev->cycles;
+        o->ev.charge_uc     = ev->charge_uc;
         o->ev.phase = CDR_PHASE_END;
         fill_durations(&o->ev);
         ring_push_locked(s, &o->ev);
-        o->used = 0;
+        /* ★ 先拷出快照再归还槽：槽一旦回到空闲链，其它呼叫线程的 open_alloc
+         * 会立刻复用它并覆写 o->ev（原实现在解锁后继续读 o->ev 做 JSON 序列化，
+         * 属于跨线程数据竞争，话单字段可能串单）。*/
+        cdr_event_t snap = o->ev;
+        open_release_locked(s, o);
         pthread_mutex_unlock(&s->lock);
         /* 订阅推送：完整 END 话单，JSON 格式（与 Web 侧 uds_server 对齐）。
          * 锁外调用：obs_sub_publish_cdr 内部带自己的锁，不会与 s->lock 死锁
          * ——锁序固定 s->lock → g_sub_hub.lock，无反向路径。
-         * 帧格式对齐 events 帧：带 ISO8601 时间戳 + CDR 域 + JSON body。 */
+         * 帧格式对齐 events 帧：带 ISO8601 时间戳 + CDR 域 + JSON body。
+         * 只序列化一次，订阅链与 ESL 复用同一份 JSON（原实现序列化两遍）。*/
         {
-            char *json = cdr_event_to_json(&o->ev);
+            char *json = cdr_event_to_json(&snap);
             if (json) {
                 struct timespec ts;
                 clock_gettime(CLOCK_REALTIME, &ts);
@@ -527,21 +604,17 @@ void cdr_sink_emit(void *ud, const cdr_event_t *ev)
                     "%s.%03d CDR %s", stamp, (int)(ts.tv_nsec/1000000), json);
                 if (n > 0 && (size_t)n < sizeof(frame))
                     obs_sub_publish_cdr("%s", frame);
+
+                /* ESL CDR event fire（Phase 2 增量） */
+                {
+                    nsbc_ctx_t *ctx = nsbc_get_ctx();
+                    if (ctx && ctx->esl_event_fire)
+                        ctx->esl_event_fire("CDR", json, strlen(json));
+                }
                 free(json);
             }
         }
         cdr_sink_schedule_flush(s);
-        /* ESL CDR event fire（Phase 2 增量） */
-        {
-            nsbc_ctx_t *ctx = nsbc_get_ctx();
-            if (ctx && ctx->esl_event_fire) {
-                char *json = cdr_event_to_json(&o->ev);
-                if (json) {
-                    ctx->esl_event_fire("CDR", json, strlen(json));
-                    free(json);
-                }
-            }
-        }
         return;
     }
 }
@@ -598,6 +671,16 @@ char *cdr_event_to_json(const cdr_event_t *ev)
         if (ev->threat_reason[0])
             cJSON_AddStringToObject(o, "threat_reason", ev->threat_reason);
     }
+
+    /* ---- 计费快照（重算依据）---- */
+    if (ev->account_key[0])  cJSON_AddStringToObject(o, "account_key",   ev->account_key);
+    if (ev->matched_prefix[0]) cJSON_AddStringToObject(o, "matched_prefix", ev->matched_prefix);
+    if (ev->rate_plan_id)    cJSON_AddNumberToObject(o, "rate_plan_id",  (double)ev->rate_plan_id);
+    if (ev->bill_inbound)    cJSON_AddNumberToObject(o, "bill_inbound",  1);
+    if (ev->billing_unit)    cJSON_AddNumberToObject(o, "billing_unit",  (double)ev->billing_unit);
+    if (ev->unit_price_uc)   cJSON_AddNumberToObject(o, "unit_price_uc", (double)ev->unit_price_uc);
+    if (ev->cycles)          cJSON_AddNumberToObject(o, "cycles",        (double)ev->cycles);
+    if (ev->charge_uc)       cJSON_AddNumberToObject(o, "charge_uc",     (double)ev->charge_uc);
 
     char *json = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
@@ -701,6 +784,16 @@ int cdr_event_from_json(const char *json, cdr_event_t *out)
     out->mos_x1000     = (int32_t)jget_int(o, "mos_x1000", -1);
     out->is_malicious  = (uint8_t)(jget_int(o, "is_malicious", 0) ? 1 : 0);
     jcopy_str(o, "threat_reason", out->threat_reason, sizeof(out->threat_reason));
+
+    /* billing snapshot: missing keys fall back to 0/"" so old WAL can replay */
+    jcopy_str(o, "account_key",    out->account_key,    sizeof(out->account_key));
+    jcopy_str(o, "matched_prefix", out->matched_prefix, sizeof(out->matched_prefix));
+    out->rate_plan_id  = (int64_t)jget_u64(o, "rate_plan_id");
+    out->bill_inbound  = (uint8_t)(jget_int(o, "bill_inbound", 0) ? 1 : 0);
+    out->billing_unit  = jget_int(o, "billing_unit", 0);
+    out->unit_price_uc = (int64_t)jget_u64(o, "unit_price_uc");
+    out->cycles        = jget_int(o, "cycles", 0);
+    out->charge_uc     = (int64_t)jget_u64(o, "charge_uc");
 
     cJSON_Delete(o);
     return NSBC_OK;
@@ -816,13 +909,12 @@ int cdr_sink_flush(cdr_sink_t *s)
 
 int cdr_sink_open_count(cdr_sink_t *s)
 {
-    int i, n = 0;
+    int n;
     if (s == NULL)
         return 0;
+    /* 维护计数器而不是遍历 20000 槽（14MB 缓存行）——Web poller 会周期拉这个数 */
     pthread_mutex_lock(&s->lock);
-    for (i = 0; i < CDR_OPEN_CAP; ++i) {
-        if (s->open[i].used) ++n;
-    }
+    n = s->open_count;
     pthread_mutex_unlock(&s->lock);
     return n;
 }

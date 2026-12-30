@@ -858,6 +858,9 @@ async fn dispatch_push<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
             let ak = body.get("account_key").and_then(|x| x.as_str()).unwrap_or("");
             let call_id = body.get("call_id").and_then(|x| x.as_str()).unwrap_or("");
             let charge_uc = body.get("charge_uc").and_then(|x| x.as_i64()).unwrap_or(0);
+            /* 幂等键：account_id + call_id + call_start_ms（Call-ID 复用不再漏扣） */
+            let start_ms = body.get("start_ms").and_then(|x| x.as_i64());
+            let billsec = body.get("billsec").and_then(|x| x.as_i64());
             if ak.is_empty() || call_id.is_empty() {
                 return Err("billing_settle missing account_key or call_id".into());
             }
@@ -865,9 +868,12 @@ async fn dispatch_push<C: crate::coreclient::CoreApi + Clone + Send + Sync + 'st
             let acct = state.db.get_account_by_key(ak).await
                 .map_err(|e| format!("billing_settle db err: {e}"))?;
             if let Some(acct) = acct {
-                state.db.settle_billing(acct.id, call_id, -charge_uc, None).await
+                let remark = billsec.map(|s| format!("billsec={s}"));
+                state.db.settle_billing(acct.id, call_id, start_ms, -charge_uc,
+                                        remark.as_deref(), None).await
                     .map_err(|e| format!("billing_settle settle_billing err: {e}"))?;
-                tracing::info!(account_key = ak, call_id, charge_uc, acct.id,
+                tracing::info!(account_key = ak, call_id, charge_uc,
+                    start_ms = start_ms.unwrap_or(0), acct.id,
                     "billing_settle: call_charge written to billing_transactions");
             } else {
                 tracing::debug!(account_key = ak, call_id, "billing_settle: account not found in DB — skipping");
@@ -1088,6 +1094,13 @@ fn submit_cdr(db: &crate::db::Db, v: &serde_json::Value) -> Result<(), String> {
         b_peer_ip,
         is_malicious,
         threat_reason,
+        opt_str(v, "account_key"),
+        opt_str(v, "matched_prefix"),
+        v.get("rate_plan_id").and_then(|x| x.as_i64()),
+        v.get("billing_unit").and_then(|x| x.as_i64()),
+        v.get("unit_price_uc").and_then(|x| x.as_i64()),
+        v.get("cycles").and_then(|x| x.as_i64()),
+        v.get("charge_uc").and_then(|x| x.as_i64()),
     );
     Ok(())
 }

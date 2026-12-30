@@ -8,7 +8,7 @@
         </el-button>
         <span class="text-xs text-gray-500">
           {{ t('Last updated:') }} {{ lastUpdated }}
-          <span v-if="paused" class="ml-1 text-[var(--warning)]">· 已暂停（页面不可见）</span>
+          <span v-if="paused" class="ml-1 text-[var(--warning)]">· {{ t('Paused (page hidden)') }}</span>
         </span>
         <el-button size="small" :loading="loading" @click="load()">{{ t('Refresh') }}</el-button>
       </div>
@@ -18,22 +18,22 @@
     <div v-else-if="error" class="text-red-500 mb-4">⚠ {{ error }}</div>
     <div v-else class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
       <StatCard icon="fa-solid fa-phone-volume" tint="accent"
-        :label="t('Active calls')" hint="当前通话"
+        :label="t('Active calls')" :hint="t('Current calls')"
         :value="calls && calls.active != null ? calls.active : '-'" />
       <StatCard icon="fa-solid fa-layer-group" tint="success"
-        :label="t('Total calls')" hint="本次运行累计"
+        :label="t('Total calls')" :hint="t('Cumulative since start')"
         :value="calls && calls.total != null ? calls.total : '-'" />
       <StatCard icon="fa-solid fa-circle-check" tint="success"
         :label="t('Success rate')" hint="total − failed / total"
         :value="successRate" />
       <StatCard icon="fa-solid fa-triangle-exclamation" tint="danger"
-        :label="t('Failed')" hint="失败通话"
+        :label="t('Failed')" :hint="t('Failed calls')"
         :value="calls && calls.failed != null ? calls.failed : '-'" />
       <StatCard icon="fa-solid fa-percent" tint="danger"
         :label="t('Failure rate')" hint="failed / total"
         :value="failRate" />
       <StatCard icon="fa-solid fa-user-check" tint="muted"
-        :label="t('Registrations')" hint="在线 SIP 端点"
+        :label="t('Registrations')" :hint="t('Online SIP endpoints')"
         :value="regs && regs.registrations != null ? regs.registrations : '-'" />
     </div>
 

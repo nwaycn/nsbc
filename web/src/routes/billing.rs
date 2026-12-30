@@ -136,11 +136,37 @@ async fn get_rate<C: CoreApi + Clone + Send + Sync>(
     Ok(Json(row))
 }
 
+/// P0 计费口径校验（需求 D-01/D-02/D-05）：
+///   步长只允许 6 / 60 秒；最小收费 0；接通费 0；
+///   单价以「每计费周期」为准（unit_price_uc），分钟价仅展示。
+fn validate_rate(bill_inc_s: &i64, unit_price_uc: &i64, price_per_min_uc: &i64,
+                 min_bill_s: &i64, connect_fee_uc: &i64) -> Result<(), ApiError> {
+    if *bill_inc_s != 6 && *bill_inc_s != 60 {
+        return Err(ApiError::BadRequest("bill_inc_s must be 6 or 60".into()));
+    }
+    if *unit_price_uc < 0 || *price_per_min_uc < 0 {
+        return Err(ApiError::BadRequest("price must be >= 0".into()));
+    }
+    if *unit_price_uc == 0 && *price_per_min_uc == 0 {
+        return Err(ApiError::BadRequest("unit_price_uc (price per block) is required".into()));
+    }
+    if *min_bill_s != 0 {
+        return Err(ApiError::BadRequest("min_bill_s must be 0".into()));
+    }
+    if *connect_fee_uc != 0 {
+        return Err(ApiError::BadRequest("connect_fee_uc must be 0".into()));
+    }
+    Ok(())
+}
+
 async fn create_rate<C: CoreApi + Clone + Send + Sync + 'static>(
     State(st): State<Arc<AppState<C>>>,
     Json(body): Json<RateTableCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
     st.db.require_available().ok_or(ApiError::DbUnavailable)?;
+
+    validate_rate(&body.bill_inc_s, &body.unit_price_uc, &body.price_per_min_uc,
+                  &body.min_bill_s, &body.connect_fee_uc)?;
 
     let row = st.db.create_rate(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref db_err) = e {
@@ -168,6 +194,21 @@ async fn update_rate<C: CoreApi + Clone + Send + Sync + 'static>(
     Json(body): Json<RateTableUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
     st.db.require_available().ok_or(ApiError::DbUnavailable)?;
+
+    if let Some(v) = body.bill_inc_s {
+        if v != 6 && v != 60 {
+            return Err(ApiError::BadRequest("bill_inc_s must be 6 or 60".into()));
+        }
+    }
+    if let Some(v) = body.unit_price_uc {
+        if v < 0 { return Err(ApiError::BadRequest("unit_price_uc must be >= 0".into())); }
+    }
+    if let Some(v) = body.min_bill_s {
+        if v != 0 { return Err(ApiError::BadRequest("min_bill_s must be 0".into())); }
+    }
+    if let Some(v) = body.connect_fee_uc {
+        if v != 0 { return Err(ApiError::BadRequest("connect_fee_uc must be 0".into())); }
+    }
 
     let row = st.db.update_rate(id, body).await.map_err(|e| {
         match e {
@@ -454,11 +495,11 @@ async fn update_account<C: CoreApi + Clone + Send + Sync + 'static>(
 ) -> Result<impl IntoResponse, ApiError> {
     st.db.require_available().ok_or(ApiError::DbUnavailable)?;
 
-    let row = st.db.update_account(id, &body.description, body.credit_limit_uc).await
+    let row = st.db.update_account(id, &body.description, body.credit_limit_uc, body.rate_plan_id, &body.display_name).await
         .map_err(|e| ApiError::Db(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound("account not found".into()))?;
 
-    // 信用额度变更同步推送到 Core 内存计费态，避免与 DB 长期漂移
+    // 信用额度 / 费率组变更同步推送到 Core 内存计费态，避免与 DB 长期漂移
     sync::spawn_push(st.clone(), sync::Kind::Accounts);
 
     let _ = st.db.insert_config_history(
@@ -725,6 +766,9 @@ async fn create_rate_plan_entry<C: CoreApi + Clone + Send + Sync + 'static>(
     Json(body): Json<RatePlanEntryCreate>,
 ) -> Result<impl IntoResponse, ApiError> {
     st.db.require_available().ok_or(ApiError::DbUnavailable)?;
+
+    validate_rate(&body.bill_inc_s, &body.unit_price_uc, &body.price_per_min_uc,
+                  &body.min_bill_s, &body.connect_fee_uc)?;
 
     let row = st.db.create_rate_plan_entry(body).await.map_err(|e| {
         if let sqlx::Error::Database(ref db_err) = e {

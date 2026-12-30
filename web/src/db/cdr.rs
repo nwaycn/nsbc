@@ -27,6 +27,14 @@ pub struct CdrRow {
     pub threat_reason: Option<String>,
     /* from_ip 从 metadata JSON 解析 — 前端 Source IP 列显示 + from_ip= 搜索 */
     pub from_ip: Option<String>,
+    /* ---- 计费快照（END 落库；重算公式 charge = unit_price_uc × ceil(billsec/billing_unit)）---- */
+    pub account_key: Option<String>,
+    pub matched_prefix: Option<String>,
+    pub rate_plan_id: Option<i64>,
+    pub billing_unit: Option<i64>,
+    pub unit_price_uc: Option<i64>,
+    pub cycles: Option<i64>,
+    pub charge_uc: Option<i64>,
 }
 
 /// Pagination parameters.
@@ -197,7 +205,9 @@ pub async fn query_cdrs(
     let rows_sql = filters.render(
         "SELECT call_id, a_call_id, b_call_id, caller, callee, \
                 start_time, answer_time, end_time, duration_sec, billsec, \
-                cause_code, cause_text, leg_a_final, leg_b_final, metadata \
+                cause_code, cause_text, leg_a_final, leg_b_final, metadata, \
+                account_key, matched_prefix, rate_plan_id, billing_unit, \
+                unit_price_uc, cycles, charge_uc \
          FROM cdr",
         order_limit,
         backend,
@@ -230,6 +240,13 @@ pub async fn query_cdrs(
                 is_malicious: is_mal,
                 threat_reason,
                 from_ip,
+                account_key: raw.account_key,
+                matched_prefix: raw.matched_prefix,
+                rate_plan_id: raw.rate_plan_id,
+                billing_unit: raw.billing_unit,
+                unit_price_uc: raw.unit_price_uc,
+                cycles: raw.cycles,
+                charge_uc: raw.charge_uc,
             }
         })
         .collect();
@@ -255,6 +272,13 @@ struct CdrRowRaw {
     leg_a_final: Option<i32>,
     leg_b_final: Option<i32>,
     metadata: Option<String>,
+    account_key: Option<String>,
+    matched_prefix: Option<String>,
+    rate_plan_id: Option<i64>,
+    billing_unit: Option<i64>,
+    unit_price_uc: Option<i64>,
+    cycles: Option<i64>,
+    charge_uc: Option<i64>,
 }
 
 /// 从 metadata JSON 解析 is_malicious (u8) + threat_reason + from_ip。

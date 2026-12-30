@@ -9,6 +9,7 @@
 
 /* 对应 REQ-ARCH-004：所有时间基准使用单调时钟 */
 uint64_t nsbc_now_ms(void);
+uint64_t nsbc_wall_ms(void);   /* Unix epoch 毫秒（realtime.h 同签名） */
 
 /* 返回码（生产树扩展：迁移自 poc，新增码供事务/网络/媒体层使用） */
 typedef enum {

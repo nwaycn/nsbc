@@ -86,6 +86,8 @@
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('End time') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Total duration') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Billing duration') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Cost (CNY)') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Billing account') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Disposition') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Threat') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Recording') }}</th>
@@ -116,6 +118,10 @@
           <td class="px-3 py-2 text-xs">{{ fmtIso(row.end_time) }}</td>
           <td class="px-3 py-2 text-xs">{{ row.duration_sec != null ? row.duration_sec + 's' : '-' }}</td>
           <td class="px-3 py-2 text-xs font-medium text-blue-700">{{ formatBillsec(row) }}</td>
+          <!-- 计费快照：charge = unit_price_uc × ceil(billsec / billing_unit) -->
+          <td class="px-3 py-2 text-xs font-mono text-amber-700">{{ fmtCost(row.charge_uc) }}</td>
+          <td class="px-3 py-2 text-xs font-mono text-gray-500 max-w-[160px] truncate"
+              :title="row.account_key || ''">{{ row.account_key || '-' }}</td>
           <td class="px-3 py-2 text-xs">
             <span :class="{
               'text-green-600': row.cause_text === 'answered' || row.cause_text === 'NORMAL_CLEARING',
@@ -373,6 +379,13 @@ function formatBillsec(row) {
     return Math.max(0, row.duration_sec - ring) + 's';
   }
   return row.duration_sec != null ? row.duration_sec + 's' : '-';
+}
+
+/* 计费快照 charge_uc（微元）→ 元；无快照显示 '-' */
+function fmtCost(uc) {
+  if (uc == null) return '-';
+  const n = Number(uc) / 1_000_000;
+  return n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
 }
 
 async function load(silent) {

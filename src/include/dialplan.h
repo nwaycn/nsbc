@@ -119,6 +119,13 @@ typedef struct dp_rule {
     /* REQ-DP-TIMEOUT-001：dialplan 规则级 per-call timeout override（秒，0=不限/走全局） */
     uint32_t sched_hangup_s;           /* 接通后最大通话时长（秒，0=不限） */
     uint32_t originate_call_timeout_s; /* B-leg 发起等待接通超时（秒，0=走默认 50s） */
+
+    /* ====== 计费配置（每个呼叫规则都要计费）======
+     * 呼出命中本规则时：billing_account 为付费账户（accounts.account_key），
+     * rate_plan_id 为该账户使用的费率组（0 = 全局费率）。
+     * billing_account 为空 = 未配置计费 → 严格口径：呼出在 ANSWER 阶段拆线并记审计。 */
+    char     billing_account[64];      /* 呼出计费账户 */
+    int64_t  rate_plan_id;             /* 呼出费率组（rate_plans.id，0=全局） */
 } dp_rule_t;
 
 typedef struct dp_table {
@@ -185,6 +192,10 @@ typedef struct {
     /* REQ-DP-TIMEOUT-001：从命中规则透传，signaling 装配进 b2b_call */
     uint32_t sched_hangup_s;
     uint32_t originate_call_timeout_s;
+
+    /* 计费配置透传（signaling → b2b_call → CDR 事件 → billing） */
+    char     billing_account[64];
+    int64_t  rate_plan_id;
 } dp_result_t;
 
 int dp_ctx_init(dp_ctx_t *ctx);

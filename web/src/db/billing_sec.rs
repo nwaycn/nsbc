@@ -10,13 +10,20 @@ pub struct RateTable {
     pub id:               i64,
     pub prefix:           String,
     pub name:             String,
+    /// 每计费周期（bill_inc_s 秒）单价 — 计费权威字段
+    pub unit_price_uc:    i64,
+    /// 仅展示 / 兼容；unit_price_uc=0 的历史行才回退分钟价
     pub price_per_min_uc: i64,
+    pub rate_plan_id:     i64,
     pub connect_fee_uc:   i64,
     pub bill_inc_s:       i64,
     pub min_bill_s:       i64,
     pub initial_s:        i64,
     #[serde(serialize_with = "bool_i64::serialize")]
     pub enabled:          i64,
+    /// 适用方向：0=呼入呼出通用 / 1=仅呼出 / 2=仅呼入
+    #[serde(default)]
+    pub direction:        i64,
     pub description:      String,
     pub created_at:       String,
     pub updated_at:       String,
@@ -29,7 +36,11 @@ pub struct RateTableCreate {
     #[serde(default)]
     pub name:             String,
     #[serde(default)]
+    pub unit_price_uc:    i64,
+    #[serde(default)]
     pub price_per_min_uc: i64,
+    #[serde(default)]
+    pub rate_plan_id:     i64,
     #[serde(default)]
     pub connect_fee_uc:   i64,
     #[serde(default = "default_1i64")]
@@ -40,6 +51,9 @@ pub struct RateTableCreate {
     pub initial_s:        i64,
     #[serde(default = "default_true")]
     pub enabled:          bool,
+    /// 适用方向：0=通用 / 1=仅呼出 / 2=仅呼入
+    #[serde(default)]
+    pub direction:        i64,
     #[serde(default)]
     pub description:      String,
 }
@@ -49,12 +63,15 @@ pub struct RateTableCreate {
 pub struct RateTableUpdate {
     pub prefix:           Option<String>,
     pub name:             Option<String>,
+    pub unit_price_uc:    Option<i64>,
     pub price_per_min_uc: Option<i64>,
+    pub rate_plan_id:     Option<i64>,
     pub connect_fee_uc:   Option<i64>,
     pub bill_inc_s:       Option<i64>,
     pub min_bill_s:       Option<i64>,
     pub initial_s:        Option<i64>,
     pub enabled:          Option<bool>,
+    pub direction:        Option<i64>,
     pub description:      Option<String>,
 }
 
@@ -133,6 +150,9 @@ pub struct Account {
     pub account_type:    String,
     pub rate_plan_id:    Option<i64>,
     pub low_threshold_uc: i64,
+    /// 账户名称（仅展示用；计费与 C 侧匹配一律用 account_key）
+    #[serde(default)]
+    pub display_name:    String,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -153,6 +173,9 @@ pub struct AccountCreate {
     pub rate_plan_id:    Option<i64>,
     #[serde(default)]
     pub low_threshold_uc: i64,
+    /// 账户名称：拨号规则 / 中继选账户时显示，便于区分多个账户
+    #[serde(default)]
+    pub display_name:    String,
 }
 fn default_one_i64() -> i64 { 1 }
 fn default_account_type() -> String { "extension".to_string() }
@@ -201,11 +224,16 @@ pub struct RatePlanEntry {
     pub weekdays:        Option<String>,
     pub tier_min_sec:    i64,
     pub tier_max_sec:    Option<i64>,
+    /// 每计费周期（bill_inc_s 秒）单价 — 计费权威字段
+    pub unit_price_uc:   i64,
     pub price_per_min_uc: i64,
     pub bill_inc_s:      i64,
     pub min_bill_s:      i64,
     pub connect_fee_uc:  i64,
     pub precedence:      i64,
+    /// 适用方向：0=通用 / 1=仅呼出 / 2=仅呼入
+    #[serde(default)]
+    pub direction:       i64,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -226,6 +254,8 @@ pub struct RatePlanEntryCreate {
     pub tier_min_sec:     i64,
     #[serde(default)]
     pub tier_max_sec:     Option<i64>,
+    #[serde(default)]
+    pub unit_price_uc:    i64,
     pub price_per_min_uc: i64,
     #[serde(default = "default_60i64")]
     pub bill_inc_s:       i64,
@@ -235,6 +265,9 @@ pub struct RatePlanEntryCreate {
     pub connect_fee_uc:   i64,
     #[serde(default)]
     pub precedence:       i64,
+    /// 适用方向：0=通用 / 1=仅呼出 / 2=仅呼入
+    #[serde(default)]
+    pub direction:        i64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
@@ -341,7 +374,7 @@ pub async fn create_rate(&self, c: RateTableCreate) -> Result<RateTable, sqlx::E
         return Err(sqlx::Error::Configuration("NSBC_DB_DSN not set".into()));
     };
     let backend = self.backend();
-    let sql_with_ret = "INSERT INTO rate_tables (prefix, name, price_per_min_uc, connect_fee_uc, bill_inc_s, min_bill_s, initial_s, enabled, description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *";
+    let sql_with_ret = "INSERT INTO rate_tables (prefix, name, unit_price_uc, price_per_min_uc, rate_plan_id, connect_fee_uc, bill_inc_s, min_bill_s, initial_s, enabled, direction, description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *";
     let is_mysql = backend == "mysql";
     if is_mysql {
         let plain_sql = strip_returning(sql_with_ret);
@@ -349,12 +382,15 @@ pub async fn create_rate(&self, c: RateTableCreate) -> Result<RateTable, sqlx::E
         sqlx::query(&sql)
             .bind(&c.prefix)
             .bind(&c.name)
+            .bind(c.unit_price_uc)
             .bind(c.price_per_min_uc)
+            .bind(c.rate_plan_id)
             .bind(c.connect_fee_uc)
             .bind(c.bill_inc_s)
             .bind(c.min_bill_s)
             .bind(c.initial_s)
             .bind(c.enabled as i64)
+            .bind(c.direction)
             .bind(&c.description)
             .execute(pool).await?;
         let pick_sql = fix_ph("SELECT * FROM rate_tables WHERE id = LAST_INSERT_ID()", backend);
@@ -363,12 +399,15 @@ pub async fn create_rate(&self, c: RateTableCreate) -> Result<RateTable, sqlx::E
     sqlx::query_as::<_, RateTable>(&fix_ph(sql_with_ret, backend))
     .bind(&c.prefix)
     .bind(&c.name)
+    .bind(c.unit_price_uc)
     .bind(c.price_per_min_uc)
+    .bind(c.rate_plan_id)
     .bind(c.connect_fee_uc)
     .bind(c.bill_inc_s)
     .bind(c.min_bill_s)
     .bind(c.initial_s)
     .bind(c.enabled as i64)
+    .bind(c.direction)
     .bind(&c.description)
     .fetch_one(pool).await
 }
@@ -379,18 +418,23 @@ pub async fn update_rate(&self, id: i64, u: RateTableUpdate) -> Result<RateTable
     let mut binds: Vec<(&str, String)> = Vec::new();
     if let Some(ref v) = u.prefix { binds.push(("prefix", v.clone())); }
     if let Some(ref v) = u.name { binds.push(("name", v.clone())); }
+    if let Some(v) = u.unit_price_uc { binds.push(("unit_price_uc", v.to_string())); }
     if let Some(v) = u.price_per_min_uc { binds.push(("price_per_min_uc", v.to_string())); }
+    if let Some(v) = u.rate_plan_id { binds.push(("rate_plan_id", v.to_string())); }
     if let Some(v) = u.connect_fee_uc { binds.push(("connect_fee_uc", v.to_string())); }
     if let Some(v) = u.bill_inc_s { binds.push(("bill_inc_s", v.to_string())); }
     if let Some(v) = u.min_bill_s { binds.push(("min_bill_s", v.to_string())); }
     if let Some(v) = u.initial_s { binds.push(("initial_s", v.to_string())); }
     if let Some(v) = u.enabled { binds.push(("enabled", (v as i64).to_string())); }
+    if let Some(v) = u.direction { binds.push(("direction", v.to_string())); }
     if let Some(ref v) = u.description { binds.push(("description", v.clone())); }
     if binds.is_empty() { return Err(sqlx::Error::RowNotFound); }
     // Distinguish by column type: integer columns need CAST (pg strict types do not accept text params for integer columns), text columns use $n directly
     let sets: Vec<String> = binds.iter().enumerate().map(|(i, (k, _))| {
-        if matches!(*k, "enabled" | "price_per_min_uc" | "connect_fee_uc" | "bill_inc_s" | "min_bill_s" | "initial_s") {
+        if matches!(*k, "enabled" | "price_per_min_uc" | "connect_fee_uc" | "bill_inc_s" | "min_bill_s" | "initial_s" | "direction") {
             format!("{} = CAST(${} AS INTEGER)", k, i + 1)
+        } else if matches!(*k, "unit_price_uc" | "rate_plan_id") {
+            format!("{} = CAST(${} AS BIGINT)", k, i + 1)
         } else {
             format!("{} = ${}", k, i + 1)
         }
@@ -606,9 +650,9 @@ pub async fn create_rate_plan_entry(&self, c: RatePlanEntryCreate) -> Result<Rat
     let is_mysql = backend == "mysql";
     let raw_sql = "INSERT INTO rate_plan_entries
         (plan_id, prefix, trunk_id, enabled, time_from, time_to, weekdays,
-         tier_min_sec, tier_max_sec, price_per_min_uc, bill_inc_s, min_bill_s,
-         connect_fee_uc, precedence)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         tier_min_sec, tier_max_sec, unit_price_uc, price_per_min_uc, bill_inc_s, min_bill_s,
+         connect_fee_uc, precedence, direction)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
         RETURNING *";
     if is_mysql {
         let plain_sql = strip_returning(raw_sql);
@@ -616,8 +660,9 @@ pub async fn create_rate_plan_entry(&self, c: RatePlanEntryCreate) -> Result<Rat
         sqlx::query(&sql)
             .bind(c.plan_id).bind(&c.prefix).bind(c.trunk_id)
             .bind(c.enabled as i64).bind(&c.time_from).bind(&c.time_to).bind(&c.weekdays)
-            .bind(c.tier_min_sec).bind(c.tier_max_sec).bind(c.price_per_min_uc)
+            .bind(c.tier_min_sec).bind(c.tier_max_sec).bind(c.unit_price_uc).bind(c.price_per_min_uc)
             .bind(c.bill_inc_s).bind(c.min_bill_s).bind(c.connect_fee_uc).bind(c.precedence)
+            .bind(c.direction)
             .execute(pool).await?;
         let pick_sql = fix_ph("SELECT * FROM rate_plan_entries WHERE id = LAST_INSERT_ID()", backend);
         return sqlx::query_as::<_, RatePlanEntry>(&pick_sql).fetch_one(pool).await;
@@ -626,8 +671,9 @@ pub async fn create_rate_plan_entry(&self, c: RatePlanEntryCreate) -> Result<Rat
     sqlx::query_as::<_, RatePlanEntry>(&sql)
         .bind(c.plan_id).bind(&c.prefix).bind(c.trunk_id)
         .bind(c.enabled as i64).bind(&c.time_from).bind(&c.time_to).bind(&c.weekdays)
-        .bind(c.tier_min_sec).bind(c.tier_max_sec).bind(c.price_per_min_uc)
+        .bind(c.tier_min_sec).bind(c.tier_max_sec).bind(c.unit_price_uc).bind(c.price_per_min_uc)
         .bind(c.bill_inc_s).bind(c.min_bill_s).bind(c.connect_fee_uc).bind(c.precedence)
+        .bind(c.direction)
         .fetch_one(pool).await
 }
 
@@ -784,7 +830,9 @@ pub async fn account_topup(&self, account_id: i64, delta_uc: i64, operator: Opti
 }
 
 /// Settle call billing: deduct from balance, write ledger entry — atomically and idempotently.
-pub async fn settle_billing(&self, account_id: i64, call_id: &str, charge_uc: i64, remark: Option<&str>) -> Result<(), sqlx::Error> {
+/// 幂等键 = (account_id, call_id, call_start_ms)；call_start_ms=None 时退化为
+/// (account_id, call_id) 旧口径（兼容旧 C 版本 / 历史推送）。
+pub async fn settle_billing(&self, account_id: i64, call_id: &str, call_start_ms: Option<i64>, charge_uc: i64, remark: Option<&str>, request_id: Option<&str>) -> Result<(), sqlx::Error> {
     let pool = self.pool().ok_or(sqlx::Error::Configuration("NSBC_DB_DSN not set".into()))?;
     let backend = self.backend();
     let ts = match backend { "postgres" => "CAST(NOW() AS TEXT)", "mysql" => "CAST(CURRENT_TIMESTAMP(3) AS CHAR)", _ => "datetime('now')" };
@@ -804,15 +852,20 @@ pub async fn settle_billing(&self, account_id: i64, call_id: &str, charge_uc: i6
         .ok_or(sqlx::Error::RowNotFound)?;
 
     // 2) Idempotency: the same call must never be charged twice.
-    let dup_sql = fix_ph(
-        "SELECT COUNT(*) FROM billing_transactions WHERE account_id = $1 AND call_id = $2",
-        backend,
-    );
-    let existing: i64 = sqlx::query_scalar::<_, i64>(&dup_sql)
-        .bind(account_id)
-        .bind(call_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let existing: i64 = match call_start_ms {
+        Some(ms) => sqlx::query_scalar::<_, i64>(&fix_ph(
+            "SELECT COUNT(*) FROM billing_transactions WHERE account_id = $1 AND call_id = $2 AND call_start_ms = $3",
+            backend,
+        ))
+        .bind(account_id).bind(call_id).bind(ms)
+        .fetch_one(&mut *tx).await?,
+        None => sqlx::query_scalar::<_, i64>(&fix_ph(
+            "SELECT COUNT(*) FROM billing_transactions WHERE account_id = $1 AND call_id = $2",
+            backend,
+        ))
+        .bind(account_id).bind(call_id)
+        .fetch_one(&mut *tx).await?,
+    };
     if existing > 0 {
         tx.rollback().await?;
         return Ok(());
@@ -840,16 +893,17 @@ pub async fn settle_billing(&self, account_id: i64, call_id: &str, charge_uc: i6
     //    deduction so no double charge can persist.
     let tx_sql = match backend {
         "mysql" => fix_ph(
-            "INSERT IGNORE INTO billing_transactions (account_id, call_id, tx_type, amount_uc, balance_after_uc, operator, remark) VALUES ($1, $2, 'call_charge', $3, $4, NULL, $5)",
+            "INSERT IGNORE INTO billing_transactions (account_id, call_id, call_start_ms, request_id, tx_type, amount_uc, balance_after_uc, operator, remark) VALUES ($1, $2, $3, $4, 'call_charge', $5, $6, NULL, $7)",
             backend,
         ),
         _ => fix_ph(
-            "INSERT INTO billing_transactions (account_id, call_id, tx_type, amount_uc, balance_after_uc, operator, remark) VALUES ($1, $2, 'call_charge', $3, $4, NULL, $5) ON CONFLICT DO NOTHING",
+            "INSERT INTO billing_transactions (account_id, call_id, call_start_ms, request_id, tx_type, amount_uc, balance_after_uc, operator, remark) VALUES ($1, $2, $3, $4, 'call_charge', $5, $6, NULL, $7) ON CONFLICT DO NOTHING",
             backend,
         ),
     };
     let ins = sqlx::query(&tx_sql)
-        .bind(account_id).bind(call_id).bind(-charge_uc).bind(new_balance).bind(remark)
+        .bind(account_id).bind(call_id).bind(call_start_ms).bind(request_id)
+        .bind(-charge_uc).bind(new_balance).bind(remark)
         .execute(&mut *tx).await?;
     if ins.rows_affected() == 0 {
         tx.rollback().await?;
@@ -1103,7 +1157,7 @@ pub async fn open_account(&self, c: AccountCreate) -> Result<Account, sqlx::Erro
     let mut tx = pool.begin().await?;
 
     let account = {
-        let sql_with_ret = "INSERT INTO accounts (tenant_id, account_key, balance_uc, credit_limit_uc, description, account_type, rate_plan_id, low_threshold_uc) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *";
+        let sql_with_ret = "INSERT INTO accounts (tenant_id, account_key, balance_uc, credit_limit_uc, description, account_type, rate_plan_id, low_threshold_uc, display_name) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *";
         let is_mysql = backend == "mysql";
         if is_mysql {
             // MySQL 不支持 RETURNING：先 execute INSERT，再 SELECT LAST_INSERT_ID，都在同一个 Transaction 里
@@ -1117,6 +1171,7 @@ pub async fn open_account(&self, c: AccountCreate) -> Result<Account, sqlx::Erro
                 .bind(&c.account_type)
                 .bind(c.rate_plan_id)
                 .bind(c.low_threshold_uc)
+                .bind(&c.display_name)
                 .execute(&mut *tx).await?;
             let pick_sql = fix_ph("SELECT * FROM accounts WHERE id = LAST_INSERT_ID()", backend);
             sqlx::query_as::<_, Account>(&pick_sql).fetch_one(&mut *tx).await?
@@ -1132,6 +1187,7 @@ pub async fn open_account(&self, c: AccountCreate) -> Result<Account, sqlx::Erro
                 .bind(&c.account_type)
                 .bind(c.rate_plan_id)
                 .bind(c.low_threshold_uc)
+                .bind(&c.display_name)
                 .fetch_one(&mut *tx).await?
         }
     };
@@ -1212,12 +1268,15 @@ pub async fn delete_account(&self, id: i64) -> Result<bool, sqlx::Error> {
     Ok(res.rows_affected() > 0)
 }
 
-pub async fn update_account(&self, id: i64, description: &str, credit_limit_uc: i64) -> Result<Option<Account>, sqlx::Error> {
+pub async fn update_account(&self, id: i64, description: &str, credit_limit_uc: i64,
+                            rate_plan_id: Option<i64>, display_name: &str) -> Result<Option<Account>, sqlx::Error> {
     let Some(pool) = self.pool() else { return Ok(None); };
     let backend = self.backend();
     let ts = match backend { "postgres" => "CAST(NOW() AS TEXT)", "mysql" => "CAST(CURRENT_TIMESTAMP(3) AS CHAR)", _ => "datetime('now')" };
+    // rate_plan_id：None = 不改；Some(0) = 解绑（改用全局费率）；Some(n) = 绑定该费率组
     let raw_sql = format!(
-        "UPDATE accounts SET description = $1, credit_limit_uc = $2, updated_at = {ts} WHERE id = $3 RETURNING *"
+        "UPDATE accounts SET description = $1, credit_limit_uc = $2, \
+         rate_plan_id = COALESCE($3, rate_plan_id), display_name = $4, updated_at = {ts} WHERE id = $5 RETURNING *"
     );
     if backend == "mysql" {
         // MySQL 不支持 UPDATE ... RETURNING：先执行再回读
@@ -1225,6 +1284,8 @@ pub async fn update_account(&self, id: i64, description: &str, credit_limit_uc: 
         sqlx::query(&sql)
             .bind(description)
             .bind(credit_limit_uc)
+            .bind(rate_plan_id)
+            .bind(display_name)
             .bind(id)
             .execute(pool).await?;
         return self.get_account(id).await;
@@ -1232,6 +1293,8 @@ pub async fn update_account(&self, id: i64, description: &str, credit_limit_uc: 
     sqlx::query_as::<_, Account>(&fix_ph(&raw_sql, backend))
         .bind(description)
         .bind(credit_limit_uc)
+        .bind(rate_plan_id)
+        .bind(display_name)
         .bind(id)
         .fetch_optional(pool).await
 }

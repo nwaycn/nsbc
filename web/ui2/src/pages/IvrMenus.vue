@@ -3,17 +3,17 @@
     <!-- 页头 -->
     <div class="ui-page-head">
       <span class="ui-page-icon"><i class="fa-solid fa-circle-question"></i></span>
-      <h2 class="ui-page-title">IVR 语音菜单</h2>
+      <h2 class="ui-page-title">{{ t('IVR Menus') }}</h2>
       <div class="flex items-center gap-2">
-        <el-button size="small" :title="listOpen ? '收起菜单列表' : '展开菜单列表'" @click="listOpen = !listOpen">
+        <el-button size="small" :title="listOpen ? t('Collapse menu list') : t('Expand menu list')" @click="listOpen = !listOpen">
           <i class="fa-solid fa-table-columns"></i>
         </el-button>
         <el-select v-model="scopeTenant" size="small" style="width:220px" filterable @change="onScopeChange">
           <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
-                     :label="'T' + tn.id + ' — ' + tn.tenant_name + (tn.enabled ? '' : ' (停用)')"></el-option>
+                     :label="'T' + tn.id + ' — ' + tn.tenant_name + (tn.enabled ? '' : t(' (Disable)'))"></el-option>
         </el-select>
         <el-button type="primary" size="small" @click="openCreate">
-          <el-icon><Plus /></el-icon>新建 IVR
+          <el-icon><Plus /></el-icon>{{ t('New IVR') }}
         </el-button>
       </div>
     </div>
@@ -22,16 +22,16 @@
       <!-- 左：IVR 列表（可收起，给表单和画布让出宽度） -->
       <div v-if="listOpen" class="w-64 shrink-0 border border-slate-200 rounded-lg bg-white overflow-hidden">
         <div class="px-2 py-2 border-b">
-          <el-input v-model="search" size="small" clearable placeholder="搜索菜单名 / 入口节点"></el-input>
+          <el-input v-model="search" size="small" clearable :placeholder="t('Search menu name / entry node')"></el-input>
         </div>
         <div class="px-3 py-2 bg-slate-50 border-b flex items-center justify-between">
-          <span class="text-xs font-semibold text-slate-600">菜单列表</span>
+          <span class="text-xs font-semibold text-slate-600">{{ t('Menu list') }}</span>
           <span class="text-[11px] text-slate-400">{{ filteredItems.length }} / {{ items.length }}</span>
         </div>
-        <div v-if="loading" class="p-4 text-center text-xs text-slate-400">加载中…</div>
+        <div v-if="loading" class="p-4 text-center text-xs text-slate-400">{{ t('Loading...') }}</div>
         <div v-else-if="!filteredItems.length" class="p-4 text-center text-xs text-slate-400 leading-5">
-          <template v-if="items.length">没有匹配的菜单</template>
-          <template v-else>还没有 IVR 菜单<br>点右上角“新建 IVR”开始</template>
+          <template v-if="items.length">{{ t('No matching menus') }}</template>
+          <template v-else>{{ t('No IVR menus yet') }}<br>{{ t('Click "New IVR" at the top right to start') }}</template>
         </div>
         <div v-else class="divide-y divide-slate-100 max-h-[70vh] overflow-auto">
           <div v-for="row in filteredItems" :key="row.id"
@@ -40,25 +40,25 @@
                @click="select(row)">
             <div class="flex items-center gap-1">
               <span class="text-sm font-medium text-slate-700 truncate flex-1">{{ row.name }}</span>
-              <el-tag v-if="!row.enabled" size="small" type="info" effect="plain">停用</el-tag>
+              <el-tag v-if="!row.enabled" size="small" type="info" effect="plain">{{ t('Disabled') }}</el-tag>
             </div>
             <div class="text-[11px] text-slate-400 truncate">
-              入口 {{ row.entry_node || 'main' }} · {{ nodeCount(row) }} 节点 · T{{ row.tenant_id }}
+              {{ t('Entry') }} {{ row.entry_node || 'main' }} · {{ nodeCount(row) }} {{ t('nodes') }} · T{{ row.tenant_id }}
             </div>          </div>
         </div>
       </div>
       <div v-else class="w-8 shrink-0 border border-slate-200 rounded-lg bg-white py-1 flex flex-col items-center gap-1 cursor-pointer hover:bg-slate-50"
-           title="展开菜单列表" @click="listOpen = true">
+           :title="t('Expand menu list')" @click="listOpen = true">
         <i class="fa-solid fa-bars text-[11px] text-slate-500"></i>
-        <span class="text-[10px] text-slate-400" style="writing-mode: vertical-rl">{{ filteredItems.length }} 个菜单</span>
+        <span class="text-[10px] text-slate-400" style="writing-mode: vertical-rl">{{ filteredItems.length }} {{ t('menus') }}</span>
       </div>
 
       <!-- 右：设计器 -->
       <div class="flex-1 min-w-0">
         <div v-if="!draft" class="border border-dashed border-slate-300 rounded-lg p-10 text-center text-sm text-slate-400 leading-6">
           <i class="fa-solid fa-diagram-project text-3xl text-slate-300 mb-2"></i><br>
-          选择左侧菜单开始编排，或新建一个 IVR。<br>
-          <span class="text-xs">按键支持拖拽排序，节点可上下移动；星标决定入口节点。</span>
+          {{ t('Pick a menu on the left to start editing, or create a new IVR.') }}<br>
+          <span class="text-xs">{{ t('Choices can be reordered by dragging and nodes moved up or down; the star marks the entry node.') }}</span>
         </div>
         <div v-else class="space-y-3">
           <!-- 固定操作条：路径 + 未保存 + 保存/应用（原来这些只在页面最底部的小字里） -->
@@ -72,24 +72,24 @@
                   <span class="font-mono" :class="i === selPath.length - 1 ? 'text-slate-600' : ''">{{ p }}</span>
                 </template>
               </template>
-              <span v-else class="italic">未选择节点</span>
+              <span v-else class="italic">{{ t('No node selected') }}</span>
             </span>
-            <el-tag v-if="dirty" size="small" type="warning" effect="plain">● 未保存</el-tag>
+            <el-tag v-if="dirty" size="small" type="warning" effect="plain">● {{ t('Unsaved') }}</el-tag>
             <div class="flex-1"></div>
             <el-popover placement="bottom-end" :width="430" trigger="click">
               <template #reference>
-                <el-button link size="small" title="保存 / 生效说明"><i class="fa-solid fa-circle-info"></i></el-button>
+                <el-button link size="small" :title="t('Save / apply help')"><i class="fa-solid fa-circle-info"></i></el-button>
               </template>
               <div class="text-[12px] leading-5 text-slate-600">
-                「保存」只写入控制台数据库；点「保存并应用」才会把已保存的菜单加载到核心。
-                同一份配置在多个号码上复用时，可只应用一次。<br>
-                也可在拨号规则里用 <code class="bg-slate-100 px-1 rounded">local:ivr</code> +
-                <code class="bg-slate-100 px-1 rounded">app_chain=[{"app":"ivr","data":"{{ draft.name }}"}]</code> 绑定号码。<br>
-                转分机即使话机不支持 REFER 也会自动回退服务端转接；节点类型选<b>收号转接</b>即可实现“请输入分机号，按 # 结束”。
+                {{ t('"Save" only writes to the console database; the menu is loaded into the core only when you click "Save and apply".') }}
+                {{ t('When the same configuration is reused on several numbers, applying it once is enough.') }}<br>
+                {{ t('You can also bind numbers in the dialplan with') }} <code class="bg-slate-100 px-1 rounded">local:ivr</code> +
+                <code class="bg-slate-100 px-1 rounded">app_chain=[{"app":"ivr","data":"{{ draft.name }}"}]</code> {{ t('to bind numbers.') }}<br>
+                {{ t('Transferring to an extension falls back to a server-side transfer even when the phone has no REFER support; pick the') }} <b>{{ t('collect digits and transfer') }}</b> {{ t('node type to get "enter the extension, then press #".') }}
               </div>
             </el-popover>
-            <el-button size="small" :loading="saving" :disabled="!dirty" @click="save">保存</el-button>
-            <el-button size="small" type="primary" :loading="saving" @click="saveAndApply">保存并应用</el-button>
+            <el-button size="small" :loading="saving" :disabled="!dirty" @click="save">{{ t('Save') }}</el-button>
+            <el-button size="small" type="primary" :loading="saving" @click="saveAndApply">{{ t('Save and apply') }}</el-button>
           </div>
 
           <!-- 菜单元信息 -->
@@ -97,35 +97,35 @@
             <div class="flex flex-wrap items-center gap-3">
               <div class="flex items-center gap-2 min-w-[160px]">
                 <i class="fa-solid fa-sliders text-slate-400"></i>
-                <el-tag size="small" effect="plain">{{ draftStats.nodes }} 节点</el-tag>
-                <el-tag size="small" effect="plain" type="info">{{ draftStats.keys }} 按键</el-tag>
+                <el-tag size="small" effect="plain">{{ draftStats.nodes }} {{ t('nodes') }}</el-tag>
+                <el-tag size="small" effect="plain" type="info">{{ draftStats.keys }} {{ t('keys') }}</el-tag>
               </div>
               <label class="flex items-center gap-1 text-xs text-slate-500">
-                入口节点
+                {{ t('Entry Node') }}
                 <el-select v-model="draft.entry_node" size="small" style="width:130px">
                   <el-option v-for="n in draftNodeNames" :key="n" :value="n" :label="n"></el-option>
                 </el-select>
               </label>
               <label class="flex items-center gap-1 text-xs text-slate-500">
-                启用
+                {{ t('Enable') }}
                 <el-switch v-model="draft.enabled" size="small"></el-switch>
               </label>
               <div class="flex-1"></div>
               <el-button size="small" @click="openPromptDrawer">
-                <el-icon><Files /></el-icon>语音库<span class="ml-1 text-slate-400">{{ menuPrompts.length }}</span>
+                <el-icon><Files /></el-icon>{{ t('Prompt library') }}<span class="ml-1 text-slate-400">{{ menuPrompts.length }}</span>
               </el-button>
-              <el-button size="small" @click="copyJson">复制 JSON</el-button>
-              <el-button size="small" title="导出节点 JSON 文件" @click="exportJson">导出</el-button>
-              <el-button size="small" title="从 JSON 文件 / 粘贴导入节点" @click="openImport">导入</el-button>
-              <el-popconfirm title="删除这个 IVR 菜单？" @confirm="remove(draft)">
+              <el-button size="small" @click="copyJson">{{ t('Copy JSON') }}</el-button>
+              <el-button size="small" :title="t('Export nodes as a JSON file')" @click="exportJson">{{ t('Export') }}</el-button>
+              <el-button size="small" :title="t('Import nodes from a JSON file / pasted text')" @click="openImport">{{ t('Import') }}</el-button>
+              <el-popconfirm :title="t('Delete this IVR menu?')" @confirm="remove(draft)">
                 <template #reference>
-                  <el-button size="small" type="danger" plain>删除</el-button>
+                  <el-button size="small" type="danger" plain>{{ t('Delete') }}</el-button>
                 </template>
               </el-popconfirm>
             </div>
             <div class="mt-2 flex items-center gap-2">
-              <span class="text-xs text-slate-500 shrink-0">备注</span>
-              <el-input v-model="draft.description" size="small" placeholder="用途说明（可选）"></el-input>
+              <span class="text-xs text-slate-500 shrink-0">{{ t('Notes') }}</span>
+              <el-input v-model="draft.description" size="small" :placeholder="t('Purpose (optional)')"></el-input>
             </div>
           </div>
 
@@ -145,111 +145,111 @@
     </div>
 
     <!-- 新建弹窗 -->
-    <el-dialog v-model="showCreate" title="新建 IVR 菜单" width="520px" destroy-on-close>
+    <el-dialog v-model="showCreate" :title="t('New IVR menu')" width="520px" destroy-on-close>
       <el-form tag="div" label-position="top">
-        <el-form-item label="菜单名（拨号规则 app_chain 里引用，保存后不可改）" required>
-          <el-input v-model="createForm.name" placeholder="例如 main_menu" class="font-mono" maxlength="31"></el-input>
+        <el-form-item :label="t('Menu name (referenced by the dialplan app_chain, not editable after save)')" required>
+          <el-input v-model="createForm.name" :placeholder="t('e.g. main_menu')" class="font-mono" maxlength="31"></el-input>
         </el-form-item>
-        <el-form-item label="增加 IVR 示例（可选模板）">
+        <el-form-item :label="t('Add an IVR sample (optional template)')">
           <el-select v-model="createForm.template" style="width:100%" @change="onTemplateChange">
-            <el-option v-for="t in TEMPLATES" :key="t.id" :value="t.id" :label="t.label"></el-option>
+            <el-option v-for="tpl in TEMPLATES" :key="tpl.id" :value="tpl.id" :label="t(tpl.label)"></el-option>
           </el-select>
           <div class="text-[11px] text-slate-400 mt-1 leading-4">
-            {{ createTemplate.desc }}
+            {{ t(createTemplate.desc) }}
             <span v-if="createTemplate.nodes.length > 1" class="text-slate-500">
-              （{{ createTemplate.nodes.length }} 节点）
+              ({{ createTemplate.nodes.length }} {{ t('nodes') }})
             </span>
           </div>
         </el-form-item>
-        <el-form-item label="租户">
+        <el-form-item :label="t('Tenant')">
           <el-select v-model="createForm.tenant_id" style="width:100%" filterable>
             <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
                        :label="'T' + tn.id + ' — ' + tn.tenant_name"></el-option>
           </el-select>
         </el-form-item>
-        <el-form-item label="备注">
-          <el-input v-model="createForm.description" type="textarea" :rows="2" placeholder="可选"></el-input>
+        <el-form-item :label="t('Notes')">
+          <el-input v-model="createForm.description" type="textarea" :rows="2" :placeholder="t('Optional')"></el-input>
         </el-form-item>
         <div class="text-xs text-slate-400 leading-5">
-          选择示例会自动生成一套可直接跑通的多级菜单（语音路径可创建后在「语音库」里替换）；
-          选“空白菜单”则只有一个 main 根节点（按 0 转前台 1000）。<br>
-          支持多级菜单：节点上点 <i class="fa-solid fa-plus"></i> 逐层挂子菜单；需要“请输入分机号”时把节点类型改成<b>收号转接</b>。
+          {{ t('Picking a sample generates a working multi-level menu right away (the audio paths can be replaced in the prompt library afterwards);') }}
+          {{ t('picking "blank menu" leaves a single main root node (press 0 goes to the front desk 1000).') }}<br>
+          {{ t('Multi-level menus are supported: click') }} <i class="fa-solid fa-plus"></i> {{ t('on a node to attach submenus level by level; to get "enter the extension" switch the node type to') }} <b>{{ t('collect digits and transfer') }}</b>.
         </div>
       </el-form>
       <template #footer>
-        <el-button @click="showCreate = false">取消</el-button>
-        <el-button type="primary" :loading="creating" @click="doCreate">创建并编排</el-button>
+        <el-button @click="showCreate = false">{{ t('Cancel') }}</el-button>
+        <el-button type="primary" :loading="creating" @click="doCreate">{{ t('Create and edit') }}</el-button>
       </template>
     </el-dialog>
 
     <!-- 导入节点 JSON：粘贴或选文件，解析校验后确认替换当前草稿 -->
-    <el-dialog v-model="showImport" title="导入节点 JSON" width="640px" destroy-on-close>
+    <el-dialog v-model="showImport" :title="t('Import nodes JSON')" width="640px" destroy-on-close>
       <div class="space-y-2">
         <div class="text-xs text-slate-500 leading-5">
-          粘贴节点 JSON（数组，或「导出」生成的含 nodes 数组的文件内容），也可以直接选择 .json 文件。
-          导入会<b>替换当前菜单的全部节点</b>，只改草稿，点「保存」才生效。
+          {{ t('Paste node JSON (an array, or the content of a file generated by "Export" with a nodes array), or simply pick a .json file.') }}
+          {{ t('Importing') }} <b>{{ t('replaces every node of the current menu') }}</b>{{ t(', it only changes the draft, nothing takes effect until you click "Save".') }}
         </div>
         <el-input v-model="importText" type="textarea" :rows="10"
                   placeholder='[{"name":"main","prompt":"ivr/welcome.wav","choices":[...]}]'></el-input>
         <div class="flex items-center gap-2">
           <input ref="importFileInput" type="file" accept=".json,application/json" class="hidden" @change="onImportFile">
-          <el-button size="small" @click="pickImportFile">选择文件…</el-button>
+          <el-button size="small" @click="pickImportFile">{{ t('Choose a file…') }}</el-button>
           <span v-if="importParsed" class="text-xs"
                 :class="importParsed.error ? 'text-red-600' : 'text-emerald-600'">
-            {{ importParsed.error || `解析成功：${importParsed.nodes.length} 个节点` }}
+            {{ importParsed.error || (t('Parsed successfully') + `: ${importParsed.nodes.length} ` + t('nodes')) }}
           </span>
         </div>
       </div>
       <template #footer>
-        <el-button @click="showImport = false">取消</el-button>
+        <el-button @click="showImport = false">{{ t('Cancel') }}</el-button>
         <el-button type="primary" :disabled="!importParsed || !!importParsed.error" @click="doImport">
-          替换当前节点
+          {{ t('Replace current nodes') }}
         </el-button>
       </template>
     </el-dialog>
 
     <!-- 语音库抽屉：按当前 IVR 菜单维护 prompts/ivr/<menu>/*.wav -->
-    <el-drawer v-model="promptDrawer" :title="'IVR 语音库 · ' + (draft ? draft.name : '未选择菜单')" size="540px">
+    <el-drawer v-model="promptDrawer" :title="t('IVR prompt library') + ' · ' + (draft ? draft.name : t('No menu selected'))" size="540px">
       <div v-if="!draft" class="text-sm text-slate-400 border border-dashed rounded-lg p-8 text-center leading-6">
-        先选择左侧一个 IVR 菜单，<br>再在这里维护它自己的语音文件。
+        {{ t('Pick an IVR menu on the left first,') }}<br>{{ t('then maintain its own audio files here.') }}
       </div>
       <div v-else class="space-y-3">
         <div class="border border-dashed border-slate-300 rounded-lg p-3 text-center">
           <input ref="fileInput" type="file" accept=".wav" class="hidden" @change="onUpload">
           <el-button size="small" type="primary" :loading="uploading" @click="pickUpload">
-            <el-icon><UploadFilled /></el-icon>上传到 {{ draft.name }}
+            <el-icon><UploadFilled /></el-icon>{{ t('Upload to') }} {{ draft.name }}
           </el-button>
           <div class="text-[11px] text-slate-400 mt-1 leading-4">
-            每次上传都会生成唯一存储名，<b>同名不会互相覆盖</b>；要更新已有音频请用行内「替换」。<br>
-            建议 <b>8000Hz / 单声道 / 16bit</b>（G.711 放音最佳），
-            目录 <code class="bg-slate-100 px-1 rounded">{{ promptDir || ('prompts/ivr/' + draft.name) }}</code>
+            {{ t('Every upload gets a unique storage name, so') }} <b>{{ t('files with the same name never overwrite each other') }}</b>{{ t('; use the inline "Replace" to update an existing audio file.') }}<br>
+            {{ t('Recommended') }} <b>8000Hz / {{ t('mono') }} / 16bit</b>{{ t(' (best for G.711 playback),') }}
+            {{ t('directory') }} <code class="bg-slate-100 px-1 rounded">{{ promptDir || ('prompts/ivr/' + draft.name) }}</code>
           </div>
         </div>
 
-        <div v-if="promptLoading" class="text-xs text-slate-400 text-center py-4">加载中…</div>
+        <div v-if="promptLoading" class="text-xs text-slate-400 text-center py-4">{{ t('Loading...') }}</div>
         <template v-else>
           <div>
             <div class="text-xs font-semibold text-slate-600 mb-1">
-              本菜单语音 <span class="font-normal text-slate-400">({{ menuPrompts.length }})</span>
+              {{ t('Prompts for this menu') }} <span class="font-normal text-slate-400">({{ menuPrompts.length }})</span>
             </div>
             <div v-if="!menuPrompts.length" class="text-[11px] text-slate-400 text-center py-4 border border-dashed rounded-lg">
-              还没有上传过语音，点上面“上传到 {{ draft.name }}”
+              {{ t('No prompts uploaded yet, use') }} “{{ t('Upload to') }} {{ draft.name }}”
             </div>
             <div v-else class="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
               <div v-for="f in menuPrompts" :key="f.name" class="px-3 py-2">
                 <div class="flex items-center gap-2">
                   <i class="fa-solid fa-music text-blue-500 text-xs"></i>
                   <span class="text-xs flex-1 truncate" :title="f.clip">{{ f.display_name || f.name }}</span>
-                  <el-tag v-if="usedPrompts.has(f.clip)" size="small" type="success" effect="plain">使用中</el-tag>
-                  <el-tag v-if="!isPreferredWav(f)" size="small" type="warning" effect="plain">非 8k/单声道</el-tag>
-                  <el-button link size="small" @click="pickReplace(f)">替换</el-button>
-                  <el-button link size="small" @click="previewPrompt(f)">试听</el-button>
-                  <el-popconfirm title="删除这个提示音？" @confirm="deletePrompt(f)">
-                    <template #reference><el-button link type="danger" size="small">删除</el-button></template>
+                  <el-tag v-if="usedPrompts.has(f.clip)" size="small" type="success" effect="plain">{{ t('In use') }}</el-tag>
+                  <el-tag v-if="!isPreferredWav(f)" size="small" type="warning" effect="plain">{{ t('Not 8k/mono') }}</el-tag>
+                  <el-button link size="small" @click="pickReplace(f)">{{ t('Replace') }}</el-button>
+                  <el-button link size="small" @click="previewPrompt(f)">{{ t('Preview') }}</el-button>
+                  <el-popconfirm :title="t('Delete this prompt?')" @confirm="deletePrompt(f)">
+                    <template #reference><el-button link type="danger" size="small">{{ t('Delete') }}</el-button></template>
                   </el-popconfirm>
                 </div>
                 <div class="text-[11px] text-slate-400 pl-5">
-                  {{ wavInfo(f) }} · {{ fmtSize(f.size) }} · 引用 <code class="bg-slate-100 px-1 rounded">{{ f.clip }}</code>
+                  {{ wavInfo(f) }} · {{ fmtSize(f.size) }} · {{ t('ref') }} <code class="bg-slate-100 px-1 rounded">{{ f.clip }}</code>
                 </div>
               </div>
             </div>
@@ -257,19 +257,19 @@
 
           <div v-if="sharedPrompts.length">
             <div class="text-xs font-semibold text-slate-600 mb-1">
-              共享语音 <span class="font-normal text-slate-400">({{ sharedPrompts.length }} · prompts/ivr 下，只读)</span>
+              {{ t('Shared prompts') }} <span class="font-normal text-slate-400">({{ sharedPrompts.length }} · {{ t('read-only under prompts/ivr') }})</span>
             </div>
             <div class="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden bg-slate-50/50">
               <div v-for="f in sharedPrompts" :key="f.clip" class="px-3 py-2">
                 <div class="flex items-center gap-2">
                   <i class="fa-solid fa-share-nodes text-slate-400 text-xs"></i>
                   <span class="text-xs flex-1 truncate" :title="f.clip">{{ f.display_name || f.name }}</span>
-                  <el-tag v-if="usedPrompts.has(f.clip)" size="small" type="success" effect="plain">使用中</el-tag>
-                  <el-tag v-if="!isPreferredWav(f)" size="small" type="warning" effect="plain">非 8k/单声道</el-tag>
-                  <el-button link size="small" @click="previewPrompt(f)">试听</el-button>
+                  <el-tag v-if="usedPrompts.has(f.clip)" size="small" type="success" effect="plain">{{ t('In use') }}</el-tag>
+                  <el-tag v-if="!isPreferredWav(f)" size="small" type="warning" effect="plain">{{ t('Not 8k/mono') }}</el-tag>
+                  <el-button link size="small" @click="previewPrompt(f)">{{ t('Preview') }}</el-button>
                 </div>
                 <div class="text-[11px] text-slate-400 pl-5">
-                  {{ wavInfo(f) }} · {{ fmtSize(f.size) }} · 引用 <code class="bg-slate-100 px-1 rounded">{{ f.clip }}</code>
+                  {{ wavInfo(f) }} · {{ fmtSize(f.size) }} · {{ t('ref') }} <code class="bg-slate-100 px-1 rounded">{{ f.clip }}</code>
                 </div>
               </div>
             </div>
@@ -277,7 +277,7 @@
         </template>
 
         <div v-if="previewUrl" class="border border-slate-200 rounded-lg p-2">
-          <div class="text-[11px] text-slate-500 mb-1">试听：{{ previewName }}</div>
+          <div class="text-[11px] text-slate-500 mb-1">{{ t('Preview:') }} {{ previewName }}</div>
           <audio :src="previewUrl" controls class="w-full" style="height:32px"></audio>
         </div>
       </div>
@@ -291,6 +291,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import API from '@/api/client.js';
+import { t } from '@/stores/i18n.js';
 import IvrMenuDesigner from '@/components/editors/IvrMenuDesigner.vue';
 
 const API_PATH = '/ivr-menus';
@@ -335,18 +336,18 @@ const ch = (k, act, arg) => ({ key: k, act, arg });
 const TEMPLATES = [
   {
     id: 'blank',
-    label: '空白菜单（单节点）',
+    label: 'Blank menu (single node)',
     suggestName: '',
     entry: 'main',
-    desc: '一个 main 根节点，按 0 转前台 1000，从零开始编排。',
+    desc: 'One main root node, press 0 goes to the front desk 1000, build from scratch.',
     nodes: [menuNode('main', '', '', [ch('0', 'transfer', '1000')])],
   },
   {
     id: 'operator_l5',
-    label: '五级运营商示例（语言 → 业务 → 内容 → 收号）',
+    label: 'Five-level operator sample (language → business → content → collect)',
     suggestName: 'ivr_demo_5level',
     entry: 'main',
-    desc: 'main(语言) → cn/en(业务) → biz_personal(业务内容) → content_bill(明细) → ext_input(收号转接)，共 8 节点，含 * 返回上级；除 welcome.wav 外需在「语音库」上传示例语音。',
+    desc: 'main(language) → cn/en(business) → biz_personal(business content) → content_bill(details) → ext_input(collect and transfer), 8 nodes in total, with * back to the parent; apart from welcome.wav the sample prompts must be uploaded in the prompt library.',
     nodes: [
       menuNode('main', '', 'ivr/welcome.wav', [
         ch('1', 'submenu', 'cn'),
@@ -391,10 +392,10 @@ const TEMPLATES = [
   },
   {
     id: 'ext_input',
-    label: '总机 + 分机号输入',
+    label: 'Front desk + extension input',
     suggestName: 'ivr_ext_input',
     entry: 'main',
-    desc: '按 1 输入 2~4 位分机号（# 结束，满位自动转接），按 0 转前台 1000。',
+    desc: 'Press 1 to enter a 2~4 digit extension (# to finish, full length transfers automatically), press 0 goes to the front desk 1000.',
     nodes: [
       menuNode('main', '', 'ivr/welcome.wav', [
         ch('1', 'submenu', 'ext_input'),
@@ -426,17 +427,17 @@ function onSelection(info) {
 }
 
 const createTemplate = computed(() =>
-  TEMPLATES.find(t => t.id === createForm.value.template) || TEMPLATES[0]);
+  TEMPLATES.find(x => x.id === createForm.value.template) || TEMPLATES[0]);
 
 // 切换示例：仅在该字段为空/仍是模板文案时才自动填充，避免覆盖用户输入
 function onTemplateChange(id) {
-  const t = TEMPLATES.find(x => x.id === id) || TEMPLATES[0];
-  if (!(createForm.value.name || '').trim() && t.suggestName)
-    createForm.value.name = t.suggestName;
+  const tpl = TEMPLATES.find(x => x.id === id) || TEMPLATES[0];
+  if (!(createForm.value.name || '').trim() && tpl.suggestName)
+    createForm.value.name = tpl.suggestName;
   const desc = (createForm.value.description || '').trim();
-  const isTplDesc = TEMPLATES.some(x => x.desc === desc);
+  const isTplDesc = TEMPLATES.some(x => x.desc === desc || t(x.desc) === desc);
   if (!desc || isTplDesc)
-    createForm.value.description = t.desc;
+    createForm.value.description = t(tpl.desc);
 }
 
 /* ===== 语音库（按当前 IVR 菜单隔离：prompts/ivr/<menu>/） ===== */
@@ -462,7 +463,7 @@ const filteredItems = computed(() => {
 const promptOptions = computed(() => [...menuPrompts.value, ...sharedPrompts.value].map(f => ({
   value: f.clip,
   label: `${f.clip} — ${wavInfo(f)}`,
-  info: wavInfo(f) + (f.size ? ' · ' + fmtSize(f.size) : '') + (isPreferredWav(f) ? '' : ' · 建议 8kHz/单声道'),
+  info: wavInfo(f) + (f.size ? ' · ' + fmtSize(f.size) : '') + (isPreferredWav(f) ? '' : ' · ' + t('8kHz/mono recommended')),
 })));
 
 function wavInfo(f) {
@@ -540,7 +541,7 @@ async function load() {
     if (draft.value && !items.value.some(x => x.id === draft.value.id)) draft.value = null;
   } catch (e) {
     items.value = [];
-    ElMessage.error('加载 IVR 列表失败：' + (e.message || e));
+    ElMessage.error(t('Failed to load the IVR list: ') + (e.message || e));
   } finally { loading.value = false; }
 }
 
@@ -556,9 +557,9 @@ async function confirmDiscard() {
   if (!draft.value || !dirty.value) return true;
   try {
     await ElMessageBox.confirm(
-      '当前菜单有未保存的修改，继续将丢失这些修改。',
-      '未保存的修改',
-      { type: 'warning', confirmButtonText: '放弃修改', cancelButtonText: '继续编辑' });
+      t('This menu has unsaved changes; continuing will discard them.'),
+      t('Unsaved changes'),
+      { type: 'warning', confirmButtonText: t('Discard changes'), cancelButtonText: t('Keep editing') });
     return true;
   } catch (e) {
     return false;
@@ -588,7 +589,7 @@ function openCreate() {
 
 async function doCreate() {
   const name = (createForm.value.name || '').trim();
-  if (!name) { ElMessage.error('请填写菜单名'); return; }
+  if (!name) { ElMessage.error(t('Please fill in the menu name')); return; }
   const tpl = createTemplate.value;
   creating.value = true;
   try {
@@ -605,10 +606,10 @@ async function doCreate() {
     const fresh = items.value.find(x => x.id === row.id);
     if (fresh) await select(fresh);
     ElMessage.success(tpl.id === 'blank'
-      ? '已创建，开始编排节点'
-      : `已按「${tpl.label}」创建，可直接改语音与节点`);
+      ? t('Created, start building nodes')
+      : t('Created from "') + t(tpl.label) + t('", you can change the prompts and nodes right away'));
   } catch (e) {
-    ElMessage.error('创建失败：' + (e.message || e));
+    ElMessage.error(t('Create failed: ') + (e.message || e));
   } finally { creating.value = false; }
 }
 
@@ -619,7 +620,7 @@ async function save() {
   if (v && v.errors.length) {
     const first = v.errors[0];
     ElMessage({
-      message: `配置有 ${v.errors.length} 处错误，未保存：${first.msg}`,
+      message: t('The configuration has ') + v.errors.length + t(' error(s) and was not saved: ') + first.msg,
       type: 'error', duration: 6000, showClose: true,
     });
     designerRef.value.focusIssue?.(first);
@@ -632,13 +633,13 @@ async function save() {
     await load();
     if (v && v.warnings.length) {
       ElMessage({
-        message: `已保存，仍有 ${v.warnings.length} 条建议（菜单树/按键行/画布已就地标记）`,
+        message: t('Saved, with ') + v.warnings.length + t(' remaining suggestion(s) (already marked on the tree, the choice rows and the canvas)'),
         type: 'warning', duration: 4000, showClose: true,
       });
     }
     return true;
   } catch (e) {
-    ElMessage.error('保存失败：' + (e.message || e));
+    ElMessage.error(t('Save failed: ') + (e.message || e));
     return false;
   } finally { saving.value = false; }
 }
@@ -654,26 +655,26 @@ async function remove(d) {
     draft.value = null;
     await loadPrompts('');
     await load();
-    ElMessage.success('已删除');
+    ElMessage.success(t('Deleted'));
   } catch (e) {
-    ElMessage.error('删除失败：' + (e.message || e));
+    ElMessage.error(t('Delete failed: ') + (e.message || e));
   }
 }
 
 async function reloadCore() {
   try {
     const r = await API.post(API_PATH + '/reload');
-    ElMessage({ message: `已加载到核心：${r.reloaded ?? 0} 个启用菜单`, type: 'success', duration: 3000, showClose: true });
+    ElMessage({ message: t('Loaded into the core: ') + (r.reloaded ?? 0) + t(' enabled menu(s)'), type: 'success', duration: 3000, showClose: true });
   } catch (e) {
-    ElMessage({ message: '加载到核心失败：' + (e.message || e), type: 'error', duration: 5000, showClose: true });
+    ElMessage({ message: t('Loading into the core failed: ') + (e.message || e), type: 'error', duration: 5000, showClose: true });
   }
 }
 
 function copyJson() {
   if (!draft.value) return;
   navigator.clipboard?.writeText(draft.value.nodes_json || '[]')
-    .then(() => ElMessage.success('节点 JSON 已复制'))
-    .catch(() => ElMessage.warning('复制失败，请手动选择复制'));
+    .then(() => ElMessage.success(t('Node JSON copied')))
+    .catch(() => ElMessage.warning(t('Copy failed, please select and copy manually')));
 }
 
 /* ===== 导出 / 导入节点 JSON（跨菜单 / 跨环境搬运用） ===== */
@@ -693,7 +694,7 @@ function exportJson() {
   a.download = `${draft.value.name}.ivr.json`;
   a.click();
   URL.revokeObjectURL(url);
-  ElMessage.success('已导出 JSON 文件');
+  ElMessage.success(t('JSON file exported'));
 }
 
 function openImport() {
@@ -713,7 +714,7 @@ async function onImportFile(ev) {
   try {
     importText.value = await file.text();
   } catch (e) {
-    ElMessage.error('读取文件失败：' + (e.message || e));
+    ElMessage.error(t('Failed to read the file: ') + (e.message || e));
   }
 }
 
@@ -722,13 +723,13 @@ const importParsed = computed(() => {
   const text = (importText.value || '').trim();
   if (!text) return null;
   let data;
-  try { data = JSON.parse(text); } catch (e) { return { error: 'JSON 解析失败：' + e.message }; }
+  try { data = JSON.parse(text); } catch (e) { return { error: t('JSON parse failed: ') + e.message }; }
   const nodes = Array.isArray(data) ? data
     : (data && typeof data === 'object' && Array.isArray(data.nodes) ? data.nodes : null);
-  if (!nodes) return { error: '需要节点数组，或含 nodes 数组的导出文件对象' };
-  if (!nodes.length) return { error: '节点数组为空' };
+  if (!nodes) return { error: t('A node array is required, or an exported file object containing a nodes array') };
+  if (!nodes.length) return { error: t('The node array is empty') };
   if (nodes.some(n => !n || typeof n !== 'object' || Array.isArray(n)))
-    return { error: '存在非法节点（每个节点必须是对象）' };
+    return { error: t('Invalid node found (every node must be an object)') };
   const entry = (!Array.isArray(data) && data.entry_node) || '';
   return { nodes, entry };
 });
@@ -738,14 +739,14 @@ async function doImport() {
   if (!draft.value || !p || p.error) return;
   try {
     await ElMessageBox.confirm(
-      `将用导入的 ${p.nodes.length} 个节点替换当前菜单 "${draft.value.name}" 的全部节点。`,
-      '导入确认', { type: 'warning', confirmButtonText: '替换', cancelButtonText: '取消' });
+      t('All nodes of the current menu "') + draft.value.name + t('" will be replaced by the ') + p.nodes.length + t(' imported node(s).'),
+      t('Confirm import'), { type: 'warning', confirmButtonText: t('Replace'), cancelButtonText: t('Cancel') });
   } catch (e) { return; }
   draft.value.nodes_json = JSON.stringify(p.nodes);
   if (p.entry && p.nodes.some(n => n.name === p.entry)) draft.value.entry_node = p.entry;
   showImport.value = false;
   importText.value = '';
-  ElMessage.success(`已导入 ${p.nodes.length} 个节点，点「保存」生效`);
+  ElMessage.success(t('Imported ') + p.nodes.length + t(' node(s), click "Save" to apply'));
 }
 
 async function loadPrompts(menu) {
@@ -769,7 +770,7 @@ async function loadPrompts(menu) {
 
 function openPromptDrawer() {
   if (!draft.value) {
-    ElMessage.warning('先选择或新建一个 IVR 菜单，再维护它的语音');
+    ElMessage.warning(t('Pick or create an IVR menu first, then maintain its prompts'));
     return;
   }
   promptDrawer.value = true;
@@ -791,7 +792,7 @@ async function onUpload(ev) {
   const file = input.files && input.files[0];
   input.value = '';
   if (!file || !draft.value) return;
-  if (!/\.wav$/i.test(file.name)) { ElMessage.error('仅支持 .wav 提示音'); return; }
+  if (!/\.wav$/i.test(file.name)) { ElMessage.error(t('Only .wav prompts are supported')); return; }
   const menu = draft.value.name;
   const target = replaceTarget.value;
   replaceTarget.value = null;
@@ -813,13 +814,13 @@ async function onUpload(ev) {
     }
     const warns = (data && data.warnings) || [];
     if (warns.length) {
-      ElMessage({ message: warns.join('；'), type: 'warning', duration: 6000, showClose: true });
+      ElMessage({ message: warns.join('; '), type: 'warning', duration: 6000, showClose: true });
     } else {
-      ElMessage.success(target ? `已替换 ${target.display_name || target.name}` : `已上传 ${file.name}`);
+      ElMessage.success(target ? t('Replaced ') + (target.display_name || target.name) : t('Uploaded ') + file.name);
     }
     await loadPrompts(menu);
   } catch (e) {
-    ElMessage.error('上传失败：' + (e.message || e));
+    ElMessage.error(t('Upload failed: ') + (e.message || e));
   } finally { uploading.value = false; }
 }
 
@@ -830,9 +831,9 @@ async function deletePrompt(f) {
     await API.del('/ivr-prompts/' + encodeURIComponent(menu) + '/' + encodeURIComponent(f.name));
     if (previewName.value === f.name) clearPreview();
     await loadPrompts(menu);
-    ElMessage.success('已删除');
+    ElMessage.success(t('Deleted'));
   } catch (e) {
-    ElMessage.error('删除失败：' + (e.message || e));
+    ElMessage.error(t('Delete failed: ') + (e.message || e));
   }
 }
 
@@ -848,7 +849,7 @@ async function previewPrompt(f) {
     previewUrl.value = URL.createObjectURL(blob);
     previewName.value = f.display_name || f.name;
   } catch (e) {
-    ElMessage.error('试听失败：' + (e.message || e));
+    ElMessage.error(t('Preview failed: ') + (e.message || e));
   }
 }
 
@@ -878,7 +879,7 @@ function previewClipByName(clip) {
     if (!draft.value || !clip) { resolve(); return; }
     const f = [...menuPrompts.value, ...sharedPrompts.value].find(x => x.clip === clip);
     if (!f) {
-      ElMessage.warning(`语音库里没有 ${clip}（未上传或路径写错）`);
+      ElMessage.warning(t('The prompt library has no ') + clip + t(' (not uploaded or the path is wrong)'));
       resolve();
       return;
     }
@@ -897,7 +898,7 @@ function previewClipByName(clip) {
         inlineAudio.play().catch(() => stopInlineAudio());
       })
       .catch(e => {
-        ElMessage.error('试听失败：' + (e.message || e));
+        ElMessage.error(t('Preview failed: ') + (e.message || e));
         resolve();
       });
   });

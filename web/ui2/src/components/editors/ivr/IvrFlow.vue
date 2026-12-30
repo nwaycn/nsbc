@@ -13,12 +13,12 @@
           <div class="ivr-node-name">{{ data.name }}</div>
           <div class="ivr-node-sub">{{ data.sub }}</div>
           <div class="ivr-node-badges">
-            <span v-if="data.entry" class="ivr-b b-amber">入口</span>
-            <span v-if="data.selfLoop" class="ivr-b b-orange">自环 ×{{ data.selfLoop }}</span>
-            <span v-if="data.orphan" class="ivr-b b-red">不可达</span>
-            <span v-if="data.ghost" class="ivr-b b-red">缺失</span>
-            <span v-if="data.errors" class="ivr-b b-red">{{ data.errors }} 错</span>
-            <span v-if="data.warns" class="ivr-b b-amber">{{ data.warns }} 警</span>
+            <span v-if="data.entry" class="ivr-b b-amber">{{ t('Entry') }}</span>
+            <span v-if="data.selfLoop" class="ivr-b b-orange">{{ t('Self loop') }} ×{{ data.selfLoop }}</span>
+            <span v-if="data.orphan" class="ivr-b b-red">{{ t('Unreachable') }}</span>
+            <span v-if="data.ghost" class="ivr-b b-red">{{ t('Missing') }}</span>
+            <span v-if="data.errors" class="ivr-b b-red">{{ data.errors }} {{ t('errors') }}</span>
+            <span v-if="data.warns" class="ivr-b b-amber">{{ data.warns }} {{ t('warnings') }}</span>
           </div>
           <Handle type="source" :position="Position.Right" class="ivr-h" />
         </div>
@@ -26,7 +26,7 @@
       <Controls position="bottom-left" />
       <MiniMap v-if="showMinimap" pannable zoomable />
     </VueFlow>
-    <div v-if="!flowNodes.length" class="ivr-flow-empty">还没有带名字的节点</div>
+    <div v-if="!flowNodes.length" class="ivr-flow-empty">{{ t('No named nodes yet') }}</div>
   </div>
 </template>
 
@@ -34,6 +34,7 @@
 // 画布：布局交给 dagre（分层，比手写 BFS 少交叉），交互交给 Vue Flow（缩放/平移/minimap）。
 // 自环不画边（会横穿节点框），改为节点橙色虚线框 + “自环 ×N” 角标，稳定可见。
 import { computed, nextTick, watch } from 'vue';
+import { t } from '@/stores/i18n.js';
 import { Handle, MarkerType, Position, VueFlow, useVueFlow } from '@vue-flow/core';
 import { Controls } from '@vue-flow/controls';
 import { MiniMap } from '@vue-flow/minimap';
@@ -101,11 +102,11 @@ const layout = computed(() => {
       if (c.arg && c.arg === n.name) continue;   // 自环：不画边，走角标
       if (!c.arg) {
         const g = `ghost:empty:${n.name}`;
-        ghosts.set(g, '空目标');
+        ghosts.set(g, t('empty target'));
         pushEdge(n.name, g, 'broken', c.key);
       } else if (!byName.has(c.arg)) {
         const g = `ghost:t:${c.arg}`;
-        ghosts.set(g, `缺失 ${c.arg}`);
+        ghosts.set(g, t('missing ') + c.arg);
         pushEdge(n.name, g, 'broken', c.key);
       } else {
         pushEdge(n.name, c.arg, 'key', c.key);
@@ -113,14 +114,14 @@ const layout = computed(() => {
     }
     if (n.kind !== 1) continue;
     for (const [target, kind, label] of [
-      [n.collect_next_node, 'http', 'HTTP后'],
-      [n.collect_fail_goto, 'fail', '失败'],
+      [n.collect_next_node, 'http', t('after HTTP')],
+      [n.collect_fail_goto, 'fail', t('failure')],
     ]) {
       if (!target || target === n.name) continue;
       if (byName.has(target)) pushEdge(n.name, target, kind, '', label);
       else {
         const g = `ghost:t:${target}`;
-        ghosts.set(g, `缺失 ${target}`);
+        ghosts.set(g, t('missing ') + target);
         pushEdge(n.name, g, 'broken', '', label);
       }
     }
@@ -147,8 +148,8 @@ const layout = computed(() => {
     const stat = props.byNode instanceof Map ? props.byNode.get(n.name) : null;
     const pos = pickPos(n.name, NODE_W, NODE_H, idx++);
     const sub = n.kind === 1
-      ? `收号 ${n.collect_min_digits}~${n.collect_max_digits} 位 · ${finishLabel(n.collect_finish)}`
-      : `菜单 · ${(n.choices || []).length} 键`;
+      ? t('collect') + ` ${n.collect_min_digits}~${n.collect_max_digits} ` + t('digits · ') + finishLabel(n.collect_finish)
+      : t('menu') + ` · ${(n.choices || []).length} ` + t('keys');
     const cls = [
       n.name === props.selectedName ? 'is-selected' : '',
       (selfLoop.get(n.name) || 0) > 0 ? 'is-self' : '',

@@ -25,7 +25,7 @@ const columns = computed(() => [
   { key: 'name', label: t('Name'), type: 'text' },
   { key: 'gateway_name', label: t('Gateway'), type: 'text' },
   { key: 'kind', label: t('Type'), type: 'text' },
-  { key: 'host', label: '主机', type: 'text' },
+  { key: 'host', label: t('Host'), type: 'text' },
   { key: 'port', label: t('Port'), type: 'text' },
   { key: 'enabled', label: t('Status'), type: 'bool' },
 ]);
@@ -43,21 +43,21 @@ const formSchema = computed(() => [
     { value: 'register',    label: t('register (registration type)') },
     { value: 'auth_out',    label: t('auth_out (outbound auth)') },
   ]},
-  { key: 'proto', label: '协议', type: 'select', options: [
+  { key: 'proto', label: t('Protocol'), type: 'select', options: [
     { value: 0, label: t('UDP (0)') }, { value: 1, label: t('TCP (1)') }, { value: 2, label: t('TLS (2)') },
   ]},
-  { key: 'host', label: '主机地址', type: 'text' },
+  { key: 'host', label: t('Host address'), type: 'text' },
   { key: 'port', label: t('Port'), type: 'number', default: 5060 },
-  { key: 'auth_user', label: '鉴权用户名', type: 'text' },
+  { key: 'auth_user', label: t('Auth user'), type: 'text' },
   { key: 'password', label: t('Auth password'), type: 'text', editor: 'password' },
   { key: 'realm', label: t('Realm'), type: 'text' },
-  { key: 'codec_set', label: '可用编码（逗号分隔）', type: 'text',
+  { key: 'codec_set', label: t('Available codecs (comma separated)'), type: 'text',
     default: 'PCMA,PCMU' },
   { key: 'weight', label: t('Weight'), type: 'number', default: 10 },
   { key: 'priority', label: t('Priority'), type: 'number', default: 1 },
   { key: 'max_channels', label: t('Max concurrency (hard ceiling)'), type: 'number', default: 0 },
-  { key: 'per_number_max_channels', label: '单号码最大并发', type: 'number', default: 0 },
-  { key: 'caller_id_pool', label: '号码池（逗号分隔）', type: 'textarea',
+  { key: 'per_number_max_channels', label: t('Max concurrency per number'), type: 'number', default: 0 },
+  { key: 'caller_id_pool', label: t('Number pool (comma separated)'), type: 'textarea',
     placeholder: t('8613800000000,8613800000001,8613800000002') },
   { key: 'enabled', label: t('Enable'), type: 'bool', default: true },
   { key: 'description', label: t('Notes'), type: 'textarea' },
@@ -90,6 +90,16 @@ const formSchema = computed(() => [
   { key: 'custom_headers', label: t('Custom SIP headers (outbound INVITE)'), type: 'textarea', default: '',
     placeholder: t('MyID=${callid}\r\nX-Biz-Caller=${caller}\r\nX-Biz-Callee=${callee}'),
     help: t('Custom SIP header format: one header per line, each ending with \\r\\n. Available variables: ${callid} ${caller} ${callee} ${from_user} ${to_user} ${from_ip} ${to_ip}') },
+  // === 计费配置（每条中继都要计费）：呼入计费账号 ===
+  // 费率组跟着"计费账号"走（accounts.rate_plan_id），中继上不再单独配费率组。
+  { key: 'billing_account', label: t('Inbound billing account'), type: 'async-select', default: '',
+    placeholder: t('Empty = not configured'),
+    help: t('Account charged for inbound calls of this trunk (billing.dir_mode=inbound_too). The rate plan is the one bound to this account; empty = call is not billed') },
+  // 费率：先选账户 → 自动按账户拉费率组（账户默认组排首位）→ 再按组拉明细手动选
+  { key: 'rate_plan_id', label: t('Rate plan (optional)'), type: 'async-select', default: 0, deps: ['billing_account'],
+    help: t('Trunk-level rate plan wins over the account plan; empty = fall back to the account default') },
+  { key: 'rate_entry_id', label: t('Rate entry (optional)'), type: 'async-select', default: 0, deps: ['rate_plan_id'],
+    help: t('Exact prefix / direction / price for this trunk, loaded from the server by the selected account') },
 ]);
 
 // asyncLoaders：动态下拉数据源
@@ -115,6 +125,44 @@ const asyncLoaders = {
     try {
       const r = await API.get('/sip-profiles?limit=500&offset=0');
       return (r.items || []).map(p => ({ value: p.name, label: `${p.name}${p.enabled ? '' : t(' (Disable)')}` }));
+    } catch (e) { return []; }
+  },
+  billing_account: async () => {
+    try {
+      const r = await API.get('/balances?limit=500&offset=0');
+      return (r.items || []).map(a => ({
+        value: a.account_key,
+        label: a.display_name ? `${a.display_name} (${a.account_key})` : a.account_key,
+      }));
+    } catch (e) { return []; }
+  },
+  /* 按所选账户拉费率组：账户绑定的组排首位并标记「账户默认」 */
+  rate_plan_id: async (f) => {
+    try {
+      const [pr, ar] = await Promise.all([
+        API.get('/rate-plans?limit=500&offset=0'),
+        API.get('/balances?limit=500&offset=0'),
+      ]);
+      const acct = (ar.items || []).find(a => a.account_key === (f && f.billing_account));
+      const ap = acct ? Number(acct.rate_plan_id || 0) : 0;
+      return (pr.items || []).map(p => ({
+        value: p.id,
+        label: `${p.name} (#${p.id})` + (p.id === ap ? t(' · account default') : ''),
+        _d: p.id === ap ? 1 : 0,
+      })).sort((a, b) => b._d - a._d);
+    } catch (e) { return []; }
+  },
+  /* 按所选费率组拉明细（前缀 / 方向 / 单价） */
+  rate_entry_id: async (f) => {
+    const pid = f && f.rate_plan_id ? Number(f.rate_plan_id) : 0;
+    if (!pid) return [];
+    try {
+      const r = await API.get(`/rate-plan-entries?plan_id=${pid}&limit=500&offset=0`);
+      return (r.items || []).map(e => ({
+        value: e.id,
+        label: `${e.prefix} · ${e.direction === 2 ? t('Inbound') : (e.direction === 1 ? t('Outbound') : t('Both'))}`
+               + ` · ${(Number(e.unit_price_uc || 0) / 1000000).toFixed(4)} ${t('CNY')}/${e.bill_inc_s}s`,
+      }));
     } catch (e) { return []; }
   },
 };

@@ -510,6 +510,16 @@ struct b2b_call {
     uint8_t dp_matched;
     /* 命中的规则名（可选，仅日志/审计用，CDR threat 诊断时看）。空串=没命中。 */
     char dp_rule_name[64];
+
+    /* === 计费配置（CDR 事件透传，billing 模块唯一来源）===
+     * 呼出：命中规则的 billing_account / rate_plan_id（signaling resolve 填）
+     * 呼入：命中中继的 billing_account / rate_plan_id（inbound trunk 匹配填）
+     * 空串 = 未配置计费（严格口径：呼出 ANSWER 拆线并记审计）。 */
+    char bill_account[64];
+    int64_t bill_rate_plan_id;
+    /* 1 = 账户/费率组来自入中继（呼入计费）；0 = 来自命中规则（呼出计费）。
+     * 决定 billing.dir_mode=outbound_only 时是否跳过该通话。 */
+    uint8_t bill_inbound;
 };
 typedef struct b2b_call b2b_call_t;
 

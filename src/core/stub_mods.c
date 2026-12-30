@@ -300,6 +300,14 @@ static int trunk_json_parse_one(cJSON *obj, trunk_t *tr,
     if (j && cJSON_IsString(j) && j->valuestring[0])
         snprintf(tr->ims_pani_value, sizeof(tr->ims_pani_value), "%s", j->valuestring);
 
+    /* 计费配置（每条中继都要计费）：呼入账户 + 费率组 */
+    j = cJSON_GetObjectItem(obj, "billing_account");
+    if (j && cJSON_IsString(j) && j->valuestring[0])
+        snprintf(tr->billing_account, sizeof(tr->billing_account), "%s", j->valuestring);
+    j = cJSON_GetObjectItem(obj, "rate_plan_id");
+    if (j && cJSON_IsNumber(j) && j->valueint >= 0)
+        tr->rate_plan_id = (int64_t)j->valueint;
+
     return NSBC_OK;
 }
 
@@ -656,6 +664,14 @@ static int dp_json_parse_one(cJSON *obj, dp_rule_t *r, uint32_t rid,
     j = cJSON_GetObjectItem(obj, "originate_call_timeout_s");
     if (j && cJSON_IsNumber(j) && j->valueint >= 0 && j->valueint <= 3600)
         r->originate_call_timeout_s = (uint32_t)j->valueint;
+
+    /* 计费配置（每个呼叫规则都要计费）：呼出账户 + 费率组 */
+    j = cJSON_GetObjectItem(obj, "billing_account");
+    if (j && cJSON_IsString(j) && j->valuestring[0])
+        snprintf(r->billing_account, sizeof(r->billing_account), "%s", j->valuestring);
+    j = cJSON_GetObjectItem(obj, "rate_plan_id");
+    if (j && cJSON_IsNumber(j) && j->valueint >= 0)
+        r->rate_plan_id = (int64_t)j->valueint;
 
     /* §18 新增：可选录音路径模板（空串=系统默认） */
     j = cJSON_GetObjectItem(obj, "rec_path_template");

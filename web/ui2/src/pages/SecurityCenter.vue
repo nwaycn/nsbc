@@ -731,7 +731,7 @@ async function resolveGeo(ip) {
     return;
   }
   if (isPrivateIp(ip)) {
-    const text = '内网/本机';
+    const text = t('private / local');
     geoCache.set(ip, text);
     geoTexts.value = { ...geoTexts.value, [ip]: text };
     return;

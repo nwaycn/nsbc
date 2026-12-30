@@ -77,6 +77,19 @@ typedef struct {
     /* security.c 标记：0=正常 1=恶意攻击（blacklist/ban/scan/brute-force） */
     uint8_t     is_malicious;
     char        threat_reason[32];       /* 恶意原因（如 "blacklist", "authfail", "ratelimit"） */
+
+    /* ---- 计费快照（FR-CDR-01 / P0 第 7b 项）----
+     * END 阶段由 billing 模块填入；重算只允许用
+     *   charge = unit_price_uc × ceil(billsec / billing_unit)
+     * 不得按当前费率重查历史话单。 */
+    char        account_key[64];         /* 计费账户（规则/中继配置） */
+    char        matched_prefix[24];      /* 命中的费率前缀 */
+    int64_t     rate_plan_id;            /* 计费用费率组 */
+    uint8_t     bill_inbound;            /* 1 = 账户来自入中继（呼入计费） */
+    int         billing_unit;            /* 计费步长 6 / 60 */
+    int64_t     unit_price_uc;           /* 每周期单价 */
+    int         cycles;                  /* 计费周期数 */
+    int64_t     charge_uc;               /* 本次话单费用 */
 } cdr_event_t;
 
 /* cdr_event_t → JSON（malloc 字符串，调用方 free）。

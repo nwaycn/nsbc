@@ -128,25 +128,28 @@ const validOk = ref(false);
 const validating = ref(false);
 const setting = ref(false);
 
-/* Enum key → dropdown options map (kept in sync with src/core/cfg_schema.c enum lists) */
-const ENUM_OPTIONS = {
+/* Enum key → dropdown options map (kept in sync with src/core/cfg_schema.c enum lists)
+   label 在函数内求值：模块级常量会把语言固化成初始值。 */
+function enumOptionsMap() {
+  return {
   'recording.format': [
-    { value: 'wav',  label: 'WAV PCM (原生, 无依赖)' },
-    { value: 'mp3',  label: 'MP3 (libmp3lame, 通用播放器兼容)' },
-    { value: 'opus', label: 'Opus (OGG Opus, 省存储, 专利无关)' },
-    { value: 'mp4',  label: 'MP4 AAC (AAC 音频轨, .mp4 容器, 可被 <audio> 直接播放)' },
+    { value: 'wav',  label: 'WAV PCM ' + t('(native, no dependencies)') },
+    { value: 'mp3',  label: 'MP3 ' + t('(libmp3lame, works in any player)') },
+    { value: 'opus', label: 'Opus ' + t('(OGG Opus, small size, patent-free)') },
+    { value: 'mp4',  label: 'MP4 AAC ' + t('(AAC audio track, .mp4 container, plays directly in <audio>)') },
   ],
   'recording.mode': [
-    { value: 'single',  label: '单声道 (mix 两路 PCM)' },
-    { value: 'mixed',   label: '混合单声道 (两路叠加)' },
-    { value: 'separate', label: '双声道 (L=A路, R=B路)' },
+    { value: 'single',  label: t('mono (the two PCM legs are mixed)') },
+    { value: 'mixed',   label: t('mixed mono (the two legs are summed)') },
+    { value: 'separate', label: t('stereo (L=leg A, R=leg B)') },
   ],
   'force_register_ok': [
-    { value: '0', label: '0 — 启用 digest auth + security fence' },
-    { value: '1', label: '1 — 跳过 auth (IAD/国产 SIP 设备必选)' },
+    { value: '0', label: '0 — ' + t('enable digest auth + security fence') },
+    { value: '1', label: '1 — ' + t('skip auth (required for IAD / domestic SIP devices)') },
   ],
-};
-const enumOptions = computed(() => ENUM_OPTIONS[editKey.value] || null);
+  };
+}
+const enumOptions = computed(() => enumOptionsMap()[editKey.value] || null);
 
 const load = async () => {
   loading.value = true;

@@ -23,7 +23,7 @@
       <Controls position="bottom-left" />
       <MiniMap v-if="showMinimap" pannable zoomable />
     </VueFlow>
-    <div v-if="!flowNodes.length" class="fc-empty">{{ emptyText }}</div>
+    <div v-if="!flowNodes.length" class="fc-empty">{{ emptyText || t('No data') }}</div>
   </div>
 </template>
 
@@ -38,6 +38,7 @@ import '@vue-flow/core/dist/theme-default.css';
 import '@vue-flow/controls/dist/style.css';
 import '@vue-flow/minimap/dist/style.css';
 import { useTheme } from '@/stores/theme.js';
+import { t } from '@/stores/i18n.js';
 
 /* dagre 是 CJS 包：不同打包器下默认导出形态不一致，兜一层 */
 const dagre = (dagreNS && dagreNS.graphlib) ? dagreNS : (dagreNS.default || dagreNS);
@@ -56,7 +57,7 @@ const props = defineProps({
   nodeWidth: { type: Number, default: 176 },
   nodeHeight: { type: Number, default: 58 },
   showMinimap: { type: Boolean, default: true },
-  emptyText: { type: String, default: '暂无数据' },
+  emptyText: { type: String, default: '' },
   // 数据源切换（如 profile 切换）时强制重新适配视口
   layoutKey: { type: [String, Number], default: '' },
 });

@@ -4,12 +4,12 @@
     <div class="flex items-center gap-2 mb-2">
       <span class="ui-page-icon" style="width:28px;height:28px;border-radius:8px"><i class="fa-solid fa-server"></i></span>
       <div class="min-w-0">
-        <div class="text-sm font-semibold text-[var(--ink)]">HA 拓扑</div>
-        <div class="text-xs text-[var(--ink-4)]">心跳仲裁 · 状态复制 · BFD 亚秒探测</div>
+        <div class="text-sm font-semibold text-[var(--ink)]">{{ t('HA topology') }}</div>
+        <div class="text-xs text-[var(--ink-4)]">{{ t('Heartbeat arbitration · state replication · BFD sub-second probing') }}</div>
       </div>
       <div class="ml-auto flex items-center gap-3 text-[11px] text-[var(--ink-4)]">
-        <span><i class="fa-solid fa-minus text-[#E0A500] mr-1"></i>心跳</span>
-        <span><i class="fa-solid fa-minus text-[#8B5CF6] mr-1"></i>复制</span>
+        <span><i class="fa-solid fa-minus text-[#E0A500] mr-1"></i>{{ t('Heartbeat') }}</span>
+        <span><i class="fa-solid fa-minus text-[#8B5CF6] mr-1"></i>{{ t('Replication') }}</span>
         <span><i class="fa-solid fa-minus text-[#0EA5E9] mr-1"></i>BFD</span>
       </div>
     </div>
@@ -18,12 +18,13 @@
       :node-width="196" :node-height="64"
       :show-minimap="rows.length > 2"
       :layout-key="rows.length"
-      empty-text="还没有 HA 组" />
+      :empty-text="t('No HA group yet')" />
   </div>
 </template>
 
 <script setup>
 import { computed } from 'vue';
+import { t } from '@/stores/i18n.js';
 import FlowCanvas from './FlowCanvas.vue';
 
 const props = defineProps({
@@ -47,18 +48,18 @@ const nodes = computed(() => {
     out.push({
       id: gid,
       label: r.name || ('HA-' + r.id),
-      sub: `优先级 ${r.priority ?? 100} · ${r.state || '未知'}`,
+      sub: t('priority ') + (r.priority ?? 100) + ' · ' + (r.state || t('unknown')),
       tone: stateTone(r.state),
       badges: [
-        { text: r.enabled ? '启用' : '停用', tone: r.enabled ? 'success' : 'muted' },
-        ...(replica ? [{ text: '复制', tone: 'accent' }] : []),
+        { text: r.enabled ? t('Enabled') : t('Disabled'), tone: r.enabled ? 'success' : 'muted' },
+        ...(replica ? [{ text: t('Replication'), tone: 'accent' }] : []),
         ...(bfd ? [{ text: 'BFD', tone: 'accent' }] : []),
       ],
     });
     out.push({
       id: pid,
-      label: r.peer || '自动发现',
-      sub: r.peer ? '对端 nsbcd' : 'UDP broadcast discover',
+      label: r.peer || t('auto discovery'),
+      sub: r.peer ? t('peer nsbcd') : 'UDP broadcast discover',
       tone: r.enabled ? 'default' : 'muted',
       badges: [{ text: 'peer', tone: 'muted' }],
     });
@@ -72,10 +73,10 @@ const edges = computed(() => {
     const gid = 'g' + r.id;
     const pid = 'p' + r.id;
     out.push({ id: `hb-${r.id}`, source: gid, target: pid, kind: 'warning',
-      label: `心跳 ${r.heartbeat_ms ?? 500}ms` });
+      label: t('Heartbeat ') + (r.heartbeat_ms ?? 500) + 'ms' });
     if (r.replica_enabled) {
       out.push({ id: `rp-${r.id}`, source: gid, target: pid, kind: 'purple',
-        label: `复制 :${r.replica_port ?? 5071}` });
+        label: t('Replication ') + `:${r.replica_port ?? 5071}` });
     }
     if (r.bfd_enabled) {
       out.push({ id: `bfd-${r.id}`, source: gid, target: pid, kind: 'info',

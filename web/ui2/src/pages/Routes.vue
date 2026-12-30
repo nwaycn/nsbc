@@ -20,14 +20,14 @@ import { t } from '@/stores/i18n.js';
 // 即旧 UI 输入 #/routes 就能打开。ui2 补上同名路由保持行为等价，
 // 同样不进菜单。
 const entity = computed(() => ({
-  label: '路由组',            // 旧版硬编码中文（未走 t()），照搬
+  label: t('Route groups'),
   icon: 'fa-solid fa-route',
 }));
 
 // 列
 const columns = computed(() => [
   { key: 'name', label: t('Name'), type: 'text' },
-  { key: 'strategy', label: '策略', type: 'text' },   // 旧版硬编码中文，照搬
+  { key: 'strategy', label: t('Strategy'), type: 'text' },
   { key: 'enabled', label: t('Status'), type: 'bool' },
 ]);
 

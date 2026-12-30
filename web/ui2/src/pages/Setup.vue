@@ -20,7 +20,7 @@
         <!-- 仅在服务端显式设置 NSBC_SETUP_LOOPBACK_ONLY=1 时才会出现（默认允许远程初始化） -->
         <p v-if="setupBlocked"
            class="text-[11px] leading-relaxed text-amber-700 bg-amber-50 border border-amber-200 rounded py-2 px-3">
-          服务端设置了 NSBC_SETUP_LOOPBACK_ONLY=1，只允许本机发起初始化。请移除该环境变量后重启 nsbc-web，或在运维机上用 SSH 端口转发访问。
+          {{ t('The server sets NSBC_SETUP_LOOPBACK_ONLY=1, so initialisation is only allowed from this machine. Remove that environment variable and restart nsbc-web, or access it through an SSH port forward from an admin host.') }}
         </p>
 
         <div class="flex items-center gap-3">

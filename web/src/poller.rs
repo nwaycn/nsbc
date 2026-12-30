@@ -79,6 +79,8 @@ where
                             c.b_peer_ip,
                             c.is_malicious as u8,
                             c.threat_reason,
+                            /* billing snapshot not carried by cdr.recent text line */
+                            None, None, None, None, None, None, None,
                         );
                     }
                 }

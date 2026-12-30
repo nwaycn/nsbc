@@ -112,7 +112,6 @@ const menuGroups = computed(() => ([
     title: t('Sidebar: Billing & Media'),
     items: [
       { path: '/billing',      label: t('Billing'), icon: 'fa-solid fa-chart-line' },
-      { path: '/rates',        label: t('Rates'), icon: 'fa-solid fa-coins' },
       { path: '/balances',     label: t('Balances'), icon: 'fa-solid fa-wallet' },
       { path: '/transcode',    label: t('MediaSession'), icon: 'fa-solid fa-microphone' },
       { path: '/codecs',       label: t('Codec Registry'), icon: 'fa-solid fa-code' },

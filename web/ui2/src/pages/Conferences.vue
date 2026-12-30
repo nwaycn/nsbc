@@ -191,18 +191,18 @@ const columns = computed(() => [
 const formSchema = computed(() => [
   // tenant_id / name 是房间身份（会议 URL = <name>@<profile>），创建后不可改
   { key: 'tenant_id', label: t('Tenant'), type: 'async-select', omitOnUpdate: true,
-    help: t('Owner tenant (the SIP realm sent to core)'), section: '基础' },
+    help: t('Owner tenant (the SIP realm sent to core)'), section: t('Basics') },
   { key: 'name', label: t('Room name'), type: 'text', omitOnUpdate: true,
-    help: t('Letters/digits/_/- only, max 32; the room URL is <name>@<profile>'), section: '基础' },
+    help: t('Letters/digits/_/- only, max 32; the room URL is <name>@<profile>'), section: t('Basics') },
   { key: 'profile', label: 'Profile', type: 'text', default: 'default',
-    help: t('Conference profile name (default: default)'), section: '基础' },
+    help: t('Conference profile name (default: default)'), section: t('Basics') },
   { key: 'max_members', type: 'hidden', default: 32 },
   { key: 'pin', label: t('Join PIN'), type: 'text', default: '',
-    help: t('Empty = join without PIN'), half: true, section: '鉴权' },
+    help: t('Empty = join without PIN'), half: true, section: t('Authentication') },
   { key: 'mod_pin', label: t('Moderator PIN'), type: 'text', default: '',
-    help: t('Empty = no moderator PIN'), half: true, section: '鉴权' },
+    help: t('Empty = no moderator PIN'), half: true, section: t('Authentication') },
   { key: 'audio_codecs', label: t('Audio codecs'), type: 'text', default: 'PCMA,PCMU',
-    help: t('Comma separated codec preference'), section: '媒体' },
+    help: t('Comma separated codec preference'), section: t('Media') },
   // 以下字段由 ConfRoomEditor 渲染（hidden:true = 跳过 CrudTable 通用渲染，但 form 会初始化、save 会提交）
   { key: 'enabled', hidden: true, default: true },
   { key: 'display_name', hidden: true, default: '' },
@@ -478,7 +478,7 @@ async function createRule() {
     // 后端 DialplanRuleCreate：enabled 是 bool，app_chain 是 JSON 文本（TEXT 列）
     const payload = {
       tenant_id: room.tenant_id || API.tenantId(),
-      name: '会议' + room.name + '直入',
+      name: t('Conference ') + room.name + t(' direct in'),
       profile_name: profile,
       src_ip_cidr: '0.0.0.0/0',
       // C 侧 dp_parse_match：'=' 前缀 = 精确匹配（裸 "exact xxx" 会被当成数字通配，永不命中）
@@ -499,7 +499,7 @@ async function createRule() {
       action_json: '{}',
       app_chain: '[]',
       enabled: true,
-      description: '自动生成：拨 ' + room.name + ' 即入会',
+      description: t('Auto-generated: dialing ') + room.name + t(' joins the room'),
     };
     await API.post('/dialplan-rules', payload);
     ruleOpen.value = false;

@@ -3,7 +3,7 @@
     <div class="ui-page-head">
       <span class="ui-page-icon"><i class="fa-solid fa-robot"></i></span><h2 class="ui-page-title">{{ t('AI Backends') }}</h2>
       <div class="flex items-center gap-2">
-        <el-input v-model="keyword" size="small" placeholder="搜索 name / provider..." clearable style="width:220px"
+        <el-input v-model="keyword" size="small" :placeholder="t('Search name / provider...')" clearable style="width:220px"
           @keyup.enter="load"></el-input>
         <el-button type="primary" size="small" @click="openCreate">
           <el-icon><Plus /></el-icon>{{ t('New') }}
@@ -29,13 +29,13 @@
       <el-table-column prop="tts_provider" :label="t('TTS')" width="100" align="center">
         <template #default="{ row }"><el-tag size="small" type="warning" effect="plain">{{ row.tts_provider }}</el-tag></template>
       </el-table-column>
-      <el-table-column prop="transfer_dest" label="转人工" width="100" align="center">
+      <el-table-column prop="transfer_dest" :label="t('Transfer to agent')" width="100" align="center">
         <template #default="{ row }">
           <span v-if="row.transfer_dest" class="text-sm font-mono text-amber-600">{{ row.transfer_dest }}</span>
           <span v-else class="text-slate-400 text-xs">—</span>
         </template>
       </el-table-column>
-      <el-table-column prop="barge_in" label="打断" width="70" align="center">
+      <el-table-column prop="barge_in" :label="t('Barge-in')" width="70" align="center">
         <template #default="{ row }">
           <span v-if="row.barge_in" class="text-green-600 font-bold">✓</span>
           <span v-else class="text-slate-300">—</span>
@@ -66,17 +66,17 @@
       <el-form tag="div" :model="form" label-position="top">
         <el-tabs v-model="activeTab">
           <!-- Tab 1: 基本 -->
-          <el-tab-pane label="基本信息" name="basic">
+          <el-tab-pane :label="t('Basic info')" name="basic">
             <div class="grid grid-cols-2 gap-4">
               <el-form-item :label="t('Name')" required>
-                <el-input v-model="form.name" placeholder="例：default / doubao-cn / mock-test"></el-input>
+                <el-input v-model="form.name" :placeholder="t('e.g. default / doubao-cn / mock-test')"></el-input>
               </el-form-item>
               <el-form-item :label="t('Enable')">
                 <el-switch v-model="form.enabled" :active-text="t('ON')" :inactive-text="t('OFF')"></el-switch>
               </el-form-item>
             </div>
             <el-form-item :label="t('Description')">
-              <el-input v-model="form.description" type="textarea" :rows="2" placeholder="可选"></el-input>
+              <el-input v-model="form.description" type="textarea" :rows="2" :placeholder="t('Optional')"></el-input>
             </el-form-item>
           </el-tab-pane>
 
@@ -95,10 +95,10 @@
                   <el-option value="ws" :label="t('WS (WebSocket)')"></el-option>
                 </el-select>
               </el-form-item>
-              <el-form-item label="TLS 证书校验">
+              <el-form-item :label="t('TLS certificate verification')">
                 <el-switch v-model="form.insecure"
-                  active-text="跳过校验" inactive-text="严格校验"></el-switch>
-                <div class="text-xs text-slate-400 mt-1">内网自签证书建议打开跳过</div>
+                  :active-text="t('Skip verification')" :inactive-text="t('Strict verification')"></el-switch>
+                <div class="text-xs text-slate-400 mt-1">{{ t('For self-signed certificates on the intranet it is best to skip verification') }}</div>
               </el-form-item>
             </div>
             <el-form-item :label="t('API Token')">
@@ -107,16 +107,16 @@
           </el-tab-pane>
 
           <!-- Tab 3: LLM -->
-          <el-tab-pane label="LLM 大模型" name="llm">
+          <el-tab-pane :label="t('LLM')" name="llm">
             <div class="grid grid-cols-2 gap-4">
               <el-form-item :label="t('LLM Provider')">
                 <el-select v-model="form.llm_provider" style="width:100%">
                   <el-option value="mock" :label="t('mock (built-in echo, for development)')"></el-option>
                   <el-option value="openai" :label="t('OpenAI / compatible (gpt-4o-mini and similar)')"></el-option>
-                  <el-option value="doubao" label="豆包 / 火山方舟"></el-option>
+                  <el-option value="doubao" :label="t('Doubao / Volcano Ark')"></el-option>
                   <el-option value="ollama" :label="t('Ollama (self-hosted)')"></el-option>
                   <el-option value="bridge" :label="t('MiniCPM-o bridge (llama.cpp-omni)')"></el-option>
-                  <el-option value="qwen" label="通义千问"></el-option>
+                  <el-option value="qwen" :label="t('Qwen')"></el-option>
                 </el-select>
               </el-form-item>
               <el-form-item :label="t('Model')">
@@ -133,24 +133,24 @@
           </el-tab-pane>
 
           <!-- Tab 4: ASR -->
-          <el-tab-pane label="ASR 语音识别" name="asr">
+          <el-tab-pane :label="t('ASR')" name="asr">
             <div class="grid grid-cols-2 gap-4">
               <el-form-item :label="t('ASR Provider')">
                 <el-select v-model="form.asr_provider" style="width:100%">
                   <el-option value="nway" :label="t('nway (built into NSBC, via Event Client)')"></el-option>
                   <el-option value="whisper" :label="t('Whisper / faster-whisper')"></el-option>
-                  <el-option value="aliyun" label="阿里云智能语音"></el-option>
-                  <el-option value="tencent" label="腾讯云 ASR"></el-option>
+                  <el-option value="aliyun" :label="t('Alibaba Cloud Intelligent Speech')"></el-option>
+                  <el-option value="tencent" :label="t('Tencent Cloud ASR')"></el-option>
                 </el-select>
               </el-form-item>
-              <el-form-item label="ASR 地址">
+              <el-form-item :label="t('ASR address')">
                 <el-input v-model="form.asr_addr" :placeholder="t('127.0.0.1:8089')"></el-input>
               </el-form-item>
             </div>
           </el-tab-pane>
 
           <!-- Tab 5: TTS -->
-          <el-tab-pane label="TTS 语音合成" name="tts">
+          <el-tab-pane :label="t('TTS')" name="tts">
             <div class="grid grid-cols-2 gap-4">
               <el-form-item :label="t('TTS Provider')">
                 <el-select v-model="form.tts_provider" style="width:100%">
@@ -160,42 +160,42 @@
                   <el-option value="tencent" :label="t('Tencent Cloud TTS')"></el-option>
                 </el-select>
               </el-form-item>
-              <el-form-item label="TTS 地址">
+              <el-form-item :label="t('TTS address')">
                 <el-input v-model="form.tts_addr" :placeholder="t('127.0.0.1:8090')"></el-input>
               </el-form-item>
             </div>
           </el-tab-pane>
 
           <!-- Tab 6: 呼叫控制 -->
-          <el-tab-pane label="呼叫控制" name="call">
+          <el-tab-pane :label="t('Call control')" name="call">
             <div class="grid grid-cols-2 gap-4">
-              <el-form-item label="转人工目标">
+              <el-form-item :label="t('Transfer target')">
                 <div class="flex gap-2 w-full">
                   <el-select v-model="transferKind" style="width:130px" @change="onTransferKindChange">
-                    <el-option value="ext" label="分机号"></el-option>
-                    <el-option value="queue" label="分机队列"></el-option>
+                    <el-option value="ext" :label="t('Extension')"></el-option>
+                    <el-option value="queue" :label="t('Extension queue')"></el-option>
                     <el-option value="uri" label="SIP URI"></el-option>
                   </el-select>
                   <el-select v-if="transferKind === 'queue'" v-model="form.transfer_dest"
                     filterable allow-create default-first-option style="flex:1"
-                    placeholder="选择队列（queue:<name>）">
+                    :placeholder="t('Select a queue (queue:<name>)')">
                     <el-option v-for="o in queueOptions" :key="o.value" :value="o.value" :label="o.label"></el-option>
                     <template #empty>
                       <div class="p-3 text-xs text-slate-400">
-                        暂无启用的分机队列，请先在「分机队列」页面创建并启用。
+                        {{ t('No enabled extension queue yet, create and enable one on the Extension Queues page first.') }}
                       </div>
                     </template>
                   </el-select>
                   <el-input v-else v-model="form.transfer_dest" style="flex:1"
-                    :placeholder="transferKind === 'uri' ? t('sip:1007@example.com') : '例：1007 或 extension:1007'"></el-input>
+                    :placeholder="transferKind === 'uri' ? t('sip:1007@example.com') : t('e.g. 1007 or extension:1007')"></el-input>
                 </div>
                 <div class="text-xs text-slate-400 mt-1">
-                  <b>分机号</b>：转给单个分机（1007 / <code>extension:1007</code>）；<br>
-                  <b>分机队列</b>：按队列策略选一个当前可振铃成员后转接（直接转给该座席，不排队等待）；<br>
-                  <b>SIP URI</b>：完整 URI 原样透传。<code>trunk:</code> / <code>gateway:</code> / <code>ivr:</code> 暂不支持。
+                  <b>{{ t('Extension') }}</b>: {{ t('transfer to a single extension') }} (1007 / <code>extension:1007</code>);<br>
+                  <b>{{ t('Extension queue') }}</b>: {{ t('pick one currently ringable member by the queue strategy and transfer to that agent directly, without queueing') }};<br>
+                  <b>SIP URI</b>: {{ t('the full URI is passed through as is.') }} <code>trunk:</code> / <code>gateway:</code> / <code>ivr:</code> {{ t('are not supported yet.') }}
                 </div>
               </el-form-item>
-              <el-form-item label="VAD 静音阈值">
+              <el-form-item :label="t('VAD silence threshold')">
                 <el-select v-model="form.vad_threshold" style="width:100%" clearable>
                   <el-option value="low" :label="t('low (most sensitive — soft speech triggers AI)')"></el-option>
                   <el-option value="default" :label="t('default (balanced)')"></el-option>
@@ -205,10 +205,10 @@
             </div>
             <div class="grid grid-cols-2 gap-4">
               <el-form-item :label="t('Barge-in (interrupt speech)')">
-                <el-switch v-model="form.barge_in" active-text="允许" inactive-text="禁止"></el-switch>
-                <div class="text-xs text-slate-400 mt-1">用户开始说话时立即停止 LLM 正在播的 TTS</div>
+                <el-switch v-model="form.barge_in" :active-text="t('Allow')" :inactive-text="t('Forbid')"></el-switch>
+                <div class="text-xs text-slate-400 mt-1">{{ t('Stop the TTS the LLM is playing as soon as the user starts talking') }}</div>
               </el-form-item>
-              <el-form-item label="录音保存目录">
+              <el-form-item :label="t('Recording storage directory')">
                 <el-input v-model="form.record_dir" :placeholder="t('/var/lib/nsbc/ai-records')"></el-input>
               </el-form-item>
             </div>
@@ -271,7 +271,7 @@ async function fetchQueueOptions() {
     queueOptions.value = enabled.map(q => {
       let n = 0;
       try { n = (JSON.parse(q.members_json || '[]') || []).length; } catch (e) { n = 0; }
-      return { value: 'queue:' + q.name, label: `队列 ${q.name}（${n} 成员）` };
+      return { value: 'queue:' + q.name, label: t('Queue ') + q.name + ' (' + n + t(' member(s))') };
     });
   } catch (e) { /* 静默——/queues 503 时后端还没配 DB */ }
 }

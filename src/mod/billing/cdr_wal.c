@@ -431,10 +431,27 @@ int cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev)
     w->batch.count++;
     w->batch.dirty = 1;
 
-    wal_batch_flush_locked(w);
+    /* 只在攒满一批时落盘；调用方（billing_persist_batch）在一批末尾显式调
+     * cdr_wal_flush()，把 n 条话单合并成一次 fsync —— 原来这里无条件 flush，
+     * 等于把 WAL_BATCH_MAX 批处理完全关掉：每个 CDR 一次 fflush+fsync
+     * （机械盘 5~10ms/条），高话务下 flush worker 直接被打满、ring 溢出丢话单。*/
+    if (w->batch.count >= WAL_BATCH_MAX)
+        wal_batch_flush_locked(w);
 
     pthread_mutex_unlock(&w->lock);
     return NSBC_OK;
+}
+
+/* 显式落盘（一批 CDR append 完调一次）。SQLite 后端每条 INSERT 已提交，
+ * 这里 count==0 直接返回 OK。*/
+int cdr_wal_flush(cdr_wal_t *w)
+{
+    int rc;
+    if (!w) return NSBC_INVAL;
+    pthread_mutex_lock(&w->lock);
+    rc = wal_batch_flush_locked(w);
+    pthread_mutex_unlock(&w->lock);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */

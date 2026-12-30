@@ -19,6 +19,7 @@
 #include "cdr_event.h"
 #include "log.h"
 #include <time.h>
+#include <string.h>
 #include "metric_reg.h"
 #include "module.h"
 #include "nsbc_atomic.h"
@@ -70,7 +71,13 @@ static int billing_persist_batch(void *ud, const cdr_event_t *ev, int n)
             }
         }
         if (wal_ok) {
-            /* 本批全落 WAL → 返回 OK（不再走 spool）*/
+            /* 本批全落 WAL → 一次性 fsync 后返回 OK（不再走 spool）。
+             * 批内 N 条只付一次同步 IO：cdr_wal_append 只进内存批。*/
+            int frc = cdr_wal_flush(g_wal);
+            if (frc != NSBC_OK) {
+                log_err("billing", "cdr_wal flush rc=%d after batch n=%d", frc, n);
+                return NSBC_ERR;
+            }
             return NSBC_OK;
         }
         /* WAL 也挂了 → 返回错误让 cdr_sink_flush 降级 spool */
@@ -104,24 +111,23 @@ static int billing_wal_replay_cb(void *ud, const char *json, size_t len)
  *   END    → calc_stair_charge 算实际费用 → bill_settle（多退少补）
  *   账户 key 推导：出向=分机付费，入向=中继付费，域内=主叫付费。*/
 
-/* ---- account key 推导 ----
- * 格式: "tenant:<tid>:extension:<num>" 或 "tenant:<tid>:trunk:<name>" */
-static void billing_make_key(const cdr_event_t *ev, char *out, size_t out_sz)
+/* ---- 计费账户与方向 ----
+ * 账户不再按主被叫临时推导，而是配置驱动（正式上线口径）：
+ *   呼出 → 命中 dialplan 规则的 billing_account + rate_plan_id（b2bua 已填进 ev）
+ *   呼入 → 入中继的 billing_account + rate_plan_id（billing.dir_mode=inbound_too 时生效）
+ *
+ * 注意：CDR 的 dir 只是"originate/INVITE"来源标记，并不等价于计费方向；
+ * 计费方向由 ev->bill_inbound 区分（1=入中继账户）。 */
+static int billing_dir_billable(billing_t *bl, const cdr_event_t *ev, int *strict)
 {
-    const char *tid = (ev->tenant[0] == '\0') ? "1" : ev->tenant;
-    const char *what, *who;
-    switch (ev->dir) {
-    case CDR_DIR_OUTBOUND:
-        what = "extension"; who = ev->from; break;
-    case CDR_DIR_INBOUND:
-        what = "trunk";
-        who = (ev->trunk[0] != '\0') ? ev->trunk : ev->to;
-        break;
-    case CDR_DIR_INTERNAL:
-    default:
-        what = "extension"; who = ev->from; break;
+    /* 呼入计费默认关闭：outbound_only 下入中继账户不参与账单 */
+    if (ev->bill_inbound && bl != NULL && !bill_is_inbound_enabled(bl)) {
+        *strict = 0;
+        return 0;
     }
-    snprintf(out, out_sz, "tenant:%s:%s:%s", tid, what, who);
+    /* originate 外呼未配置计费 = 严格拒绝；INVITE 来源已在 pre-auth 阶段按配置拦截 */
+    *strict = (ev->dir == CDR_DIR_OUTBOUND) ? 1 : 0;
+    return 1;
 }
 
 /* ---- 当前时间 HH:MM ---- */
@@ -133,136 +139,217 @@ static void billing_now_hhmm(char *buf, size_t sz)
     snprintf(buf, sz, "%02d:%02d", tm.tm_hour, tm.tm_min);
 }
 
+/* CDR 计费快照填充（重算依据，固定为 unit_price_uc × ceil(billsec/billing_unit)） */
+static void billing_fill_snapshot(cdr_event_t *out, const rate_quote_t *q)
+{
+    snprintf(out->matched_prefix, sizeof(out->matched_prefix), "%s", q->prefix);
+    out->billing_unit  = q->bill_inc_s;
+    out->unit_price_uc = q->unit_price_uc;
+    out->cycles        = q->cycles;
+    out->charge_uc     = q->charge_uc;
+    /* 保留配置的费率组（匹配到全局兜底时 quote.rate_plan_id=0，不要覆盖审计值） */
+    if (q->rate_plan_id != 0)
+        out->rate_plan_id = q->rate_plan_id;
+}
+
+/* 未配置计费 / 费率未命中：严格口径拆线（呼出 ANSWER 阶段），记审计告警。 */
+static void billing_kill_unconfigured(const cdr_event_t *ev, const char *why)
+{
+    llog(LOG_ERR, "billing",
+         "UNCONFIGURED BILLING (%s) call_id=%s dir=%d acct=%s → terminate",
+         why, ev->call_id, (int)ev->dir,
+         ev->account_key[0] ? ev->account_key : "-");
+    if (g_ctx && g_ctx->b2b)
+        (void)b2b_terminate_callid((b2b_core_t *)g_ctx->b2b,
+                                   ev->call_id, strlen(ev->call_id), 41);
+}
+
 static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
 {
     cdr_sink_t *sink = (cdr_sink_t *)ud;
+    billing_t *bl;
+    cdr_event_t out;
+    rate_quote_t quote;
+    int enabled = 0;
+    int strict = 0;
+    int billable = 1;
+    int settled = 0;
+    int64_t tr_id = 0;
+    uint32_t bill_sec_used = 0;   /* END 阶段重算的真实通话时长（CDR 与账本共用）*/
+
     if (!sink || !ev) return;
-    cdr_sink_emit(sink, ev);  /* 原有 CDR 落库 —— 始终先做 */
 
-    /* Phase 2: billing.enabled 开关 —— 关闭时跳过所有 reserve/settle/pre-auth */
-    billing_t *bl = B();
-    if (!bl || !bill_is_enabled(bl)) return;
-
-    char acct_key[128];
-    billing_make_key(ev, acct_key, sizeof(acct_key));
+    out = *ev;                 /* END 阶段补计费快照后再落库 */
+    memset(&quote, 0, sizeof(quote));
+    bl = B();
+    if (bl != NULL) {
+        enabled = bill_is_enabled(bl);
+        billable = billing_dir_billable(bl, ev, &strict);
+        if (ev->trunk[0])
+            tr_id = billing_lookup_trunk_id(bl, ev->trunk);
+    }
 
     switch (ev->phase) {
 
-    /* ---- ANSWER: 接通 → reserve ----
-     * 查费率（阶梯），按保守金额预占。失败不阻断通话（pre-paid 可以在 INVITE 入口拦截，
-     * 这里是 post-hoc，只记日志）。*/
+    /* ---- ANSWER: 接通 → 原子预占（账户/费率组来自命中规则或入中继）---- */
     case CDR_PHASE_ANSWER: {
-        if (!ev->to[0]) break;
         rate_entry_t tiers[8];
         int n_tiers = 0;
         char hhmm[8];
-        billing_now_hhmm(hhmm, sizeof(hhmm));
+        int rc;
 
-        /* Phase 1.5 L1: trunk_name → trunk_id（没映射时传 0 表示"不限"兜底）*/
-        int64_t tr_id = 0;
-        if (ev->trunk[0] && bl)
-            tr_id = billing_lookup_trunk_id(bl, ev->trunk);
+        if (!bl || !billable) break;
+        if (!ev->to[0]) break;
+        if (!enabled) break;   /* 维护窗口：不预占，END 仍写 CDR 快照 */
 
-        int rc = rate_lookup_stair(bl, ev->to, tr_id, hhmm, NULL,
-                                   tiers, &n_tiers, 8);
-        if (rc != NSBC_OK || n_tiers == 0) {
-            log_warn("billing", "ANSWER %s rate_lookup_stair rc=%d — no reserve",
-                     ev->call_id, rc);
+        if (ev->account_key[0] == '\0') {
+            /* 未配置计费账户：呼出严格拒绝（ANSWER 阶段拆线） */
+            if (strict) billing_kill_unconfigured(ev, "no billing account");
             break;
         }
 
-        /* 保守 reserve = 第一阶梯 max(min_bill_s, 120秒) 的费率 + 接通费 × 2 */
+        billing_now_hhmm(hhmm, sizeof(hhmm));
+        /* 费率组优先级：规则 / 中继上显式配置的 rate_plan_id 优先，
+         * 未配置（0）才回落到账户绑定的费率组。这样同一账户可以按规则/中继
+         * 用不同的费率组，冲突时以"规则优先、账户兜底"。 */
+        int64_t plan = ev->rate_plan_id;
+        if (plan <= 0) plan = bill_account_plan(bl, ev->account_key);
+        /* 计费方向：1 = 呼出（分机/内部发起），2 = 呼入（入中继进来） */
+        int dir = ev->bill_inbound ? 2 : 1;
+        rc = rate_lookup_stair(bl, ev->to, tr_id, plan, hhmm, NULL,
+                               tiers, &n_tiers, 8, dir);
+        if (rc != NSBC_OK || n_tiers == 0) {
+            log_warn("billing", "ANSWER %s no rate match plan=%lld — terminate",
+                     ev->call_id, (long long)plan);
+            if (strict) billing_kill_unconfigured(ev, "no rate matched");
+            break;
+        }
+
+        /* 保守 reserve = max(min_bill_s, 120秒) 的费用 × 2 + 接通费 */
         uint32_t reserve_sec = (uint32_t)tiers[0].min_bill_s;
         if (reserve_sec < 120) reserve_sec = 120;
         int64_t reserve = calc_stair_charge(tiers, n_tiers, reserve_sec);
         if (reserve < 0) reserve = 0;
-        /* 再保守一点：× 2 + 接通费 */
         reserve = reserve * 2 + tiers[0].connect_fee_uc;
+        if (reserve < 0) reserve = 0;
 
         uint64_t resv_id = 0;
-        rc = bill_reserve(bl, acct_key, reserve, ev->call_id, &resv_id);
+        rc = bill_reserve(bl, ev->account_key, reserve, ev->call_id, &resv_id);
         if (rc == NSBC_OK) {
-            /* Phase 2 L4: 成功后补填 called/trunk_id —— tick reserve bump 精确费率查找需要 */
-            bill_resv_fill(bl, resv_id, ev->to, tr_id);
-
-            log_info("billing", "ANSWER %s reserved=%lld uc acct=%s resv_id=%llu",
-                     ev->call_id, (long long)reserve, acct_key, (unsigned long long)resv_id);
+            /* 锁存费率快照：tick / END / CDR / billing_settle 全读这份 */
+            (void)bill_resv_snapshot(bl, resv_id, ev->to, tr_id,
+                                     ev->start_ms, tiers, n_tiers);
+            log_info("billing", "ANSWER %s reserved=%lld uc acct=%s plan=%lld resv_id=%llu",
+                     ev->call_id, (long long)reserve, ev->account_key,
+                     (long long)plan, (unsigned long long)resv_id);
+        } else if (rc == NSBC_PERM_DENIED) {
+            log_warn("billing", "ANSWER %s reserve DENIED (insufficient) acct=%s need=%lld",
+                     ev->call_id, ev->account_key, (long long)reserve);
+            if (strict) billing_kill_unconfigured(ev, "insufficient balance");
         } else {
             log_warn("billing", "ANSWER %s bill_reserve rc=%d reserve=%lld uc acct=%s",
-                     ev->call_id, rc, (long long)reserve, acct_key);
+                     ev->call_id, rc, (long long)reserve, ev->account_key);
         }
         break;
     }
 
-    /* ---- END: 挂断 → settle ----
-     * 用实际 billsec 算阶梯费用，多退少补。
-     * 未应答（billsec=0）只收接通费（如果费率有 connect_fee）。*/
+    /* ---- END: 挂断 → 快照结算（不重查费率）---- */
     case CDR_PHASE_END: {
-        if (!ev->to[0]) break;
-        rate_entry_t tiers[8];
-        int n_tiers = 0;
-        char hhmm[8];
-        billing_now_hhmm(hhmm, sizeof(hhmm));
+        /* billsec 口径 = 接通(200 OK) → 挂断。
+         * b2bua 在 ANSWER 阶段塞进 ev->billsec 的是"发起到接通"的秒数（通常为 0），
+         * 直接用会让每通电话都按 0 秒结算（charge=0，账本不扣钱）。
+         * 这里用 end_ms - answer_ms 重算真实通话时长。 */
+        uint32_t billsec = ev->billsec;
+        if (ev->answer_ms != 0 && ev->end_ms > ev->answer_ms)
+            billsec = (uint32_t)((ev->end_ms - ev->answer_ms) / 1000);
+        out.billsec = billsec;
+        /* 账本 billing_settle 也必须用这个口径（见函数末尾 push），
+         * 否则 CDR 记 4 秒、账本记 0 秒，对账时两边对不上。*/
+        bill_sec_used = billsec;
 
-        /* Phase 1.5 L1: 同 ANSWER — 用 trunk_id 做精确费率匹配 */
-        int64_t tr_id = 0;
-        if (ev->trunk[0] && bl)
-            tr_id = billing_lookup_trunk_id(bl, ev->trunk);
+        if (!bl || !billable) break;
 
-        int rc = rate_lookup_stair(bl, ev->to, tr_id, hhmm, NULL,
-                                   tiers, &n_tiers, 8);
-        if (rc != NSBC_OK || n_tiers == 0) {
-            log_warn("billing", "END %s no rate match — no settle", ev->call_id);
-            /* 尝试释放所有 reservation（用 call_id 匹配 resv 的 ai 字段？）*/
+        if (ev->account_key[0] == '\0') {
+            if (strict && billsec > 0)
+                log_warn("billing", "END %s no billing account configured — not charged",
+                         ev->call_id);
             break;
         }
 
-        /* 实际费用 */
-        int64_t charge = calc_stair_charge(tiers, n_tiers, ev->billsec);
+        /* 优先用接通时锁存的快照结算；结算成功即拿到计费快照 */
+        if (enabled &&
+            bill_settle_ex(bl, ev->account_key, ev->call_id, ev->start_ms,
+                           billsec, &quote) == NSBC_OK) {
+            settled = 1;
+            log_info("billing", "END %s billsec=%u charge=%lld uc acct=%s prefix=%s settle=OK",
+                     ev->call_id, billsec, (long long)quote.charge_uc,
+                     ev->account_key, quote.prefix);
 
-        /* settle：按 call_id + acct_key 精确匹配 reservation —— 同账户多通话并发不会错乱 */
-        rc = bill_settle(bl, acct_key, ev->call_id, charge);
-        if (rc == NSBC_OK) {
-            log_info("billing", "END %s billsec=%u charge=%lld uc acct=%s settle=OK",
-                     ev->call_id, ev->billsec, (long long)charge, acct_key);
-
-            /* G1: 推 billing_settle → Rust 侧 uds_server 收到后调 settle_billing() 写 DB 流水
-             * payload 契约与 web/src/uds_server.rs dispatch_push("billing_settle") 对齐 */
-            {
-                cJSON *p = cJSON_CreateObject();
-                cJSON_AddStringToObject(p, "account_key", acct_key);
-                cJSON_AddStringToObject(p, "call_id",     ev->call_id);
-                cJSON_AddNumberToObject(p, "charge_uc",   (double)(-charge));  /* 负数 = 扣费 */
-                cJSON_AddNumberToObject(p, "billsec",     (double)ev->billsec);
-                if (ev->tenant[0])  cJSON_AddStringToObject(p, "tenant",  ev->tenant);
-                if (ev->trunk[0])   cJSON_AddStringToObject(p, "trunk",   ev->trunk);
-                char *json = cJSON_PrintUnformatted(p);
-                cJSON_Delete(p);
-                if (json) {
-                    (void)uds_push("billing_settle", json);  /* 非阻塞，内部 ring 满了丢最旧 */
-                    free(json);
-                }
+            int64_t bal = 0, resv = 0;
+            if (account_balance(bl, ev->account_key, &bal, &resv) == NSBC_OK && bal < 0) {
+                log_warn("billing", "END %s account OVERDRAWN bal=%lld uc acct=%s",
+                         ev->call_id, (long long)bal, ev->account_key);
             }
         } else {
-            log_warn("billing", "END %s bill_settle rc=%d charge=%lld uc acct=%s",
-                     ev->call_id, rc, (long long)charge, acct_key);
+            /* 无预占槽（重启 / 开关关闭 / 未接通）→ 只补 CDR 快照，不重算账 */
+            rate_entry_t tiers[8];
+            int n_tiers = 0;
+            char hhmm[8];
+            int64_t plan = bill_account_plan(bl, ev->account_key);
+            if (plan <= 0) plan = ev->rate_plan_id;
+            int dir = ev->bill_inbound ? 2 : 1;
+            billing_now_hhmm(hhmm, sizeof(hhmm));
+            if (rate_lookup_stair(bl, ev->to, tr_id, plan, hhmm, NULL,
+                                  tiers, &n_tiers, 8, dir) == NSBC_OK && n_tiers > 0)
+                (void)rate_quote(&tiers[0], billsec, &quote);
+            log_warn("billing", "END %s no reservation (settle skipped) charge_snapshot=%lld uc acct=%s",
+                     ev->call_id, (long long)quote.charge_uc, ev->account_key);
         }
 
-        /* 如果账户还有低额阈值，发告警 */
-        int64_t bal = 0, resv = 0;
-        if (account_balance(bl, acct_key, &bal, &resv) == NSBC_OK) {
-            if (bal < 0) {
-                log_warn("billing", "END %s account OVERDRAWN bal=%lld uc acct=%s",
-                         ev->call_id, (long long)bal, acct_key);
-                /* Phase 2: 超过 credit_limit 时 kill 同账户其他通话 */
-            }
+        /* CDR 计费快照（enabled=false 维护窗口同样写，供恢复后补结算） */
+        billing_fill_snapshot(&out, &quote);
+        /* 审计：CDR 记录"本单实际使用的费率组"。优先用接通时锁存的快照
+         * （= 实际扣费依据）；只有快照里没有费率组（全局兜底 / 未锁存）时
+         * 才回落账户当前绑定值，避免通话中改费率组导致话单与扣款不符。 */
+        if (out.rate_plan_id == 0) {
+            int64_t plan = bill_account_plan(bl, ev->account_key);
+            if (plan > 0) out.rate_plan_id = plan;
         }
         break;
     }
 
     case CDR_PHASE_START:
-        /* 暂不做 pre-auth — Phase 2 在 INVITE 入口接 b2b_guard_hook_add */
         break;
+    }
+
+    /* CDR 落库（END 已带计费快照）+ ESL 事件 */
+    cdr_sink_emit(sink, &out);
+
+    /* 结算成功 → 推 billing_settle 给 Rust 落账本（幂等键 account+call_id+start_ms） */
+    if (settled) {
+        cJSON *p = cJSON_CreateObject();
+        if (p) {
+            cJSON_AddStringToObject(p, "account_key", ev->account_key);
+            cJSON_AddStringToObject(p, "call_id",     ev->call_id);
+            cJSON_AddNumberToObject(p, "start_ms",    (double)ev->start_ms);
+            cJSON_AddNumberToObject(p, "charge_uc",   (double)(-quote.charge_uc)); /* 负数 = 扣费 */
+            cJSON_AddNumberToObject(p, "billsec",     (double)bill_sec_used);
+            cJSON_AddNumberToObject(p, "billing_unit",  (double)quote.bill_inc_s);
+            cJSON_AddNumberToObject(p, "unit_price_uc", (double)quote.unit_price_uc);
+            cJSON_AddNumberToObject(p, "cycles",         (double)quote.cycles);
+            cJSON_AddNumberToObject(p, "rate_plan_id",   (double)quote.rate_plan_id);
+            if (ev->tenant[0]) cJSON_AddStringToObject(p, "tenant", ev->tenant);
+            if (ev->trunk[0])  cJSON_AddStringToObject(p, "trunk",  ev->trunk);
+            char *json = cJSON_PrintUnformatted(p);
+            cJSON_Delete(p);
+            if (json) {
+                int prc = uds_push("billing_settle", json);  /* 非阻塞 */
+                if (prc != NSBC_OK)
+                    log_err("billing", "billing_settle push failed rc=%d call=%s acct=%s charge=%lld — needs compensation",
+                            prc, ev->call_id, ev->account_key, (long long)quote.charge_uc);
+                free(json);
+            }
+        }
     }
 }
 
@@ -343,6 +430,14 @@ static int billing_init(struct nsbc_ctx *ctx)
             cfg_get_bool(ctx->cfg, "billing.enabled", &enabled, NULL);
         }
         bill_set_enabled(g_billing, enabled);
+
+        /* 计费方向（默认 outbound_only）：inbound_too 时才给呼入计费 */
+        {
+            const char *dm = NULL;
+            if (ctx->cfg &&
+                cfg_get_str(ctx->cfg, "billing.dir_mode", &dm, NULL) == NSBC_OK && dm)
+                bill_set_inbound_enabled(g_billing, strcmp(dm, "inbound_too") == 0);
+        }
     }
 
     /* CDR hook 始终注册 —— billing_cdr_cb 内部已有 enabled guard
@@ -420,6 +515,13 @@ int billing_tick(nsbc_ctx_t *ctx)
         int enabled = 0;
         if (cfg_get_bool(ctx->cfg, "billing.enabled", &enabled, NULL) == NSBC_OK)
             bill_set_enabled(bl, enabled);
+
+        /* billing.dir_mode: outbound_only（默认）/ inbound_too */
+        {
+            const char *dm = NULL;
+            if (cfg_get_str(ctx->cfg, "billing.dir_mode", &dm, NULL) == NSBC_OK && dm)
+                bill_set_inbound_enabled(bl, strcmp(dm, "inbound_too") == 0);
+        }
     }
 
     if (!bl || !bill_is_enabled(bl))

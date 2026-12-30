@@ -1041,6 +1041,13 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
         if (dres.originate_call_timeout_s > 0)
             call->originate_call_timeout_ms_override = (int)dres.originate_call_timeout_s * 1000;
     }
+    /* 计费配置：命中规则的呼出账户 + 费率组 → b2b_call（CDR 事件透传给 billing）
+     * 呼入通话（账户来自入中继）不被规则覆盖（一单单账）。 */
+    if (dp_ok && call && !call->bill_inbound) {
+        snprintf(call->bill_account, sizeof(call->bill_account), "%s",
+                 dres.billing_account);
+        call->bill_rate_plan_id = dres.rate_plan_id;
+    }
     /* FreeSWITCH 风格精细化主叫覆盖：origination_caller_id_number/name 透传
      * orig_caller_id_num 只填 user part，host 在 b2bua.c From 构造时根据 trunk 自动补 */
     if (dp_ok && call) {

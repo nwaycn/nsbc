@@ -39,7 +39,8 @@ extern "C" {
 typedef struct {
     char     prefix[RATE_PREFIX_MAX];
     char     name[BILL_NAME_MAX];
-    int64_t  price_per_min_uc;  /* 微元/分钟 */
+    int64_t  unit_price_uc;     /* 每个计费周期（bill_inc_s 秒）单价 — 计费权威字段 */
+    int64_t  price_per_min_uc;  /* 微元/分钟 — 仅展示/兼容；unit_price_uc=0 时才回退计费 */
     int64_t  connect_fee_uc;    /* 接通费（微元） */
     int      bill_inc_s;        /* 计费进位（1=秒, 6=6秒, 60=分钟） */
     int      min_bill_s;        /* 最小收费秒数 */
@@ -57,13 +58,23 @@ typedef struct {
     char     time_to[8];        /* "HH:MM" 结束时段 */
     char     weekdays[16];      /* "1,2,3,4,5" 或 "" = 每天 */
     int      precedence;        /* 同条件优先级（数值大优先） */
+    /* 适用方向：0 = 呼入呼出通用；1 = 仅呼出；2 = 仅呼入。
+     * 同一费率组里可以同时存在三条，由查找时按呼叫方向过滤。 */
+    int      direction;
 } rate_entry_t;
 
+/* 报价结果 + 计费快照（CDR / billing_settle / 账本三方一致性依据）。
+ * 快照全部取自接通时锁存的 resv_t.rate，不重查费率（FR-RATE-09）。 */
 typedef struct {
     char     prefix[RATE_PREFIX_MAX];
     int64_t  connect_fee_uc;
     int64_t  charge_uc;
     uint32_t billsec_charged;
+    /* ---- 计费快照（新增）---- */
+    int64_t  rate_plan_id;      /* 计费用费率组 */
+    int64_t  unit_price_uc;     /* 每周期单价 */
+    int      bill_inc_s;        /* 计费步长 6 / 60 */
+    int      cycles;            /* 计费周期数 ceil(billsec/bill_inc_s) */
 } rate_quote_t;
 
 typedef struct billing billing_t;
@@ -72,11 +83,14 @@ typedef struct nsbc_ctx nsbc_ctx_t;
 int  bill_create(billing_t **out);
 void bill_destroy(billing_t *b);
 
-/* 费率管理（长前缀优先生效；同前缀覆盖更新） */
+/* 费率管理（长前缀优先生效；同 (prefix, rate_plan_id) 覆盖更新） */
 int  rate_upsert(billing_t *b, const rate_entry_t *r);
-int  rate_delete(billing_t *b, const char *prefix);  /* 按前缀删除，不存在返回 NOENT */
+/* 按 (prefix, rate_plan_id) 删除，不存在返回 NOENT */
+int  rate_delete(billing_t *b, const char *prefix, int64_t rate_plan_id);
+/* 全量 reload 前清空指定维度（0=全局条目；<0=所有费率组条目；>0=该费率组） */
+void rate_clear_plan(billing_t *b, int64_t plan_id);
 int  rate_lookup(billing_t *b, const char *called, rate_entry_t *out);
-/* 报价：按 billsec 计算费用（未达最小收费用 min_bill；首块 initial） */
+/* 报价：按 billsec 计算费用（cycles × unit_price_uc；unit_price_uc=0 历史行回退分钟价） */
 int  rate_quote(const rate_entry_t *r, uint32_t billsec, rate_quote_t *q);
 
 /* === 阶梯/多维费率 ===
@@ -87,10 +101,16 @@ int  rate_quote(const rate_entry_t *r, uint32_t billsec, rate_quote_t *q);
  *
  * calc_stair_charge 按匹配到的 tiers 数组计算费用：逐阶梯分段、按各自 bill_inc_s
  * 取整、首阶梯用 min_bill_s 兜底。返回微元（int64）。 */
+/* rate_lookup_stair 匹配优先级（写死）：
+ *   1) 先在 rate_plan_id == plan_id 的条目内做最长前缀匹配；
+ *   2) 该 plan 内无命中 → 再在 rate_plan_id == 0 的全局条目内做最长前缀匹配；
+ *   3) 同一 prefix 同时存在 plan 与全局条目时 plan 条目优先（不合并后取最长）。
+ * plan_id=0 等价于只匹配全局条目。 */
 int  rate_lookup_stair(billing_t *b, const char *called, int64_t trunk_id,
+                       int64_t plan_id,
                        const char *time_from_cache, const char *weekdays_cache,
                        rate_entry_t *tiers_out, int *n_tiers_out,
-                       int max_tiers);
+                       int max_tiers, int direction);
 int64_t calc_stair_charge(rate_entry_t *tiers, int n_tiers, uint32_t billsec);
 
 /* rate_plan_entries.reload / rate_plans.reload — C 侧直接接收 JSON 数组 */
@@ -107,6 +127,10 @@ int  account_open(billing_t *b, const char *key, int64_t balance_uc,
 int  account_balance(billing_t *b, const char *key,
                      int64_t *balance, int64_t *reserved);
 int  account_topup(billing_t *b, const char *key, int64_t delta_uc);
+/* 账户上配置的费率组（accounts.rate_plan_id）。
+ * 计费口径：费率组跟着"计费账号"走，规则/中继只决定用哪个账号扣钱。
+ * 返回 >0 = 该账户绑定的 rate_plans.id；0 = 账户未绑定 → 用全局费率。 */
+int64_t bill_account_plan(billing_t *b, const char *key);
 
 /* 呼叫前预占（不足返回 PERM_DENIED）。
  * call_id: SIP Call-ID 字符串，供 END 结算时精确匹配 reservation（避免同账户并发通话错乱）；
@@ -116,10 +140,14 @@ int  bill_reserve(billing_t *b, const char *key, int64_t amount_uc,
                   const char *call_id, uint64_t *resv_id);
 /* 撤销预占（未接/失败，全额释放）。按 resv_id 匹配。 */
 int  bill_release(billing_t *b, uint64_t resv_id);
-/* 结算：预占转实收，差额多退少补。
- * 优先按 call_id + key 精确匹配 reservation；call_id 为 NULL 时按 key 找第一个。 */
-int  bill_settle(billing_t *b, const char *key, const char *call_id,
-                 int64_t actual_uc);
+/* 结算：用接通时锁存的费率快照算费（calc_stair_charge(billsec)），预占转实收，
+ * 差额多退少补。匹配键 (key, call_id, start_ms) —— Call-ID 复用不会串单。
+ * billsec：CDR END 的接通时长（0 = 未接通，费用 0）。
+ * quote_out：可选，回填计费快照（prefix / plan / billing_unit / unit_price / cycles / charge）。
+ * 返回 NSBC_NOENT = 找不到预占槽（重启/开关关闭/已释放）→ 不扣费、不写账本。 */
+int  bill_settle_ex(billing_t *b, const char *key, const char *call_id,
+                    uint64_t start_ms, uint32_t billsec,
+                    rate_quote_t *quote_out);
 
 /* 低额阈值与告警回调（阈值在账户上，粗骨架全局一个阈值） */
 typedef void (*bill_low_cb)(void *ud, const char *key, int64_t balance);
@@ -160,18 +188,25 @@ int account_reload_json(billing_t *b, const char *json);
 
 /* INVITE pre-auth — 呼叫前快速检查余额够不够 reserve。
  *
- * 在 INVITE 入口（b2bua.c）security_check_fence 之后调用。
- * 根据 caller/callee 粗略推方向：caller 以 extension 开头 → 分机付费（出向/内部），
- * 否则 callee 是分机 → 中继付费（入向）。
- * reserve 金额 = rate_lookup_stair 第一阶梯 max(min_bill, 120s) × 2 + connect_fee。
+ * 由 b2bua.c 在 dialplan 预匹配之后调用（需要命中规则的计费配置）。
+ * account_key：命中规则配置的呼出计费账户（为空 → NSBC_NOENT 未配置计费）
+ * plan_id    ：规则配置的计费费率组（0 = 全局费率）
+ * called     ：被叫号码（费率最长前缀匹配）
+ * trunk_id   ：预留（0=不限）
  *
- * 返回 NSBC_OK = 允许（余额够 + 找到费率），
- *        NSBC_NOENT = 账户不存在或没匹配费率（不拦截，allow pass —— 让 ANSWER reserve 再拒），
- *        NSBC_PERM_DENIED = 余额不够 reserve（拒接，静默丢）。
- *
- * tenant: 可选（默认 NULL = "1"）；src_ip: 可选（用于未来 trunk 解析）。*/
-int billing_pre_auth(billing_t *b, const char *caller, const char *callee,
-                     const char *tenant, const char *src_ip);
+ * reserve 金额 = calc_stair_charge(max(min_bill, 120s)) × 2 + connect_fee。
+ * 返回 NSBC_OK = 允许；
+ *      NSBC_NOENT = 账户/费率未命中（未配置计费）→ 调用方按严格口径拒绝；
+ *      NSBC_PERM_DENIED = 余额不够 reserve（拒接，静默丢）。*/
+int billing_pre_auth(billing_t *b, const char *account_key, int64_t plan_id,
+                     const char *called, int64_t trunk_id, int direction);
+
+/* === 计费方向：默认只对呼出计费（billing.dir_mode=outbound_only）===
+ * 1 = inbound_too（呼入也计费，账户/费率组取自入中继）；
+ * 0 = outbound_only（呼入全程不 reserve / 不 settle / 不写账本）。
+ * 由 billing_tick 每 3s 从 cfg 同步，读写为单字段自然原子。 */
+int  bill_is_inbound_enabled(billing_t *b);
+void bill_set_inbound_enabled(billing_t *b, int on);
 
 /* === Phase 1.5 L1: trunk_name → trunk_id 映射 ===
  *
@@ -193,6 +228,22 @@ void bill_set_enabled(billing_t *b, int enabled);
  * 不补填也能跑（tick 保守模式跳过 reserve bump，只做 OVERDRAWN 检查）。*/
 int  bill_resv_fill(billing_t *b, uint64_t resv_id,
                     const char *called, int64_t trunk_id);
+
+/* === 预占槽锁定费率快照（FR-RATE-09 / P0 第 7 项）===
+ * ANSWER 预占成功后一次性锁存：start_ms / 匹配前缀 / bill_inc_s / unit_price_uc /
+ * rate_plan_id / 阶梯与时段字段。此后 tick、END 结算、CDR 快照、billing_settle
+ * 全部读这份快照，不在通话中重新匹配费率。
+ * tiers/n_tiers：ANSWER 时 rate_lookup_stair 的结果（取第 0 条为主快照）。
+ * start_ms：CDR START 的 epoch 毫秒（结算幂等键的一部分）。 */
+int  bill_resv_snapshot(billing_t *b, uint64_t resv_id, const char *called,
+                        int64_t trunk_id, uint64_t start_ms,
+                        const rate_entry_t *tiers, int n_tiers);
+
+/* 读取预占槽快照（END 阶段在 settle 之前取，供 CDR 落库用）。
+ * quote_out 按当前 billsec 计算；未锁存快照返回 NSBC_NOENT。 */
+int  bill_resv_quote(billing_t *b, const char *key, const char *call_id,
+                     uint64_t start_ms, uint32_t billsec,
+                     rate_quote_t *quote_out);
 
 /* === Phase 2 L4v2+L4v3 + L5: 精确费率 reserve 双向维护 + OVERDRAWN kill ===
  * 由 main.c ticker_main 每 ~3s 调一次（billing_tick 内部 3s 节流）。

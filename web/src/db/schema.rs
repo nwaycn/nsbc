@@ -1365,7 +1365,7 @@ let rt_ddl = match backend {
     "sqlite" => r#"
         CREATE TABLE IF NOT EXISTS rate_tables (
             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-            prefix             TEXT    NOT NULL UNIQUE,
+            prefix             TEXT    NOT NULL,
             name               TEXT    NOT NULL DEFAULT '',
             price_per_min_uc   INTEGER NOT NULL DEFAULT 0,
             connect_fee_uc     INTEGER NOT NULL DEFAULT 0,
@@ -1375,7 +1375,12 @@ let rt_ddl = match backend {
             enabled            INTEGER NOT NULL DEFAULT 1,
             description        TEXT    NOT NULL DEFAULT '',
             created_at         TEXT    NOT NULL DEFAULT (datetime('now')),
-            updated_at         TEXT    NOT NULL DEFAULT (datetime('now'))
+            updated_at         TEXT    NOT NULL DEFAULT (datetime('now')),
+            tenant_id          INTEGER NOT NULL DEFAULT 1,
+            rate_plan_id       INTEGER,
+            unit_price_uc      INTEGER NOT NULL DEFAULT 0,
+            direction          INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(prefix, rate_plan_id, direction)
         )
     "#,
     "postgres" => r#"
@@ -1654,6 +1659,9 @@ sqlx::query(acct_ddl).execute(pool).await?;
             ("account_type", "TEXT NOT NULL DEFAULT 'extension'", "VARCHAR(16) NOT NULL DEFAULT 'extension'", "VARCHAR(16) NOT NULL DEFAULT 'extension'"),
             ("rate_plan_id", "INTEGER",                     "BIGINT",                        "BIGINT"),
             ("low_threshold_uc", "INTEGER NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
+            // 账户名称：账户 key 是 C 侧唯一标识（必须稳定），名称只用于界面展示
+            // （拨号规则 / 中继 选账户时按名称挑，避免多个账户同名前缀时选错）
+            ("display_name", "TEXT NOT NULL DEFAULT ''", "VARCHAR(64) NOT NULL DEFAULT ''", "VARCHAR(64) NOT NULL DEFAULT ''"),
         ];
         if backend == "sqlite" {
             let cols: Vec<(i64, String)> = sqlx::query_as("PRAGMA table_info(accounts)")
@@ -1693,6 +1701,8 @@ sqlx::query(acct_ddl).execute(pool).await?;
         const RT_REQUIRED_COLS: &[(&str, &str, &str, &str)] = &[
             ("tenant_id",    "INTEGER NOT NULL DEFAULT 1",  "BIGINT NOT NULL DEFAULT 1",    "BIGINT NOT NULL DEFAULT 1"),
             ("rate_plan_id", "INTEGER",                     "BIGINT",                        "BIGINT"),
+            // 适用方向：0=呼入呼出通用 / 1=仅呼出 / 2=仅呼入
+            ("direction",    "INTEGER NOT NULL DEFAULT 0",  "INTEGER NOT NULL DEFAULT 0",    "INT NOT NULL DEFAULT 0"),
         ];
         if backend == "sqlite" {
             let cols: Vec<(i64, String)> = sqlx::query_as("PRAGMA table_info(rate_tables)")
@@ -1723,6 +1733,98 @@ sqlx::query(acct_ddl).execute(pool).await?;
             if !missing.is_empty() {
                 let sql = format!("ALTER TABLE rate_tables {}", missing.join(", "));
                 let _ = sqlx::query(&sql).execute(pool).await;
+            }
+        }
+    }
+
+    // --- rate_plan_entries upgrade: add direction (0=通用 / 1=仅呼出 / 2=仅呼入) ---
+    {
+        const RPE_REQUIRED_COLS: &[(&str, &str, &str, &str)] = &[
+            ("direction", "INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0", "INT NOT NULL DEFAULT 0"),
+        ];
+        if backend == "sqlite" {
+            let cols: Vec<(i64, String)> = sqlx::query_as("PRAGMA table_info(rate_plan_entries)")
+                .fetch_all(pool).await.unwrap_or_default();
+            let col_names: Vec<&str> = cols.iter().map(|(_, c)| c.as_str()).collect();
+            for (name, sql_type, _pg_type, _my_type) in RPE_REQUIRED_COLS {
+                if !col_names.contains(name) {
+                    let _ = sqlx::query(&format!(
+                        "ALTER TABLE rate_plan_entries ADD COLUMN {} {}", name, sql_type
+                    )).execute(pool).await;
+                }
+            }
+        } else if backend == "postgres" {
+            for (name, _sqlite, pg_type, _my) in RPE_REQUIRED_COLS {
+                let _ = sqlx::query(&format!(
+                    "ALTER TABLE rate_plan_entries ADD COLUMN IF NOT EXISTS {} {}", name, pg_type
+                )).execute(pool).await;
+            }
+        } else if backend == "mysql" {
+            let mut missing: Vec<String> = Vec::new();
+            for (name, _sq, _pg, my_type) in RPE_REQUIRED_COLS {
+                let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name='rate_plan_entries' AND column_name=?")
+                    .bind(name).fetch_one(pool).await.unwrap_or(0);
+                if cnt == 0 {
+                    missing.push(format!("ADD COLUMN {} {}", name, my_type));
+                }
+            }
+            if !missing.is_empty() {
+                let sql = format!("ALTER TABLE rate_plan_entries {}", missing.join(", "));
+                let _ = sqlx::query(&sql).execute(pool).await;
+            }
+        }
+    }
+
+    // --- rate_tables: prefix 单列唯一 → (prefix, rate_plan_id, direction) ---
+    // 业务要求同前缀能分别配"呼入价"和"呼出价"，旧的 prefix UNIQUE 会挡住第二条。
+    // SQLite 的列级 UNIQUE 是自动索引（不能 DROP），只能重建表（表很小，安全）。
+    if backend == "sqlite" {
+        let uniq_on_prefix_only: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_index_list('rate_tables') il \
+             WHERE il.\"unique\" = 1 \
+               AND (SELECT COUNT(*) FROM pragma_index_info(il.name)) = 1 \
+               AND (SELECT name FROM pragma_index_info(il.name) LIMIT 1) = 'prefix'"
+        ).fetch_one(pool).await.unwrap_or(0);
+        if uniq_on_prefix_only > 0 {
+            let steps = [
+                "ALTER TABLE rate_tables RENAME TO rate_tables_old_dir",
+                "CREATE TABLE rate_tables (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    prefix TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    price_per_min_uc INTEGER NOT NULL DEFAULT 0,
+                    connect_fee_uc INTEGER NOT NULL DEFAULT 0,
+                    bill_inc_s INTEGER NOT NULL DEFAULT 1,
+                    min_bill_s INTEGER NOT NULL DEFAULT 0,
+                    initial_s INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    description TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    tenant_id INTEGER NOT NULL DEFAULT 1,
+                    rate_plan_id INTEGER,
+                    unit_price_uc INTEGER NOT NULL DEFAULT 0,
+                    direction INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(prefix, rate_plan_id, direction)
+                )",
+                "INSERT INTO rate_tables (id, prefix, name, price_per_min_uc, connect_fee_uc, bill_inc_s,
+                    min_bill_s, initial_s, enabled, description, created_at, updated_at,
+                    tenant_id, rate_plan_id, unit_price_uc, direction)
+                 SELECT id, prefix, name, price_per_min_uc, connect_fee_uc, bill_inc_s,
+                    min_bill_s, initial_s, enabled, description, created_at, updated_at,
+                    COALESCE(tenant_id, 1), COALESCE(rate_plan_id, 0),
+                    COALESCE(unit_price_uc, 0), COALESCE(direction, 0)
+                 FROM rate_tables_old_dir",
+                "DROP TABLE rate_tables_old_dir",
+            ];
+            let mut rebuild_ok = true;
+            for s in steps {
+                if rebuild_ok {
+                    if sqlx::query(s).execute(pool).await.is_err() { rebuild_ok = false; }
+                }
+            }
+            if rebuild_ok {
+                tracing::info!("rate_tables rebuilt: UNIQUE(prefix) -> UNIQUE(prefix, rate_plan_id, direction)");
             }
         }
     }
@@ -3381,6 +3483,165 @@ sqlx::query(acct_ddl).execute(pool).await?;
         };
         let _ = sqlx::query(seed_ivr_dp).execute(pool).await;
         tracing::info!("☎️ dialplan_rules: seeded default IVR entry (3000 → local:ivr, app_chain=[ivr:main_menu], prio=0)");
+    }
+
+    // ====================================================================
+    // NSBC 计费（需求 V1.2 P0）增量迁移
+    //  - rate_tables.unit_price_uc（每周期单价，计费权威）+ rate_plan_id
+    //  - rate_plan_entries.unit_price_uc
+    //  - dialplan_rules / trunks：billing_account + rate_plan_id（每规则/每中继计费）
+    //  - cdr：计费快照列（重算/补偿依据）
+    //  - billing_transactions：call_start_ms + request_id（幂等键）
+    // ADD COLUMN 在三种后端都不支持 "IF NOT EXISTS"（SQLite/MySQL），统一容错忽略。
+    // ====================================================================
+    {
+        let cols: [(&str, &str, &str); 23] = [
+            ("rate_tables", "unit_price_uc", "BIGINT NOT NULL DEFAULT 0"),
+            ("rate_tables", "rate_plan_id",  "BIGINT NOT NULL DEFAULT 0"),
+            ("rate_plan_entries", "unit_price_uc", "BIGINT NOT NULL DEFAULT 0"),
+            ("dialplan_rules", "billing_account", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("dialplan_rules", "rate_plan_id", "BIGINT NOT NULL DEFAULT 0"),
+            // 规则/中继上手动选定的"具体费率明细"（rate_plan_entries.id）。
+            // 0 = 未锁定，按所选费率组内最长前缀 + 方向自动匹配。
+            ("dialplan_rules", "rate_entry_id", "BIGINT NOT NULL DEFAULT 0"),
+            ("trunks", "billing_account", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("trunks", "rate_plan_id", "BIGINT NOT NULL DEFAULT 0"),
+            ("trunks", "rate_entry_id", "BIGINT NOT NULL DEFAULT 0"),
+            ("cdr", "start_ms", "BIGINT"),
+            ("cdr", "dir", "VARCHAR(16)"),
+            ("cdr", "account_key", "VARCHAR(64)"),
+            ("cdr", "trunk", "VARCHAR(32)"),
+            ("cdr", "matched_prefix", "VARCHAR(24)"),
+            ("cdr", "rate_plan_id", "BIGINT"),
+            ("cdr", "billing_unit", "INT"),
+            ("cdr", "unit_price_uc", "BIGINT"),
+            ("cdr", "cycles", "INT"),
+            ("cdr", "charge_uc", "BIGINT"),
+            ("cdr", "cost_uc", "BIGINT"),
+            ("cdr", "rate_snapshot", "TEXT"),
+            ("billing_transactions", "call_start_ms", "BIGINT"),
+            ("billing_transactions", "request_id", "VARCHAR(64)"),
+        ];
+        for (table, col, def) in cols {
+            let sql = match backend {
+                "postgres" => format!("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {}", table, col, def),
+                "sqlite"   => format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, def),
+                _          => format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, def),
+            };
+            let _ = sqlx::query(&sql).execute(pool).await;
+        }
+        // 旧的两列幂等索引 -> 三列（Call-ID 复用不再漏扣）。MySQL 无 IF NOT EXISTS，失败忽略。
+        match backend {
+            "postgres" => {
+                let _ = sqlx::query("ALTER TABLE billing_transactions DROP CONSTRAINT IF EXISTS uq_bt_account_call").execute(pool).await;
+            }
+            "sqlite" => {
+                let _ = sqlx::query("DROP INDEX IF EXISTS uq_bt_account_call").execute(pool).await;
+            }
+            _ => {
+                let _ = sqlx::query("ALTER TABLE billing_transactions DROP INDEX uq_bt_account_call").execute(pool).await;
+            }
+        }
+        let _ = sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_bt_account_call_start \
+             ON billing_transactions (account_id, call_id, call_start_ms)"
+        ).execute(pool).await;
+
+        // P0 口径收敛（D-01/D-02/D-05）：步长只允许 6/60；最小收费 0；接通费 0。
+        // 历史行 unit_price_uc 保持 0 → C 侧走分钟价回退，不改变既有计费结果。
+        // 幂等：每启动执行一次，已收敛的行不受影响。
+        for sql in [
+            "UPDATE rate_tables SET bill_inc_s = 60 WHERE bill_inc_s NOT IN (6, 60)",
+            "UPDATE rate_tables SET min_bill_s = 0",
+            "UPDATE rate_tables SET connect_fee_uc = 0",
+            "UPDATE rate_plan_entries SET bill_inc_s = 60 WHERE bill_inc_s NOT IN (6, 60)",
+            "UPDATE rate_plan_entries SET min_bill_s = 0",
+            "UPDATE rate_plan_entries SET connect_fee_uc = 0",
+        ] {
+            let _ = sqlx::query(sql).execute(pool).await;
+        }
+    }
+
+    // ====================================================================
+    // 计费默认数据（开箱可试）：
+    //   1) 呼出账户 + 呼入账户，各 10 万元（余额单位微元：100_000 元 × 1e6）
+    //   2) 默认费率 0-9 前缀，0.1 元/分钟（每 60 秒 100000 微元，无最低消费）
+    //   3) 现有出局规则（target=trunk:/gateway:/route:）自动挂呼出账户
+    //   4) 所有中继自动挂呼入账户（落实"每条中继都要计费"）
+    //   5) trunks 为空时种一条 disabled 的默认中继，展示呼入账户绑定关系
+    //
+    // 全部幂等：只插入不存在的行、只填充为空的计费配置，绝不覆盖用户已配置的值。
+    // ====================================================================
+    {
+        // 1) 单一默认计费账户 default。
+        //    历史上有 tenant:1:outbound:default / tenant:1:inbound:default 两个种子账户，
+        //    各带 10 万元"名义余额"（无账本流水支撑），删除后又被这里重新种回来，
+        //    造成余额重复计入。现在统一成一个 default 账户，余额为 0，
+        //    由操作员在「账户管理」里充值；费率组也绑在这个账户上。
+        let acct_sql = match backend {
+            "mysql" =>
+                "INSERT IGNORE INTO accounts (account_key, balance_uc, credit_limit_uc, description, display_name) \
+                 VALUES (?, 0, 0, ?, ?)",
+            _ =>
+                "INSERT INTO accounts (account_key, balance_uc, credit_limit_uc, description, display_name) \
+                 VALUES ($1, 0, 0, $2, $3) ON CONFLICT (account_key) DO NOTHING",
+        };
+        let _ = sqlx::query(acct_sql)
+            .bind("default")
+            .bind("统一计费账户：拨号规则 / 中继都指向它，费率组绑定在它上面")
+            .bind("默认账户")
+            .execute(pool).await;
+        tracing::info!("💰 billing: default billing account ensured (single account, balance 0)");
+
+        // 2) 不再种"全局兜底费率"。
+        //    费率统一跟随账户的费率组（accounts.rate_plan_id → rate_plan_entries），
+        //    全局 rate_tables 只作为历史兼容表保留；空表时未绑费率组的呼叫会被严格拒绝，
+        //    这正是"必须先给账户配资费"的预期行为。
+        tracing::info!("💰 billing: global fallback rates skipped (rates live in account-bound plans)");
+
+        // 3) 出局规则自动挂 default 账户（只填空值）。
+        //    只认"明确指向中继/网关/路由"的目标：
+        //      - trunk: / gateway: / route: 前缀
+        //      - 或者 target 就是某条中继的名字
+        //    纯号码、${1} 变量、extension:/local:/ivr:/queue:/conference:/app: 一律不挂
+        //    （内部分机互拨不应扣呼出账户）。
+        for sql in [
+            "UPDATE dialplan_rules SET billing_account = 'default' \
+             WHERE (billing_account IS NULL OR billing_account = '') \
+               AND (target LIKE 'trunk:%' OR target LIKE 'gateway:%' OR target LIKE 'route:%')",
+            "UPDATE dialplan_rules SET billing_account = 'default' \
+             WHERE (billing_account IS NULL OR billing_account = '') \
+               AND target IN (SELECT name FROM trunks)",
+        ] {
+            let _ = sqlx::query(sql).execute(pool).await;
+        }
+
+        // 4) 所有中继自动挂 default 账户（每一条中继都要计费）
+        let _ = sqlx::query(
+            "UPDATE trunks SET billing_account = 'default' \
+             WHERE billing_account IS NULL OR billing_account = ''"
+        ).execute(pool).await;
+
+        // 5) 没有任何中继时种一条 disabled 占位中继，便于在 UI 中看到呼入账户绑定
+        let trunk_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trunks")
+            .fetch_one(pool).await.unwrap_or(0);
+        if trunk_count == 0 {
+            let trunk_sql = match backend {
+                "mysql" =>
+                    "INSERT IGNORE INTO trunks \
+                     (tenant_id, name, host, enabled, billing_account, description) \
+                     VALUES (1, 'default', '', 0, 'default', ?)",
+                _ =>
+                    "INSERT INTO trunks \
+                     (tenant_id, name, host, enabled, billing_account, description) \
+                     VALUES (1, 'default', '', 0, 'default', $1) \
+                     ON CONFLICT (tenant_id, name) DO NOTHING",
+            };
+            let _ = sqlx::query(trunk_sql)
+                .bind("默认入中继占位（未启用）：填写 host 并启用后，呼入按默认账户计费")
+                .execute(pool).await;
+            tracing::info!("💰 billing: seeded placeholder trunk 'default' (disabled)");
+        }
     }
 
     Ok(())

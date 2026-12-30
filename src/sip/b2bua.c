@@ -6233,6 +6233,11 @@ static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
      * 入向 INVITE 不会 → inbound；internal（分机互拨）细分后续需要 host 域判定再补 */
     ev.dir = c->orig_caller_id_num[0] ? CDR_DIR_OUTBOUND : CDR_DIR_INBOUND;
     ev.phase = phase;
+    /* 计费配置透传（billing 唯一来源）：空串表示未配置计费 */
+    if (c->bill_account[0])
+        snprintf(ev.account_key, sizeof(ev.account_key), "%s", c->bill_account);
+    ev.rate_plan_id = c->bill_rate_plan_id;
+    ev.bill_inbound = c->bill_inbound;
     /* from_ip 全阶段填充：billing 的 START ev 是整体拷贝进聚合槽，
      * 从 START 起就带上源 IP（END 分支也会重填兜底）。 */
     if (c->from_ip[0])
@@ -6973,34 +6978,9 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
             }
         }
 
-        /* ---- Phase 1.5 L2: INVITE pre-auth — 余额不够 reserve → 静默丢 ----
-         *
-         * 在 security_check_fence 之后、HA 门控之前。只对非 emergency INVITE 检查。
-         * billing_pre_auth 内部：
-         *   - 只对 caller 是短 extension 号码的 INVITE 检查（分机付费场景）
-         *   - 中继付费等 ANSWER reserve 阶段再拦
-         *   - 找不到费率/账户时 NOENT（放行，让 ANSWER 兜底）
-         *
-         * 与 ANSWER reserve 形成双保险：pre-auth 快速拒接减少后续资源消耗，
-         * ANSWER reserve 兜底并发消耗余额耗尽的边界场景。*/
-        if (!is_emergency) {
-            nsbc_ctx_t *cctx = nsbc_get_ctx();
-            /* Phase 2: billing.enabled 开关 —— 关闭时跳过 pre-auth（不拦截任何 INVITE）*/
-            if (cctx && cctx->billing && bill_is_enabled(cctx->billing)) {
-                char ba_caller[128] = {0}, ba_callee[128] = {0};
-                msg_caller_copy(m, ba_caller, sizeof(ba_caller));
-                msg_callee_copy(m, ba_callee, sizeof(ba_callee));
-                char ba_srcip[INET6_ADDRSTRLEN] = {0};
-                sa_ip_copy(src, ba_srcip, sizeof(ba_srcip));
-                int arc = billing_pre_auth(cctx->billing, ba_caller, ba_callee,
-                                           NULL, ba_srcip);
-                if (arc == NSBC_PERM_DENIED) {
-                    llog(LOG_INFO, "billing", "INVITE pre-auth DENY caller=%s callee=%s src=%s — silently drop",
-                         ba_caller, ba_callee, ba_srcip);
-                    return;  /* 与 security fence 同一惯例：静默丢弃，防 SBC 指纹暴露 */
-                }
-            }
-        }
+        /* ---- 计费预检已后移到 dialplan 预匹配之后 ----
+         * 账户 / 费率组由命中规则（呼出）或入中继（呼入）提供，
+         * 规则未命中之前无法判定付费方，因此不再在此处做 pre-auth。 */
     }
 
     /* HA 门控（REQ-HA-001）：备机不接新呼叫，静默丢弃（与 CIDR 拒绝
@@ -7197,6 +7177,17 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
 
             if (matched_name[0]) {
                 snprintf(c->rt_name, sizeof(c->rt_name), "%s", matched_name);
+                /* 呼入计费配置：入中继的 billing_account + rate_plan_id */
+                {
+                    const trunk_t *itr = rt_trunk_get((route_table_t *)b2b_rt(co),
+                                                      matched_name);
+                    if (itr) {
+                        snprintf(c->bill_account, sizeof(c->bill_account), "%s",
+                                 itr->billing_account);
+                        c->bill_rate_plan_id = itr->rate_plan_id;
+                        c->bill_inbound = 1;
+                    }
+                }
                 llog(LOG_INFO, "b2b", "P2-14 inbound INVITE trunk matched: name=%s src_ip=%s auth_user=%s callid=%s",
                      matched_name, src_ip_str, auth_user ? auth_user : "-", c->leg[0].callid);
             } else {
@@ -7435,6 +7426,72 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
             }
             /* dp_ok → 继续正常流程，后续 resolve_cb 会再跑完整 dp_execute
              * （带真实 call_key，会执行 recording/rt_acquire 等副作用） */
+
+            /* ---- 计费预检（必须晚于规则命中：账户/费率组来自命中规则或入中继）----
+             * 呼出：规则必须配置 billing_account（未配置 = 拒绝，静默丢弃）；
+             * 呼入：outbound_only（默认）不预检，inbound_too 才要求入中继配置账户。 */
+            if (!is_emergency) {
+                nsbc_ctx_t *cctx = nsbc_get_ctx();
+                billing_t *bl = (cctx != NULL) ? cctx->billing : NULL;
+                if (bl != NULL && bill_is_enabled(bl)) {
+                    int inbound = (c->rt_name[0] != '\0');
+                    const char *acct = (c->bill_account[0] != '\0')
+                                     ? c->bill_account : dres_pre.billing_account;
+                    int64_t plan = (c->bill_account[0] != '\0')
+                                 ? c->bill_rate_plan_id : dres_pre.rate_plan_id;
+                    /* 严格口径只针对"真正出局"的呼叫：命中规则的 target 指向
+                     * trunk / gateway / route / 组名 → 该单必须配置计费账户。
+                     * 内部分机互拨（target 为空或 extension:/local:）不做严格拒绝。 */
+                    int outbound = 0;
+                    if (!inbound && dres_pre.target[0]) {
+                        const char *lk = dres_pre.target;
+                        if (!strncmp(lk, "trunk:", 6))        lk += 6;
+                        else if (!strncmp(lk, "gateway:", 8)) lk += 8;
+                        else if (!strncmp(lk, "route:", 6))   lk += 6;
+                        route_table_t *pret = b2b_rt(co);
+                        if (pret && (rt_trunk_get(pret, lk) || rt_group_get(pret, lk)))
+                            outbound = 1;
+                    }
+                    int strict = inbound ? bill_is_inbound_enabled(bl) : outbound;
+                    int drop = 0;
+                    if (strict) {
+                        if (acct[0] == '\0') {
+                            llog(LOG_ERR, "billing",
+                                 "INVITE pre-auth: no billing account configured "
+                                 "(caller=%s called=%s inbound=%d) → silently drop",
+                                 dcall_pre.caller, dcall_pre.called, inbound);
+                            drop = 1;
+                        } else {
+                            int arc = billing_pre_auth(bl, acct, plan,
+                                                       dcall_pre.called, 0,
+                                                       inbound ? 2 : 1);
+                            if (arc != NSBC_OK) {
+                                llog(LOG_INFO, "billing",
+                                     "INVITE pre-auth rc=%d acct=%s called=%s plan=%lld → silently drop",
+                                     arc, acct, dcall_pre.called, (long long)plan);
+                                drop = 1;
+                            }
+                        }
+                    } else if (acct[0] != '\0') {
+                        /* non-strict（internal / 呼入未开启计费）：仅余额不足才拦 */
+                        if (billing_pre_auth(bl, acct, plan, dcall_pre.called, 0,
+                                             inbound ? 2 : 1)
+                            == NSBC_PERM_DENIED)
+                            drop = 1;
+                    }
+                    if (drop) {
+                        a->state = LEG_TERMINATED;
+                        sip_txn_t *keep = __atomic_exchange_n(&a->inv_txn, NULL,
+                                                              __ATOMIC_ACQ_REL);
+                        if (keep) {
+                            txn_set_ud(keep, NULL);
+                            txn_unref(keep);
+                        }
+                        call_destroy(c);
+                        return;
+                    }
+                }
+            }
         }
     }
 

@@ -21,6 +21,17 @@
 
       <!-- 操作 -->
       <div>
+        <!-- 语言切换：登录页只有 EN / 中文，控制台内也必须能切 -->
+        <div class="user-menu-item cursor-default">
+          <i class="fa-solid fa-language"></i>
+          <span class="flex-1">{{ t('Language') }}</span>
+          <span class="flex gap-1">
+            <button @click="switchLang('zh')" :class="lang === 'zh' ? 'text-blue-600 font-semibold' : 'text-gray-400'">中文</button>
+            <span class="text-gray-300">/</span>
+            <button @click="switchLang('en')" :class="lang === 'en' ? 'text-blue-600 font-semibold' : 'text-gray-400'">EN</button>
+          </span>
+        </div>
+
         <button class="user-menu-item" @click="openChangePassword">
           <i class="fa-solid fa-key"></i><span>{{ t('Change Password') }}</span>
         </button>
@@ -36,14 +47,22 @@
 </template>
 
 <script setup>
-import { ref } from 'vue';
+import { ref, computed } from 'vue';
 import { useAuth } from '@/stores/auth.js';
 import { t } from '@/stores/i18n.js';
+import { useI18n } from '@/stores/i18n.js';
 import ChangePasswordDialog from '@/components/ChangePasswordDialog.vue';
 
 const auth = useAuth().state;
 const popRef = ref(null);
 const showPwdDialog = ref(false);
+const { state: i18nState, setLang } = useI18n();
+const lang = computed(() => i18nState.lang);
+
+function switchLang(next) {
+  setLang(next);
+  try { if (popRef.value && popRef.value.hide) popRef.value.hide(); } catch (e) {}
+}
 
 function closeMenu() {
   try { if (popRef.value && popRef.value.hide) popRef.value.hide(); } catch (e) {}

@@ -74,6 +74,11 @@ pub struct DialplanRule {
     /* REQ-DP-TIMEOUT-001：dialplan 规则级 per-call timeout override（秒，0=不限/走全局） */
     pub sched_hangup_s:           i64,
     pub originate_call_timeout_s: i64,
+    /* 计费配置（每个呼叫规则都要计费）：呼出账户 + 费率组 + 可选的具体费率明细 */
+    pub billing_account:          String,
+    pub rate_plan_id:             i64,
+    #[serde(default)]
+    pub rate_entry_id:            i64,
     #[serde(with = "json_text_as_value")]
     pub action_json:    String,
     /* REQ-DP-APP-001: Application chain JSON array — pushed to C side dp_json_parse_one on reload.
@@ -128,6 +133,14 @@ pub struct DialplanRuleCreate {
     pub sched_hangup_s:           i64,
     #[serde(default)]
     pub originate_call_timeout_s: i64,
+    /* 计费配置（每个呼叫规则都要计费） */
+    #[serde(default)]
+    pub billing_account:          String,
+    #[serde(default)]
+    pub rate_plan_id:             i64,
+    /* 规则上手动选定的具体费率明细（rate_plan_entries.id）；0 = 按组内最长前缀匹配 */
+    #[serde(default)]
+    pub rate_entry_id:            i64,
     #[serde(default = "default_empty_json")]
     pub action_json:    String,
     /* REQ-DP-APP-001: default empty array (skip when no app_chain) */
@@ -163,6 +176,10 @@ pub struct DialplanRuleUpdate {
     /* REQ-DP-TIMEOUT-001：dialplan 规则级 per-call timeout override */
     pub sched_hangup_s:           Option<i64>,
     pub originate_call_timeout_s: Option<i64>,
+    /* 计费配置（每个呼叫规则都要计费） */
+    pub billing_account:          Option<String>,
+    pub rate_plan_id:             Option<i64>,
+    pub rate_entry_id:            Option<i64>,
     pub action_json:    Option<String>,
     /* REQ-DP-APP-001 */
     pub app_chain:      Option<String>,
@@ -1059,13 +1076,25 @@ impl Db {
         let backend = self.backend();
         let act = if c.action_json.is_empty() { "{}".to_string() } else { c.action_json };
         let ac = if c.app_chain.is_empty() { "[]".to_string() } else { c.app_chain };
+        // 新建"出局"规则若没配计费账户，默认挂统一账户 default。
+        // 只认明确指向中继/网关/路由的目标（trunk:/gateway:/route:），
+        // 纯号码 / ${1} 变量 / extension:/local:/ivr:/queue:/conference: 均视为内部，不挂账户。
+        let outbound_target = c.target.starts_with("trunk:")
+            || c.target.starts_with("gateway:")
+            || c.target.starts_with("route:");
+        let bill_acct: String = if c.billing_account.trim().is_empty() && outbound_target {
+            "default".to_string()
+        } else {
+            c.billing_account.clone()
+        };
         let raw_sql = "INSERT INTO dialplan_rules
                 (tenant_id, name, layer, profile_name, src_ip_cidr, match_expr, caller_match,
                  prio, strip, target, rec_action, rec_path_template, rec_fmt,
                  force_prack, force_precondition, force_timer, force_gruu,
                  sched_hangup_s, originate_call_timeout_s,
+                 billing_account, rate_plan_id, rate_entry_id,
                  action_json, app_chain, enabled, description)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
              RETURNING *";
         if backend == "mysql" {
             let mut tx = pool.begin().await?;
@@ -1076,6 +1105,7 @@ impl Db {
                 .bind(c.prio).bind(c.strip).bind(&c.target).bind(c.rec_action).bind(&c.rec_path_template).bind(&c.rec_fmt)
                 .bind(c.force_prack).bind(c.force_precondition).bind(c.force_timer).bind(c.force_gruu)
                 .bind(c.sched_hangup_s).bind(c.originate_call_timeout_s)
+                .bind(&bill_acct).bind(c.rate_plan_id).bind(c.rate_entry_id)
                 .bind(&act).bind(&ac)
                 .bind(c.enabled as i64).bind(&c.description)
                 .execute(&mut *tx).await?;
@@ -1091,6 +1121,7 @@ impl Db {
                 .bind(c.prio).bind(c.strip).bind(&c.target).bind(c.rec_action).bind(&c.rec_path_template).bind(&c.rec_fmt)
                 .bind(c.force_prack).bind(c.force_precondition).bind(c.force_timer).bind(c.force_gruu)
                 .bind(c.sched_hangup_s).bind(c.originate_call_timeout_s)
+                .bind(&bill_acct).bind(c.rate_plan_id).bind(c.rate_entry_id)
                 .bind(&act).bind(&ac)
                 .bind(c.enabled as i64).bind(&c.description)
                 .fetch_one(pool).await
@@ -1146,6 +1177,9 @@ impl Db {
         /* REQ-DP-TIMEOUT-001：dialplan 规则级 per-call timeout override */
         set_ir!("sched_hangup_s", u.sched_hangup_s);
         set_ir!("originate_call_timeout_s", u.originate_call_timeout_s);
+        set_sr!("billing_account", u.billing_account.clone());
+        set_ir!("rate_plan_id", u.rate_plan_id);
+        set_ir!("rate_entry_id", u.rate_entry_id);
         set_sr!("action_json", u.action_json.clone());
         set_sr!("app_chain", u.app_chain.clone());  /* REQ-DP-APP-001 */
         set_br!("enabled", u.enabled);

@@ -31,6 +31,8 @@
 #include "route_table.h"   /* rt_trunk_count / rt_trunk_at — trunks.list */
 #include "dialplan.h"      /* dp_oam_get_active — dialplan.show */
 #include "queue.h"         /* cq_ext_pause/resume/get/list_json — 座席置忙 */
+#include "rating.h"        /* rate_upsert / rate_clear_plan / account_reload_json */
+#include <cjson/cJSON.h>   /* 计费 reload：解析 Web 推送的费率与账户数组 */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -278,6 +280,193 @@ static int cmd_dialplan_show(cmd_ctx_t *c, int argc, char **argv, void *ud)
     return NSBC_OK;
 }
 
+/* ============================================================
+ * 计费热加载：rate.reload / rate_plan_entries.reload / accounts.reload
+ * ------------------------------------------------------------
+ * 这三条命令原先注册成 cmd_reload_noop（"Web DB authoritative"），Web 推下来的
+ * 费率与账户被整包丢弃 ⇒ C 侧 bill_rate_count=0 / bill_account_count=0，
+ * 所有呼叫 pre-auth 一律 NOENT，严格口径下被静默拆线（计费完全不生效）。
+ * 这里改成真正写进 billing_t：费率全量替换 + 账户全量 upsert。
+ * ============================================================ */
+
+static const char *rl_jstr(cJSON *o, const char *k)
+{
+    cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
+    return (v && cJSON_IsString(v) && v->valuestring) ? v->valuestring : NULL;
+}
+
+static int64_t rl_ji64(cJSON *o, const char *k)
+{
+    cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
+    if (v == NULL) return 0;
+    if (cJSON_IsNumber(v)) return (int64_t)v->valuedouble;
+    if (cJSON_IsString(v) && v->valuestring) return strtoll(v->valuestring, NULL, 10);
+    return 0;
+}
+
+/* tokenize_cmd 按空格切分，JSON 里的空格（名称带空格）会被拆到多个 argv，
+ * 这里把 argv[1..] 用空格拼回完整 JSON。返回 malloc 的内存，调用方 free。 */
+static char *rl_join_json(int argc, char **argv)
+{
+    size_t maxj = (size_t)RELOAD_JSON_MAX + 1;
+    char *buf = (char *)malloc(maxj);
+    size_t pos = 0;
+    if (buf == NULL) return NULL;
+    for (int i = 1; i < argc && pos < (size_t)RELOAD_JSON_MAX; ++i) {
+        if (i > 1) buf[pos++] = ' ';
+        size_t l = strlen(argv[i]);
+        if (pos + l > (size_t)RELOAD_JSON_MAX) l = (size_t)RELOAD_JSON_MAX - pos;
+        memcpy(buf + pos, argv[i], l);
+        pos += l;
+    }
+    buf[pos] = '\0';
+    if (pos == 0) { free(buf); return NULL; }
+    return buf;
+}
+
+static billing_t *rl_billing(void)
+{
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    return (ctx && ctx->billing) ? (billing_t *)ctx->billing : NULL;
+}
+
+/* 费率条目字段映射（rate_tables 与 rate_plan_entries 共用） */
+static void rl_fill_rate(cJSON *o, rate_entry_t *r, int is_plan_entry)
+{
+    const char *s;
+    memset(r, 0, sizeof(*r));
+    r->enabled = 1;
+    r->bill_inc_s = 60;
+
+    if ((s = rl_jstr(o, "prefix")) != NULL)
+        snprintf(r->prefix, sizeof(r->prefix), "%s", s);
+    if ((s = rl_jstr(o, "name")) != NULL)
+        snprintf(r->name, sizeof(r->name), "%s", s);
+
+    r->unit_price_uc    = rl_ji64(o, "unit_price_uc");
+    r->price_per_min_uc = rl_ji64(o, "price_per_min_uc");
+    r->connect_fee_uc   = rl_ji64(o, "connect_fee_uc");
+
+    int64_t inc = rl_ji64(o, "bill_inc_s");
+    r->bill_inc_s = (inc > 0) ? (int)inc : 60;
+    r->min_bill_s = (int)rl_ji64(o, "min_bill_s");
+    r->initial_s  = (int)rl_ji64(o, "initial_s");
+
+    cJSON *e = cJSON_GetObjectItemCaseSensitive(o, "enabled");
+    if (e != NULL) {
+        if (cJSON_IsBool(e))       r->enabled = cJSON_IsTrue(e) ? 1 : 0;
+        else if (cJSON_IsNumber(e)) r->enabled = (e->valuedouble != 0) ? 1 : 0;
+        else if (cJSON_IsString(e)) r->enabled = (e->valuestring && strcmp(e->valuestring, "0") != 0) ? 1 : 0;
+    }
+
+    r->tier_min_sec = rl_ji64(o, "tier_min_sec");
+    r->tier_max_sec = rl_ji64(o, "tier_max_sec");
+    r->trunk_id     = rl_ji64(o, "trunk_id");
+    r->precedence   = (int)rl_ji64(o, "precedence");
+    /* 适用方向：0=双向通用 / 1=仅呼出 / 2=仅呼入 */
+    r->direction    = (int)rl_ji64(o, "direction");
+
+    /* rate_plan_entries 的主键字段叫 plan_id；rate_tables 叫 rate_plan_id */
+    if (is_plan_entry) {
+        r->rate_plan_id = rl_ji64(o, "plan_id");
+        if (r->rate_plan_id == 0) r->rate_plan_id = rl_ji64(o, "rate_plan_id");
+    } else {
+        r->rate_plan_id = rl_ji64(o, "rate_plan_id");
+    }
+
+    if ((s = rl_jstr(o, "time_from")) != NULL)
+        snprintf(r->time_from, sizeof(r->time_from), "%s", s);
+    if ((s = rl_jstr(o, "time_to")) != NULL)
+        snprintf(r->time_to, sizeof(r->time_to), "%s", s);
+    if ((s = rl_jstr(o, "weekdays")) != NULL)
+        snprintf(r->weekdays, sizeof(r->weekdays), "%s", s);
+}
+
+/* 全量替换费率条目：plan_entries=0 → 全局条目（plan 0）；1 → 所有费率组条目 */
+static int rl_rate_reload(cmd_ctx_t *c, int argc, char **argv, int plan_entries)
+{
+    billing_t *b = rl_billing();
+    if (b == NULL) {
+        c->io_printf(c->io_ud, "ERR billing not initialized\n");
+        return NSBC_NOENT;
+    }
+    char *json = rl_join_json(argc, argv);
+    if (json == NULL) {
+        c->io_printf(c->io_ud, "ERR usage: %s.reload <json array>\n",
+                     plan_entries ? "rate_plan_entries" : "rate");
+        return NSBC_INVAL;
+    }
+    cJSON *arr = cJSON_Parse(json);
+    free(json);
+    if (arr == NULL || !cJSON_IsArray(arr)) {
+        if (arr != NULL) cJSON_Delete(arr);
+        c->io_printf(c->io_ud, "ERR %s.reload: payload must be a JSON array\n",
+                     plan_entries ? "rate_plan_entries" : "rate");
+        return NSBC_INVAL;
+    }
+
+    rate_clear_plan(b, plan_entries ? -1 : 0);
+
+    int loaded = 0, skipped = 0;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, arr) {
+        rate_entry_t r;
+        rl_fill_rate(it, &r, plan_entries);
+        if (r.prefix[0] == '\0') { skipped++; continue; }
+        if (rate_upsert(b, &r) == NSBC_OK) loaded++;
+        else skipped++;
+    }
+    cJSON_Delete(arr);
+
+    c->io_printf(c->io_ud, "OK %s.reload loaded=%d skipped=%d\n",
+                 plan_entries ? "rate_plan_entries" : "rate", loaded, skipped);
+    llog(LOG_INFO, "oam", "%s.reload loaded=%d skipped=%d",
+         plan_entries ? "rate_plan_entries" : "rate", loaded, skipped);
+    log_audit("oam", "control-config-reload",
+              "module=%s result=ok n=%d", plan_entries ? "rate_plan_entries" : "rate", loaded);
+    return NSBC_OK;
+}
+
+static int cmd_rate_reload(cmd_ctx_t *c, int argc, char **argv, void *ud)
+{
+    (void)ud;
+    if (!c || !c->io_printf) return NSBC_INVAL;
+    return rl_rate_reload(c, argc, argv, 0);
+}
+
+static int cmd_rate_plan_entries_reload(cmd_ctx_t *c, int argc, char **argv, void *ud)
+{
+    (void)ud;
+    if (!c || !c->io_printf) return NSBC_INVAL;
+    return rl_rate_reload(c, argc, argv, 1);
+}
+
+static int cmd_accounts_reload(cmd_ctx_t *c, int argc, char **argv, void *ud)
+{
+    (void)ud;
+    if (!c || !c->io_printf) return NSBC_INVAL;
+    billing_t *b = rl_billing();
+    if (b == NULL) {
+        c->io_printf(c->io_ud, "ERR billing not initialized\n");
+        return NSBC_NOENT;
+    }
+    char *json = rl_join_json(argc, argv);
+    if (json == NULL) {
+        c->io_printf(c->io_ud, "ERR usage: accounts.reload <json array>\n");
+        return NSBC_INVAL;
+    }
+    int rc = account_reload_json(b, json);
+    free(json);
+    if (rc == NSBC_OK) {
+        c->io_printf(c->io_ud, "OK accounts.reload success\n");
+        log_audit("oam", "control-config-reload", "module=accounts result=ok");
+    } else {
+        c->io_printf(c->io_ud, "ERR accounts.reload rc=%d\n", rc);
+        log_audit("oam", "control-config-reload", "module=accounts result=err rc=%d", rc);
+    }
+    return rc;
+}
+
 /* ---- no-op reload handler：Core 端暂不消费 route_groups / ha_groups / ivr_menus ----
  * 这些模块的内存结构未来由 Core 自己接管，但当前 Web DB 是权威数据源。
  * 命令仍然注册以便 Web 侧 UDS 链路可通（reload 按钮点了能收到 OK）。 */
@@ -461,12 +650,13 @@ void reload_commands_register(cmd_reg_t *reg)
         { "ivr.reload",            "Reload IVR menus from JSON (nodes JSON tree)",    "reload", CMD_L2_ADMIN, cmd_ivr_reload,     NULL },
         { "route_groups.reload",   "Reload route groups (Web DB authoritative)",      "reload", CMD_L2_ADMIN, cmd_reload_noop, (void*)"route_groups" },
 
-        /* 下面这些 Web DB  authoritative，C 侧暂不消费 — no-op 占位让 CMD_REQ 不报 unknown */
+        /* 计费三表：真落 billing_t（费率全量替换 + 账户全量 upsert）。
+         * 之前是 no-op，导致 Web 推下来的费率/账户全丢，计费完全不生效。 */
         /* ⚠️ 命令名必须和 Rust CoreApi reload_via_uds(cmd_name) 的 cmd_name 精确匹配！ */
-        { "rate.reload",           "Reload rates (no-op — Web DB authoritative)",      "reload", CMD_L2_ADMIN, cmd_reload_noop, (void*)"rate" },
-        { "accounts.reload",       "Reload accounts (no-op — Web DB authoritative)",  "reload", CMD_L2_ADMIN, cmd_reload_noop, (void*)"accounts" },
-        { "rate_plans.reload",     "Reload rate plans (no-op — Web DB authoritative)","reload", CMD_L2_ADMIN, cmd_reload_noop, (void*)"rate_plans" },
-        { "rate_plan_entries.reload","Reload rate plan entries (no-op — Web DB authoritative)","reload", CMD_L2_ADMIN, cmd_reload_noop, (void*)"rate_plan_entries" },
+        { "rate.reload",           "Reload rates from JSON into billing_t",            "reload", CMD_L2_ADMIN, cmd_rate_reload, NULL },
+        { "accounts.reload",       "Reload accounts from JSON into billing_t",         "reload", CMD_L2_ADMIN, cmd_accounts_reload, NULL },
+        { "rate_plans.reload",     "Reload rate plans (no-op — C 只需明细)",            "reload", CMD_L2_ADMIN, cmd_reload_noop, (void*)"rate_plans" },
+        { "rate_plan_entries.reload","Reload rate plan entries from JSON into billing_t","reload", CMD_L2_ADMIN, cmd_rate_plan_entries_reload, NULL },
         /* security.blacklist.reload 由 security.c 自己注册 — 不在本表重复 */
 
         /* ---- show 只读查询 ---- */

@@ -154,10 +154,11 @@ const action = reactive({
   clip_from: '',
 });
 
-const paramsPlaceholder = '每行一个完整头（core 用 \r\n)连接），例如:\r\n'
+// computed 而非常量：文案需跟随语言切换刷新
+const paramsPlaceholder = computed(() => t('One complete header per line (the core joins them with \\r\\n), for example:') + '\r\n'
   + 'P-Access-Network-Info: E-UTRAN-TDD; utran-cell-id-3gpp=0001001\r\n'
   + 'P-Called-Party-ID: <sip:+8613900139000@ims.mnc001.mcc460.3gppnetwork.org>\r\n'
-  + 'Privacy: id';
+  + 'Privacy: id');
 
 let _s = false;
 const preview = computed(() => JSON.stringify(action));

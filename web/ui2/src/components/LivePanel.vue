@@ -10,7 +10,7 @@
         <span v-else class="text-[var(--ink-4)]">
           <i class="fa-solid fa-circle text-[6px] text-emerald-500 align-middle mr-1"></i>
           {{ t('Refreshed') }} {{ lastUpdated }}
-          <span v-if="paused" class="ml-1 text-[var(--warning)]">· 已暂停刷新</span>
+          <span v-if="paused" class="ml-1 text-[var(--warning)]">· {{ t('Refresh paused') }}</span>
         </span>
         <el-button size="small" :title="t('Export CSV')" @click="exportCsv">
           <el-icon><Download /></el-icon>

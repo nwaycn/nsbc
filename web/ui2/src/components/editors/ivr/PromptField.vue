@@ -4,29 +4,29 @@
     <div class="flex items-center gap-1 min-w-0">
       <el-select :model-value="modelValue || ''" size="small" filterable allow-create clearable
                  default-first-option class="flex-1 min-w-0"
-                 :placeholder="placeholder || '选择或输入 prompts/ 下的路径'"
+                 :placeholder="placeholder || t('Pick or type a path under prompts/')"
                  @update:model-value="onPick" @clear="onPick('')">
-        <el-option-group v-if="recentOptions.length" label="最近使用">
+        <el-option-group v-if="recentOptions.length" :label="t('Recently used')">
           <el-option v-for="p in recentOptions" :key="'r-' + p.value" :value="p.value" :label="p.label"></el-option>
         </el-option-group>
-        <el-option-group :label="hasLibrary ? '语音库' : '内置提示音'">
-          <el-option value="" label="（无提示音）"></el-option>
+        <el-option-group :label="hasLibrary ? t('Prompt library') : t('Built-in prompts')">
+          <el-option value="" :label="t('(no prompt)')"></el-option>
           <el-option v-for="p in restOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
         </el-option-group>
       </el-select>
       <el-button link size="small" :disabled="!modelValue" :loading="playing"
-                 :title="modelValue ? '试听' : '未选择提示音'" @click="play">
+                 :title="modelValue ? t('Preview') : t('No prompt selected')" @click="play">
         <i v-if="!playing" class="fa-solid fa-play"></i>
       </el-button>
-      <el-button link size="small" :disabled="!modelValue" title="清空" @click="onPick('')">
+      <el-button link size="small" :disabled="!modelValue" :title="t('Clear')" @click="onPick('')">
         <i class="fa-solid fa-xmark"></i>
       </el-button>
-      <el-button v-if="upload" link size="small" title="上传 / 管理语音库" @click="$emit('upload')">
+      <el-button v-if="upload" link size="small" :title="t('Upload / manage the prompt library')" @click="$emit('upload')">
         <i class="fa-solid fa-upload"></i>
       </el-button>
     </div>
     <div v-if="missing" class="text-[10px] text-amber-600 mt-0.5 leading-3">
-      <i class="fa-solid fa-triangle-exclamation mr-1"></i>语音库里没有此文件（未上传或路径写错，呼入会放音失败直接挂机）
+      <i class="fa-solid fa-triangle-exclamation mr-1"></i>{{ t('This file is not in the prompt library (not uploaded or the path is wrong — inbound calls would fail to play and hang up)') }}
     </div>
     <div v-else-if="info" class="text-[10px] text-slate-400 mt-0.5 leading-3 truncate">{{ info }}</div>
   </div>
@@ -38,6 +38,7 @@
 import { computed, ref } from 'vue';
 import { useStorage } from '@vueuse/core';
 import { ElMessage } from 'element-plus';
+import { t } from '@/stores/i18n.js';
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -90,13 +91,13 @@ function onPick(v) {
 
 async function play() {
   if (!props.modelValue) return;
-  if (typeof props.preview !== 'function') { ElMessage.warning('未提供试听通道'); return; }
+  if (typeof props.preview !== 'function') { ElMessage.warning(t('No preview channel provided')); return; }
   if (playing.value) return;
   playing.value = true;
   try {
     await props.preview(props.modelValue);
   } catch (e) {
-    ElMessage.error('试听失败：' + (e.message || e));
+    ElMessage.error(t('Preview failed: ') + (e.message || e));
   } finally {
     playing.value = false;
   }

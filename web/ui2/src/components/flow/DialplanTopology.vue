@@ -5,26 +5,27 @@
       <span class="ui-page-icon" style="width:28px;height:28px;border-radius:8px"><i class="fa-solid fa-code-branch"></i></span>
       <div class="min-w-0">
         <div class="text-sm font-semibold text-[var(--ink)]">
-          路由拓扑 <span class="text-xs font-normal text-[var(--ink-4)]">· {{ profile }}</span>
+          {{ t('Routing topology') }} <span class="text-xs font-normal text-[var(--ink-4)]">· {{ profile }}</span>
         </div>
         <div class="text-xs text-[var(--ink-4)]">
-          命中表达式 → 目标资源（trunk / gateway / queue / ivr / extension）
-          <span v-if="items.length > LIMIT" class="ml-1 text-[var(--warning)]">（仅显示前 {{ LIMIT }} 条，按优先级）</span>
+          {{ t('Match expression → target resource (trunk / gateway / queue / ivr / extension)') }}
+          <span v-if="items.length > LIMIT" class="ml-1 text-[var(--warning)]">({{ t('only the first') }} {{ LIMIT }} {{ t('are shown, by priority') }})</span>
         </div>
       </div>
-      <div class="ml-auto text-[11px] text-[var(--ink-4)]">{{ shown.length }} 条规则 · {{ targetCount }} 个目标</div>
+      <div class="ml-auto text-[11px] text-[var(--ink-4)]">{{ shown.length }} {{ t('rules') }} · {{ targetCount }} {{ t('targets') }}</div>
     </div>
     <FlowCanvas :nodes="nodes" :edges="edges" direction="LR"
       :height="items.length ? 340 : 200"
       :node-width="180" :node-height="56"
       :show-minimap="nodes.length > 10"
       :layout-key="profile + ':' + items.length"
-      empty-text="当前 Profile 下还没有规则" />
+      :empty-text="t('No rules in the current profile yet')" />
   </div>
 </template>
 
 <script setup>
 import { computed } from 'vue';
+import { t } from '@/stores/i18n.js';
 import FlowCanvas from './FlowCanvas.vue';
 
 const props = defineProps({
@@ -64,12 +65,12 @@ const nodes = computed(() => {
     const rid = 'r' + r.id;
     out.push({
       id: rid,
-      label: short(r.match_expr || '(空表达式)', 24),
-      sub: `${short(r.name || '未命名', 16)} · prio ${r.prio ?? 1}`,
+      label: short(r.match_expr || t('(empty expression)'), 24),
+      sub: `${short(r.name || t('(unnamed)'), 16)} · prio ${r.prio ?? 1}`,
       tone: r.enabled ? 'accent' : 'muted',
       badges: [
-        ...(r.enabled ? [] : [{ text: '停用', tone: 'danger' }]),
-        ...(r.rec_action === 1 ? [{ text: '录音', tone: 'danger' }] : []),
+        ...(r.enabled ? [] : [{ text: t('Disabled'), tone: 'danger' }]),
+        ...(r.rec_action === 1 ? [{ text: t('Recording'), tone: 'danger' }] : []),
       ],
     });
     const tid = 't:' + (r.target || '(none)');
@@ -77,8 +78,8 @@ const nodes = computed(() => {
       seen.add(tid);
       out.push({
         id: tid,
-        label: r.target ? short(r.target, 24) : '(未设置目标)',
-        sub: r.target ? '目标资源' : '规则命中后无处可去',
+        label: r.target ? short(r.target, 24) : t('(no target set)'),
+        sub: r.target ? t('target resource') : t('the rule matches but has nowhere to go'),
         tone: targetTone(r.target),
         badges: [],
       });

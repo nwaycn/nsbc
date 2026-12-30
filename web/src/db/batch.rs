@@ -36,6 +36,10 @@ pub enum DbBatchItem {
         from_ip: Option<String>, codec_a: Option<String>, codec_b: Option<String>,
         a_peer_ip: Option<String>, b_peer_ip: Option<String>,
         is_malicious: u8, threat_reason: Option<String>,
+        /* ---- billing snapshot (END only) ---- */
+        account_key: Option<String>, matched_prefix: Option<String>,
+        rate_plan_id: Option<i64>, billing_unit: Option<i64>,
+        unit_price_uc: Option<i64>, cycles: Option<i64>, charge_uc: Option<i64>,
     },
     Runtime {
         call_id: String, state: String, detail: Option<String>,
@@ -536,9 +540,11 @@ async fn flush_cdrs(
     let items: Vec<&DbBatchItem> = bucket.iter().collect();
     let n_rows = items.len();
 
-    // 11 列 (同单条 insert_cdr 的简化 schema — start_time/answer_time/end_time/duration_sec/billsec/cause_code/cause_text/metadata)
+    // 18 列（11 原有 + 7 计费快照：account_key/matched_prefix/rate_plan_id/
+    //        billing_unit/unit_price_uc/cycles/charge_uc）
+    const CDR_COLS: usize = 18;
     let placeholders: Vec<String> = (0..n_rows)
-        .map(|i| (1..=11).map(|c| format!("${}", i * 11 + c)).collect::<Vec<_>>().join(","))
+        .map(|i| (1..=CDR_COLS).map(|c| format!("${}", i * CDR_COLS + c)).collect::<Vec<_>>().join(","))
         .collect();
     let values_sql = placeholders.join("), (");
 
@@ -549,7 +555,8 @@ async fn flush_cdrs(
         "mysql" => format!(
             "INSERT INTO cdr \
              (call_id, caller, callee, start_time, answer_time, end_time, \
-              duration_sec, billsec, cause_code, cause_text, metadata) \
+              duration_sec, billsec, cause_code, cause_text, metadata, \
+              account_key, matched_prefix, rate_plan_id, billing_unit, unit_price_uc, cycles, charge_uc) \
              VALUES ({}) \
              ON DUPLICATE KEY UPDATE \
              answer_time = COALESCE(VALUES(answer_time), cdr.answer_time), \
@@ -558,13 +565,21 @@ async fn flush_cdrs(
              billsec     = VALUES(billsec), \
              cause_code  = VALUES(cause_code), \
              cause_text  = VALUES(cause_text), \
-             metadata    = VALUES(metadata)",
+             metadata    = VALUES(metadata), \
+             account_key   = COALESCE(VALUES(account_key),   cdr.account_key), \
+             matched_prefix= COALESCE(VALUES(matched_prefix),cdr.matched_prefix), \
+             rate_plan_id  = COALESCE(VALUES(rate_plan_id),  cdr.rate_plan_id), \
+             billing_unit  = COALESCE(VALUES(billing_unit),  cdr.billing_unit), \
+             unit_price_uc = COALESCE(VALUES(unit_price_uc), cdr.unit_price_uc), \
+             cycles        = COALESCE(VALUES(cycles),        cdr.cycles), \
+             charge_uc     = COALESCE(VALUES(charge_uc),     cdr.charge_uc)",
             values_sql
         ),
         _ => format!(
             "INSERT INTO cdr \
              (call_id, caller, callee, start_time, answer_time, end_time, \
-              duration_sec, billsec, cause_code, cause_text, metadata) \
+              duration_sec, billsec, cause_code, cause_text, metadata, \
+              account_key, matched_prefix, rate_plan_id, billing_unit, unit_price_uc, cycles, charge_uc) \
              VALUES ({}) \
              ON CONFLICT(call_id, start_time) DO UPDATE SET \
              answer_time = COALESCE(excluded.answer_time, cdr.answer_time), \
@@ -573,7 +588,14 @@ async fn flush_cdrs(
              billsec     = excluded.billsec, \
              cause_code  = excluded.cause_code, \
              cause_text  = excluded.cause_text, \
-             metadata    = excluded.metadata",
+             metadata    = excluded.metadata, \
+             account_key   = COALESCE(excluded.account_key,   cdr.account_key), \
+             matched_prefix= COALESCE(excluded.matched_prefix,cdr.matched_prefix), \
+             rate_plan_id  = COALESCE(excluded.rate_plan_id,  cdr.rate_plan_id), \
+             billing_unit  = COALESCE(excluded.billing_unit,  cdr.billing_unit), \
+             unit_price_uc = COALESCE(excluded.unit_price_uc, cdr.unit_price_uc), \
+             cycles        = COALESCE(excluded.cycles,        cdr.cycles), \
+             charge_uc     = COALESCE(excluded.charge_uc,     cdr.charge_uc)",
             values_sql
         ),
     };
@@ -585,6 +607,8 @@ async fn flush_cdrs(
             call_id, tenant, from_num, to_num, trunk, rec_path, dir, phase, disposition,
             start_ms, answer_ms, end_ms, billsec, duration_s, cause, emergency,
             from_ip, codec_a, codec_b, a_peer_ip, b_peer_ip, is_malicious, threat_reason,
+            account_key, matched_prefix, rate_plan_id, billing_unit,
+            unit_price_uc, cycles, charge_uc,
         } = item {
             // cdr.start_time 为 NOT NULL：start_ms==0 时回退当前 UTC 时间戳避免约束报错
             let fallback_ms = std::time::SystemTime::now()
@@ -627,7 +651,14 @@ async fn flush_cdrs(
                  .bind(*billsec as i64)
                  .bind(*cause as i64)
                  .bind(disposition)
-                 .bind(metadata);
+                 .bind(metadata)
+                 .bind(account_key)
+                 .bind(matched_prefix)
+                 .bind(*rate_plan_id)
+                 .bind(*billing_unit)
+                 .bind(*unit_price_uc)
+                 .bind(*cycles)
+                 .bind(*charge_uc);
         }
     }
 

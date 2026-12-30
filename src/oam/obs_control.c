@@ -439,7 +439,9 @@ static int json_rate_entry(const char *json, size_t len, rate_entry_t *r)
     if (json_str_get(json, len, "name", buf, sizeof(buf)) == 1)
         snprintf(r->name, sizeof(r->name), "%s", buf);
 
+    json_i64_get(json, len, "unit_price_uc",    &r->unit_price_uc);
     json_i64_get(json, len, "price_per_min_uc", &r->price_per_min_uc);
+    json_i64_get(json, len, "rate_plan_id",     &r->rate_plan_id);
     json_i64_get(json, len, "connect_fee_uc",   &r->connect_fee_uc);
     {
         /* int 字段经 int64_t 中转（json_i64_get 出参类型） */
@@ -450,8 +452,8 @@ static int json_rate_entry(const char *json, size_t len, rate_entry_t *r)
     }
     json_bool_get(json, len, "enabled",         &r->enabled);
 
-    /* bill_inc_s 默认 1 */
-    if (r->bill_inc_s <= 0) r->bill_inc_s = 1;
+    /* bill_inc_s 只允许 6 / 60（P0 步长口径）；历史值兜底不改 */
+    if (r->bill_inc_s <= 0) r->bill_inc_s = 60;
 
     return 0;
 }
@@ -1500,33 +1502,26 @@ static void dispatch(ctl_conn_t *c, char *line)
         /* ---- rate.reload <json>：DB enabled 费率全量推入核心（REQ-OAM-009 L1）----
          *
          * 命令行 arg 是整个 JSON 数组：
-         *   [{prefix, name, price_per_min_uc, connect_fee_uc, bill_inc_s,
-         *     min_bill_s, initial_s, enabled, ...}, ...]
+         *   [{prefix, name, unit_price_uc, price_per_min_uc, connect_fee_uc,
+         *     bill_inc_s, min_bill_s, initial_s, enabled, ...}, ...]
          *
-         * RCU 原子替换：建新表 → 填充条目 → 指针 swap → 销毁旧表。
-         * 整个过程持有新表锁，旧表在 uniq 后释放（无并发安全问题）。 */
+         * ★ 就地替换（不再 RCU 重建 billing_t）：
+         *   billing_t 同时承载 accounts[] / resv[] / trunk_map / preauth_cache，
+         *   旧实现"建新表→销毁旧表"会把账户余额和活跃预占一起丢掉（账单丢失）。
+         *   现改为 rate_clear_plan(0) + rate_upsert，账户与预占完全不动。 */
         billing_t *bil = g_ctx ? (billing_t *)g_ctx->billing : NULL;
-        billing_t *newb = NULL;
         int n_loaded = 0;
 
         if (!arg || !*arg) {
             ctl_printf(c, "ERR missing json payload\n");
-            goto rate_done;
-        }
-        if (!bil) {
+        } else if (!bil) {
             ctl_printf(c, "ERR billing not initialized\n");
-            goto rate_done;
-        }
-
-        if (bill_create(&newb) != NSBC_OK) {
-            ctl_printf(c, "ERR oom\n");
-            goto rate_done;
-        }
-
-        /* 简易 JSON 数组解析：找 '{' 块 → 解析对象 → rate_upsert */
-        {
+        } else {
+            /* 简易 JSON 数组解析：找 '{' 块 → 解析对象 → rate_upsert */
             const char *p = arg;
             const char *end = arg + strlen(arg);
+
+            rate_clear_plan(bil, 0);
 
             while (p < end) {
                 /* 找 '{' — JSON 对象起点 */
@@ -1566,25 +1561,16 @@ static void dispatch(ctl_conn_t *c, char *line)
                     memset(&r, 0, sizeof(r));
 
                     if (json_rate_entry(obj_start, obj_len, &r) == 0) {
-                        if (rate_upsert(newb, &r) == NSBC_OK)
+                        if (rate_upsert(bil, &r) == NSBC_OK)
                             ++n_loaded;
                     }
                 }
                 p = cur;
             }
+
+            ctl_printf(c, "OK loaded=%d\n", n_loaded);
+            log_audit("oam", "rate.reload", "loaded=%d", n_loaded);
         }
-
-        /* RCU：原子指针替换（旧表无并发访问了，直接 destroy） */
-        g_ctx->billing = newb;
-        bill_destroy(bil);
-        bil = NULL;   /* 标记旧表已释放 */
-        ctl_printf(c, "OK loaded=%d\n", n_loaded);
-        log_audit("oam", "rate.reload", "loaded=%d", n_loaded);
-
-    rate_done:
-        /* 如果 newb 没成功挂到 g_ctx->billing（RCU 未执行），释放它 */
-        if (newb && g_ctx && g_ctx->billing != newb)
-            bill_destroy(newb);
 
     } else if (strcmp(line, "accounts.reload") == 0) {
         /* ---- accounts.reload <json>：DB 全量账户 upsert 推入核心（REQ-OAM-009 L1）----
@@ -1680,15 +1666,26 @@ static void dispatch(ctl_conn_t *c, char *line)
         ;
 
     } else if (strcmp(line, "rate.delete") == 0) {
-        /* ---- rate.delete <prefix>：按前缀删除费率（REQ-OAM-009 L1）---- */
+        /* ---- rate.delete <prefix> [plan_id]：按 (prefix, plan_id) 删除费率 ---- */
         billing_t *bil = g_ctx ? (billing_t *)g_ctx->billing : NULL;
         if (!bil) { ctl_printf(c, "ERR billing not initialized\n"); }
         else if (!arg || !*arg) { ctl_printf(c, "ERR missing prefix\n"); }
         else {
-            int rc = rate_delete(bil, arg);
+            char prefix[64] = {0};
+            int64_t plan_id = 0;
+            char *sp = strchr(arg, ' ');
+            if (sp) {
+                size_t n = (size_t)(sp - arg);
+                if (n >= sizeof(prefix)) n = sizeof(prefix) - 1;
+                memcpy(prefix, arg, n);
+                plan_id = strtoll(sp + 1, NULL, 10);
+            } else {
+                snprintf(prefix, sizeof(prefix), "%s", arg);
+            }
+            int rc = rate_delete(bil, prefix, plan_id);
             if (rc == NSBC_NOENT) ctl_printf(c, "ERR notfound\n");
             else if (rc != NSBC_OK) ctl_printf(c, "ERR rc=%d\n", rc);
-            else { ctl_printf(c, "OK\n"); log_audit("oam", "rate.delete", "prefix=%s", arg); }
+            else { ctl_printf(c, "OK\n"); log_audit("oam", "rate.delete", "prefix=%s plan=%lld", prefix, (long long)plan_id); }
         }
 
     } else if (strcmp(line, "account.open") == 0) {

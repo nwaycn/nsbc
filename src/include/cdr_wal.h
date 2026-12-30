@@ -40,8 +40,14 @@ void cdr_wal_destroy(cdr_wal_t *w);
 
 /* 写入（billing persist_batch 失败时调）
  * 返回 NSBC_OK   = 写入成功（进 WAL）
- *        NSBC_ERR = 都失败（spool.bin 再兜）*/
+ *        NSBC_ERR = 都失败（spool.bin 再兜）
+ * 注意：append 只进内存批，攒满 WAL_BATCH_MAX 或调用 cdr_wal_flush() 才落盘。*/
 int  cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev);
+
+/* 显式落盘：把内存批合并成一次 write + fflush + fsync。
+ * 调用方应在"一批 CDR 全部 append 完"后调一次（如 billing_persist_batch 末尾），
+ * 这样 N 条话单只付一次同步 IO，而不是每条一次。 */
+int  cdr_wal_flush(cdr_wal_t *w);
 
 /* replay 回调：ud 由调用方持有；json/len 是一条完整话单的 JSON。
  * 返回 0=已成功交付（可标记 committed / truncate）；非 0=交付失败，

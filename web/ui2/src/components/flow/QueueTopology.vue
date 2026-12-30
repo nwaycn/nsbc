@@ -5,13 +5,13 @@
     <div class="flex items-center gap-2 mb-2">
       <span class="ui-page-icon" style="width:28px;height:28px;border-radius:8px"><i class="fa-solid fa-people-group"></i></span>
       <div class="min-w-0">
-        <div class="text-sm font-semibold text-[var(--ink)]">队列拓扑</div>
+        <div class="text-sm font-semibold text-[var(--ink)]">{{ t('Queue topology') }}</div>
         <div class="text-xs text-[var(--ink-4)]">
-          振铃策略 · 成员权重 · 溢出目标（随右侧成员编辑实时刷新）
+          {{ t('Ringing strategy · member weight · overflow target (refreshed live while editing members on the right)') }}
         </div>
       </div>
       <div class="ml-auto text-[11px] text-[var(--ink-4)]">
-        {{ queueCount }} 个队列 · {{ edges.length }} 条链路
+        {{ queueCount }} {{ t('queues') }} · {{ edges.length }} {{ t('links') }}
       </div>
     </div>
     <FlowCanvas :nodes="nodes" :edges="edges" direction="LR"
@@ -19,12 +19,13 @@
       :node-width="176" :node-height="58"
       :show-minimap="nodes.length > 8"
       :layout-key="layoutKey"
-      empty-text="还没有队列" />
+      :empty-text="t('No queue yet')" />
   </div>
 </template>
 
 <script setup>
 import { computed } from 'vue';
+import { t } from '@/stores/i18n.js';
 import FlowCanvas from './FlowCanvas.vue';
 
 const props = defineProps({
@@ -61,12 +62,12 @@ const nodes = computed(() => {
     out.push({
       id: qid,
       label: q.name || ('queue-' + (q.id ?? 'new')),
-      sub: `${q.ring_strategy || 'ringall'} · 等待 ${q.max_wait_sec ?? 0}s`,
+      sub: `${q.ring_strategy || 'ringall'} · ` + t('wait ') + (q.max_wait_sec ?? 0) + 's',
       tone: on ? 'accent' : 'muted',
       badges: [
-        ...(on ? [] : [{ text: '停用', tone: 'danger' }]),
-        { text: `${members.length} 成员`, tone: 'muted' },
-        ...(q.overflow ? [{ text: '溢出', tone: 'warning' }] : []),
+        ...(on ? [] : [{ text: t('Disabled'), tone: 'danger' }]),
+        { text: members.length + t(' member(s)'), tone: 'muted' },
+        ...(q.overflow ? [{ text: t('overflow'), tone: 'warning' }] : []),
       ],
     });
     for (const m of members.slice(0, MEMBER_LIMIT)) {
@@ -74,16 +75,16 @@ const nodes = computed(() => {
       out.push({
         id: `${qid}:m:${m.extension}`,
         label: String(m.extension),
-        sub: `权重 ${m.weight ?? 1}`,
+        sub: t('weight ') + (m.weight ?? 1),
         tone: off ? 'muted' : 'default',
-        badges: off ? [{ text: '停用', tone: 'danger' }] : [],
+        badges: off ? [{ text: t('Disabled'), tone: 'danger' }] : [],
       });
     }
     if (members.length > MEMBER_LIMIT) {
       out.push({
         id: `${qid}:more`,
-        label: `+${members.length - MEMBER_LIMIT} 成员`,
-        sub: '未在图中展开',
+        label: `+${members.length - MEMBER_LIMIT} ` + t('member(s)'),
+        sub: t('not expanded in the graph'),
         tone: 'muted',
         badges: [],
       });
@@ -92,7 +93,7 @@ const nodes = computed(() => {
       out.push({
         id: `${qid}:o`,
         label: q.overflow,
-        sub: '溢出目标',
+        sub: t('overflow target'),
         tone: 'warning',
         badges: [{ text: 'overflow', tone: 'warning' }],
       });
@@ -118,7 +119,7 @@ const edges = computed(() => {
       out.push({ id: `${qid}:emore`, source: qid, target: `${qid}:more`, kind: 'muted' });
     }
     if (q.overflow) {
-      out.push({ id: `${qid}:eo`, source: qid, target: `${qid}:o`, kind: 'warning', label: '溢出' });
+      out.push({ id: `${qid}:eo`, source: qid, target: `${qid}:o`, kind: 'warning', label: t('overflow') });
     }
   });
   return out;

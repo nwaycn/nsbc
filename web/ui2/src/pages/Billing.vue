@@ -29,7 +29,6 @@
           {{ switchMsg }}
         </div>
         <div class="mt-3 flex gap-4 text-xs text-gray-500">
-          <router-link to="/rates" class="hover:text-blue-600"><i class="fa-solid fa-coins"></i> {{ t('Rates →') }}</router-link>
           <router-link to="/balances" class="hover:text-blue-600"><i class="fa-solid fa-wallet"></i> {{ t('Balances →') }}</router-link>
           <router-link to="/transcode" class="hover:text-blue-600"><i class="fa-solid fa-microphone"></i> {{ t('Media sessions →') }}</router-link>
         </div>
@@ -47,7 +46,7 @@
         <div class="text-xs text-gray-500 mb-1">{{ t('Total reserved') }}</div>
         <div class="text-2xl font-bold" :class="totalReserved > 0 ? 'text-orange-600' : 'text-gray-400'">
           {{ (totalReserved / 1000000).toFixed(2) }}
-          <span class="text-sm font-normal">元</span>
+          <span class="text-sm font-normal">{{ t('CNY') }}</span>
         </div>
         <div class="text-xs text-gray-400 mt-1">{{ t('Cumulative reserved_uc / 1e6') }}</div>
       </div>
@@ -86,7 +85,7 @@
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Call-ID') }}</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Accounts') }}</th>
           <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Billsec') }}</th>
-          <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Reserved') }} (元)</th>
+          <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Reserved') }} ({{ t('CNY') }})</th>
           <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Called') }}</th>
           <th class="px-3 py-2 text-right font-medium text-gray-600">{{ t('Trunk') }}</th>
         </tr></thead>

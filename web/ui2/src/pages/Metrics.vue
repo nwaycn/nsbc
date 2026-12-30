@@ -9,7 +9,7 @@
         <span v-else-if="error" class="text-red-500">⚠ {{ error }}</span>
         <span v-else>
           <i class="fa-solid fa-circle text-[6px] text-emerald-500 align-middle mr-1"></i>
-          {{ lastUpdated }}<span v-if="paused" class="ml-1 text-[var(--warning)]">· 已暂停</span>
+          {{ lastUpdated }}<span v-if="paused" class="ml-1 text-[var(--warning)]">· {{ t('Paused') }}</span>
         </span>
         <el-button size="small" @click="load()">{{ t('Refresh') }}</el-button>
       </div>
@@ -37,7 +37,7 @@
         <span class="font-mono text-xs font-semibold text-[var(--ink)]">{{ g.key }}</span>
         <span class="metric-count">{{ g.items.length }}</span>
         <span class="ml-auto text-[11px] text-[var(--ink-4)]">
-          {{ g.items.length }} 项 · 点击复制
+          {{ g.items.length }} {{ t('items') }} · {{ t('Click to copy') }}
         </span>
       </button>
       <div v-show="!closed[g.key]" class="metric-grid">

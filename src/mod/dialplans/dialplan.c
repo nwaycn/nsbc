@@ -431,6 +431,10 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
         /* REQ-DP-TIMEOUT-001：dialplan 规则级 timeout override 透传到 signaling → b2b_call */
         res->sched_hangup_s           = r->sched_hangup_s;
         res->originate_call_timeout_s = r->originate_call_timeout_s;
+        /* 计费配置透传：规则级呼出账户 + 费率组 */
+        snprintf(res->billing_account, sizeof(res->billing_account),
+                 "%s", r->billing_account);
+        res->rate_plan_id = r->rate_plan_id;
         snprintf(res->rec_path_template, sizeof(res->rec_path_template), "%s", r->rec_path_template);
         snprintf(res->rec_fmt, sizeof(res->rec_fmt), "%s", r->rec_fmt);
         if (clip_sub[0])

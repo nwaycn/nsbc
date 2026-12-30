@@ -7,18 +7,18 @@
              原来租户选择只在弹窗里，而列表固定按全局 tenant_id 过滤 ⇒
              给别的租户建的规则保存后就从列表里消失了（web/src/db/mod.rs:7878 按 tenant_id 过滤）。 -->
         <el-select v-model="scopeTenant" size="small" style="width:230px" filterable @change="onScopeChange">
-          <el-option v-for="t in tenantOptions" :key="t.id" :value="t.id"
-            :label="'T' + t.id + ' — ' + t.tenant_name + (t.enabled ? '' : ' (停用)')">
+          <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
+            :label="'T' + tn.id + ' — ' + tn.tenant_name + (tn.enabled ? '' : t(' (Disable)'))">
           </el-option>
         </el-select>
         <el-button size="small" @click="topoOpen = !topoOpen">
-          <i class="fa-solid fa-diagram-project mr-1"></i>{{ topoOpen ? '收起拓扑' : '路由拓扑' }}
+          <i class="fa-solid fa-diagram-project mr-1"></i>{{ topoOpen ? t('Collapse topology') : t('Routing topology') }}
         </el-button>
         <el-button size="small" @click="reloadRules">
           <el-icon><Refresh /></el-icon>{{ t('Reload to the C side') }}
         </el-button>
         <el-button type="primary" size="small" @click="openCreate">
-          <el-icon><Plus /></el-icon>新建
+          <el-icon><Plus /></el-icon>{{ t('New') }}
         </el-button>
       </div>
     </div>
@@ -39,27 +39,27 @@
             <template #default="{ row }"><code class="text-xs bg-slate-100 px-1 rounded">{{ row.match_expr }}</code></template>
           </el-table-column>
           <el-table-column prop="target" :label="t('Target')" min-width="160"></el-table-column>
-          <el-table-column prop="rec_action" label="录音" width="90" align="center">
+          <el-table-column prop="rec_action" :label="t('Recording')" width="90" align="center">
             <template #default="{ row }">
               <el-tag v-if="row.rec_action === 1" type="danger" effect="light" size="small" round>{{ t('Start') }}</el-tag>
               <el-tag v-else-if="row.rec_action === 2" type="warning" effect="light" size="small" round>{{ t('Stop') }}</el-tag>
               <span v-else class="text-slate-400 text-xs">—</span>
             </template>
           </el-table-column>
-          <el-table-column prop="rec_path_template" label="录音路径模板" min-width="200">
+          <el-table-column prop="rec_path_template" :label="t('Recording path template')" min-width="200">
             <template #default="{ row }">
               <code v-if="row.rec_path_template" class="text-xs text-emerald-600">{{ row.rec_path_template }}</code>
               <span v-else class="text-slate-400 text-xs">{{ t('Default') }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="rec_fmt" label="录音格式" width="110" align="center">
+          <el-table-column prop="rec_fmt" :label="t('Recording format')" width="110" align="center">
             <template #default="{ row }">
               <el-tag v-if="row.rec_fmt" :type="row.rec_fmt === 'mp4' ? 'danger' : 'info'" effect="plain" size="small" round>{{ row.rec_fmt }}</el-tag>
-              <span v-else class="text-slate-400 text-xs">全局</span>
+              <span v-else class="text-slate-400 text-xs">{{ t('Global') }}</span>
             </template>
           </el-table-column>
           <el-table-column prop="prio" :label="t('Priority')" width="80" align="center"></el-table-column>
-          <el-table-column prop="src_ip_cidr" label="IP 准入 CIDR" min-width="180">
+          <el-table-column prop="src_ip_cidr" :label="t('IP allowlist CIDR')" min-width="180">
             <template #default="{ row }">
               <code class="text-xs" :class="row.src_ip_cidr === '0.0.0.0/0' ? 'text-amber-600' : 'text-slate-500'">{{ row.src_ip_cidr }}</code>
             </template>
@@ -97,27 +97,27 @@
             <template #default="{ row }"><code class="text-xs bg-slate-100 px-1 rounded">{{ row.match_expr }}</code></template>
           </el-table-column>
           <el-table-column prop="target" :label="t('Target')" min-width="160"></el-table-column>
-          <el-table-column prop="rec_action" label="录音" width="90" align="center">
+          <el-table-column prop="rec_action" :label="t('Recording')" width="90" align="center">
             <template #default="{ row }">
               <el-tag v-if="row.rec_action === 1" type="danger" effect="light" size="small" round>{{ t('Start') }}</el-tag>
               <el-tag v-else-if="row.rec_action === 2" type="warning" effect="light" size="small" round>{{ t('Stop') }}</el-tag>
               <span v-else class="text-slate-400 text-xs">—</span>
             </template>
           </el-table-column>
-          <el-table-column prop="rec_path_template" label="录音路径模板" min-width="200">
+          <el-table-column prop="rec_path_template" :label="t('Recording path template')" min-width="200">
             <template #default="{ row }">
               <code v-if="row.rec_path_template" class="text-xs text-emerald-600">{{ row.rec_path_template }}</code>
               <span v-else class="text-slate-400 text-xs">{{ t('Default') }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="rec_fmt" label="录音格式" width="110" align="center">
+          <el-table-column prop="rec_fmt" :label="t('Recording format')" width="110" align="center">
             <template #default="{ row }">
               <el-tag v-if="row.rec_fmt" :type="row.rec_fmt === 'mp4' ? 'danger' : 'info'" effect="plain" size="small" round>{{ row.rec_fmt }}</el-tag>
-              <span v-else class="text-slate-400 text-xs">全局</span>
+              <span v-else class="text-slate-400 text-xs">{{ t('Global') }}</span>
             </template>
           </el-table-column>
           <el-table-column prop="prio" :label="t('Priority')" width="80" align="center"></el-table-column>
-          <el-table-column prop="src_ip_cidr" label="IP 准入 CIDR" min-width="180">
+          <el-table-column prop="src_ip_cidr" :label="t('IP allowlist CIDR')" min-width="180">
             <template #default="{ row }">
               <code class="text-xs" :class="row.src_ip_cidr === '0.0.0.0/0' ? 'text-amber-600' : 'text-slate-500'">{{ row.src_ip_cidr }}</code>
             </template>
@@ -150,13 +150,13 @@
       <el-form tag="div" :model="form" label-position="top">
         <el-form-item :label="t('Tenant')">
           <el-select v-model="form.tenant_id" style="width:100%" filterable disabled>
-            <el-option v-for="t in tenantOptions" :key="t.id" :value="t.id"
-              :label="'T' + t.id + ' — ' + t.tenant_name + (t.enabled ? '' : ' (停用)')">
+            <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
+              :label="'T' + tn.id + ' — ' + tn.tenant_name + (tn.enabled ? '' : t(' (Disable)'))">
             </el-option>
           </el-select>
           <div class="text-xs text-slate-400 mt-1">{{ t('The rule belongs to the tenant selected at the top of this page; rules are isolated per tenant') }}</div>
         </el-form-item>
-        <el-form-item :label="t('Rule Name')" required><el-input v-model="form.name" placeholder="例：DID 51350820 → 内部 alice"></el-input></el-form-item>
+        <el-form-item :label="t('Rule Name')" required><el-input v-model="form.name" :placeholder="t('e.g. DID 51350820 → internal alice')"></el-input></el-form-item>
         <el-form-item :label="t('Profile (= FreeSWITCH context)')">
           <el-select v-model="form.profile_name" style="width:100%" @change="onProfileChange">
             <el-option value="internal" :label="t('internal (SIP → internal)')"></el-option>
@@ -164,12 +164,12 @@
           </el-select>
           <div class="text-xs text-slate-400 mt-1">{{ t('internal = default.xml, external = public.xml; rules of the two contexts are fully isolated') }}</div>
         </el-form-item>
-        <el-form-item :label="'源 IP 准入 CIDR（多网段逗号分隔）' + (form.profile_name === 'external' ? t(' — for external gateways use the carrier IP') : t(' — the default allows 0.0.0.0/0; tighten it per rule in production'))">
-          <el-input v-model="form.src_ip_cidr" placeholder="0.0.0.0/0 或 10.0.0.0/8,192.168.0.0/16 等"></el-input>
+        <el-form-item :label="t('Source IP allowlist CIDR (comma separated for multiple subnets)') + (form.profile_name === 'external' ? t(' — for external gateways use the carrier IP') : t(' — the default allows 0.0.0.0/0; tighten it per rule in production'))">
+          <el-input v-model="form.src_ip_cidr" :placeholder="t('e.g. 0.0.0.0/0 or 10.0.0.0/8,192.168.0.0/16')"></el-input>
         </el-form-item>
         <el-form-item :label="t('CalleeMatch Expression')">
           <div class="flex gap-2 items-start w-full">
-            <el-input v-model="form.match_expr" placeholder="正则 / 通配符：^1[01]\d{2}$ / 100[0-9] / 51350820" style="flex:1"></el-input>
+            <el-input v-model="form.match_expr" :placeholder="t('Regex / wildcard') + ': ^1[01]\\d{2}$ / 100[0-9] / 51350820'" style="flex:1"></el-input>
             <el-button @click="validateMatchExpr" :type="matchValid === null ? 'info' : (matchValid ? 'success' : 'danger')">{{ t('Validate Expression') }}</el-button>
           </div>
           <div v-if="matchValid !== null" class="mt-1 text-xs" :class="matchValid ? 'text-green-600' : 'text-red-500'">
@@ -179,7 +179,7 @@
           <div v-if="matchValid" class="mt-1 text-xs text-slate-500">
             <div class="flex gap-2 items-center mt-1">
               <span>{{ t('Test Number：') }}</span>
-              <el-input v-model="matchTestNum" size="small" style="width:160px" placeholder="如 11001"></el-input>
+              <el-input v-model="matchTestNum" size="small" style="width:160px" :placeholder="t('e.g. 11001')"></el-input>
               <el-tag v-if="matchTestResult !== null" :type="matchTestResult ? 'success' : 'info'" size="small">
                 {{ matchTestResult ? t('✓ Matches') : t('✗ Does not match') }}
               </el-tag>
@@ -191,20 +191,20 @@
           <el-form-item :label="t('Priority within the same profile (lower value wins)')">
             <el-input-number v-model="form.prio" :controls="false" style="width:100%"></el-input-number>
           </el-form-item>
-          <el-form-item label="去前导位数（strip）">
+          <el-form-item :label="t('Strip leading digits (strip)')">
             <el-input-number v-model="form.strip" :controls="false" style="width:100%"></el-input-number>
           </el-form-item>
         </div>
         <el-form-item :label="t('Callee override (dst_override)')">
           <el-input v-model="form.dst_override"
-                    placeholder="空=strip 结果；可用 $1 $2 或 ${1} ${2}；如 888$2"
+                    :placeholder="t('Empty = the strip result; $1 $2 or ${1} ${2} are supported; e.g. 888$2')"
                     clearable>
           </el-input>
           <div class="text-xs text-slate-400 mt-1">
             {{ t('Use this when the callee transform is more than stripping leading digits; both regular-expression capture syntaxes are supported: ') }}
             <code class="bg-slate-100 px-1 rounded">$1</code>
             <code class="bg-slate-100 px-1 rounded mx-1">$2</code>
-            <span class="mx-1">或</span>
+            <span class="mx-1">{{ t('or') }}</span>
             <code class="bg-slate-100 px-1 rounded">${1}</code>
             <code class="bg-slate-100 px-1 rounded mx-1">${2}</code>。
             {{ t('Priority：') }}<b>dst_override</b> > strip > add_prefix。
@@ -239,14 +239,14 @@
             </el-option-group>
           </el-select>
           <div class="text-xs text-slate-400 mt-1">
-            <b>★ 设计解耦</b>：<b>{{ t('The target resource only drives routing') }}</b>{{ t(', the callee number transform (strip/${N}/dst_override) is configured on its own under "Dial Action" below. This avoids a cartesian explosion.') }}<br>
-            <b>{{ t('e.g.') }}</b>：match=<code>^(\d{3,6})(\d{11})$</code>，target=gateway:all_trunks，<b>dst_override=${2}</b> → 外呼 捕获组2@all_trunks ✅<br>
-            <b>队列</b>：target=<code>queue:队列名</code>，按队列策略选成员振铃；strip/dst_override 不参与队列选路。<br>
-            <b>会议</b>：target=<code>conference:房间名@profile</code>（profile 可省略），呼入命中后自动单腿接入该会议室（房间需先在“会议”页创建并下发）。
+            <b>★ {{ t('Design decoupling') }}</b>: <b>{{ t('The target resource only drives routing') }}</b>{{ t(', the callee number transform (strip/${N}/dst_override) is configured on its own under "Dial Action" below. This avoids a cartesian explosion.') }}<br>
+            <b>{{ t('e.g.') }}</b>: match=<code>^(\d{3,6})(\d{11})$</code>, target=gateway:all_trunks, <b>dst_override=${2}</b> → {{ t('outbound to capture group 2@all_trunks') }} ✅<br>
+            <b>{{ t('Queue') }}</b>: target=<code>queue:name</code>, {{ t('a member is picked by the queue strategy and rung; strip/dst_override do not take part in queue routing.') }}<br>
+            <b>{{ t('Conference') }}</b>: target=<code>conference:room_name@profile</code> ({{ t('profile is optional') }}), {{ t('a matching inbound call joins that room as a single leg (the room must be created and pushed on the Conferences page first).') }}
           </div>
         </el-form-item>
         <div class="grid grid-cols-2 gap-4">
-          <el-form-item label="录音控制（本规则命中时触发）">
+          <el-form-item :label="t('Recording control (triggered when this rule matches)')">
             <el-select v-model="form.rec_action" style="width:100%">
               <el-option :value="0" :label="t('Never')"></el-option>
               <el-option :value="1" :label="t('Start — begin recording once matched')"></el-option>
@@ -261,39 +261,39 @@
               <el-option :value="2" :label="t('Relay — nsbc anchors the media (required for H.264 video recording)')"></el-option>
             </el-select>
             <div class="text-xs text-slate-400 mt-1">
-              WebRTC 通话自动走 SRTP_RELAY；BYPASS 模式媒体不经 nsbc 锚定，<b>不支持视频录制</b>。
+              {{ t('WebRTC calls always use SRTP_RELAY; in BYPASS mode the media is not anchored by nsbc, so') }} <b>{{ t('video recording is not supported') }}</b>.
             </div>
           </el-form-item>
         </div>
-        <el-form-item label="录音格式（本规则独立配置）">
-          <el-select v-model="form.rec_fmt" style="width:100%" clearable placeholder="跟随全局 recording.format">
-            <el-option label="（空）跟随全局默认" value=""></el-option>
-            <el-option-group label="音频格式">
-              <el-option value="wav"  label="wav · 原生 PCM 无依赖，体积最大"></el-option>
-              <el-option value="mp3"  label="mp3 · 通用播放器兼容 128kbps"></el-option>
-              <el-option value="opus" label="opus · 省空间（约 wav 1/10）"></el-option>
+        <el-form-item :label="t('Recording format (per rule)')">
+          <el-select v-model="form.rec_fmt" style="width:100%" clearable :placeholder="t('Follow the global recording.format')">
+            <el-option :label="t('(empty) Follow the global default')" value=""></el-option>
+            <el-option-group :label="t('Audio formats')">
+              <el-option value="wav"  :label="t('wav · native PCM, no dependencies, largest size')"></el-option>
+              <el-option value="mp3"  :label="t('mp3 · universal 128kbps')"></el-option>
+              <el-option value="opus" :label="t('opus · smaller size, ~1/10')"></el-option>
             </el-option-group>
-            <el-option-group label="音视频合成">
-              <el-option value="mp4"  label="mp4 · AAC 音频 + H.264 视频浏览器直放"></el-option>
+            <el-option-group :label="t('Audio + video muxing')">
+              <el-option value="mp4"  :label="t('mp4 · audio and video, played straight in the browser')"></el-option>
             </el-option-group>
           </el-select>
           <div class="text-xs text-slate-400 mt-1">
-            优先级：本规则配置 <b>></b> 系统 <code>recording.format</code> <b>></b> wav 兜底。
-            mp4 格式自动将 A/B 腿语音 + 视频合成到同一个 mp4 文件。
+            {{ t('Priority: this rule') }} <b>></b> {{ t('system') }} <code>recording.format</code> <b>></b> {{ t('wav fallback') }}.
+            {{ t('mp4 muxes the A/B leg audio and the video into a single mp4 file.') }}
           </div>
         </el-form-item>
         <el-form-item :label="t('Recording path template (empty = system default)')">
           <el-input v-model="form.rec_path_template"
-                    placeholder="如 YYYY-MM-DD/{caller}-{callee}-{callid}.wav"
+                    :placeholder="t('e.g. YYYY-MM-DD/{caller}-{callee}-{callid}.wav')"
                     clearable>
           </el-input>
           <div class="text-xs text-slate-400 mt-1">
-            支持变量：<code class="bg-slate-100 px-1 rounded">{caller}</code>
+            {{ t('Supported variables:') }}<code class="bg-slate-100 px-1 rounded">{caller}</code>
             <code class="bg-slate-100 px-1 rounded mx-1">{callee}</code>
             <code class="bg-slate-100 px-1 rounded">{callid}</code>
             <code class="bg-slate-100 px-1 rounded mx-1">{date}</code>
             <code class="bg-slate-100 px-1 rounded">{time}</code>
-            。空模板时系统用 <code class="bg-slate-100 px-1 rounded">yyyymmdd/callid_mix_seq.wav</code>
+            {{ t('. An empty template uses') }} <code class="bg-slate-100 px-1 rounded">yyyymmdd/callid_mix_seq.wav</code>
           </div>
         </el-form-item>
         <!-- 3GPP/IMS 强制覆盖（三态）：0=自动继承 profile 1=强制开启 2=强制关闭 -->
@@ -332,19 +332,50 @@
           </el-form-item>
         </div>
         <div class="grid grid-cols-2 gap-4">
-          <el-form-item label="接通后最大通话时长 (秒)">
+          <el-form-item :label="t('Max call duration after answer (s)')">
             <el-input-number v-model="form.sched_hangup_s" :min="0" :max="86400" :step="60"
               controls-position="right" style="width:100%"
               :placeholder="t('0 = unlimited / use the global value')"></el-input-number>
             <div class="form-hint">{{ t('REQ-DP-TIMEOUT-001: force the hangup after both legs confirm (0 = Session Timer still applies)') }}</div>
           </el-form-item>
-          <el-form-item label="B-leg 等待接通超时 (秒)">
+          <el-form-item :label="t('B-leg answer timeout (s)')">
             <el-input-number v-model="form.originate_call_timeout_s" :min="0" :max="3600" :step="5"
               controls-position="right" style="width:100%"
               :placeholder="t('0 = use the global default of 50s')"></el-input-number>
             <div class="form-hint">{{ t('REQ-DP-TIMEOUT-001: how long a call created by originate waits for the answer after sending the B-leg INVITE') }}</div>
           </el-form-item>
         </div>
+        <!-- 计费配置（每个呼叫规则都要计费）：只选呼出计费账号。
+             费率组跟着账号走（accounts.rate_plan_id），规则上不再单独配 rate_plan_id。 -->
+        <el-form-item :label="t('Outbound billing account')">
+          <el-select v-model="form.billing_account" filterable clearable style="width:100%"
+            :placeholder="t('Empty = not configured')">
+            <el-option v-for="a in accountOptions" :key="a.value" :value="a.value" :label="a.label"></el-option>
+          </el-select>
+          <div class="form-hint">
+            {{ t('Account charged for outbound calls matching this rule. The rate plan is the one bound to this account; empty = call rejected (strict billing).') }}
+          </div>
+        </el-form-item>
+        <!-- 费率：先选账户 → 自动按账户拉费率组 → 再按费率组拉具体明细 -->
+        <el-form-item :label="t('Rate plan (optional)')">
+          <el-select v-model="form.rate_plan_id" filterable clearable style="width:100%"
+            :placeholder="t('Empty = use the plan bound to the billing account')">
+            <el-option v-for="p in planOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
+          </el-select>
+          <div class="form-hint">
+            {{ t('Rule-level rate plan wins over the account plan; empty = fall back to the account default.') }}
+          </div>
+        </el-form-item>
+        <el-form-item :label="t('Rate entry (optional)')">
+          <el-select v-model="form.rate_entry_id" filterable clearable style="width:100%"
+            :disabled="!form.rate_plan_id" :loading="entryLoading"
+            :placeholder="form.rate_plan_id ? t('Empty = match by longest prefix inside the plan') : t('Pick a rate plan first')">
+            <el-option v-for="e in entryOptions" :key="e.value" :value="e.value" :label="e.label"></el-option>
+          </el-select>
+          <div class="form-hint">
+            {{ t('Exact prefix / direction / price for this rule (loaded from the server by the selected account).') }}
+          </div>
+        </el-form-item>
         <el-form-item :label="t('Enable')">
           <el-switch v-model="form.enabled" :active-text="t('ON')" :inactive-text="t('OFF')"></el-switch>
         </el-form-item>
@@ -358,7 +389,7 @@
               </el-button>
             </div>
             <el-input v-if="rawMode.action_json" v-model="form.action_json" type="textarea" :rows="6"
-              placeholder='有效 JSON，例如 {"clip":"44","sip_invite_from_uri":"sip:alice@nsbc.local"}' resize="none"></el-input>
+              :placeholder="t('Valid JSON, e.g. {\'clip\':\'44\'}')" resize="none"></el-input>
             <DpActionEditor v-else v-model="form.action_json"></DpActionEditor>
           </div>
           <div class="text-xs text-slate-400 mt-1">
@@ -369,18 +400,18 @@
         <el-form-item :label="t('Dial Application Chain')">
           <div class="w-full">
             <div class="flex justify-between items-center mb-1">
-              <span class="text-xs text-slate-500">顺序执行：pre_answer → playback → sleep → answer …（空链则跳过）</span>
+              <span class="text-xs text-slate-500">{{ t('Run in order: pre_answer → playback → sleep → answer …') }}{{ t('(an empty chain is skipped)') }}</span>
               <el-button link size="small" type="primary" @click="rawMode.app_chain = !rawMode.app_chain">
                 {{ rawMode.app_chain ? t('Structured editor') : t('Raw JSON') }}
               </el-button>
             </div>
             <el-input v-if="rawMode.app_chain" v-model="form.app_chain" type="textarea" :rows="6"
-              placeholder='JSON 数组，例如 [{"app":"pre_answer"},{"app":"playback","data":"welcome.wav"},{"app":"answer"}]' resize="none"></el-input>
+              :placeholder="t('JSON array of app objects, e.g. [{\'app\':\'pre_answer\'},{\'app\':\'answer\'}]')" resize="none"></el-input>
             <DpAppChainEditor v-else v-model="form.app_chain"></DpAppChainEditor>
           </div>
           <div class="text-xs text-slate-400 mt-1">
             {{ t('The applications executed in order once this rule matches. On the C side dp_execute matches the rule and dp_execute_app_chain calls the 17 built-in apps registered in app_registry one by one.') }}
-            <code class="bg-slate-100 px-1 rounded ml-1">sleep</code> 返回 PENDING 时 timer_wheel 挂起，到点后自动继续。
+            <code class="bg-slate-100 px-1 rounded ml-1">sleep</code> {{ t('returns PENDING and timer_wheel suspends until the deadline, then continues automatically.') }}
           </div>
         </el-form-item>
         <!-- ★ 完整 Rule JSON 双向同步预览/编辑框 -->
@@ -392,14 +423,14 @@
           <div class="w-full">
             <div class="flex justify-between items-center mb-1">
               <span class="text-xs text-slate-500">
-                结构化条目 ↔ 完整 JSON 实时同步 · 保存时也会校验 JSON 合法性
+                {{ t('Structured fields ↔ full JSON stay in sync in realtime · JSON validity is also checked on save') }}
               </span>
               <div class="flex gap-1">
                 <el-button link size="small" @click="ruleJsonSyncFromForm" type="primary" v-if="!ruleJsonUserEdited">
-                  ↻ 从条目同步
+                  ↻ {{ t('Sync from fields') }}
                 </el-button>
-                <el-button link size="small" @click="ruleJsonFormat">格式化</el-button>
-                <el-button link size="small" @click="ruleJsonCopy">复制</el-button>
+                <el-button link size="small" @click="ruleJsonFormat">{{ t('Format') }}</el-button>
+                <el-button link size="small" @click="ruleJsonCopy">{{ t('Copy') }}</el-button>
               </div>
             </div>
             <el-input v-model="ruleJson" type="textarea" :rows="12"
@@ -407,8 +438,8 @@
               @input="ruleJsonOnInput" @blur="ruleJsonOnBlur">
             </el-input>
             <div class="text-xs mt-1" :class="ruleJsonValid ? 'text-green-600' : 'text-red-500'">
-              <span v-if="ruleJsonValid">✓ JSON 合法</span>
-              <span v-else>✗ JSON 不合法：{{ ruleJsonError }}</span>
+              <span v-if="ruleJsonValid">✓ {{ t('Valid JSON') }}</span>
+              <span v-else>✗ {{ t('Invalid JSON: ') }}{{ ruleJsonError }}</span>
             </div>
           </div>
         </el-form-item>
@@ -474,6 +505,7 @@ const ruleJsonFromForm = () => {
     force_gruu: f.force_gruu ?? 0,
     sched_hangup_s: f.sched_hangup_s ?? 0,
     originate_call_timeout_s: f.originate_call_timeout_s ?? 0,
+    billing_account: f.billing_account || '',
     action_json: toJsonObj(f.action_json || '{}'),
     app_chain: (() => {
       try { return typeof f.app_chain === 'string' ? JSON.parse(f.app_chain || '[]') : f.app_chain; }
@@ -531,6 +563,7 @@ function ruleJsonOnBlur() {
   if (obj.force_gruu !== undefined) f.force_gruu = Number(obj.force_gruu);
   if (obj.sched_hangup_s !== undefined) f.sched_hangup_s = Number(obj.sched_hangup_s);
   if (obj.originate_call_timeout_s !== undefined) f.originate_call_timeout_s = Number(obj.originate_call_timeout_s);
+  if (obj.billing_account !== undefined) f.billing_account = obj.billing_account || '';
   if (obj.action_json !== undefined) f.action_json = typeof obj.action_json === 'string'
     ? obj.action_json : JSON.stringify(obj.action_json);
   if (obj.app_chain !== undefined) f.app_chain = typeof obj.app_chain === 'string'
@@ -548,14 +581,14 @@ function ruleJsonSyncFromForm() {
 }
 function ruleJsonFormat() {
   let obj; try { obj = JSON.parse(ruleJson.value); }
-  catch { ElMessage({ message: 'JSON 不合法，无法格式化', type: 'error' }); return; }
+  catch { ElMessage({ message: t('Invalid JSON, cannot format'), type: 'error' }); return; }
   ruleJson.value = JSON.stringify(obj, null, 2);
 }
 function ruleJsonCopy() {
   navigator.clipboard?.writeText(ruleJson.value).then(() =>
-    ElMessage({ message: '已复制到剪贴板', type: 'success' })
+    ElMessage({ message: t('Copied to the clipboard'), type: 'success' })
   ).catch(() =>
-    ElMessage({ message: '复制失败（请手动 Ctrl+C）', type: 'warning' })
+    ElMessage({ message: t('Copy failed (please press Ctrl+C manually)'), type: 'warning' })
   );
 }
 // ★ 表单字段变化 → 自动同步 JSON（但用户手动编辑 JSON 期间暂停，避免覆盖）
@@ -563,7 +596,7 @@ const syncFields = [
   'name','profile_name','src_ip_cidr','match_expr','caller_match',
   'prio','strip','target','rec_action','rec_path_template','rec_fmt',
   'force_prack','force_precondition','force_timer','force_gruu',
-  'sched_hangup_s','originate_call_timeout_s',
+  'sched_hangup_s','originate_call_timeout_s','billing_account',
   'action_json','app_chain','enabled','description',
 ];
 watch(
@@ -587,6 +620,12 @@ const gatewayOptions = ref([]);    // [{ value: 'gateway:xxx', label }]
 const queueOptions = ref([]);      // [{ value: 'queue:xxx', label }]
 const conferenceOptions = ref([]); // [{ value: 'conference:room@profile', label }]
 const trunkApiOk = ref(false);
+// 计费账户下拉（账单页 accounts.account_key；费率组由账户决定）
+const accountOptions = ref([]);   // [{ value, label }]
+/* 费率组 / 费率明细：先选账户 → 按账户拉费率组（账户默认组排首位）→ 再按组拉明细 */
+const planOptions = ref([]);
+const entryOptions = ref([]);
+const entryLoading = ref(false);
 // Tenant下拉（tenant_id 外Key）
 const tenantOptions = ref([]);    // [{ id, tenant_name, enabled }]
 // 页面级租户作用域：列表按它过滤，新建规则也归它 ⇒ 建完一定在列表里看得到
@@ -608,14 +647,14 @@ async function fetchTrunkOptions() {
     }));
     trunkApiOk.value = true;
     ElMessage({
-      message: `[诊断] 拉到 ${r.items?.length || 0}  trunk，其中 enabled=${enabled.length}`,
+      message: t('[Diagnostics] fetched ') + (r.items?.length || 0) + t(' trunk(s), enabled=') + enabled.length,
       type: enabled.length ? 'success' : 'warning',
       duration: 4000, showClose: true,
     });
   } catch (e) {
     trunkApiOk.value = false;
     ElMessage({
-      message: `[诊断] fetchTrunkOptions 失败: ${e.message}`,
+      message: t('[Diagnostics] fetchTrunkOptions failed: ') + e.message,
       type: 'error', duration: 6000, showClose: true,
     });
   }
@@ -626,7 +665,7 @@ async function fetchGatewayOptions() {
     const r = await API.get('/gateways?limit=500&offset=0');
     const enabled = (r.items || []).filter(g => g.enabled);
     gatewayOptions.value = enabled.map(g => ({
-      value: 'gateway:' + g.name, label: `组: ${g.name}`,
+      value: 'gateway:' + g.name, label: t('Group') + ': ' + g.name,
     }));
   } catch (e) { /* 静默 */ }
 }
@@ -640,7 +679,7 @@ async function fetchQueueOptions() {
     queueOptions.value = enabled.map(q => {
       let n = 0;
       try { n = (JSON.parse(q.members_json || '[]') || []).length; } catch (e) { n = 0; }
-      return { value: 'queue:' + q.name, label: `队列 ${q.name}（${n} 成员）` };
+      return { value: 'queue:' + q.name, label: t('Queue ') + q.name + ' (' + n + t(' member(s))') };
     });
   } catch (e) { /* 静默——/queues 503 时后端还没配 DB */ }
 }
@@ -652,13 +691,60 @@ async function fetchConferenceOptions() {
     const r = await API.get('/conferences?limit=500&offset=0');
     conferenceOptions.value = (r.items || []).map(c => ({
       value: `conference:${c.name}@${c.profile || 'default'}`,
-      label: `会议 ${c.name}（上限 ${c.max_members} 人${c.video ? ' · 视频' : ''}）`,
+      label: t('Conference ') + c.name + ' (' + t('max ') + c.max_members + t(' participant(s)') + (c.video ? ' · ' + t('video') : '') + ')',
     }));
   } catch (e) { /* 静默——/conferences 503 或未启用时不影响拨号规则编辑 */ }
 }
 
-/* 本地按 profile 过滤 + 分 */
-const filteredItems = computed(() =>
+async function fetchAccountOptions() {
+  try {
+    const r = await API.get('/balances?limit=500&offset=0');
+    accountOptions.value = (r.items || []).map(a => ({
+      value: a.account_key,
+      label: (a.display_name ? a.display_name + ' (' + a.account_key + ')' : a.account_key)
+             + (a.rate_plan_id ? t(' (rate plan #') + a.rate_plan_id + ')' : t(' (global rates)')),
+    }));
+  } catch (e) { /* 静默——/balances 503 时后端还没配 DB */ }
+}
+
+/* 按当前计费账号拉费率组：账户绑定的组排首位并标记「账户默认」 */
+async function fetchPlanOptions() {
+  try {
+    const [pr, ar] = await Promise.all([
+      API.get('/rate-plans?limit=500&offset=0'),
+      API.get('/balances?limit=500&offset=0'),
+    ]);
+    const acct = (ar.items || []).find(a => a.account_key === form.value.billing_account);
+    const acctPlan = acct ? Number(acct.rate_plan_id || 0) : 0;
+    planOptions.value = (pr.items || []).map(p => ({
+      value: p.id,
+      label: `${p.name} (#${p.id})` + (p.id === acctPlan ? t(' · account default') : ''),
+      _def: p.id === acctPlan ? 1 : 0,
+    })).sort((a, b) => b._def - a._def);
+  } catch (e) { planOptions.value = []; }
+}
+
+/* 按所选费率组拉明细（前缀 / 方向 / 单价） */
+async function fetchEntryOptions() {
+  const pid = Number(form.value.rate_plan_id || 0);
+  if (!pid) { entryOptions.value = []; return; }
+  entryLoading.value = true;
+  try {
+    const r = await API.get(`/rate-plan-entries?plan_id=${pid}&limit=500&offset=0`);
+    entryOptions.value = (r.items || []).map(e => ({
+      value: e.id,
+      label: `${e.prefix} · ${e.direction === 2 ? t('Inbound') : (e.direction === 1 ? t('Outbound') : t('Both'))}`
+             + ` · ${(Number(e.unit_price_uc || 0) / 1000000).toFixed(4)} ${t('CNY')}/${e.bill_inc_s}s`,
+    }));
+  } catch (e) { entryOptions.value = []; }
+  finally { entryLoading.value = false; }
+}
+
+/* 换账户 → 重拉费率组；换费率组 → 清空已选明细并重拉 */
+watch(() => form.value.billing_account, () => { fetchPlanOptions(); });
+watch(() => form.value.rate_plan_id, () => { form.value.rate_entry_id = 0; fetchEntryOptions(); });
+
+/* 本地按 profile 过滤 + 分 */const filteredItems = computed(() =>
   items.value.filter(r => r.profile_name === activeProfile.value)
 );
 const filteredTotal = computed(() => filteredItems.value.length);
@@ -688,7 +774,7 @@ async function reloadRules() {
   try {
     const r = await API.post(API_PATH + '/reload');
     ElMessage({
-      message: `已加载到 C 侧：${r.loaded} 规则`,
+      message: t('Loaded into the C side: ') + r.loaded + t(' rule(s)'),
       type: 'success',
       duration: 3000,
       showClose: true,
@@ -758,6 +844,9 @@ function openCreate() {
     /* REQ-DP-TIMEOUT-001：dialplan 规则级 per-call timeout override */
     sched_hangup_s: 0,
     originate_call_timeout_s: 0,
+    billing_account: '',
+    rate_plan_id: 0,
+    rate_entry_id: 0,
     action_json: '{}',
     /* REQ-DP-APP-001: Application 链 JSON 数组 —— C 侧 dp_json_parse_one 解析 */
     app_chain: '[]',
@@ -769,6 +858,7 @@ function openCreate() {
   ruleJsonUserEdited.value = false;
   editingId.value = null;
   showModal.value = true;
+  fetchPlanOptions();
   // 初始化 ruleJson（等 Vue tick 完 form 已赋值）
   nextTick(() => ruleJsonFromForm());
 }
@@ -782,12 +872,16 @@ function openEdit(row) {
   f.app_chain = toJsonStr(row.app_chain || '[]');
   // action_json 也统一成字符串 —— 供 DialplanActionEditor v-model 使用
   f.action_json = toJsonStr(row.action_json || '{}');
+  f.rate_plan_id = Number(row.rate_plan_id || 0);
+  f.rate_entry_id = Number(row.rate_entry_id || 0);
   form.value = f;
   rawMode.action_json = false;
   rawMode.app_chain = false;
   ruleJsonUserEdited.value = false;
   editingId.value = row.id;
   showModal.value = true;
+  fetchPlanOptions();
+  fetchEntryOptions();
   nextTick(() => ruleJsonFromForm());
 }
 /* profile 切换时智能填Default CIDR（internal→RFC1918 防盗打，external→0.0.0.0/0 外部Gateway） */
@@ -888,7 +982,7 @@ function onGlobalTenantChanged(e) {
   if (id !== scopeTenant.value) { scopeTenant.value = id; load(); }
 }
 onMounted(() => {
-  load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchConferenceOptions(); fetchTenants();
+  load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchConferenceOptions(); fetchTenants(); fetchAccountOptions(); fetchPlanOptions();
   window.addEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
 });
 onBeforeUnmount(() => window.removeEventListener('nsbc-tenant-changed', onGlobalTenantChanged));

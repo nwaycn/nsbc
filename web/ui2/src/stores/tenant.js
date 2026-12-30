@@ -2,6 +2,7 @@ import { ref } from 'vue';
 import { defineStore, storeToRefs } from 'pinia';
 import API from '@/api/client.js';
 import { pinia } from './pinia.js';
+import { t } from './i18n.js';
 
 // 当前租户（作用域）：与旧版一致 —— localStorage['nsbc_tenant_id'] + 广播 nsbc-tenant-changed
 export const useTenantStore = defineStore('tenant', () => {
@@ -13,9 +14,10 @@ export const useTenantStore = defineStore('tenant', () => {
     tenantLoading.value = true;
     try {
       const r = await API.get('/tenants?limit=500&offset=0');
-      tenantOptions.value = (r.items || []).map((t) => ({
-        value: t.id,
-        label: t.tenant_name + (t.enabled ? '' : ' (Disable)'),
+      tenantOptions.value = (r.items || []).map((row) => ({
+        value: row.id,
+        domain: row.tenant_name,
+        label: row.tenant_name + (row.enabled ? '' : t(' (Disable)')),
       }));
     } catch (e) {
       tenantOptions.value = [];
@@ -27,10 +29,11 @@ export const useTenantStore = defineStore('tenant', () => {
   function changeTenant(id) {
     tenantId.value = id;
     localStorage.setItem('nsbc_tenant_id', String(id));
-    const t = tenantOptions.value.find((x) => x.value === id);
-    if (t && t.label) {
-      const tn = t.label.replace(/\s*\(Disable\)\s*$/, '').trim();
-      try { localStorage.setItem('nsbc_sip_domain', tn); } catch (_) {}
+    // 用 domain 字段取 SIP 域，避免从已本地化的 label 里剥后缀
+    const opt = tenantOptions.value.find((x) => x.value === id);
+    const domain = (opt && (opt.domain || opt.label)) || '';
+    if (domain) {
+      try { localStorage.setItem('nsbc_sip_domain', domain); } catch (_) {}
     }
     window.dispatchEvent(new CustomEvent('nsbc-tenant-changed', { detail: id }));
   }

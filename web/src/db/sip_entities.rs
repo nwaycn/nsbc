@@ -513,6 +513,11 @@ pub struct Trunk {
     #[serde(serialize_with = "bool_i64::serialize")]
     pub ims_auto_pani:           i64,
     pub ims_pani_value:          String,
+    /* === 计费配置（每条中继都要计费）：呼入账户 + 费率组 + 可选的具体费率明细 === */
+    pub billing_account:         String,
+    pub rate_plan_id:            i64,
+    #[serde(default)]
+    pub rate_entry_id:           i64,
     pub created_at:     String,
     pub updated_at:     String,
 }
@@ -581,6 +586,10 @@ pub struct TrunkCreate {
     #[serde(default, deserialize_with = "deserialize_i64_or_bool")] pub ims_auto_privacy: i64,
     #[serde(default, deserialize_with = "deserialize_i64_or_bool")] pub ims_auto_pani:    i64,
     #[serde(default)] pub ims_pani_value:          String,
+    /* === 计费配置（每条中继都要计费）=== */
+    #[serde(default)] pub billing_account:         String,
+    #[serde(default)] pub rate_plan_id:            i64,
+    #[serde(default)] pub rate_entry_id:           i64,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -632,6 +641,10 @@ pub struct TrunkUpdate {
     pub ims_auto_privacy:        Option<bool>,
     pub ims_auto_pani:           Option<bool>,
     pub ims_pani_value:          Option<String>,
+    /* === 计费配置（每条中继都要计费）=== */
+    pub billing_account:         Option<String>,
+    pub rate_plan_id:            Option<i64>,
+    pub rate_entry_id:           Option<i64>,
 }
 
 fn default_5() -> i64 { 5 }
@@ -867,6 +880,13 @@ impl Db {
             sqlx::Error::Configuration("NSBC_DB_DSN not set".into())
         )?;
         let backend = self.backend();
+        // 新中继未指定计费账户时，默认挂统一账户 default——
+        // 否则严格口径下呼入会因"未配置计费"被静默拒绝（billing.dir_mode=inbound_too）。
+        let bill_acct: String = if c.billing_account.trim().is_empty() {
+            "default".to_string()
+        } else {
+            c.billing_account.clone()
+        };
         let raw_sql = "INSERT INTO trunks
                 (tenant_id, name, gateway_name, kind, proto, host, port, auth_user, realm,
                  codec_set, weight, priority, enabled, max_channels, failover_code, description,
@@ -874,11 +894,12 @@ impl Db {
                  expire_seconds, retry_seconds, caller_id_in_from, contact_params,
                  extension_in_contact, ping_seconds, inbound_extension, cid_type,
                  rfc5626, reg_id, peer_ip, caller_id_pool, per_number_max_channels, custom_headers,
-                 ims_enabled, ims_domain, ims_auto_privacy, ims_auto_pani, ims_pani_value)
+                 ims_enabled, ims_domain, ims_auto_privacy, ims_auto_pani, ims_pani_value,
+                 billing_account, rate_plan_id, rate_entry_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
                      $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
                      $29, $30, $31, $32, $33, $34,
-                     $35, $36, $37, $38, $39, $40)
+                     $35, $36, $37, $38, $39, $40, $41, $42, $43)
              RETURNING *";
 
         if backend == "mysql" {
@@ -896,6 +917,7 @@ impl Db {
                 .bind(c.per_number_max_channels).bind(&c.custom_headers)
                 .bind(c.ims_enabled).bind(&c.ims_domain).bind(c.ims_auto_privacy)
                 .bind(c.ims_auto_pani).bind(&c.ims_pani_value)
+                .bind(&bill_acct).bind(c.rate_plan_id).bind(c.rate_entry_id)
                 .execute(pool).await?;
             let row = sqlx::query_as::<_, Trunk>(
                 "SELECT * FROM trunks WHERE id = LAST_INSERT_ID()"
@@ -916,6 +938,7 @@ impl Db {
                 .bind(c.per_number_max_channels).bind(&c.custom_headers)
                 .bind(c.ims_enabled).bind(&c.ims_domain).bind(c.ims_auto_privacy)
                 .bind(c.ims_auto_pani).bind(&c.ims_pani_value)
+                .bind(&bill_acct).bind(c.rate_plan_id).bind(c.rate_entry_id)
                 .fetch_one(pool).await?)
         }
     }
@@ -987,6 +1010,10 @@ impl Db {
         set_b!("ims_auto_privacy", u.ims_auto_privacy);
         set_b!("ims_auto_pani",    u.ims_auto_pani);
         set_s!("ims_pani_value",   u.ims_pani_value.clone());
+        // --- 计费配置（每条中继都要计费）---
+        set_s!("billing_account",  u.billing_account.clone());
+        set_i!("rate_plan_id",     u.rate_plan_id);
+        set_i!("rate_entry_id",    u.rate_entry_id);
 
         if sets.is_empty() {
             return self.get_trunk(id).await.and_then(|r| {

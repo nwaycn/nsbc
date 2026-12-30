@@ -208,11 +208,17 @@ security:
 system:
   config_snapshot_dir: "../data/snapshots"
 
-# ---- Billing（计费；默认关闭，生产环境开启）----
+# ---- Billing（计费；开箱即用：已内置默认呼出/呼入账户与 0.1 元/分钟默认费率）----
 billing:
-  enabled: false      # true 开启 reserve/settle/pre-auth/L4 tick/L5 OVERDRAWN kill
+  enabled: true       # true 开启 reserve/settle/pre-auth/L4 tick/L5 OVERDRAWN kill
                       # false = 全旁路，reserve/settle/pre-auth/tick 全跳过，不影响普通通话
                       # CGF_HOT 热更新：control reload / config.set billing.enabled=true 后自动生效
+  dir_mode: inbound_too    # inbound_too = 呼入也计费（账户/费率组取自入中继）；
+                      # outbound_only = 只对呼出计费
+                      # 计费账户与费率组来自配置：呼出=命中 dialplan 规则的 billing_account/rate_plan_id；
+                      # 呼入=入中继的 billing_account/rate_plan_id。未配置时按严格口径拒绝。
+                      # nsbc-web 启动时自动种：tenant:1:outbound:default / tenant:1:inbound:default，
+                      # 各 10 万元；默认费率 0-9 前缀 0.1 元/分钟。
 
 # ---- nsbc-web-only ----
 web:

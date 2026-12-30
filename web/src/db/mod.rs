@@ -1169,6 +1169,14 @@ impl Db {
         b_peer_ip: Option<String>,
         is_malicious: u8,
         threat_reason: Option<String>,
+        /* ---- billing snapshot (END only; None = 旧 C 未发送) ---- */
+        account_key: Option<String>,
+        matched_prefix: Option<String>,
+        rate_plan_id: Option<i64>,
+        billing_unit: Option<i64>,
+        unit_price_uc: Option<i64>,
+        cycles: Option<i64>,
+        charge_uc: Option<i64>,
     ) {
         let Some(batch) = self.batch.as_ref() else { return; };
         // ★ clone 给 move 闭包一份，原始参数移交给 DbBatchItem
@@ -1286,6 +1294,8 @@ impl Db {
             start_ms, answer_ms, end_ms, billsec, duration_s, cause, emergency,
             from_ip, codec_a, codec_b, a_peer_ip, b_peer_ip,
             is_malicious, threat_reason,
+            account_key, matched_prefix, rate_plan_id, billing_unit,
+            unit_price_uc, cycles, charge_uc,
         };
         batch.try_send(item, fallback);
     }

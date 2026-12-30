@@ -121,16 +121,18 @@ const emit = defineEmits(['update:modelValue']);
  *   resolve_cb 里直接走 target → locate ext/trunk，bridge 在 app_chain 里是纯 no-op。
  *   APP_DESCS 里保留 bridge 条是为了兼容已存在的 Raw JSON 配置能正常显示描述，
  *   但 appGroups 不提供 bridge 作为选项，前端下拉里选不到。 */
-const APP_DESCS = {
+/* 描述按当前语言求值：模块级常量会固化成初始语言，切语言后下拉描述不刷新。 */
+function appDescMap() {
+  return {
   answer:              'Answer inbound (send 200 OK)',
   pre_answer:          'Early media pre-answer (183, no 200 OK)',
   bridge:              '⚠️ DEPRECATED — routing handled by rule Target field (no-op)',
   playback:            'Play a single audio file (plays to completion)',
   ringback:            'Ringback tone: loops while routing, auto-stops when B-leg answers',
   post_playback:       'Play after answer (phase marker)',
-  record:              '录音：下拉选 start/stop + 格式（mp4 含视频合成）',
+  record:              t('Recording: choose start/stop + format from the dropdown (mp4 includes video muxing)'),
   transfer:            'Transfer current call (REFER or 302)',
-  ivr:                 'Start IVR menu session (data = menu_name[:entry_node], 需配合 target=local:ivr)',
+  ivr:                 'Start IVR menu session (data = menu_name[:entry_node], ' + t('requires target=local:ivr') + ')',
   set:                 'Set channel variable var=value',
   conference:          'Join conference <room>@<profile>',
   play_and_get_digits: 'Play prompt and collect DTMF',
@@ -141,7 +143,9 @@ const APP_DESCS = {
   endless_playback:    'Endless loop playback (uuid_break to interrupt)',
   uuid_break:          'Interrupt playback/sleep',
   read:                'Collect DTMF digits',
-};
+  };
+}
+function appDesc(name) { return appDescMap()[name] || ''; }
 
 /* 按执行阶段Group（引导用户构建合理顺序）
  * ★ 精简：bridge 已废弃，不在可选列表中。路由 = rule.target 字段。 */
@@ -152,13 +156,13 @@ const appGroups = computed(() => [
   { label: t('— Media / Recording —'),          apps: ['record'] },
 ].map(g => ({
   label: g.label,
-  apps: g.apps.map(n => ({ name: n, desc: APP_DESCS[n] || '' })),
+  apps: g.apps.map(n => ({ name: n, desc: appDesc(n) })),
 })));
 
 const nextApp = ref('');
 const chain = ref([]);
 
-function appHint(name)  { return APP_DESCS[name] || ''; }
+function appHint(name)  { return appDesc(name); }
 function needsData(name){ return ['playback','ringback','post_playback','endless_playback','sleep','transfer','conference','set','gentones','play_and_get_digits','read','ivr'].includes(name); }
 function isSoundApp(name){ return ['playback','ringback','post_playback','endless_playback','play_and_get_digits'].includes(name); }
 function dataPlaceholder(name) {
@@ -175,7 +179,7 @@ function dataPlaceholder(name) {
     record:               'start format=mp4 (or stop / start format=mp3|opus|wav)',
     play_and_get_digits:  'prompt.wav 3 5000',
     read:                 '5 10000',
-    ivr:                  'main_menu 或 main_menu:main（菜单名:入口节点）',
+    ivr:                  'main_menu ' + t('or main_menu:main (menu name:entry node)'),
   };
   return H[name] || '(no data)';
 }
