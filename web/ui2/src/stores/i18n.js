@@ -56,6 +56,21 @@ export function t(key) {
   return translate(i18nStore().lang, key);
 }
 
+/**
+ * 带占位符的翻译：key 写成整句（如 `Node "{node}" choice {key} has no submenu`），
+ * vars 按 `{name}` 逐个替换。用于所有原本靠字符串拼接的提示语——
+ * 拼接会让中文语序错乱，必须整句进词典。
+ */
+export function tpl(key, vars) {
+  let s = translate(i18nStore().lang, key);
+  if (vars) {
+    for (const k of Object.keys(vars)) {
+      s = s.split('{' + k + '}').join(String(vars[k] ?? ''));
+    }
+  }
+  return s;
+}
+
 export function getLang() {
   return i18nStore().lang;
 }

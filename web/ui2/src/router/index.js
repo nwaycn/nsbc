@@ -14,6 +14,7 @@ const routes = [
   { path: '/realtime', name: 'realtime', component: () => import('@/pages/Realtime.vue') },
   { path: '/channels', name: 'channels', component: () => import('@/pages/Channels.vue') },
   { path: '/cdrs', name: 'cdrs', component: () => import('@/pages/Cdrs.vue') },
+  { path: '/finance-report', name: 'finance-report', component: () => import('@/pages/FinanceReport.vue') },
   { path: '/metrics', name: 'metrics', component: () => import('@/pages/Metrics.vue') },
   { path: '/registrations', name: 'registrations', component: () => import('@/pages/Registrations.vue') },
   { path: '/security-center', name: 'security-center', component: () => import('@/pages/SecurityCenter.vue') },

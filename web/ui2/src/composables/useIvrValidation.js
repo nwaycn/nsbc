@@ -1,7 +1,10 @@
 // IVR 校验：唯一错误源。issues 是扁平列表（底部兜底展示 + 保存阻断），
 // byNode 按节点名聚合，供菜单树徽标 / 按键行内联 / 画布节点角标共用。
+//
+// 文案约定：一律使用 tpl() 的「整句模板 + {占位符}」，不做「片段 + 变量」拼接 ——
+// 拼接会让中文语序错乱（英文把名词放中间，中文要放前面）。
 import { computed } from 'vue';
-import { t } from '@/stores/i18n.js';
+import { t, tpl } from '@/stores/i18n.js';
 import {
   buildRows, defaultPrompts, reachableFrom, MAX_NAME_LEN, MAX_CLIP_LEN, MAX_URL_LEN, MAX_PREFIX_LEN,
 } from './useIvrModel';
@@ -26,11 +29,15 @@ export function useIvrValidation({ nodes, entryNode, prompts }) {
     const names = list.map(n => n.name).filter(Boolean);
     const dupNames = names.filter((n, i) => names.indexOf(n) !== i);
     if (dupNames.length)
-      push('error', t('Duplicate node names: ') + [...new Set(dupNames)].join(', '), dupNames[0]);
+      push('error', tpl('Duplicate node names: {names}', {
+        names: [...new Set(dupNames)].join(', '),
+      }), dupNames[0]);
     if (list.some(n => !n.name))
       push('error', t('An unnamed node exists: the node name is the reference key for the entry and for jumps, it must be filled in'));
     if (!names.includes(entryNode.value))
-      push('error', t('Entry node "') + (entryNode.value || 'main') + t('" does not exist, click a node star to set it again'));
+      push('error', tpl('Entry node "{node}" does not exist, click a node star to set it again', {
+        node: entryNode.value || 'main',
+      }));
 
     /* 语音库已加载时才检查缺失语音，避免列表未拉取时误报 */
     const clipKnown = (prompts.value && prompts.value.length)
@@ -44,10 +51,14 @@ export function useIvrValidation({ nodes, entryNode, prompts }) {
     list.forEach(n => {
       const label = n.name || t('(unnamed)');
       if (n.parent && !names.includes(n.parent))
-        push('warn', t('Node ') + label + t(' has a parent menu "') + n.parent + t('" that does not exist, it is attached to the root level for now'), n.name);
+        push('warn', tpl('Node "{node}" has a parent menu "{parent}" that does not exist, it is attached to the root level for now', {
+          node: label, parent: n.parent,
+        }), n.name);
       /* 核心侧字段长度：C 的 jstr 静默截断，超长会导致断链 / 放音失败 */
       if ((n.name || '').length > MAX_NAME_LEN)
-        push('error', t('The node name "') + n.name.slice(0, 12) + t('…" exceeds ') + MAX_NAME_LEN + t(' characters (the core truncates it and jumps break)'), n.name);
+        push('error', tpl('The node name "{prefix}…" exceeds {max} characters (the core truncates it and jumps break)', {
+          prefix: n.name.slice(0, 12), max: MAX_NAME_LEN,
+        }), n.name);
       const longClips = [
         n.prompt, n.collect_prompt, n.collect_http_prompt, n.collect_hangup_prompt, n.collect_fail_prompt,
         ...(n.choices || []).filter(c => c.act === 'play').map(c => c.arg),
@@ -55,16 +66,24 @@ export function useIvrValidation({ nodes, entryNode, prompts }) {
         n.invalid_action && n.invalid_action.act === 'play' ? n.invalid_action.arg : '',
       ].filter(v => v && v.length > MAX_CLIP_LEN);
       if (longClips.length)
-        push('error', t('The prompt path of node ') + label + t(' exceeds the prompt path length limit of ') + MAX_CLIP_LEN + t(' characters (the core truncates it → playback fails and the call hangs up)'), n.name);
+        push('error', tpl('The prompt path of node "{node}" exceeds the prompt path length limit of {max} characters (the core truncates it → playback fails and the call hangs up)', {
+          node: label, max: MAX_CLIP_LEN,
+        }), n.name);
 
       if (n.name && byName.size > 1 && !reachable.has(n.name))
-        push('warn', t('Node ') + label + t(' cannot be reached from the entry "') + (entryNode.value || 'main') + t('": it is never entered at runtime (check whether a jump is missing)'), n.name);
+        push('warn', tpl('Node "{node}" cannot be reached from the entry "{entry}": it is never entered at runtime (check whether a jump is missing)', {
+          node: label, entry: entryNode.value || 'main',
+        }), n.name);
 
       if (n.kind === 1) {
         if ((n.collect_http_url || '').length > MAX_URL_LEN)
-          push('error', t('The HTTP URL of collect node ') + label + t(' exceeds the URL length limit of ') + MAX_URL_LEN + t(' characters (the core truncates it → the request goes to a wrong address)'), n.name);
+          push('error', tpl('The HTTP URL of collect node "{node}" exceeds the URL length limit of {max} characters (the core truncates it → the request goes to a wrong address)', {
+            node: label, max: MAX_URL_LEN,
+          }), n.name);
         if ((n.collect_prefix || '').length > MAX_PREFIX_LEN)
-          push('error', t('The transfer prefix of collect node ') + label + t(' exceeds the prefix length limit of ') + MAX_PREFIX_LEN + t(' characters (the core truncates it)'), n.name);
+          push('error', tpl('The transfer prefix of collect node "{node}" exceeds the prefix length limit of {max} characters (the core truncates it)', {
+            node: label, max: MAX_PREFIX_LEN,
+          }), n.name);
       }
 
       if (clipKnown) {
@@ -77,72 +96,86 @@ export function useIvrValidation({ nodes, entryNode, prompts }) {
         if (n.timeout_action && n.timeout_action.act === 'play') checkClip(n.timeout_action.arg);
         if (n.invalid_action && n.invalid_action.act === 'play') checkClip(n.invalid_action.arg);
         if (missing.size)
-          push('warn', t('Node ') + label + t(' references prompts that are not in the prompt library: ') + [...missing].join(', ') + t(' (not uploaded or the path is wrong; inbound calls fail to play and hang up)'), n.name);
+          push('warn', tpl('Node "{node}" references prompts that are not in the prompt library: {clips} (not uploaded or the path is wrong; inbound calls fail to play and hang up)', {
+            node: label, clips: [...missing].join(', '),
+          }), n.name);
       }
 
       for (const [kind, a] of [[t('no-input timeout'), n.timeout_action], [t('invalid digit'), n.invalid_action]]) {
         if (a && a.act === 'transfer' && !a.arg)
-          push('error', t('Node ') + label + t(' has an empty transfer target for ') + kind, n.name);
+          push('error', tpl('Node "{node}" has an empty transfer target for {kind}', { node: label, kind }), n.name);
         if (a && a.act === 'submenu' && !names.includes(a.arg || ''))
-          push('error', t('Node ') + label + t(' jumps to a nonexistent node "') + (a.arg || '') + t('" on ') + kind, n.name);
+          push('error', tpl('Node "{node}" jumps to a nonexistent node "{target}" on {kind}', {
+            node: label, target: a.arg || '', kind,
+          }), n.name);
       }
 
       if (n.kind === 1) {
         if (Number(n.collect_max_digits) < Number(n.collect_min_digits))
-          push('error', t('Collect node ') + label + t(': the maximum digits is smaller than the minimum digits'), n.name);
+          push('error', tpl('Collect node "{node}": the maximum digits is smaller than the minimum digits', { node: label }), n.name);
         if (!n.prompt)
-          push('warn', t('Collect node ') + label + t(' has no prompt (e.g. "please enter the extension")'), n.name);
+          push('warn', tpl('Collect node "{node}" has no prompt (e.g. "please enter the extension")', { node: label }), n.name);
         if (n.collect_finish !== 0) {
           if (!n.collect_http_url)
-            push('error', t('Collect node ') + label + t(' has no HTTP URL'), n.name);
+            push('error', tpl('Collect node "{node}" has no HTTP URL', { node: label }), n.name);
           else if (!/^https?:\/\//i.test(n.collect_http_url))
-            push('error', t('The HTTP URL of collect node ') + label + t(' must start with http:// or https://'), n.name);
+            push('error', tpl('The HTTP URL of collect node "{node}" must start with http:// or https://', { node: label }), n.name);
         }
         if (n.collect_finish === 3) {
           if (!n.collect_next_node)
-            push('error', t('Collect node ') + label + t(' uses "enter a menu after an HTTP query" but no target node is set'), n.name);
+            push('error', tpl('Collect node "{node}" uses "enter a menu after an HTTP query" but no target node is set', { node: label }), n.name);
           else if (!names.includes(n.collect_next_node))
-            push('error', t('Collect node ') + label + t(' has a target node "') + n.collect_next_node + t('" that does not exist'), n.name);
+            push('error', tpl('Collect node "{node}" has a target node "{target}" that does not exist', {
+              node: label, target: n.collect_next_node,
+            }), n.name);
         }
         if (n.collect_fail_goto && !names.includes(n.collect_fail_goto))
-          push('error', t('Collect node ') + label + t(' has a transfer-failure node "') + n.collect_fail_goto + t('" that does not exist'), n.name);
+          push('error', tpl('Collect node "{node}" has a transfer-failure node "{target}" that does not exist', {
+            node: label, target: n.collect_fail_goto,
+          }), n.name);
         return;
       }
 
       /* 按键菜单：无提示音的菜单等于“静音收键”，呼入方会一头雾水 */
       if ((n.choices || []).length && !n.prompt)
-        push('warn', t('Node ') + label + t(' has choices but no prompt (callers do not know what to press)'), n.name);
+        push('warn', tpl('Node "{node}" has choices but no prompt (callers do not know what to press)', { node: label }), n.name);
 
       const keys = n.choices.map(c => c.key);
       const dup = keys.filter((k, i) => keys.indexOf(k) !== i);
       if (dup.length) {
         for (const k of new Set(dup))
-          push('error', t('Node ') + label + t(' has a duplicate choice ') + k + t(' (the later one is ignored)'), n.name, k);
+          push('error', tpl('Node "{node}" has a duplicate choice {key} (the later one is ignored)', { node: label, key: k }), n.name, k);
       }
       n.choices.forEach(c => {
         if (c.act === 'submenu') {
-          if (!c.arg) push('error', t('Node ') + label + t(' choice ') + c.key + t(' has no submenu'), n.name, c.key);
+          if (!c.arg) push('error', tpl('Node "{node}" choice {key} has no submenu', { node: label, key: c.key }), n.name, c.key);
           else if (!names.includes(c.arg))
-            push('error', t('Node ') + label + t(' choice ') + c.key + t(' points to a nonexistent submenu "') + c.arg + t('"'), n.name, c.key);
+            push('error', tpl('Node "{node}" choice {key} points to a nonexistent submenu "{target}"', {
+              node: label, key: c.key, target: c.arg,
+            }), n.name, c.key);
         }
         if (c.act === 'collect') {
           const target = list.find(x => x.name === c.arg);
-          if (!c.arg || !target) push('error', t('Node ') + label + t(' choice ') + c.key + t(' has no collect node'), n.name, c.key);
-          else if (target.kind !== 1) push('error', t('Node ') + label + t(' choice ') + c.key + t(' points to "') + c.arg + t('", which is not a collect node'), n.name, c.key);
+          if (!c.arg || !target) push('error', tpl('Node "{node}" choice {key} has no collect node', { node: label, key: c.key }), n.name, c.key);
+          else if (target.kind !== 1) push('error', tpl('Node "{node}" choice {key} points to "{target}", which is not a collect node', {
+            node: label, key: c.key, target: c.arg,
+          }), n.name, c.key);
         }
         if (c.act === 'transfer' && !c.arg)
-          push('error', t('Node ') + label + t(' choice ') + c.key + t(' has no transfer target'), n.name, c.key);
+          push('error', tpl('Node "{node}" choice {key} has no transfer target', { node: label, key: c.key }), n.name, c.key);
         if (c.act === 'play' && !c.arg)
-          push('error', t('Node ') + label + t(' choice ') + c.key + t(' has no audio file'), n.name, c.key);
+          push('error', tpl('Node "{node}" choice {key} has no audio file', { node: label, key: c.key }), n.name, c.key);
         if (c.arg && c.arg === n.name && (c.act === 'submenu' || c.act === 'collect'))
-          push('warn', t('Node ') + label + t(' choice ') + c.key + t(' points to itself (self loop, the call stays in this menu)'), n.name, c.key);
+          push('warn', tpl('Node "{node}" choice {key} points to itself (self loop, the call stays in this menu)', {
+            node: label, key: c.key,
+          }), n.name, c.key);
       });
     });
 
     const rows = buildRows(list, entryNode.value, new Set(), '');
     const maxDepth = rows.reduce((m, r) => Math.max(m, r.depth), 0);
-    if (maxDepth >= 8) push('warn', t('The menu is already ') + (maxDepth + 1) + t(' levels deep, keep it within 5 levels so callers do not get lost'));
-    if (list.length > 120) push('warn', t('Node count ') + list.length + t(' is close to the core limit of 128, the rest will not be loaded'));
+    if (maxDepth >= 8) push('warn', tpl('The menu is already {n} levels deep, keep it within 5 levels so callers do not get lost', { n: maxDepth + 1 }));
+    if (list.length > 120) push('warn', tpl('Node count {n} is close to the core limit of 128, the rest will not be loaded', { n: list.length }));
     return out;
   });
 

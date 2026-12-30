@@ -10,7 +10,7 @@
     <!-- 行操作：费率（该账户的资费）/ 充值 / 返还 -->
     <template #row-actions="{ row }">
       <el-button link type="primary" size="small" @click="openRate(row)">
-        {{ t('Rates') }}
+        {{ t('Rate tables') }}
       </el-button>
       <el-button link type="success" size="small" @click="openDialog(row, 'topup')">
         {{ t('Top up') }}

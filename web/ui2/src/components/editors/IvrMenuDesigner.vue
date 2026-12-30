@@ -44,7 +44,7 @@
           </el-input>
           <div v-if="treeQuery.trim()" class="text-[11px] mt-0.5 px-0.5"
                :class="searchMatches ? 'text-slate-400' : 'text-amber-600'">
-            {{ searchMatches ? (t('Matched') + ` ${searchMatches} ` + t('nodes, parents expanded automatically')) : t('No matching nodes') }}
+            {{ searchMatches ? tpl('Matched {n} nodes, parents expanded automatically', { n: searchMatches }) : t('No matching nodes') }}
           </div>
         </div>
         <div ref="treeBox" class="ivr-tree border border-slate-200 rounded-lg bg-white p-1 max-h-[62vh] overflow-auto">
@@ -68,11 +68,11 @@
             <i v-else-if="nodeWarnCount(row.node.name)" class="fa-solid fa-circle text-[6px] text-amber-500 shrink-0"
                :title="warnTip(row.node.name)"></i>
             <i v-if="stats.selfLoop.get(row.node.name)" class="fa-solid fa-rotate-left text-[9px] text-orange-500 shrink-0"
-               :title="t('Self loop: some choice points back to this node ×') + stats.selfLoop.get(row.node.name)"></i>
+               :title="tpl('Self loop: some choice points back to this node ×{n}', { n: stats.selfLoop.get(row.node.name) })"></i>
             <span v-if="stats.count.get(row.node.name)" class="text-[9px] text-slate-400 shrink-0"
-                  :title="t('Referenced by ') + stats.count.get(row.node.name) + t(' place(s)')">↩{{ stats.count.get(row.node.name) }}</span>
+                  :title="tpl('Referenced by {n} place(s)', { n: stats.count.get(row.node.name) })">↩{{ stats.count.get(row.node.name) }}</span>
             <span class="text-[10px] text-slate-400 shrink-0">
-              {{ row.node.kind === 1 ? t('collect') : row.node.choices.length + t('keys') }}
+              {{ row.node.kind === 1 ? t('collect') : tpl('{n} keys', { n: row.node.choices.length }) }}
             </span>
             <i class="fa-solid fa-star text-[10px] shrink-0"
                :class="entryNode === row.node.name ? 'text-amber-400' : 'text-slate-200 hover:text-amber-300'"
@@ -238,7 +238,7 @@
                 <el-select v-model="cur.collect_fail_goto" size="small" filterable style="width:100%">
                   <el-option value="" :label="t('Hang up')"></el-option>
                   <el-option v-for="n in nodes" :key="n._id" :value="n.name"
-                             :label="t('Back to node ') + n.name" :disabled="n._id === cur._id"></el-option>
+                             :label="tpl('Back to node {node}', { node: n.name })" :disabled="n._id === cur._id"></el-option>
                 </el-select>
               </label>
               <label v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="block">
@@ -248,7 +248,7 @@
                 </el-checkbox>
               </label>
               <div class="col-span-2 text-[11px] text-slate-500 leading-4 bg-slate-50 border border-slate-100 rounded p-2">
-                {{ t('Ends after') }} <b>{{ cur.collect_max_digits }}</b> {{ t('digits, a terminator key or a pause (') }}{{ cur.interdigit_timeout_s }}s){{ t(';') }}
+                {{ t('Ends after') }} <b>{{ cur.collect_max_digits }}</b> {{ t('digits, a terminator key or a pause (') }}{{ cur.interdigit_timeout_s }}s);
                 {{ t('fewer than') }} <b>{{ cur.collect_min_digits }}</b> {{ t('digits retries as an "invalid input".') }}<br>
                 <template v-if="cur.collect_finish === 0">
                   {{ t('Target preview: entering') }} <b class="font-mono">1234</b> {{ t('→ transfer to') }}
@@ -274,7 +274,7 @@
                   {{ t('After collecting, play') }} <b class="font-mono">{{ previewFinishPrompt }}</b>{{ t(' first, then run the action above.') }}<br>
                 </span>
                 <span v-if="cur.collect_finish === 0 || cur.collect_finish === 1" class="text-slate-500">
-                  {{ t('Transfer failure (the number cannot be routed / the transfer request fails):') }}{{ cur.collect_fail_prompt ? t('play ') + cur.collect_fail_prompt + t(' first, then ') : '' }}{{ cur.collect_fail_goto ? t('back to node ') + cur.collect_fail_goto : t('hang up') }};
+                  {{ t('Transfer failure (the number cannot be routed / the transfer request fails):') }}{{ cur.collect_fail_prompt ? tpl('play {clip} first, then ', { clip: cur.collect_fail_prompt }) : '' }}{{ cur.collect_fail_goto ? tpl('back to node {node}', { node: cur.collect_fail_goto }) : t('hang up') }};
                   {{ t('when the phone rejects the REFER the core automatically falls back to a server-side transfer (the caller hears the built-in ringback).') }}<br>
                 </span>
                 <span class="text-slate-400">{{ t('The HTTP request runs on a background thread (1.5s total timeout) and never blocks audio or signalling; https uses the system CA store, tick "skip" above for self-signed certificates.') }}</span>
@@ -449,7 +449,7 @@ import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import draggable from 'vuedraggable';
 import { useEventListener, useRefHistory, useStorage } from '@vueuse/core';
-import { t } from '@/stores/i18n.js';
+import { t, tpl } from '@/stores/i18n.js';
 import ChoiceRow from './ivr/ChoiceRow.vue';
 import PromptField from './ivr/PromptField.vue';
 import {
@@ -698,7 +698,7 @@ function makeEntry(n) {
   if (!n.name) return;
   n.parent = '';          // 入口节点即根节点
   emit('update:entryNode', n.name);
-  ElMessage.success(t('Entry node set to ') + n.name);
+  ElMessage.success(tpl('Entry node set to {node}', { node: n.name }));
 }
 
 function addChild(parent) {
@@ -769,7 +769,7 @@ function duplicateNode() {
     s.delete(root.parent);
     collapsed.value = s;
   }
-  ElMessage.success(t('Subtree duplicated (') + clones.length + t(' node(s), internal jumps remapped)'));
+  ElMessage.success(tpl('Subtree duplicated ({n} node(s), internal jumps remapped)', { n: clones.length }));
 }
 
 /* ===== 改名级联 =====
@@ -815,7 +815,7 @@ function onNameChange() {
   if (nodes.value.some(x => x !== n && x.name === to)) {
     n.name = from;
     renameFrom.value = from;
-    ElMessage.warning(t('The node name "') + to + t('" already exists, reverted'));
+    ElMessage.warning(tpl('The node name "{name}" already exists, reverted', { name: to }));
     return;
   }
   cascadeRename(from, to);
@@ -830,20 +830,22 @@ async function removeNode() {
   const refs = [];
   for (const n of nodes.value) {
     if (n === victim) continue;
-    if (victim.name && n.parent === victim.name) refs.push(n.name + t(' (parent menu)'));
+    if (victim.name && n.parent === victim.name) refs.push(tpl('{node} (parent menu)', { node: n.name }));
     for (const c of n.choices || []) {
       if (victim.name && (c.act === 'submenu' || c.act === 'collect') && c.arg === victim.name)
-        refs.push(n.name + t(' choice ') + c.key);
+        refs.push(tpl('{node} choice {key}', { node: n.name, key: c.key }));
     }
-    if (victim.name && n.collect_next_node === victim.name) refs.push(n.name + t(' (menu after HTTP)'));
-    if (victim.name && n.collect_fail_goto === victim.name) refs.push(n.name + t(' (transfer failure jump)'));
+    if (victim.name && n.collect_next_node === victim.name) refs.push(tpl('{node} (menu after HTTP)', { node: n.name }));
+    if (victim.name && n.collect_fail_goto === victim.name) refs.push(tpl('{node} (transfer failure jump)', { node: n.name }));
   }
   if (refs.length) {
     const sample = refs.slice(0, 8).join(', ') + (refs.length > 8 ? t(' etc.') : '');
     removing = true;
     try {
       await ElMessageBox.confirm(
-        t('Node "') + victim.name + t('" is referenced by ') + refs.length + t(' place(s): ') + sample + t('. Those references will be cleared after deletion.'),
+        tpl('Node "{node}" is referenced by {n} place(s): {sample}. Those references will be cleared after deletion.', {
+          node: victim.name, n: refs.length, sample,
+        }),
         t('Delete node'), { type: 'warning', confirmButtonText: t('Delete and clear references'), cancelButtonText: t('Cancel') });
     } catch (e) { return; }
     finally { removing = false; }
@@ -864,7 +866,7 @@ async function removeNode() {
   nodes.value = nodes.value.filter(n => n._id !== victim._id);
   if (props.entryNode === victim.name && nodes.value[0]) emit('update:entryNode', nodes.value[0].name);
   selectedId.value = nodes.value[0]?._id || '';
-  if (refs.length) ElMessage.success(t('Node deleted and ') + refs.length + t(' reference(s) cleared'));
+  if (refs.length) ElMessage.success(tpl('Node deleted and {n} reference(s) cleared', { n: refs.length }));
 }
 
 function siblingsOf(n) {
@@ -1027,7 +1029,7 @@ const refsOf = computed(() => {
     if (x.parent === n.name) inRefs.push({ label: `${x.name} · ` + t('parent menu'), name: x.name });
     for (const c of x.choices || []) {
       if ((c.act === 'submenu' || c.act === 'collect') && c.arg === n.name)
-        inRefs.push({ label: `${x.name} · ` + t('choice ') + c.key, name: x.name });
+        inRefs.push({ label: `${x.name} · ` + tpl('choice {key}', { key: c.key }), name: x.name });
     }
     if (x.collect_next_node === n.name) inRefs.push({ label: `${x.name} · ` + t('menu after HTTP'), name: x.name });
     if (x.collect_fail_goto === n.name) inRefs.push({ label: `${x.name} · ` + t('transfer failure'), name: x.name });
@@ -1035,12 +1037,12 @@ const refsOf = computed(() => {
   /* 自环：本节点自己的按键指回自己 */
   for (const c of n.choices || []) {
     if ((c.act === 'submenu' || c.act === 'collect') && c.arg === n.name)
-      inRefs.push({ label: t('this node') + ` · ` + t('choice ') + c.key, name: n.name, self: true });
+      inRefs.push({ label: t('this node') + ` · ` + tpl('choice {key}', { key: c.key }), name: n.name, self: true });
   }
   const out = [];
   for (const c of n.choices || []) {
     if (c.act === 'submenu' || c.act === 'collect')
-      out.push({ label: t('choice ') + c.key, target: c.arg, self: c.arg === n.name });
+      out.push({ label: tpl('choice {key}', { key: c.key }), target: c.arg, self: c.arg === n.name });
   }
   if (n.kind === 1) {
     if (n.collect_next_node) out.push({ label: t('menu after HTTP'), target: n.collect_next_node });

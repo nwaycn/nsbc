@@ -19,6 +19,9 @@
         <div class="text-xs text-gray-500">
           {{ t('Total') }} {{ total }} · {{ t('refresh every 10s') }}
         </div>
+        <el-button size="small" @click="exportCsv">
+          <i class="fa-solid fa-file-csv"></i> {{ t('Export CSV') }}
+        </el-button>
       </div>
     </div>
 
@@ -32,6 +35,36 @@
         :placeholder="t('Call-ID')" class="px-2 py-1 border rounded w-40">
       <input v-model="q.from_ip" @keyup.enter="currentPage = 1; load()"
         :placeholder="t('Source IP')" class="px-2 py-1 border rounded w-32">
+      <!-- 需求 V1.2：多维搜索（时间/账户/方向/中继/规则/费用/是否接通） -->
+      <input type="date" v-model="q.from_date" @change="currentPage = 1; load()"
+        class="px-2 py-1 border rounded" :title="t('Start date')">
+      <input type="date" v-model="q.to_date" @change="currentPage = 1; load()"
+        class="px-2 py-1 border rounded" :title="t('End date')">
+      <input v-model="q.account_key" @keyup.enter="currentPage = 1; load()"
+        :placeholder="t('Billing account')" class="px-2 py-1 border rounded w-32">
+      <select v-model="q.dir" @change="currentPage = 1; load()" class="px-2 py-1 border rounded"
+        :title="t('Source direction')">
+        <option value="">{{ t('All directions') }}</option>
+        <option value="inbound">inbound</option>
+        <option value="outbound">outbound</option>
+      </select>
+      <input v-model="q.trunk_in" @keyup.enter="currentPage = 1; load()"
+        :placeholder="t('Inbound trunk')" class="px-2 py-1 border rounded w-28">
+      <input v-model="q.trunk_out" @keyup.enter="currentPage = 1; load()"
+        :placeholder="t('Outbound trunk')" class="px-2 py-1 border rounded w-28">
+      <input type="number" v-model.number="q.rule_id" @keyup.enter="currentPage = 1; load()"
+        :placeholder="t('Rule ID (0=miss)')" class="px-2 py-1 border rounded w-28 text-center">
+      <select v-model="q.answered" @change="currentPage = 1; load()" class="px-2 py-1 border rounded">
+        <option value="">{{ t('All calls') }}</option>
+        <option value="true">{{ t('Answered only') }}</option>
+        <option value="false">{{ t('Unanswered only') }}</option>
+      </select>
+      <span class="flex items-center gap-1">
+        <input type="number" v-model.number="q.charge_min" :placeholder="t('Min fee')" class="px-2 py-1 border rounded w-20 text-center">
+        <span class="text-gray-300">-</span>
+        <input type="number" v-model.number="q.charge_max" :placeholder="t('Max fee')" class="px-2 py-1 border rounded w-20 text-center">
+        <span class="text-gray-400">CNY</span>
+      </span>
       <select v-model="q.disposition" @change="currentPage = 1; load()" class="px-2 py-1 border rounded">
         <option value="">{{ t('All disposition') }}</option>
         <option value="answered">{{ t('Answered') }}</option>
@@ -76,6 +109,12 @@
       <thead><tr class="bg-gray-50 border-b">
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Caller') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Callee') }}</th>
+        <!-- 需求 V1.2 FR-CDR-12：计费方向（bill_inbound）+ 来源方向（dir）+ 中继分列 + 规则 -->
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Billing leg') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Source direction') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Inbound trunk') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Outbound trunk') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Dialplan rule') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Source IP') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('A-Codec') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('B-Codec') }}</th>
@@ -100,6 +139,17 @@
             ]">
           <td class="px-3 py-2 font-mono text-xs">{{ row.caller || '-' }}</td>
           <td class="px-3 py-2 font-mono text-xs">{{ row.callee || '-' }}</td>
+          <td class="px-3 py-2 text-xs">
+            <span :class="{
+              'text-blue-600': row.bill_inbound === 1,
+              'text-purple-600': row.bill_inbound === 0,
+              'text-gray-400': row.bill_inbound !== 0 && row.bill_inbound !== 1,
+            }">{{ billLeg(row) }}</span>
+          </td>
+          <td class="px-3 py-2 text-xs">{{ row.dir || '-' }}</td>
+          <td class="px-3 py-2 text-xs font-mono">{{ row.trunk_in || '-' }}</td>
+          <td class="px-3 py-2 text-xs font-mono">{{ row.trunk_out || '-' }}</td>
+          <td class="px-3 py-2 text-xs max-w-[160px] truncate" :title="ruleLabel(row)">{{ ruleLabel(row) }}</td>
           <td class="px-3 py-2 font-mono text-xs whitespace-nowrap"
               :class="row.is_malicious ? 'text-red-600 font-semibold' : 'text-blue-600'">
             <span>{{ srcIp(row) || '-' }}</span>
@@ -241,7 +291,40 @@ const q = reactive({
   disposition: '',
   duration_min: null,
   duration_max: null,
+  /* 需求 V1.2 增量条件 */
+  from_date: '',
+  to_date: '',
+  account_key: '',
+  dir: '',
+  trunk_in: '',
+  trunk_out: '',
+  rule_id: null,
+  answered: '',
+  charge_min: null,
+  charge_max: null,
 });
+
+// 日期（本地自然日）→ epoch ms；左闭右开：to 取次日 00:00
+function dateToMs(s) {
+  if (!s) return null;
+  const d = new Date(s + 'T00:00:00');
+  const ms = d.getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+// 计费归属腿（bill_inbound）：1=入中继 / 0=出中继 / 其它=内部或未知
+function billLeg(row) {
+  if (row.bill_inbound === 1) return t('Inbound trunk');
+  if (row.bill_inbound === 0) return t('Outbound trunk');
+  return t('Internal / unbilled');
+}
+
+// 规则显示：未命中 / 规则名 / 规则#id（规则已删）
+function ruleLabel(row) {
+  if (!row.rule_id) return t('No rule matched');
+  if (row.rule_name) return row.rule_name;
+  return '#' + row.rule_id;
+}
 
 // 排序
 const sortBy = ref('start_time');
@@ -250,6 +333,9 @@ const sortDir = ref('desc');
 function resetFilters() {
   q.caller = ''; q.callee = ''; q.call_id = ''; q.from_ip = '';
   q.disposition = ''; q.duration_min = null; q.duration_max = null;
+  q.from_date = ''; q.to_date = ''; q.account_key = ''; q.dir = '';
+  q.trunk_in = ''; q.trunk_out = ''; q.rule_id = null; q.answered = '';
+  q.charge_min = null; q.charge_max = null;
   activeTab.value = 'all';
   sortBy.value = 'start_time'; sortDir.value = 'desc';
   currentPage.value = 1;
@@ -388,6 +474,70 @@ function fmtCost(uc) {
   return n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
 }
 
+// 统一拼装查询参数（列表与导出共用，保证两处口径一致）
+function buildParams(offset, limit) {
+  const params = new URLSearchParams();
+  params.set('limit', limit);
+  params.set('offset', offset);
+  if (q.caller) params.set('caller', q.caller);
+  if (q.callee) params.set('callee', q.callee);
+  if (q.call_id) params.set('call_id', q.call_id);
+  if (q.from_ip) params.set('from_ip', q.from_ip);
+  if (q.disposition) params.set('disposition', q.disposition);
+  if (q.duration_min != null && q.duration_min !== '') params.set('duration_min', q.duration_min);
+  if (q.duration_max != null && q.duration_max !== '') params.set('duration_max', q.duration_max);
+  // 时间：左闭右开 [from 00:00, to+1day 00:00)
+  const fromMs = dateToMs(q.from_date);
+  const toMs = dateToMs(q.to_date);
+  if (fromMs != null) params.set('from_ms', fromMs);
+  if (toMs != null) params.set('to_ms', toMs + 86400000);
+  if (q.account_key) params.set('account_key', q.account_key);
+  if (q.dir) params.set('dir', q.dir);
+  if (q.trunk_in) params.set('trunk_in', q.trunk_in);
+  if (q.trunk_out) params.set('trunk_out', q.trunk_out);
+  if (q.rule_id != null && q.rule_id !== '') params.set('rule_id', q.rule_id);
+  if (q.answered) params.set('answered', q.answered);
+  // 费用区间（前端元 → 后端微元，闭区间）
+  if (q.charge_min != null && q.charge_min !== '') {
+    params.set('charge_min_uc', Math.round(Number(q.charge_min) * 1000000));
+  }
+  if (q.charge_max != null && q.charge_max !== '') {
+    params.set('charge_max_uc', Math.round(Number(q.charge_max) * 1000000));
+  }
+  // Tab 切换 → malicious= filter
+  if (activeTab.value === 'malicious') params.set('malicious', '1');
+  else if (activeTab.value === 'normal') params.set('malicious', '0');
+  // 排序
+  if (sortBy.value !== 'start_time') params.set('sort_by', sortBy.value);
+  if (sortDir.value !== 'desc') params.set('sort_dir', sortDir.value);
+  return params;
+}
+
+// 明细导出（/api/v1/cdrs/export，默认上限 10 万行，超限 413）
+async function exportCsv() {
+  try {
+    const params = buildParams(0, 100000);
+    const res = await fetch('/api/v1/cdrs/export?' + params.toString(), {
+      headers: API.headers(false),
+    });
+    if (res.status === 413) {
+      const j = await res.json().catch(() => ({}));
+      ElMessage.warning(j.message || t('Too many rows, narrow the time range'));
+      return;
+    }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'cdrs.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    ElMessage.error((e && e.message) || String(e));
+  }
+}
+
 async function load(silent) {
   // ★ 不要直接丢弃在途期间到来的新请求：翻页/切 Tab 时正好撞上上一轮拉取，
   //   旧实现 `if (inflight) return;` 会让这次翻页永远不生效，界面停在旧页。
@@ -402,24 +552,7 @@ async function load(silent) {
   error.value = null;
   try {
     const offset = (currentPage.value - 1) * pageSize.value;
-    const params = new URLSearchParams();
-    params.set('limit', pageSize.value);
-    params.set('offset', offset);
-    // 搜索条件
-    if (q.caller) params.set('caller', q.caller);
-    if (q.callee) params.set('callee', q.callee);
-    if (q.call_id) params.set('call_id', q.call_id);
-    if (q.from_ip) params.set('from_ip', q.from_ip);
-    if (q.disposition) params.set('disposition', q.disposition);
-    if (q.duration_min != null && q.duration_min !== '') params.set('duration_min', q.duration_min);
-    if (q.duration_max != null && q.duration_max !== '') params.set('duration_max', q.duration_max);
-    // Tab 切换 → malicious= filter
-    if (activeTab.value === 'malicious') params.set('malicious', '1');
-    else if (activeTab.value === 'normal') params.set('malicious', '0');
-    // 排序
-    if (sortBy.value !== 'start_time') params.set('sort_by', sortBy.value);
-    if (sortDir.value !== 'desc') params.set('sort_dir', sortDir.value);
-
+    const params = buildParams(offset, pageSize.value);
     const data = await API.get('/cdrs?' + params.toString());
     rows.value = data.items || [];
     total.value = data.total || 0;

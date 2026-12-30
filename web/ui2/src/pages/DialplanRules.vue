@@ -346,34 +346,25 @@
           </el-form-item>
         </div>
         <!-- 计费配置（每个呼叫规则都要计费）：只选呼出计费账号。
-             费率组跟着账号走（accounts.rate_plan_id），规则上不再单独配 rate_plan_id。 -->
+             费率组完全跟着账号走（accounts.rate_plan_id），规则上不再配 rate_plan_id；
+             费率明细直接按该账号绑定的费率组拉取。 -->
         <el-form-item :label="t('Outbound billing account')">
           <el-select v-model="form.billing_account" filterable clearable style="width:100%"
-            :placeholder="t('Empty = not configured')">
+            :placeholder="t('Empty = not configured')" @change="onBillingAccountChange">
             <el-option v-for="a in accountOptions" :key="a.value" :value="a.value" :label="a.label"></el-option>
           </el-select>
           <div class="form-hint">
             {{ t('Account charged for outbound calls matching this rule. The rate plan is the one bound to this account; empty = call rejected (strict billing).') }}
           </div>
         </el-form-item>
-        <!-- 费率：先选账户 → 自动按账户拉费率组 → 再按费率组拉具体明细 -->
-        <el-form-item :label="t('Rate plan (optional)')">
-          <el-select v-model="form.rate_plan_id" filterable clearable style="width:100%"
-            :placeholder="t('Empty = use the plan bound to the billing account')">
-            <el-option v-for="p in planOptions" :key="p.value" :value="p.value" :label="p.label"></el-option>
-          </el-select>
-          <div class="form-hint">
-            {{ t('Rule-level rate plan wins over the account plan; empty = fall back to the account default.') }}
-          </div>
-        </el-form-item>
         <el-form-item :label="t('Rate entry (optional)')">
           <el-select v-model="form.rate_entry_id" filterable clearable style="width:100%"
-            :disabled="!form.rate_plan_id" :loading="entryLoading"
-            :placeholder="form.rate_plan_id ? t('Empty = match by longest prefix inside the plan') : t('Pick a rate plan first')">
+            :disabled="!entryPlanId" :loading="entryLoading"
+            :placeholder="entryPlanId ? t('Empty = match by longest prefix inside the plan') : t('The billing account has no rate plan bound')">
             <el-option v-for="e in entryOptions" :key="e.value" :value="e.value" :label="e.label"></el-option>
           </el-select>
           <div class="form-hint">
-            {{ t('Exact prefix / direction / price for this rule (loaded from the server by the selected account).') }}
+            {{ t('Exact prefix / direction / price for this rule (loaded from the rate plan bound to the selected account).') }}
           </div>
         </el-form-item>
         <el-form-item :label="t('Enable')">
@@ -622,8 +613,9 @@ const conferenceOptions = ref([]); // [{ value: 'conference:room@profile', label
 const trunkApiOk = ref(false);
 // 计费账户下拉（账单页 accounts.account_key；费率组由账户决定）
 const accountOptions = ref([]);   // [{ value, label }]
-/* 费率组 / 费率明细：先选账户 → 按账户拉费率组（账户默认组排首位）→ 再按组拉明细 */
-const planOptions = ref([]);
+/* 费率明细：费率组完全跟随计费账号，明细按账号绑定的组拉取 */
+const acctPlanId = ref(0);        // 当前计费账号绑定的 rate_plan_id（0=未绑组）
+const entryPlanId = computed(() => Number(acctPlanId.value || 0) || Number(form.value.rate_plan_id || 0));
 const entryOptions = ref([]);
 const entryLoading = ref(false);
 // Tenant下拉（tenant_id 外Key）
@@ -707,26 +699,21 @@ async function fetchAccountOptions() {
   } catch (e) { /* 静默——/balances 503 时后端还没配 DB */ }
 }
 
-/* 按当前计费账号拉费率组：账户绑定的组排首位并标记「账户默认」 */
-async function fetchPlanOptions() {
+/* 费率组跟随计费账号：读账号上绑定的 rate_plan_id（未绑组 = 0） */
+async function fetchAcctPlan() {
   try {
-    const [pr, ar] = await Promise.all([
-      API.get('/rate-plans?limit=500&offset=0'),
-      API.get('/balances?limit=500&offset=0'),
-    ]);
+    const ar = await API.get('/balances?limit=500&offset=0');
     const acct = (ar.items || []).find(a => a.account_key === form.value.billing_account);
-    const acctPlan = acct ? Number(acct.rate_plan_id || 0) : 0;
-    planOptions.value = (pr.items || []).map(p => ({
-      value: p.id,
-      label: `${p.name} (#${p.id})` + (p.id === acctPlan ? t(' · account default') : ''),
-      _def: p.id === acctPlan ? 1 : 0,
-    })).sort((a, b) => b._def - a._def);
-  } catch (e) { planOptions.value = []; }
+    acctPlanId.value = acct ? Number(acct.rate_plan_id || 0) : 0;
+  } catch (e) { acctPlanId.value = 0; }
+  /* 规则级 rate_plan_id 自动同步成账号的组；账号未绑组时保留历史值，保证已存明细仍可回显 */
+  if (acctPlanId.value) form.value.rate_plan_id = acctPlanId.value;
+  await fetchEntryOptions();
 }
 
-/* 按所选费率组拉明细（前缀 / 方向 / 单价） */
+/* 按账号绑定的费率组拉明细（前缀 / 方向 / 单价） */
 async function fetchEntryOptions() {
-  const pid = Number(form.value.rate_plan_id || 0);
+  const pid = Number(entryPlanId.value || 0);
   if (!pid) { entryOptions.value = []; return; }
   entryLoading.value = true;
   try {
@@ -740,9 +727,13 @@ async function fetchEntryOptions() {
   finally { entryLoading.value = false; }
 }
 
-/* 换账户 → 重拉费率组；换费率组 → 清空已选明细并重拉 */
-watch(() => form.value.billing_account, () => { fetchPlanOptions(); });
-watch(() => form.value.rate_plan_id, () => { form.value.rate_entry_id = 0; fetchEntryOptions(); });
+/* 只在用户手动换账号时清空已选明细。
+   这里必须用 @change 而不是 watch：watch 会在 openEdit() 回填表单后异步触发，
+   把刚回填的 rate_entry_id 再清成 0（表现为"选了明细，保存后编辑又变回未选"）。 */
+function onBillingAccountChange() {
+  form.value.rate_entry_id = 0;
+  fetchAcctPlan();
+}
 
 /* 本地按 profile 过滤 + 分 */const filteredItems = computed(() =>
   items.value.filter(r => r.profile_name === activeProfile.value)
@@ -858,7 +849,7 @@ function openCreate() {
   ruleJsonUserEdited.value = false;
   editingId.value = null;
   showModal.value = true;
-  fetchPlanOptions();
+  fetchAcctPlan();
   // 初始化 ruleJson（等 Vue tick 完 form 已赋值）
   nextTick(() => ruleJsonFromForm());
 }
@@ -880,8 +871,8 @@ function openEdit(row) {
   ruleJsonUserEdited.value = false;
   editingId.value = row.id;
   showModal.value = true;
-  fetchPlanOptions();
-  fetchEntryOptions();
+  /* 回填后按账号绑定组拉明细，不清空 rate_entry_id（fetchAcctPlan 内部会调 fetchEntryOptions） */
+  fetchAcctPlan();
   nextTick(() => ruleJsonFromForm());
 }
 /* profile 切换时智能填Default CIDR（internal→RFC1918 防盗打，external→0.0.0.0/0 外部Gateway） */
@@ -953,6 +944,8 @@ async function save() {
       }
     }
     if (!payload) {
+      // 费率组跟随账号：保存前再同步一次，避免账户信息异步加载未完成时落 0
+      if (acctPlanId.value) form.value.rate_plan_id = acctPlanId.value;
       // 回退：用 form 结构化字段（走原来的 merge 逻辑）
       payload = { ...form.value };
       payload.action_json = actSet(payload.action_json, {
@@ -982,7 +975,7 @@ function onGlobalTenantChanged(e) {
   if (id !== scopeTenant.value) { scopeTenant.value = id; load(); }
 }
 onMounted(() => {
-  load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchConferenceOptions(); fetchTenants(); fetchAccountOptions(); fetchPlanOptions();
+  load(); fetchTrunkOptions(); fetchGatewayOptions(); fetchQueueOptions(); fetchConferenceOptions(); fetchTenants(); fetchAccountOptions();
   window.addEventListener('nsbc-tenant-changed', onGlobalTenantChanged);
 });
 onBeforeUnmount(() => window.removeEventListener('nsbc-tenant-changed', onGlobalTenantChanged));

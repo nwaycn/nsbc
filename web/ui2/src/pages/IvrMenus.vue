@@ -196,7 +196,7 @@
           <el-button size="small" @click="pickImportFile">{{ t('Choose a file…') }}</el-button>
           <span v-if="importParsed" class="text-xs"
                 :class="importParsed.error ? 'text-red-600' : 'text-emerald-600'">
-            {{ importParsed.error || (t('Parsed successfully') + `: ${importParsed.nodes.length} ` + t('nodes')) }}
+            {{ importParsed.error || tplMsg('Parsed successfully: {n} nodes', { n: importParsed.nodes.length }) }}
           </span>
         </div>
       </div>
@@ -291,7 +291,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import API from '@/api/client.js';
-import { t } from '@/stores/i18n.js';
+import { t, tpl as tplMsg } from '@/stores/i18n.js';
 import IvrMenuDesigner from '@/components/editors/IvrMenuDesigner.vue';
 
 const API_PATH = '/ivr-menus';
@@ -607,7 +607,7 @@ async function doCreate() {
     if (fresh) await select(fresh);
     ElMessage.success(tpl.id === 'blank'
       ? t('Created, start building nodes')
-      : t('Created from "') + t(tpl.label) + t('", you can change the prompts and nodes right away'));
+      : tplMsg('Created from "{name}", you can change the prompts and nodes right away', { name: t(tpl.label) }));
   } catch (e) {
     ElMessage.error(t('Create failed: ') + (e.message || e));
   } finally { creating.value = false; }
@@ -620,7 +620,7 @@ async function save() {
   if (v && v.errors.length) {
     const first = v.errors[0];
     ElMessage({
-      message: t('The configuration has ') + v.errors.length + t(' error(s) and was not saved: ') + first.msg,
+      message: tplMsg('The configuration has {n} error(s) and was not saved: {msg}', { n: v.errors.length, msg: first.msg }),
       type: 'error', duration: 6000, showClose: true,
     });
     designerRef.value.focusIssue?.(first);
@@ -633,7 +633,7 @@ async function save() {
     await load();
     if (v && v.warnings.length) {
       ElMessage({
-        message: t('Saved, with ') + v.warnings.length + t(' remaining suggestion(s) (already marked on the tree, the choice rows and the canvas)'),
+        message: tplMsg('Saved, with {n} remaining suggestion(s) (already marked on the tree, the choice rows and the canvas)', { n: v.warnings.length }),
         type: 'warning', duration: 4000, showClose: true,
       });
     }
@@ -664,7 +664,7 @@ async function remove(d) {
 async function reloadCore() {
   try {
     const r = await API.post(API_PATH + '/reload');
-    ElMessage({ message: t('Loaded into the core: ') + (r.reloaded ?? 0) + t(' enabled menu(s)'), type: 'success', duration: 3000, showClose: true });
+    ElMessage({ message: tplMsg('Loaded into the core: {n} enabled menu(s)', { n: r.reloaded ?? 0 }), type: 'success', duration: 3000, showClose: true });
   } catch (e) {
     ElMessage({ message: t('Loading into the core failed: ') + (e.message || e), type: 'error', duration: 5000, showClose: true });
   }
@@ -739,14 +739,14 @@ async function doImport() {
   if (!draft.value || !p || p.error) return;
   try {
     await ElMessageBox.confirm(
-      t('All nodes of the current menu "') + draft.value.name + t('" will be replaced by the ') + p.nodes.length + t(' imported node(s).'),
+      tplMsg('All nodes of the current menu "{menu}" will be replaced by the {n} imported node(s).', { menu: draft.value.name, n: p.nodes.length }),
       t('Confirm import'), { type: 'warning', confirmButtonText: t('Replace'), cancelButtonText: t('Cancel') });
   } catch (e) { return; }
   draft.value.nodes_json = JSON.stringify(p.nodes);
   if (p.entry && p.nodes.some(n => n.name === p.entry)) draft.value.entry_node = p.entry;
   showImport.value = false;
   importText.value = '';
-  ElMessage.success(t('Imported ') + p.nodes.length + t(' node(s), click "Save" to apply'));
+  ElMessage.success(tplMsg('Imported {n} node(s), click "Save" to apply', { n: p.nodes.length }));
 }
 
 async function loadPrompts(menu) {
@@ -816,7 +816,7 @@ async function onUpload(ev) {
     if (warns.length) {
       ElMessage({ message: warns.join('; '), type: 'warning', duration: 6000, showClose: true });
     } else {
-      ElMessage.success(target ? t('Replaced ') + (target.display_name || target.name) : t('Uploaded ') + file.name);
+      ElMessage.success(target ? tplMsg('Replaced {name}', { name: target.display_name || target.name }) : tplMsg('Uploaded {name}', { name: file.name }));
     }
     await loadPrompts(menu);
   } catch (e) {
@@ -879,7 +879,7 @@ function previewClipByName(clip) {
     if (!draft.value || !clip) { resolve(); return; }
     const f = [...menuPrompts.value, ...sharedPrompts.value].find(x => x.clip === clip);
     if (!f) {
-      ElMessage.warning(t('The prompt library has no ') + clip + t(' (not uploaded or the path is wrong)'));
+      ElMessage.warning(tplMsg('The prompt library has no {clip} (not uploaded or the path is wrong)', { clip }));
       resolve();
       return;
     }

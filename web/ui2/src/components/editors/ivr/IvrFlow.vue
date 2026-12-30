@@ -34,7 +34,7 @@
 // 画布：布局交给 dagre（分层，比手写 BFS 少交叉），交互交给 Vue Flow（缩放/平移/minimap）。
 // 自环不画边（会横穿节点框），改为节点橙色虚线框 + “自环 ×N” 角标，稳定可见。
 import { computed, nextTick, watch } from 'vue';
-import { t } from '@/stores/i18n.js';
+import { t, tpl } from '@/stores/i18n.js';
 import { Handle, MarkerType, Position, VueFlow, useVueFlow } from '@vue-flow/core';
 import { Controls } from '@vue-flow/controls';
 import { MiniMap } from '@vue-flow/minimap';
@@ -106,7 +106,7 @@ const layout = computed(() => {
         pushEdge(n.name, g, 'broken', c.key);
       } else if (!byName.has(c.arg)) {
         const g = `ghost:t:${c.arg}`;
-        ghosts.set(g, t('missing ') + c.arg);
+        ghosts.set(g, tpl('missing {target}', { target: c.arg }));
         pushEdge(n.name, g, 'broken', c.key);
       } else {
         pushEdge(n.name, c.arg, 'key', c.key);
@@ -121,7 +121,7 @@ const layout = computed(() => {
       if (byName.has(target)) pushEdge(n.name, target, kind, '', label);
       else {
         const g = `ghost:t:${target}`;
-        ghosts.set(g, t('missing ') + target);
+        ghosts.set(g, tpl('missing {target}', { target }));
         pushEdge(n.name, g, 'broken', '', label);
       }
     }
@@ -148,8 +148,10 @@ const layout = computed(() => {
     const stat = props.byNode instanceof Map ? props.byNode.get(n.name) : null;
     const pos = pickPos(n.name, NODE_W, NODE_H, idx++);
     const sub = n.kind === 1
-      ? t('collect') + ` ${n.collect_min_digits}~${n.collect_max_digits} ` + t('digits · ') + finishLabel(n.collect_finish)
-      : t('menu') + ` · ${(n.choices || []).length} ` + t('keys');
+      ? tpl('collect {min}~{max} digits · {finish}', {
+        min: n.collect_min_digits, max: n.collect_max_digits, finish: finishLabel(n.collect_finish),
+      })
+      : tpl('menu · {n} keys', { n: (n.choices || []).length });
     const cls = [
       n.name === props.selectedName ? 'is-selected' : '',
       (selfLoop.get(n.name) || 0) > 0 ? 'is-self' : '',
