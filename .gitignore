@@ -85,6 +85,10 @@ ai_agent_cpm
 examples/event_client/go/ai_agent/*
 !examples/event_client/go/ai_agent/*.go
 
+# 例外：联调工具（mock 取数桩）需入库，供对端自测与文档示例引用
+!examples/event_client/go/ai_agent/tools/
+!examples/event_client/go/ai_agent/tools/**
+
 # 例外：ai_agent 的 React 前端（Vite 工程）源码需入库。
 # 只放行工程根配置 + src/ + public/，node_modules 与本地缓存继续忽略。
 !examples/event_client/go/ai_agent/web/

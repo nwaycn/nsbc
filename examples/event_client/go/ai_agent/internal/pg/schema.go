@@ -1956,7 +1956,7 @@ CREATE TABLE IF NOT EXISTS biz_api_endpoints (
     name            VARCHAR(64)  NOT NULL,
     biz_line        VARCHAR(64)  NOT NULL DEFAULT '',
     fetch_key       VARCHAR(64)  NOT NULL,                 -- 业务标记，请求原样带给对端
-    method          VARCHAR(8)   NOT NULL DEFAULT 'POST',
+    method          VARCHAR(8)   NOT NULL DEFAULT 'GET',   -- 取数语义默认 GET（GET=query string，POST=JSON body）
     url             VARCHAR(512) NOT NULL,
     headers_json    JSONB        NOT NULL DEFAULT '{}',
     envelope        BOOLEAN      NOT NULL DEFAULT TRUE,    -- TRUE=发标准信封(§4.3)

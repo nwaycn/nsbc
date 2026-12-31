@@ -1,7 +1,9 @@
 # AI 话术变量接口对接说明
 
 > 适用系统：NSBC AI Agent 运营控制台（`ai_agent_admin`）+ 话术流程引擎
+>
 > 适用对象：需要给 AI 话术提供变量值的第三方业务系统
+>
 > 代码依据：`internal/varfetch/varfetch.go`、`internal/admin/varfetch_api.go`、`cmd/agent/inbound.go`、`internal/session/session.go`
 
 ***
@@ -20,7 +22,7 @@ AI 话术里的变量（`{{customer_name}}`、`{{due_amount}}`）有两类来源
 时序：
 
 ```
-客户说话 → 话术节点跳转 → 【取数：HTTP POST 到对端】→ 渲染 {{var}} → TTS 播报 → 节点动作
+客户说话 → 话术节点跳转 → 【取数：HTTP GET 到对端】→ 渲染 {{var}} → TTS 播报 → 节点动作
                               ↑ 必须在这段内返回；超时后按 on_fail 处理（见 §4.3）
 ```
 
@@ -89,7 +91,14 @@ enabled          -- 停用后该接口不再被调用（取数按失败处理）
 
 ## 3. 标准信封（envelope = TRUE）
 
-`envelope=TRUE` 时，每次取数向 `url` 发一个 `application/json` 的 POST（方法可在控制台改为 GET/其他，但**强烈建议统一用 POST**——很多网关/代理会丢弃或拒绝带 JSON body 的 GET 请求）。
+`envelope=TRUE` 时，每次取数向 `url` 发一个请求。**方法由控制台配置，默认 GET**：
+
+| 方法 | 信封怎么传 | 适用 |
+| --- | --- | --- |
+| **GET**（默认） | 所有字段转成 **query string**（`?tenant_id=..&call_id=..&vars=<url-encoded JSON>`），**不带请求体** | 纯取数语义，推荐；URL 通常 1~2KB，远低于 8KB 上限 |
+| POST | 信封作为 **JSON 请求体** | 对端网关只接受 POST，或 `vars` 很大导致 URL 超长时 |
+
+> 早期实现把 GET 也写成"带 JSON body 的 GET"——那是非法 HTTP，会被网关丢弃。当前版本 GET 已改为规范的 query string。
 
 ### 3.1 完整示例
 
@@ -116,7 +125,18 @@ enabled          -- 停用后该接口不再被调用（取数按失败处理）
 
 字段出现顺序固定为：`tenant_id, call_id, caller, callee, (direction), (scenario_id), (template_id), node_key, (node_name), fetch_key, round, (vars), ts`。
 
-> ⚠️ 顺序只是当前实现（Go struct 字段声明序）的**现象**，不是兼容性承诺。**对端不得依赖字段顺序解析**——应按 JSON key 取值。签名也只依赖原始 body 字节（见 §3.4），与键序无关。本端未来新增字段时，对端按 §7.4 忽略未知字段即可。
+若方法为 **GET（默认）**，上面这封信封会以 query string 形式发送，**不带请求体**：
+
+```http
+GET /fetch?call_id=90b8421d882fb00e694d70924290f533&caller=13800138000&callee=9999&fetch_key=customer_name&node_key=node_0&round=1&tenant_id=acme&ts=1767163200&vars=%7B%22caller_id%22%3A%2213800138000%22%2C%22customer_phone%22%3A%2213800138000%22%7D HTTP/1.1
+```
+
+- 参数名与 §3.2 字段一一对应，**按字母序排列**（由 `url.Values.Encode` 保证）。
+- `vars` 是**整体 JSON 字符串**作为一个参数值，对端需 `json.loads` 还原成对象。
+- 所有参数值都是**字符串**，数字（`round`/`ts`）需对端自行转换。
+- `null` / 空字段不出现（与 `omitempty` 一致）。
+
+> ⚠️ 顺序只是当前实现（Go struct 字段声明序）的**现象**，不是兼容性承诺。**对端不得依赖字段顺序解析**——应按 JSON key 取值。签名也只依赖原始 body 字节（POST）或原始 query string（GET，见 §3.4），与键序无关。本端未来新增字段时，对端按 §7.4 忽略未知字段即可。
 
 ### 3.2 字段逐条含义
 
@@ -169,7 +189,7 @@ enabled          -- 停用后该接口不再被调用（取数按失败处理）
 
 | 头                                | 何时带                     | 含义                                          |
 | -------------------------------- | ----------------------- | ------------------------------------------- |
-| `Content-Type: application/json` | 总是                      | —                                           |
+| `Content-Type: application/json` | 仅 POST（GET 无请求体，不带）      | —                                           |
 | `X-Nsbc-Call-Id`                 | 总是                      | 同 `call_id`，方便网关/日志按通话过滤                    |
 | 自定义头（`headers_json`）             | 配了才带                    | 例如 `{"X-Api-Key":"xxx","X-Biz-Line":"edu"}` |
 | `X-Nsbc-Timestamp`               | `sign_mode=hmac_sha256` | Unix 秒                                      |
@@ -181,24 +201,29 @@ enabled          -- 停用后该接口不再被调用（取数按失败处理）
 ### 3.4 HMAC-SHA256 签名
 
 ```
-payload   = 原始请求体字节（就是 §3.1 那段 JSON，不要重新序列化）
+payload   = 待签名内容：
+            POST → 原始请求体字节（§3.1 那段 JSON，不要重新序列化）
+            GET  → 已排序编码的 query string（URL 中 "?" 之后那一段，原样取用）
 sign_data = X-Nsbc-Timestamp + "\n" + X-Nsbc-Nonce + "\n" + payload
 signature = hex( HMAC_SHA256( sign_secret, sign_data ) )
 ```
 
 对端验签要点：
 
-1. 用**原始 body 字节**计算，不要先 `json.loads` 再 `json.dumps`（键序/空格会变）。
-2. 校验 `X-Nsbc-Timestamp` 与本地时间偏差 ≤ 5 分钟，并缓存 `X-Nsbc-Nonce` 防重放。
-3. `sign_secret` 只在控制台录入，任何查询接口都不回显明文。
+1. POST：用**原始 body 字节**计算，不要先 `json.loads` 再 `json.dumps`（键序/空格会变）。
+2. GET：直接取**原始 query string**（Go `r.URL.RawQuery` / Python `request.META['QUERY_STRING']` / Java `request.getQueryString()`）计算，不要重新拼装（排序/编码差异会导致签名不一致）。
+3. 校验 `X-Nsbc-Timestamp` 与本地时间偏差 ≤ 5 分钟，并缓存 `X-Nsbc-Nonce` 防重放。
+4. `sign_secret` 只在控制台录入，任何查询接口都不回显明文。
 
 Python 验签示例：
 
 ```python
 import hmac, hashlib
 
-def verify(secret: bytes, ts: str, nonce: str, raw_body: bytes, sign: str) -> bool:
-    data = ts.encode() + b"\n" + nonce.encode() + b"\n" + raw_body
+def verify(secret: bytes, ts: str, nonce: str, payload: bytes, sign: str) -> bool:
+    # POST: payload = 原始 body 字节
+    # GET : payload = URL 里 "?" 之后的原始 query string（未解码）
+    data = ts.encode() + b"\n" + nonce.encode() + b"\n" + payload
     expect = hmac.new(secret, data, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expect, sign)
 ```
@@ -526,11 +551,11 @@ Content-Type: application/json
 
 ## 10. 最小对接清单（给对端）
 
-1. 提供一个 `POST` 接口，接收 §3.1 的 JSON，返回 §4.1 的 JSON。
+1. 提供一个取数接口（**默认 GET，query string 传信封**；也可要求 POST + JSON body），按 §3.1 解析参数，返回 §4.1 的 JSON。
 2. HTTP 状态码必须 **200**；必须**忽略未知字段**；`code=0`（数字）；`vars` 非空（`speak` 非空时可空）。
 3. 300ms 内返回（最迟不超过 1s）。
 4. 按 `tenant_id` 隔离数据，按 `caller`/`callee`/`call_id` 定位客户，按 `node_key`+`fetch_key` 决定返回哪些变量。
-5. **仅 `sign_mode=hmac_sha256` 时**验签：用原始 body 校验 `X-Nsbc-Signature`，校验 `X-Nsbc-Timestamp` ±5 分钟，去重 `X-Nsbc-Nonce`；`sign_mode=none` 时没有签名头，靠 `headers_json` 静态凭据。
+5. **仅 `sign_mode=hmac_sha256` 时**验签：GET 对**原始 query string**、POST 对**原始 body** 计算 `X-Nsbc-Signature`；校验 `X-Nsbc-Timestamp` ±5 分钟，去重 `X-Nsbc-Nonce`；`sign_mode=none` 时没有签名头，靠 `headers_json` 静态凭据。
 6. 不把 `vars` 明文落可共享日志（含客户姓名/号码）。
 7. 上线前用控制台「测试调用」跑通，再在测试话术里跑一通真实呼叫。
 

@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -345,13 +346,37 @@ func (f *Fetcher) doHTTP(ctx context.Context, timeout time.Duration, req Req, b 
 	}
 	method := strings.ToUpper(strings.TrimSpace(ep.Method))
 	if method == "" {
-		method = http.MethodPost
+		method = http.MethodGet // 取数语义默认 GET（§3）
 	}
-	hr, err := http.NewRequestWithContext(ctx, method, ep.URL, bytes.NewReader(payload))
+
+	// GET/HEAD 不能带请求体：把信封（或 body_template 渲染结果）转成 query string。
+	// 签名对象随之变为 query string；POST 仍对请求体字节签名（§3.4）。
+	reqURL := ep.URL
+	var bodyReader io.Reader
+	var signPayload []byte
+	if method == http.MethodGet || method == http.MethodHead {
+		qs, err := jsonToQuery(payload)
+		if err != nil {
+			return nil, nil, err
+		}
+		if strings.Contains(reqURL, "?") {
+			reqURL += "&" + qs
+		} else {
+			reqURL += "?" + qs
+		}
+		signPayload = []byte(qs)
+	} else {
+		bodyReader = bytes.NewReader(payload)
+		signPayload = payload
+	}
+
+	hr, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, nil, err
 	}
-	hr.Header.Set("Content-Type", "application/json")
+	if bodyReader != nil {
+		hr.Header.Set("Content-Type", "application/json")
+	}
 	for k, v := range ep.HeadersJSON {
 		if s, ok := v.(string); ok && k != "" {
 			hr.Header.Set(k, s)
@@ -360,7 +385,7 @@ func (f *Fetcher) doHTTP(ctx context.Context, timeout time.Duration, req Req, b 
 	hr.Header.Set("X-Nsbc-Call-Id", req.CallID)
 
 	if ep.SignMode == "hmac_sha256" {
-		if err := f.sign(hr, payload, req, ep); err != nil {
+		if err := f.sign(hr, signPayload, req, ep); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -446,7 +471,40 @@ func (f *Fetcher) buildBody(req Req, b Bind, ep pg.BizAPIEndpoint) ([]byte, erro
 	return json.Marshal(env)
 }
 
-// sign — HMAC-SHA256(timestamp + "\n" + nonce + "\n" + rawBody)（§4.3）
+// jsonToQuery 把信封 JSON 转成按 key 排序的 query string，供 GET 模式使用。
+// 标量直接作为参数值；对象/数组（如 vars）整体作为 JSON 字符串参数值。
+// 排序由 url.Values.Encode 保证，签名与对端校验都以该字符串为准（§3.4）。
+func jsonToQuery(payload []byte) (string, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &m); err != nil {
+		return "", fmt.Errorf("get mode: envelope is not a json object: %w", err)
+	}
+	vals := url.Values{}
+	for k, raw := range m {
+		s := strings.TrimSpace(string(raw))
+		if s == "" || s == "null" {
+			continue
+		}
+		if s[0] == '{' || s[0] == '[' {
+			// 嵌套对象/数组整体透传为 JSON 字符串（对端再解析）
+			vals.Set(k, s)
+			continue
+		}
+		if s[0] == '"' {
+			var sv string
+			if err := json.Unmarshal(raw, &sv); err != nil {
+				return "", fmt.Errorf("get mode: bad string field %q: %w", k, err)
+			}
+			vals.Set(k, sv)
+			continue
+		}
+		vals.Set(k, s) // number / bool 原样
+	}
+	return vals.Encode(), nil
+}
+
+// sign — HMAC-SHA256(timestamp + "\n" + nonce + "\n" + payload)（§3.4）
+// payload：POST = 请求体字节；GET = 已排序编码的 query string。
 func (f *Fetcher) sign(hr *http.Request, payload []byte, req Req, ep pg.BizAPIEndpoint) error {
 	if f.secret == nil {
 		return fmt.Errorf("sign_mode=hmac_sha256 but no secret resolver")
