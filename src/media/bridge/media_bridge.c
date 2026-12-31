@@ -2397,6 +2397,7 @@ int rtp_relay_start(bridge_mgr_t *m, rtp_relay_t **out,
         return NSBC_NOMEM;
     /* calloc 已把 dead/armed 等全部清零 → dead=0, armed=0 天然正确 */
     r->m = m;
+    pthread_mutex_init(&r->inj_lock, NULL);
     /*  mixed-mode 出向音频 SSRC 预分配：answer SDP 要在此之前宣告 a=ssrc，
      *  故不能等到首包再随机分配。两方向都预置，值互不相同且非 0。 */
     r->plan_out_ssrc[0] = nsbc_ssrc_random();
@@ -2791,6 +2792,10 @@ void rtp_relay_stop(rtp_relay_t *r)
             ptable_release_pair(m->cfg.ptable, m->cfg.local_ip,
                                 r->vrtp_port[i]);
     }
+    /* AI 注入预锁存缓冲（懒分配，可能从未分配） */
+    free(r->inj_q);
+    r->inj_q = NULL;
+    pthread_mutex_destroy(&r->inj_lock);
     free(r);
 }
 
@@ -4723,6 +4728,147 @@ static void bridge_rec_dispatch(bridge_mgr_t *m, void *call_key,
     }
 }
 
+/* 当前发送目标：comedia latch 优先，SDP peer 兜底，都没有返回 NULL */
+static const nsbc_sa_t *relay_raw_dst(const rtp_relay_t *r, int side)
+{
+    return r->latched[side] ? &r->latch[side]
+         : (r->have_peer[side] ? &r->peer[side] : NULL);
+}
+
+/* 把一帧明文 RTP 发到指定 side（必要时 SRTP protect，成功喂录音）。
+ * frame 会被就地加密，因此调用方不要再引用 frame 的内容。
+ * 返回 sendto 结果（>0 字节数 / <0 失败）。 */
+static int relay_raw_send(rtp_relay_t *r, bridge_mgr_t *m, void *call_key,
+                          int side, uint8_t *frame, size_t *frame_len,
+                          size_t cap, const void *payload, size_t payload_len,
+                          uint8_t pt)
+{
+    const nsbc_sa_t *dst = relay_raw_dst(r, side);
+    if (!dst) return -ENODEV;
+
+    size_t flen = *frame_len;
+    /* ★ P1-22 FIX: 注入方向必须经过 SRTP protect 再发。
+     * 原实现直接 sendto 明文 RTP —— AI 音频注入在 mixed-mode
+     * （明文腿 → WebRTC 腿）下会被 WebRTC 客户端丢弃（解不开 SRTP）。 */
+    if (r->srtp[side]) {
+        int prc = nsbc_srtp_protect_rtp(r->srtp[side], frame, &flen, cap);
+        if (prc != NSBC_OK) {
+            static __thread int p22_seen = 0;
+            if (p22_seen++ % 100 == 0)
+                llog(LOG_WARN, "media",
+                     "★BRIDGE_RAW_SRTP_PROTECT_FAIL side=%d rc=%d", side, prc);
+            return -EIO;
+        }
+    }
+    *frame_len = flen;
+
+    ssize_t ret = sendto(r->fd_rtp[side], frame, flen, MSG_NOSIGNAL,
+                         (const struct sockaddr *)&dst->ss, dst->len);
+    if (ret > 0) {
+        /* ★ 录音"系统侧"轨（2026-12-23）：AI / IVR / 回铃音的注入音频以前
+         * 完全不进录音，只有主叫话机喇叭的回声（音量极小），所以录音里
+         * AI 声音"听得见但很小"。这里按 leg=1 喂给录音（B 腿＝系统侧：
+         * 转人工前后分别是"人工座席 / AI"），配合 recorder 的时间轴对齐，
+         * 立体声 mix 左=主叫、右=AI或座席，时间轴一致。
+         * 注意必须走 bridge_rec_dispatch：recording 模块是动态 hook 注册，
+         * 只喂 cfg.rec_feed_fn（可能为 NULL）等于没喂。 */
+        bridge_rec_dispatch(m, call_key, payload, payload_len, 1, (int)pt);
+    }
+    return (int)ret;
+}
+
+/* 入队一帧明文 RTP。成功返回 1；帧过大/分配失败返回 0（调用方走原路径）。 */
+static int relay_inj_enqueue(rtp_relay_t *r, int side,
+                             const uint8_t *frame, size_t flen)
+{
+    if (flen > MB_INJ_SLOT_MAX) return 0;
+
+    pthread_mutex_lock(&r->inj_lock);
+    if (!r->inj_q) {
+        r->inj_q = malloc((size_t)MB_INJ_SLOTS * MB_INJ_SLOT_MAX);
+        if (!r->inj_q) {
+            pthread_mutex_unlock(&r->inj_lock);
+            return 0;
+        }
+        r->inj_q_hop = r->inj_q_top = 0;
+    }
+    uint16_t next = (uint16_t)((r->inj_q_hop + 1) % MB_INJ_SLOTS);
+    if (next == r->inj_q_top) {
+        /* 队列满：丢最老一帧保最新（宁可开头截断也不能整段停住） */
+        r->inj_q_len[r->inj_q_top] = 0;
+        r->inj_q_top = (uint16_t)((r->inj_q_top + 1) % MB_INJ_SLOTS);
+        ++r->inj_q_drop;
+    }
+    uint8_t *slot = r->inj_q + (size_t)r->inj_q_hop * MB_INJ_SLOT_MAX;
+    memcpy(slot, frame, flen);
+    r->inj_q_len[r->inj_q_hop]  = (uint16_t)flen;
+    r->inj_q_side[r->inj_q_hop] = (uint8_t)side;
+    if (!r->inj_q_first_ms) r->inj_q_first_ms = nsbc_now_ms();
+    r->inj_q_hop = next;
+    pthread_mutex_unlock(&r->inj_lock);
+    return 1;
+}
+
+/* 冲刷积压帧（按入队顺序真正发出）。
+ * max_frames > 0 时本次最多发这么多帧（限速：让积压按几倍速排出，
+ * 而不是瞬间灌出上百个包把终端抖动缓冲冲掉）。
+ * 返回本次成功发出的帧数；队列排空时打印累计条数。 */
+static int relay_inj_flush(rtp_relay_t *r, bridge_mgr_t *m, void *call_key,
+                           int max_frames)
+{
+    if (!r->inj_q) return 0;
+
+    int sent = 0;
+    uint8_t pbuf[MB_INJ_SLOT_MAX];
+    pthread_mutex_lock(&r->inj_lock);
+    while (r->inj_q_top != r->inj_q_hop &&
+           (max_frames <= 0 || sent < max_frames)) {
+        uint8_t *slot = r->inj_q + (size_t)r->inj_q_top * MB_INJ_SLOT_MAX;
+        size_t flen = r->inj_q_len[r->inj_q_top];
+        int    side = r->inj_q_side[r->inj_q_top];
+        r->inj_q_len[r->inj_q_top] = 0;
+        r->inj_q_top = (uint16_t)((r->inj_q_top + 1) % MB_INJ_SLOTS);
+        if (flen <= 12) continue;
+        /* slot 内是入队时未加密的明文 RTP；protect 会就地加密，因此录音用的
+         * 明文 payload 先拷到栈上，否则录到的是密文。 */
+        size_t plen = flen - 12;
+        memcpy(pbuf, slot + 12, plen);
+        int rc = relay_raw_send(r, m, call_key, side, slot, &flen,
+                                MB_INJ_SLOT_MAX, pbuf, plen,
+                                (uint8_t)(slot[1] & 0x7F));
+        if (rc > 0) ++sent;
+    }
+    r->inj_q_flushed += (uint32_t)sent;
+    if (r->inj_q_top == r->inj_q_hop) {
+        /* 排空：打一条汇总日志（限速的话会分多次调用才走完） */
+        if (r->inj_q_flushed > 0)
+            llog(LOG_INFO, "mb",
+                 "send_raw FLUSH DONE call=%p total=%u frames (开场白补发完毕)",
+                 call_key, r->inj_q_flushed);
+        r->inj_q_flushed = 0;
+        r->inj_q_first_ms = 0;
+    }
+    pthread_mutex_unlock(&r->inj_lock);
+    return sent;
+}
+
+/* 丢弃全部积压帧（等 latch 超时放弃时用）。返回丢弃帧数。 */
+static int relay_inj_drop_all(rtp_relay_t *r)
+{
+    if (!r->inj_q) return 0;
+
+    int n = 0;
+    pthread_mutex_lock(&r->inj_lock);
+    while (r->inj_q_top != r->inj_q_hop) {
+        n += r->inj_q_len[r->inj_q_top] ? 1 : 0;
+        r->inj_q_len[r->inj_q_top] = 0;
+        r->inj_q_top = (uint16_t)((r->inj_q_top + 1) % MB_INJ_SLOTS);
+    }
+    r->inj_q_first_ms = 0;
+    pthread_mutex_unlock(&r->inj_lock);
+    return n;
+}
+
 /* ======================================================================
  * REQ-AI-001：RTP payload 注入（给 ai_dialog / hold / 未来 broadcast 用）
  * 桥接层只做：找 relay → 选 dst（latch 优先 peer fallback）→ 构造 RTP 头 → sendto
@@ -4740,17 +4886,15 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
         return -ENODEV; /* bypass 或 relay 还没建 */
 
     int dst_side = 1 - leg;  /* 向 leg 对侧发 */
+    const int local_media = (r->node && r->node->local_media) ? 1 : 0;
     /*  单腿本地媒体：只有 A 侧（side=0），AI 注入一律发回 A，
      * 否则 1-leg 会算到不存在对侧 → -ENODEV（"听不到 AI"根因之一）。 */
-    if (r->node && r->node->local_media)
+    if (local_media)
         dst_side = 0;
-    const nsbc_sa_t *dst = r->latched[dst_side] ? &r->latch[dst_side]
-                          : (r->have_peer[dst_side] ? &r->peer[dst_side]
-                          : NULL);
-    if (!dst) return -ENODEV;
+    const nsbc_sa_t *dst = relay_raw_dst(r, dst_side);
 
     /* 诊断：前 10 次打印发送方向 + 真实目标地址，确认 AI 注入发往哪里 */
-    {
+    if (dst) {
         static unsigned dbg = 0;
         if (dbg++ % 25 == 0) {
             char dipa[INET6_ADDRSTRLEN] = {0};
@@ -4769,7 +4913,7 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
                  "latched[0]=%d latched[1]=%d have_peer[0]=%d have_peer[1]=%d "
                  "srtp[0]=%d srtp[1]=%d fd=%d len=%zu",
                  leg, dst_side, dipa, (unsigned)dport,
-                 (r->node && r->node->local_media) ? 1 : 0,
+                 local_media,
                  r->latched[0], r->latched[1], r->have_peer[0], r->have_peer[1],
                  r->srtp[0] ? 1 : 0, r->srtp[1] ? 1 : 0,
                  r->fd_rtp[dst_side], len);
@@ -4791,38 +4935,45 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
     frame[10] = (ssrc >> 8) & 0xFF;   frame[11] = ssrc & 0xFF;
     memcpy(frame + 12, payload, len);
 
-    /* ★ P1-22 FIX: bridge_send_raw 必须经过 SRTP protect 再发。
-     * 原实现直接 sendto 明文 RTP —— AI 音频注入在 mixed-mode
-     * （明文腿 → WebRTC 腿）下会被 WebRTC 客户端丢弃（解不开 SRTP）。 */
-    size_t frame_len = 12 + len;
-    if (r->srtp[dst_side]) {
-        size_t protect_cap = sizeof(frame);
-        int prc = nsbc_srtp_protect_rtp(r->srtp[dst_side], frame,
-                                         &frame_len, protect_cap);
-        if (prc != NSBC_OK) {
-            static __thread int p22_seen = 0;
-            if (p22_seen++ % 100 == 0)
-                llog(LOG_WARN, "media",
-                     "★BRIDGE_RAW_SRTP_PROTECT_FAIL leg=%d dst_side=%d rc=%d",
-                     leg, dst_side, prc);
-            return -EIO;
+    /*  BUG-A：latch 未建立时 SDP 地址未必可达（软电话把公网/私网地址写进 SDP），
+     *  盲发等于把 AI 音频整段丢掉。先按序缓存，latch 后统一冲刷。 */
+    if (local_media && !r->latched[dst_side] && !r->inj_q_giveup) {
+        uint64_t now = nsbc_now_ms();
+        if (r->inj_q_first_ms && now - r->inj_q_first_ms > MB_INJ_GIVEUP_MS) {
+            int dropped = relay_inj_drop_all(r);
+            r->inj_q_giveup = 1;
+            llog(LOG_WARN, "media",
+                 "INJ_GIVEUP call=%p 等 latch 超时 %ums，丢弃 %d 帧后回退盲发",
+                 call_key, (unsigned)MB_INJ_GIVEUP_MS, dropped);
+        } else if (relay_inj_enqueue(r, dst_side, frame, 12 + len)) {
+            /* 计数器照常推进：调用方（AI TX）的节拍不因缓冲而停滞 */
+            *seq = (uint16_t)(seq_cur + 1);
+            *ts  = ts_cur + ts_inc;
+            static unsigned inj_dbg = 0;
+            if (inj_dbg++ % 25 == 0)
+                llog(LOG_INFO, "mb",
+                     "send_raw BUFFER leg=%d dst_side=%d latched=0 have_peer=%d "
+                     "len=%zu drop=%u (等 comedia latch 后补发)",
+                     leg, dst_side, r->have_peer[dst_side], len, r->inj_q_drop);
+            return (int)(12 + len);
         }
+        /* 入队失败（帧过大 / 内存不足）→ 落到下面的原路径 */
     }
 
-    ssize_t ret = sendto(r->fd_rtp[dst_side], frame, frame_len, MSG_NOSIGNAL,
-                         (const struct sockaddr *)&dst->ss, dst->len);
+    /* latch 已建立：按节拍限速补发积压帧（不能一次灌完，见 MB_INJ_FLUSH_PER_CALL） */
+    if (r->inj_q && r->inj_q_top != r->inj_q_hop) {
+        relay_inj_flush(r, m, call_key, MB_INJ_FLUSH_PER_CALL);
+    }
+
+    if (!dst) return -ENODEV;
+
+    size_t frame_len = 12 + len;
+    int ret = relay_raw_send(r, m, call_key, dst_side, frame, &frame_len,
+                             sizeof(frame), payload, len, pt);
     if (ret > 0) {
         /* 成功才推进计数器（让调用方知道下次用什么值） */
         *seq = (uint16_t)(seq_cur + 1);
         *ts  = ts_cur + ts_inc;
-        /* ★ 录音"系统侧"轨（2026-12-23）：AI / IVR / 回铃音的注入音频以前
-         * 完全不进录音，只有主叫话机喇叭的回声（音量极小），所以录音里
-         * AI 声音"听得见但很小"。这里按 leg=1 喂给录音（B 腿＝系统侧：
-         * 转人工前后分别是"人工座席 / AI"），配合 recorder 的时间轴对齐，
-         * 立体声 mix 左=主叫、右=AI或座席，时间轴一致。
-         * 注意必须走 bridge_rec_dispatch：recording 模块是动态 hook 注册，
-         * 只喂 cfg.rec_feed_fn（可能为 NULL）等于没喂。 */
-        bridge_rec_dispatch(m, call_key, payload, len, 1, (int)pt);
     }
     return ret;
 }

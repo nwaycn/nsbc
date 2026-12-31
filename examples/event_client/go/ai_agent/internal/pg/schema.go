@@ -1944,4 +1944,46 @@ ALTER TABLE knowledge_documents ADD COLUMN IF NOT EXISTS updated_by BIGINT;
 
 -- 13.6 AI 生成分类计数（flow | skill | faq）
 ALTER TABLE llm_generation_logs ADD COLUMN IF NOT EXISTS kind VARCHAR(16) DEFAULT 'flow';
+
+-- 13.7 节点级变量取数（AI话术变量改造.md §4）
+--   flow_nodes.meta_json       — 节点元数据，含 fetch[] 取数声明（§4.5）
+--   biz_api_endpoints          — 外部业务接口注册表（同步取数，HMAC-SHA256 签名）
+ALTER TABLE flow_nodes ADD COLUMN IF NOT EXISTS meta_json JSONB NOT NULL DEFAULT '{}';
+
+CREATE TABLE IF NOT EXISTS biz_api_endpoints (
+    endpoint_id     BIGSERIAL PRIMARY KEY,
+    tenant_id       VARCHAR(64)  NOT NULL,
+    name            VARCHAR(64)  NOT NULL,
+    biz_line        VARCHAR(64)  NOT NULL DEFAULT '',
+    fetch_key       VARCHAR(64)  NOT NULL,                 -- 业务标记，请求原样带给对端
+    method          VARCHAR(8)   NOT NULL DEFAULT 'POST',
+    url             VARCHAR(512) NOT NULL,
+    headers_json    JSONB        NOT NULL DEFAULT '{}',
+    envelope        BOOLEAN      NOT NULL DEFAULT TRUE,    -- TRUE=发标准信封(§4.3)
+    body_template   TEXT         NOT NULL DEFAULT '',      -- envelope=FALSE 时使用
+    sign_mode       VARCHAR(16)  NOT NULL DEFAULT 'hmac_sha256',
+    sign_secret_enc BYTEA,                                 -- AES-256-GCM 密文
+    adapter         VARCHAR(16)  NOT NULL DEFAULT 'direct',-- direct | middleware(§4.7)
+    timeout_ms      INTEGER      NOT NULL DEFAULT 1200,
+    retry           INTEGER      NOT NULL DEFAULT 0,
+    on_fail         VARCHAR(16)  NOT NULL DEFAULT 'fallback_text',
+    var_map_json    JSONB        NOT NULL DEFAULT '{}',
+    enabled         BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, name)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_biz_api_endpoints_key
+    ON biz_api_endpoints(tenant_id, fetch_key);
+CREATE INDEX IF NOT EXISTS idx_biz_api_endpoints_tenant
+    ON biz_api_endpoints(tenant_id, enabled);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_biz_api_endpoints_updated_at') THEN
+        CREATE TRIGGER trg_biz_api_endpoints_updated_at
+            BEFORE UPDATE ON biz_api_endpoints
+            FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
+    END IF;
+END $$;
 `

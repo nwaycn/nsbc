@@ -363,11 +363,14 @@ func nsbcFetchErrText(what string, err error) string {
 }
 
 // nsbcTenantIDFromEnv — NSBC 侧租户 id（与 linegroup.go / route.go 保持一致）
+//
+// 优先 config.ini [nsbc] tenant_id；未配时回落到环境变量，最后默认 1。
 func nsbcTenantIDFromEnv() int64 {
-	if s := os.Getenv("NSBC_TENANT_ID"); s != "" {
-		if v, err := strconv.ParseInt(s, 10, 64); err == nil && v > 0 {
-			return v
-		}
+	if nsbcAccess.tenantID > 0 {
+		return nsbcAccess.tenantID
+	}
+	if v, err := strconv.ParseInt(os.Getenv("NSBC_TENANT_ID"), 10, 64); err == nil && v > 0 {
+		return v
 	}
 	return 1
 }

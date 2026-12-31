@@ -49,6 +49,7 @@ import (
 	"event_client/ai_agent/internal/session"
 	"event_client/ai_agent/internal/skill"
 	"event_client/ai_agent/internal/tenant"
+	"event_client/ai_agent/internal/varfetch"
 	"event_client/internal/singleton"
 	"event_client/nsbc_sdk"
 
@@ -78,6 +79,10 @@ func main() {
 	httpListen := flag.String("http-listen", ":8080", "Admin API listen address")
 	nsbcAPIBase := flag.String("nsbc-api-base", env("NSBC_BASE", "https://127.0.0.1:443"), "nsbc-web API base")
 	nsbcAPIToken := flag.String("nsbc-api-token", os.Getenv("NSBC_EXT_KEY"), "nsbc-web API key (external)")
+	// NSBC 侧租户 id：配置在 config.ini [nsbc] tenant_id，不再依赖环境变量
+	nsbcTenantID := flag.Int64("nsbc-tenant-id", 1, "NSBC 侧租户 id（config.ini [nsbc] tenant_id，默认 1）")
+	// nsbc-web TLS 证书校验：内网自签证书可配 tls_verify=false 跳过
+	nsbcTLSVerify := flag.Bool("nsbc-tls-verify", true, "校验 nsbc-web TLS 证书（config.ini [nsbc] tls_verify）")
 	asrDriver := flag.String("asr", "mock", "ASR driver: mock|nway|ollama")
 	asrAddr := flag.String("asr-addr", "localhost:8888", "ASR TCP/HTTP addr")
 	llmDriver := flag.String("llm", "mock", "LLM driver: mock|ollama|openai")
@@ -501,6 +506,11 @@ func main() {
 	}
 
 	// === 注入 NSBC 中继管理代理（配了 NSBC_BASE + NSBC_EXT_KEY 才启用）===
+	// 同时把 flag/config.ini 的值交给 admin 作为兜底：目录同步、线路组自动同步
+	// 走的是 newNsbcClient()，历史上只认环境变量，会出现「显式能用、同步报未配置」。
+	admin.SetNSBCAccess(*nsbcAPIBase, *nsbcAPIToken, *nsbcTenantID)
+	// SSE / NSBC HTTP 客户端的证书校验开关（由 config.ini 决定，默认校验）
+	nsbc_sdk.SetSSLVerify(*nsbcTLSVerify)
 	if *nsbcAPIBase != "" && *nsbcAPIToken != "" {
 		nsbcClient := nsbc.NewClient(*nsbcAPIBase, *nsbcAPIToken)
 		// adapter：nsbc.Trunk → admin.TrunkLite（类型转换）
@@ -577,6 +587,12 @@ func main() {
 
 		apiClient := daemon.NewApiClient(*nsbcAPIBase, *nsbcAPIToken)
 
+		// 节点级变量取数（AI话术变量改造.md §4）：同步 HTTP，签名密钥与 llm_profiles 共用主密钥
+		varStore := pg.NewVarFetchRepo(pool)
+		varFetcher := varfetch.New(varStore, varfetch.WithSecretResolver(func(enc []byte) (string, error) {
+			return admin.DecryptSecret(authSvc, enc)
+		}))
+
 		// 租户依赖（技能 / 场景绑定 / BoundaryChecker）由 depStore 统一管理：
 		// 启动时已 ReloadAll，技能保存后由 OnSkillChanged → Reload 近实时替换。
 
@@ -598,6 +614,9 @@ func main() {
 				},
 				BargeInEnabled: true,
 				BargeInRMS:     *bargeInRMS,
+
+				// 节点级取数（§5.3）：播报前钩子，nil 时退化为纯模板渲染
+				VarFetch: varFetcher.Fetch,
 
 				ASRRecognize: func(ctx context.Context, audio []byte) (string, error) {
 					asr, err := pool2.GetASR(ctx)
@@ -782,6 +801,8 @@ func main() {
 					if sess.CallID == "" {
 						return
 					}
+					// 清理本通取数缓存与熔断计数（避免 map 随通话数无界增长）
+					varFetcher.Release(sess.CallID)
 					// 释放外呼拨号时占用的线路组并发槽（幂等；未占用时无副作用）
 					campaign.ReleaseCall(sess.CallID)
 					// 通话结果回写号码池：接通状态 / 通话时长 / 最终意向 —— 任务统计靠这条链路
@@ -807,7 +828,7 @@ func main() {
 		}
 
 		// --- 呼入路由运行期解析（backend 名 → 租户 / 场景 / 话术流程）---
-		inbound := newInboundRouter(pg.NewRouteRepo(pool), pg.NewFlowRepo(pool))
+		inbound := newInboundRouter(pg.NewRouteRepo(pool), pg.NewFlowRepo(pool), varStore)
 
 		gw := daemon.NewSseGateway(daemon.DaemonDeps{
 			ApiClient:        apiClient,

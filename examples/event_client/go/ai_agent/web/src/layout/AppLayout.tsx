@@ -90,6 +90,8 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       { key: '/flow-editor', label: '话术编排', icon: <DeploymentUnitOutlined />, minRole: 'operator' },
       // AI 话术生成器的模型配置（租户级基础配置，不单独占「AI 生成器」一级菜单）
       { key: '/llm-profiles', label: '模型配置', icon: <ApiOutlined />, minRole: 'tenant_admin' },
+      // 节点级取数的外部业务接口（AI话术变量改造.md §7.1）
+      { key: '/var-endpoints', label: '业务接口', icon: <NodeIndexOutlined />, minRole: 'tenant_admin' },
       { key: '/observe', label: '对话观察', icon: <AudioOutlined />, minRole: 'viewer' },
       { key: '/safety', label: '质量监控', icon: <SafetyOutlined />, minRole: 'tenant_admin' },
     ],

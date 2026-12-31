@@ -54,6 +54,27 @@ import { useSearchParams } from 'react-router-dom'
 
 const { Text } = Typography
 
+/** 节点级取数声明（meta_json.fetch[]，见 AI话术变量改造.md §4.5） */
+interface FlowFetchBind {
+  key: string
+  endpoint_id: number
+  wait_ms?: number
+  on_fail?: string
+  fallback_text?: string
+  deps?: string[]
+}
+
+/** 业务接口（/var/endpoints 简化视图） */
+interface VarEndpoint {
+  endpoint_id: number
+  name: string
+  biz_line?: string
+  fetch_key: string
+  timeout_ms?: number
+  on_fail?: string
+  enabled?: boolean
+}
+
 /** 内容段：TTS 文本或录音文件 */
 interface FlowContent {
   seq: number
@@ -111,6 +132,8 @@ interface FlowNode {
   retry: number
   action_json: FlowAction
   fallback_json: FlowFallback
+  /** 节点元数据：meta_json.fetch[] = 节点级取数声明（AI话术变量改造.md §4.5） */
+  meta_json?: Record<string, unknown>
   position_x: number
   position_y: number
   disabled: boolean
@@ -394,6 +417,7 @@ function makeNode(key: string, seq: number, name: string, text: string, actionTy
     retry: 2,
     action_json: { type: actionType },
     fallback_json: {},
+    meta_json: {},
     position_x: 60 + (seq % 3) * 230,
     position_y: 60 + Math.floor(seq / 3) * 130,
     disabled: false,
@@ -451,6 +475,7 @@ function normalizeTree(input: FlowTree): FlowTree {
       retry: typeof raw?.retry === 'number' ? raw.retry : 2,
       action_json: raw?.action_json && typeof raw.action_json === 'object' ? raw.action_json : { type: 'next' },
       fallback_json: raw?.fallback_json && typeof raw.fallback_json === 'object' ? raw.fallback_json : {},
+      meta_json: raw?.meta_json && typeof raw.meta_json === 'object' ? raw.meta_json : {},
       position_x: typeof raw?.position_x === 'number' ? raw.position_x : 60 + (i % 3) * 230,
       position_y: typeof raw?.position_y === 'number' ? raw.position_y : 60 + Math.floor(i / 3) * 130,
       disabled: !!raw?.disabled,
@@ -644,6 +669,24 @@ export default function FlowEditor() {
   const [saving, setSaving] = useState(false)
   const [valErrors, setValErrors] = useState<ValError[]>([])
 
+  // 外部业务接口清单：节点「取数」下拉用。拉不到（无权限/未配置）不阻塞编排。
+  const [varEndpoints, setVarEndpoints] = useState<VarEndpoint[]>([])
+  useEffect(() => {
+    if (!tid) return
+    let alive = true
+    api
+      .get<{ items: VarEndpoint[] }>(`${tenantBase(tid)}/var/endpoints`)
+      .then((r) => {
+        if (alive) setVarEndpoints((r.items || []).filter((e) => e.enabled !== false))
+      })
+      .catch(() => {
+        /* 忽略：没配业务接口时表单仍可用（可手填 endpoint_id） */
+      })
+    return () => {
+      alive = false
+    }
+  }, [tid])
+
   // ===== 新建 / 导入弹窗 =====
   const [newOpen, setNewOpen] = useState(false)
   const [newName, setNewName] = useState('')
@@ -825,6 +868,7 @@ export default function FlowEditor() {
                 retry: 1,
                 action_json: { type: 'next' },
                 fallback_json: {},
+                meta_json: {},
                 position_x: 200,
                 position_y: 200,
                 disabled: false,
@@ -1349,6 +1393,28 @@ export default function FlowEditor() {
   }
 
   const patchNode = (patch: Partial<FlowNode>) => patchNodeAt(selected, patch)
+
+  // ===== 节点级取数（meta_json.fetch[]）=====
+  const fetchBinds: FlowFetchBind[] = useMemo(() => {
+    const raw = (cur?.meta_json as { fetch?: unknown } | undefined)?.fetch
+    return Array.isArray(raw) ? (raw as FlowFetchBind[]) : []
+  }, [cur])
+
+  /** 写回 fetch 声明；空数组时删掉该键，避免留下空壳 */
+  const patchFetchBinds = (binds: FlowFetchBind[]) => {
+    const meta = { ...((cur?.meta_json as Record<string, unknown>) || {}) }
+    if (binds.length) meta.fetch = binds
+    else delete meta.fetch
+    patchNode({ meta_json: meta })
+  }
+
+  const addFetchBind = () =>
+    patchFetchBinds([...fetchBinds, { key: '', endpoint_id: 0, wait_ms: 1200, on_fail: 'fallback_text' }])
+
+  const patchFetchBind = (idx: number, patch: Partial<FlowFetchBind>) =>
+    patchFetchBinds(fetchBinds.map((b, i) => (i === idx ? { ...b, ...patch } : b)))
+
+  const delFetchBind = (idx: number) => patchFetchBinds(fetchBinds.filter((_, i) => i !== idx))
 
   const patchTemplate = (patch: Partial<FlowTemplate>) => {
     setTree((prev) => ({ ...prev, template: { ...prev.template, ...patch } }))
@@ -3309,6 +3375,98 @@ export default function FlowEditor() {
                     />
                   </Field>
                 </div>
+              </div>
+
+              {/* 外部取数（节点级，播报前执行） */}
+              <div style={{ borderTop: '1px solid #f0f0f0', marginTop: 4, paddingTop: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <Text type="secondary" style={{ fontSize: 12, fontWeight: 600 }}>
+                    外部取数（{fetchBinds.length} 条 · 播报前查）
+                  </Text>
+                  <Button type="link" size="small" icon={<PlusOutlined />} disabled={ro} onClick={addFetchBind}>
+                    添加
+                  </Button>
+                </div>
+                <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 6 }}>
+                  播报前用 call_id / 主被叫 / 当前节点 / 查询标记请求对端，取回的变量填充台词里的 {'{{变量}}'}；
+                  超时按「失败处理」兜底，不会让通话卡住。
+                </div>
+                {fetchBinds.map((b, j) => (
+                  <div key={j} style={{ border: '1px solid #f0f0f0', borderRadius: 6, padding: 8, marginBottom: 8 }}>
+                    <div style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
+                      <Select
+                        size="small"
+                        style={{ flex: 1 }}
+                        disabled={ro}
+                        placeholder={varEndpoints.length ? '选择业务接口' : '未配置业务接口，可手填 fetch_key'}
+                        value={b.endpoint_id || undefined}
+                        options={varEndpoints.map((e) => ({
+                          value: e.endpoint_id,
+                          label: `${e.name}（${e.fetch_key}）`,
+                        }))}
+                        onChange={(v: number) => {
+                          const ep = varEndpoints.find((x) => x.endpoint_id === v)
+                          patchFetchBind(j, {
+                            endpoint_id: v,
+                            key: ep?.fetch_key || b.key,
+                            wait_ms: b.wait_ms || ep?.timeout_ms || 1200,
+                            on_fail: b.on_fail || ep?.on_fail || 'fallback_text',
+                          })
+                        }}
+                      />
+                      <Button
+                        size="small"
+                        type="text"
+                        danger
+                        icon={<DeleteOutlined />}
+                        disabled={ro}
+                        onClick={() => delFetchBind(j)}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <Input
+                        size="small"
+                        value={b.key}
+                        disabled={ro}
+                        placeholder="查询标记 fetch_key（对端据此判断查什么）"
+                        onChange={(e) => patchFetchBind(j, { key: e.target.value })}
+                      />
+                      <InputNumber
+                        size="small"
+                        style={{ width: 120 }}
+                        min={200}
+                        max={5000}
+                        step={100}
+                        value={b.wait_ms}
+                        disabled={ro}
+                        addonAfter="ms"
+                        onChange={(v) => patchFetchBind(j, { wait_ms: v ?? 1200 })}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                      <Select
+                        size="small"
+                        style={{ width: 120 }}
+                        disabled={ro}
+                        value={b.on_fail || 'fallback_text'}
+                        onChange={(v: string) => patchFetchBind(j, { on_fail: v })}
+                        options={[
+                          { value: 'fallback_text', label: '念兜底句' },
+                          { value: 'use_default', label: '用默认值' },
+                          { value: 'transfer', label: '转人工' },
+                          { value: 'hangup', label: '挂断' },
+                        ]}
+                      />
+                      <Input
+                        size="small"
+                        value={b.fallback_text || ''}
+                        disabled={ro}
+                        placeholder="兜底话术，如：不好意思，这边暂时查不到您的信息"
+                        onChange={(e) => patchFetchBind(j, { fallback_text: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                ))}
               </div>
 
               {/* 关键词路由 */}

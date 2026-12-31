@@ -22,6 +22,7 @@ import CallRecords from './pages/CallRecords'
 import CampaignMonitor from './pages/CampaignMonitor'
 import FlowEditor from './pages/FlowEditor'
 import LlmProfiles from './pages/LlmProfiles'
+import VarEndpoints from './pages/VarEndpoints'
 import Observe from './pages/Observe'
 import Safety from './pages/Safety'
 import Tenants from './pages/Tenants'
@@ -84,6 +85,7 @@ export default function App() {
                 <Route path="/campaign-monitor" element={<CampaignMonitor />} />
                 <Route path="/flow-editor" element={<FlowEditor />} />
                 <Route path="/llm-profiles" element={<LlmProfiles />} />
+                <Route path="/var-endpoints" element={<VarEndpoints />} />
                 <Route path="/observe" element={<Observe />} />
                 <Route path="/safety" element={<Safety />} />
                 <Route path="/tenants" element={<Tenants />} />

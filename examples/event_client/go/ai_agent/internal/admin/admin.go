@@ -308,6 +308,8 @@ func NewRouter(svc *Services) *gin.Engine {
 			// AI 话术生成器：模型配置 + SSE 生成 + 落库（AI话术生成器设计.md）
 			NewLLMRoutes(protected, svc.PgPool, svc.Auth)
 			NewFlowGenerateRoutes(protected, svc.PgPool, svc.Auth)
+			// 业务接口注册表：节点级取数的外部接口 CRUD（AI话术变量改造.md §4.2）
+			NewVarEndpointRoutes(protected, svc.PgPool, svc.Auth)
 			// 话术 AI 调整：基于现有话术节点按指令改写（不重新生成整棵）
 			NewFlowAdjustRoutes(protected, svc.PgPool, svc.Auth)
 			// 业务类型字典专用 API（编码/路径治理 + 引用反查 + 删除保护）

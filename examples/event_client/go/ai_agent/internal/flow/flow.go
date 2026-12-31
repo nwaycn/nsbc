@@ -28,8 +28,8 @@ import (
 
 // Action — 节点动作（flow_nodes.action_json）
 type Action struct {
-	Type   string // repeat | hangup | transfer | seat_group | next
-	Dest   string // 分机号 / queue:<队列名> / SIP URI
+	Type string // repeat | hangup | transfer | seat_group | next
+	Dest string // 分机号 / queue:<队列名> / SIP URI
 	// DestKind — extension | group | manual（空串时按 Dest 内容自动判别）
 	// C 侧 ai_request_transfer 只认「分机号 / queue:<name> / sip URI」三种编码，
 	// 见 internal/nsbc/transfer.go ResolveTransferDest。
@@ -57,6 +57,8 @@ type Node struct {
 	Action Action
 	Retry  int    // fallback_json.repeat_max > 0 时覆盖
 	After  string // fallback_json.after
+	// Meta — 节点元数据（flow_nodes.meta_json），取数声明 fetch[] 在 meta["fetch"]
+	Meta map[string]any
 }
 
 // Flow — 单通话流程实例（游标 + 不匹配计数）
@@ -133,6 +135,7 @@ func FromTree(tree *pg.FlowTemplateTree) (*Flow, error) {
 				Method:    strOf(n.ActionJSON, "method"),
 			},
 			After: strOf(n.FallbackJSON, "after"),
+			Meta:  n.MetaJSON,
 		}
 		if rm := intOf(n.FallbackJSON, "repeat_max"); rm > 0 {
 			rn.Retry = rm
@@ -243,7 +246,10 @@ func (f *Flow) loadGlobals(gj map[string]any) {
 			minConf = v
 		}
 		if minConf <= 0 {
-			minConf = 0.55
+			/*  0.8（BUG-C）：0.55 会把「嗯」「你说」这类语气词判成 human_agent
+			 *  （实测 conf=0.633），客户一开口就被转走。语义兜底宁可漏判，
+			 *  也不能在没有明确诉求时改变化术走向。 */
+			minConf = 0.8
 		}
 		// 标签映射：intent-svc 的模型标签 → 话术节点 key。
 		// 分类服务是固定标签集（微调产物 labels.json），不能直接接受节点 key，
@@ -367,6 +373,14 @@ func (f *Flow) Next(transcript string) Step {
 // Current 当前节点 key
 func (f *Flow) Current() string { return f.cur }
 
+// MetaOf 返回节点的 meta_json（取数声明等）；节点不存在时返回 nil。
+func (f *Flow) MetaOf(nodeKey string) map[string]any {
+	if n, ok := f.Nodes[nodeKey]; ok {
+		return n.Meta
+	}
+	return nil
+}
+
 // CurrentAction 当前节点动作（空 Type 视为 next）
 func (f *Flow) CurrentAction() Action {
 	if n, ok := f.Nodes[f.cur]; ok {
@@ -389,6 +403,45 @@ func (f *Flow) stepFor(nodeKey string) Step {
 		return Step{Node: nodeKey, Action: Action{Type: "hangup"}}
 	}
 	return Step{Node: nodeKey, Say: n.Say, Action: n.Action}
+}
+
+// =============================================================================
+// 变量渲染（AI话术变量改造.md §5.4）
+// =============================================================================
+
+// tplVarRe 匹配 {{name}} / {{name|mod}} / {{name|mod:"arg"}}。
+// 包级编译一次：这是每轮对话的热路径。
+var tplVarRe = regexp.MustCompile(`\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\|\s*([a-zA-Z]+)\s*(?::\s*"([^"]*)")?)?\s*\}\}`)
+
+// RenderVars 把话术模板里的 {{var}} 替换成运行时值。
+//
+// 规则（§5.6）：
+//   - 变量存在且有值 → 直接替换
+//   - 变量存在但为空   → 替换成空串
+//   - 变量不存在       → 保留原文并打 warn（TTS 会念出占位符，便于现场发现漏配）
+//   - 修饰符 digits    → 逐位读（8888 → "8 8 8 8"，避免 TTS 念成"八千八百八十八"）
+//
+// 注意：只读模板、不改模板。调用方不要回写节点原文，否则二次渲染会把已替换的值当模板再解析。
+func RenderVars(tpl string, vars map[string]string) string {
+	if !strings.Contains(tpl, "{{") {
+		return tpl // 绝大多数节点不含变量，快速返回
+	}
+	return tplVarRe.ReplaceAllStringFunc(tpl, func(m string) string {
+		g := tplVarRe.FindStringSubmatch(m)
+		if len(g) < 2 {
+			return m
+		}
+		name, mod := g[1], g[2]
+		v, ok := vars[name]
+		if !ok {
+			slog.Warn("tts var missing", "var", name)
+			return m
+		}
+		if mod == "digits" {
+			return strings.Join(strings.Split(v, ""), " ")
+		}
+		return v
+	})
 }
 
 // normalizeKey 把话术里习惯写的通配翻译成正则：`*` → `.*`（与 legacy 一致）
@@ -569,6 +622,15 @@ func (f *Flow) convergeRoute(n *Node, transcript string) (string, bool) {
 		slog.Warn("converge target not allowed here", "node", n.Key, "intent", out.Intent, "target", target)
 		return "", false
 	}
+	//  转人工类目标硬门槛（BUG-C）：语义分类对「嗯」「你说」这类语气词也常给出
+	//  human_agent 标签（实测 conf=0.633），一旦命中就把客户直接转走。规则：
+	//  目标节点是转接类（transfer / seat_group）时，客户原话里必须出现明确的
+	//  转人工诉求词，否则不采纳分类结果，继续走不匹配兜底。
+	if dst, ok := f.Nodes[target]; ok && isHandoffNode(dst) && !hasHandoffIntent(text) {
+		slog.Warn("converge handoff rejected", "node", n.Key, "intent", out.Intent,
+			"target", target, "conf", fmt.Sprintf("%.3f", conf), "utterance", text)
+		return "", false
+	}
 
 	slog.Info("converge hit", "node", n.Key, "intent", out.Intent, "target", target,
 		"label", out.Label, "scope", out.Scope, "conf", fmt.Sprintf("%.3f", conf),
@@ -657,6 +719,27 @@ func (f *Flow) convergeCandidates(n *Node) (children []convChild, globals []conv
 		return globals[i].ID < globals[j].ID
 	})
 	return children, globals, allowed
+}
+
+// isHandoffNode — 节点动作是否是「转人工」（transfer / seat_group）
+func isHandoffNode(n *Node) bool {
+	return n.Action.Type == "transfer" || n.Action.Type == "seat_group"
+}
+
+// handoffKeywords — 客户明确要求转人工的诉求词。
+// 只有原话里出现这些词，语义分类才允许把对话切到转接节点。
+var handoffKeywords = []string{
+	"人工", "客服", "转接", "转人工", "真人", "座席", "坐席", "经理", "主管", "投诉",
+}
+
+// hasHandoffIntent — 原话是否包含明确的转人工诉求
+func hasHandoffIntent(text string) bool {
+	for _, kw := range handoffKeywords {
+		if strings.Contains(text, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultLabel label 为空时回落到节点 key（intent-svc 不接受空 label）

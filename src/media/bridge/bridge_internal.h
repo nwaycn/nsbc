@@ -30,6 +30,24 @@ _Static_assert(MB_SRTP_MATERIAL_MAX == SRTP_KEY_MAX,
 #define RELAY_BUF 2048
 #define MB_REC_HOOK_MAX 4
 
+/* AI 注入预锁存缓冲（BUG-A：AI 首句丢失）
+ *
+ *  场景：local_media 单腿（AI 内循环）时，SDP 的 c= 地址由软电话自己填写，
+ *  可能是外网地址或 NAT 前的私网地址（实测 1005 软电话写公网 112.64.68.227），
+ *  而真实 RTP 源是 10.0.0.137:54428。bridge_send_raw 在 comedia latch 建立
+ *  之前按 SDP 地址盲发，这段时间（实测 ~2.4s）AI 的 RTP 全部黑洞 →
+ *  客户听不到开场白前半句。
+ *  修法：latch 未建立时把注入帧按序缓存，latch 建立后的第一次注入调用整段
+ *  冲刷。代价是开场白整体延后 ≈ 缓冲时长；治本仍需软电话填写可达的 SDP 地址。
+ *  槽尺寸按 8kHz PCM16 20ms（320B payload）留一倍余量。 */
+#define MB_INJ_SLOT_MAX 384         /* 12B RTP 头 + 320B PCM16@8k 20ms + SRTP 尾 + 余量 */
+#define MB_INJ_SLOTS    160          /* 160 × 20ms = 3.2s（实测 latch 约 2.4s 才建立） */
+#define MB_INJ_GIVEUP_MS 4000        /* 超时仍未 latch：放弃缓冲，回退盲发 */
+/*  锁存后补发限速：每次 bridge_send_raw 最多补发这么多帧（+当前帧），
+ *  即 3 倍速排出积压。绝不能一次把上百帧灌出去——实测终端（1005）
+ *  抖动缓冲会把瞬时突发的早期包直接丢弃，客户仍听不到开场白前半句。 */
+#define MB_INJ_FLUSH_PER_CALL 2
+
 /* M1 视频帧 hook 的回调上下文 —— vid_reasm / rec_xcode / tap 回调用 */
 typedef struct vid_hook_ud {
     struct cnode *node;
@@ -363,6 +381,20 @@ struct rtp_relay {
     uint8_t  vgap_primed[2];
     uint64_t vgap_pli_ms[2];
     uint32_t diag_vgap[2];     /* 缺口触发 PLI 的次数（诊断限频） */
+
+    /*  AI 注入预锁存缓冲（见文件头 MB_INJ_* 注释）。
+     *  inj_q 懒分配：只有真正发生「未 latch 注入」的呼叫才占 ~60KB。
+     *  inj_lock 只在缓冲/冲刷时短暂持有，不影响热路径转发。 */
+    uint8_t  *inj_q;                        /* MB_INJ_SLOTS × MB_INJ_SLOT_MAX */
+    uint16_t  inj_q_len[MB_INJ_SLOTS];      /* 每槽明文 RTP 帧长（0=空槽） */
+    uint8_t   inj_q_side[MB_INJ_SLOTS];     /* 每槽目标 side */
+    uint16_t  inj_q_hop;                    /* 写头 */
+    uint16_t  inj_q_top;                    /* 读头 */
+    uint32_t  inj_q_drop;                   /* 队列满丢弃帧数 */
+    uint32_t  inj_q_flushed;                /* 已按节拍补发的累计帧数（排空时清零并打日志） */
+    uint64_t  inj_q_first_ms;               /* 首帧入队时刻（0=队列空） */
+    int       inj_q_giveup;                 /* 超时放弃缓冲（之后走盲发） */
+    pthread_mutex_t inj_lock;
 };
 
 typedef struct {

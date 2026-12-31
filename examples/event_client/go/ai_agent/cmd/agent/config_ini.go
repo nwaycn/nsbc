@@ -74,6 +74,8 @@ var iniFlagMap = map[string][2]string{
 	"http-listen":    {"http", "listen"},
 	"nsbc-api-base":  {"nsbc", "api_base"},
 	"nsbc-api-token": {"nsbc", "api_token"},
+	"nsbc-tenant-id": {"nsbc", "tenant_id"},
+	"nsbc-tls-verify": {"nsbc", "tls_verify"},
 	"asr":            {"providers", "asr_driver"},
 	"asr-addr":       {"providers", "asr_addr"},
 	"llm":            {"providers", "llm_driver"},

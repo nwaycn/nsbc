@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"event_client/ai_agent/internal/flow"
 	"event_client/ai_agent/internal/intent"
 	"event_client/ai_agent/internal/nsbc"
+	"event_client/ai_agent/internal/varfetch"
 )
 
 // =============================================================================
@@ -80,6 +82,15 @@ type SessionContext struct {
 	// Flow 是 per-call 实例（游标状态），由 cmd/agent 的 inboundRouter 每通新建。
 	Greeting string     `json:"-"`
 	Flow     *flow.Flow `json:"-"`
+
+	// 变量（AI话术变量改造.md §5.1）：接通时铺静态/内置，节点取数时增量覆盖。
+	// 只驻内存，不序列化、不入库、不写日志（隐私）。
+	Vars      map[string]string `json:"-"`
+	VarsRound int               `json:"-"`
+
+	// LLMFetch — 未绑话术流程时的取数声明（来自 scenarios.safety_config.var_fetch）。
+	// 在 RunTurn 调 LLM 之前执行，结果注入 systemPrompt（§6.4）。
+	LLMFetch []varfetch.Bind `json:"-"`
 }
 
 // Provider 依赖（由 daemon.SseGateway 组装注入）
@@ -108,6 +119,10 @@ type SessionDeps struct {
 	// transfer_dest，或环境变量 TRANSFER_DEST）。空串表示未配置：转接前会先报
 	// 「未配置默认转接目标」并播兜底话术，而不是把空 dest 发给 C 侧。
 	TransferDefaultDest string
+
+	// VarFetch — 节点级取数（AI话术变量改造.md §5.3）。nil 时跳过取数，
+	// 变量只来自静态/内置，模板里的 {{var}} 保留原文。
+	VarFetch func(ctx context.Context, req varfetch.Req) varfetch.Result
 
 	// --- C 侧 VAD 检测（可选，nil 则 passthrough 模式） ---
 	// 返回: (aLegSpeech bool, aLegRMS int, bLegSpeech bool, bLegRMS int, err error)
@@ -233,6 +248,8 @@ type Session struct {
 	// 连播多次。这里限制同一节点最小间隔，超过才允许再次播报。
 	flowSayAt   time.Time
 	flowSayNode string
+	// flowReplayN — 当前节点连续未匹配后已重播的次数（0=还没重播过，允许立即重播一次）
+	flowReplayN int
 	// 同一节点"没听清"提示语只播一次（避免提示语也变成复读机）
 	flowPromptNode string
 }
@@ -245,6 +262,10 @@ var greetingCache sync.Map
 
 // flowReplayGap — 同一节点「未匹配重播」的最小间隔
 const flowReplayGap = 3 * time.Second
+
+// mediaWaitMax — 开场白前等媒体通道（首帧上行音频）的最长时间。
+// 实测软电话接通后 ~2.4s 才发 RTP；超时后照常播，由 bridge 侧缓冲兜底。
+const mediaWaitMax = 2500 * time.Millisecond
 
 // flowRepromptText — 连续未匹配、不再重播整段话术时的提示语
 const flowRepromptText = "抱歉，我没有听清，请您再说一遍好吗？"
@@ -282,6 +303,9 @@ func NewSession(ctx context.Context, sess *SessionContext, deps SessionDeps) *Se
 	}
 	sess.StartTime = time.Now()
 	sess.State = StateGreeting
+	if sess.Vars == nil {
+		sess.Vars = map[string]string{}
+	}
 
 	// --- agent_sessions 主表 INSERT (fire-and-forget) ---
 	// main.go 没注入 OnSessionUpsert 则跳过。
@@ -373,6 +397,15 @@ func (s *Session) Run() error {
 
 		s.cancel()
 	}()
+
+	// --- Step 0: 等媒体通道就绪 ---
+	//  NSBC 侧只有在收到 A 腿 RTP 后才会建立 comedia latch，此前注入的 AI 音频
+	//  会发往 SDP 里那个不可达地址（实测 1005 写的是公网 IP）→ 开场白前半句丢失。
+	//  这里等到「第一帧上行音频」再开口（最多 mediaWaitMax），从根上避免积压与突发。
+	if !s.waitMediaReady(mediaWaitMax) {
+		slog.Warn("media not ready before greeting", "call", s.Sess.CallID,
+			"wait_ms", mediaWaitMax.Milliseconds())
+	}
 
 	// --- Step 1: 欢迎语 ---
 	s.mu.Lock()
@@ -651,6 +684,11 @@ func (s *Session) RunTurn(userText string) error {
 		}
 	}
 
+	// --- Step 2.6: 变量取数（LLM 路径，AI话术变量改造.md §6.4）---
+	// 未绑话术流程（Flow==nil）时也要能拿到客户信息：用虚拟节点 llm_turn 走同一取数通道，
+	// 把结果拼进 systemPrompt，并强约束"只能用这些值"。
+	systemPrompt = s.injectVarsForLLM(s.ctx, systemPrompt)
+
 	// --- Step 2.5: RAG 检索（F3）---
 	// 命中知识块时拼在 systemPrompt 前面；未命中保持原 prompt 并保留「引导转人工」兜底指令。
 	var (
@@ -860,6 +898,43 @@ func (s *Session) executeBoundaryAction(bd boundary.BoundaryResult, originalRepl
 	}
 }
 
+// waitMediaReady — 等第一帧上行音频（等价于 NSBC 侧 comedia latch 已建立）。
+//
+// 为什么要等：local_media（AI 单腿）时，latch 建立前 bridge_send_raw 只能按 SDP
+// 的 c= 地址盲发，软电话常把公网/私网不可达地址写进 SDP（实测 1005 =
+// 112.64.68.227），于是开场白前 ~2.4s 的音频整段黑洞。
+// 等到首帧上行音频再播，等价于「媒体通了再开口」，不产生积压也不产生突发。
+//
+// 返回 true=已就绪；false=超时/通话提前结束（调用方照常播，由 bridge 侧缓冲兜底）。
+func (s *Session) waitMediaReady(max time.Duration) bool {
+	if max <= 0 {
+		return false
+	}
+	timer := time.NewTimer(max)
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return false
+		case <-s.End:
+			return false
+		case <-timer.C:
+			return false
+		case audio, ok := <-s.InAudio:
+			if !ok {
+				return false
+			}
+			if len(audio) == 0 {
+				continue
+			}
+			// 与主循环一致：只滚动预录，不当作一句话（AI 先开口，此时客户还没说话）
+			s.pushPreRoll(audio)
+			s.rxTotal += int64(len(audio))
+			return true
+		}
+	}
+}
+
 // playGreeting — 播欢迎语
 //
 // 优先级：话术流程入口节点（node_0）> 场景 greeting（scenarios.greeting）> 固定欢迎语。
@@ -867,14 +942,16 @@ func (s *Session) playGreeting() error {
 	if s.Sess.Flow != nil {
 		step := s.Sess.Flow.Start()
 		slog.Info("flow greeting", "call", s.Sess.CallID, "node", step.Node, "say_len", len(step.Say))
+		say, hint := s.prepareVars(s.ctx, step)
 		// say 为空也要执行节点动作（可能是纯 hangup 节点）
-		if step.Say != "" {
-			if err := s.speak(step.Say); err != nil {
+		if say != "" {
+			if err := s.speak(say); err != nil {
 				return err
 			}
 			s.flowSayNode, s.flowSayAt = step.Node, time.Now()
+			s.flowReplayN = 0
 		}
-		return s.applyFlowAction(step.Action)
+		return s.applyFlowAction(step.Action, hint)
 	}
 	text := s.Sess.Greeting
 	if text == "" {
@@ -883,15 +960,18 @@ func (s *Session) playGreeting() error {
 	return s.speak(text)
 }
 
-// RunFlowTurn — 话术流程一轮（ASR 结果 → 节点跳转 → 播报 → 节点动作）
+// RunFlowTurn — 话术流程一轮（ASR 结果 → 节点跳转 → 取数 → 播报 → 节点动作）
 func (s *Session) RunFlowTurn(userText string) error {
 	step := s.Sess.Flow.Next(userText)
 	s.mu.Lock()
 	s.Sess.State = StateSpeaking
 	s.mu.Unlock()
 
+	// 取数必须在 speak 之前：值晚到就等于错位（§4.1）
+	say, hint := s.prepareVars(s.ctx, step)
+
 	slog.Info("flow turn", "call", s.Sess.CallID, "node", step.Node, "matched", step.Matched,
-		"say_len", len(step.Say), "action", step.Action.Type)
+		"say_len", len(say), "action", step.Action.Type, "hint", hint)
 	// llm_done 事件语义沿用：reply 字段填节点话术，观察台/通话记录可直接看到播报内容
 	s.fireEvent("llm_done", "SYS", map[string]any{
 		"skill":      "",
@@ -899,11 +979,11 @@ func (s *Session) RunFlowTurn(userText string) error {
 		"rag_used":   false,
 		"flow_node":  step.Node,
 		"matched":    step.Matched,
-		"reply_len":  len(step.Say),
-		"reply":      step.Say,
+		"reply_len":  len(say),
+		"reply":      say,
 	})
 
-	if step.Say == "" {
+	if say == "" {
 		// flow 已停止重播（连续未匹配超过上限）：说一句提示语，只播一次
 		if s.flowPromptNode != step.Node {
 			s.flowPromptNode = step.Node
@@ -911,26 +991,160 @@ func (s *Session) RunFlowTurn(userText string) error {
 				return err
 			}
 		}
-		return s.applyFlowAction(step.Action)
+		return s.applyFlowAction(step.Action, hint)
 	}
 
-	if step.Say != "" {
-		// 同一节点重播节流：未匹配时 flow 会重播当前节点，噪声 ASR 会让同一句话术
-		// 连播多次（听起来像两套话术混在一起）。短时间内只播一次。
-		if !step.Matched && step.Node == s.flowSayNode && time.Since(s.flowSayAt) < flowReplayGap {
-			slog.Info("flow replay skipped (throttle)", "call", s.Sess.CallID, "node", step.Node)
+	// 同一节点重播节流：未匹配时 flow 会重播当前节点，噪声 ASR 会让同一句话术
+	// 连播多次（听起来像两套话术混在一起）。
+	//  但"一次都不重播"也不行（BUG-C）：客户第一句没听懂时会把当前节点整段吞掉，
+	//  于是 ASR 把「嗯你说」交给语义兜底 → 直接转人工。规则改为：
+	//  同一节点连续未匹配时，第一次允许立即重播（客户需要再听一遍），
+	//  之后同一节点在 flowReplayGap 内不再重复播。
+	sameNode := step.Node == s.flowSayNode
+	throttle := !step.Matched && sameNode && s.flowReplayN >= 1 &&
+		time.Since(s.flowSayAt) < flowReplayGap
+	if throttle {
+		slog.Info("flow replay skipped (throttle)", "call", s.Sess.CallID, "node", step.Node,
+			"replay_n", s.flowReplayN)
+	} else {
+		if err := s.speak(say); err != nil {
+			return err
+		}
+		if !step.Matched && sameNode {
+			s.flowReplayN++
 		} else {
-			if err := s.speak(step.Say); err != nil {
-				return err
+			s.flowReplayN = 0
+		}
+		s.flowSayNode, s.flowSayAt = step.Node, time.Now()
+	}
+	return s.applyFlowAction(step.Action, hint)
+}
+
+// prepareVars — 播报前钩子：节点取数 → 合并变量 → 渲染模板（AI话术变量改造.md §5.3）
+//
+// 返回 (要播报的文本, 对端给出的流程提示 hangup|transfer)。
+// 没有取数声明时只做渲染，不产生任何额外延迟。
+func (s *Session) prepareVars(ctx context.Context, step flow.Step) (string, string) {
+	if s.Sess.Vars == nil {
+		s.Sess.Vars = map[string]string{}
+	}
+	binds := varfetch.ParseBinds(s.Sess.Flow.MetaOf(step.Node))
+	if len(binds) == 0 || s.deps.VarFetch == nil {
+		return flow.RenderVars(step.Say, s.Sess.Vars), ""
+	}
+
+	s.Sess.VarsRound++
+	res := s.deps.VarFetch(ctx, varfetch.Req{
+		TenantID:   s.Sess.TenantID,
+		CallID:     s.Sess.CallID,
+		Caller:     s.Sess.OriginNumber,
+		Callee:     s.Sess.Destination,
+		Direction:  s.Sess.Direction,
+		ScenarioID: s.Sess.ScenarioID,
+		NodeKey:    step.Node,
+		Round:      s.Sess.VarsRound,
+		Vars:       copyVars(s.Sess.Vars), // 只读快照，避免取数期间被并发改
+		Binds:      binds,
+	})
+	for k, v := range res.Vars {
+		s.Sess.Vars[k] = v
+	}
+
+	say := flow.RenderVars(step.Say, s.Sess.Vars)
+	if res.Speak != "" {
+		say = res.Speak // 对端要求原话照读（合规声明等）
+	}
+	hint := res.ActionHint
+
+	if res.Failed {
+		switch res.OnFail {
+		case varfetch.OnFailHangup:
+			hint = "hangup"
+		case varfetch.OnFailTransfer:
+			hint = "transfer"
+		case varfetch.OnFailUseDefault:
+			// 静态默认值已在 Vars 里，继续正常播报
+		default: // fallback_text 及其他未知值
+			if res.FallbackText != "" {
+				say = res.FallbackText
 			}
-			s.flowSayNode, s.flowSayAt = step.Node, time.Now()
 		}
 	}
-	return s.applyFlowAction(step.Action)
+	return say, hint
+}
+
+// injectVarsForLLM — LLM 路径的取数注入（AI话术变量改造.md §6.4）
+//
+// 未绑话术流程时，变量不经过模板渲染，而是作为"已知客户信息"拼进 systemPrompt，
+// 并明确禁止模型编造金额/日期（银行场景一旦编错就是合规事故）。
+func (s *Session) injectVarsForLLM(ctx context.Context, prompt string) string {
+	if len(s.Sess.LLMFetch) == 0 || s.deps.VarFetch == nil {
+		return prompt
+	}
+	if s.Sess.Vars == nil {
+		s.Sess.Vars = map[string]string{}
+	}
+	s.Sess.VarsRound++
+	res := s.deps.VarFetch(ctx, varfetch.Req{
+		TenantID: s.Sess.TenantID, CallID: s.Sess.CallID,
+		Caller: s.Sess.OriginNumber, Callee: s.Sess.Destination,
+		Direction: s.Sess.Direction, ScenarioID: s.Sess.ScenarioID,
+		NodeKey: "llm_turn", Round: s.Sess.VarsRound,
+		Vars: copyVars(s.Sess.Vars), Binds: s.Sess.LLMFetch,
+	})
+	for k, v := range res.Vars {
+		s.Sess.Vars[k] = v
+	}
+	if len(s.Sess.Vars) == 0 {
+		if res.FallbackText != "" {
+			return "【本轮已确认】" + res.FallbackText + "\n\n" + prompt
+		}
+		return prompt
+	}
+	keys := make([]string, 0, len(s.Sess.Vars))
+	for k := range s.Sess.Vars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys) // 固定顺序，避免 prompt 抖动影响缓存命中
+	var sb strings.Builder
+	sb.WriteString("【已查到的客户信息】只能使用下列值，禁止编造金额、日期、身份：\n")
+	for _, k := range keys {
+		sb.WriteString("- ")
+		sb.WriteString(k)
+		sb.WriteString("：")
+		sb.WriteString(s.Sess.Vars[k])
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+	sb.WriteString(prompt)
+	return sb.String()
+}
+
+// copyVars 复制变量表（取数请求里只带快照，防止对端耗时期间被并发写坏）
+func copyVars(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 // applyFlowAction — 节点动作：hangup 等播完再挂；transfer/seat_group 归一化后转人工
-func (s *Session) applyFlowAction(a flow.Action) error {
+//
+// hint 是取数接口返回的业务结论（§4.4 action_hint），优先级高于节点自带 action：
+// 对端说"客户已销户，直接转人工"时，模板里配的动作不应再执行。
+func (s *Session) applyFlowAction(a flow.Action, hint string) error {
+	switch hint {
+	case "hangup":
+		a = flow.Action{Type: "hangup"}
+	case "transfer":
+		if a.Type != "transfer" && a.Type != "seat_group" {
+			a = flow.Action{Type: "transfer"}
+		}
+	}
 	switch a.Type {
 	case "hangup":
 		slog.Info("flow → hangup", "call", s.Sess.CallID)

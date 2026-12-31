@@ -1065,11 +1065,13 @@ type FlowNode struct {
 	Retry          int64          `json:"retry"`
 	ActionJSON     map[string]any `json:"action_json"`
 	FallbackJSON   map[string]any `json:"fallback_json"`
-	PositionX      int64          `json:"position_x"`
-	PositionY      int64          `json:"position_y"`
-	Disabled       bool           `json:"disabled"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	// MetaJSON — 节点元数据：fetch[] 取数声明 / deps 变量依赖（AI话术变量改造.md §4.5）
+	MetaJSON  map[string]any `json:"meta_json"`
+	PositionX int64          `json:"position_x"`
+	PositionY int64          `json:"position_y"`
+	Disabled  bool           `json:"disabled"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
 }
 
 // FlowNodeContent — 表 flow_node_contents，节点内容段
@@ -1092,6 +1094,32 @@ type FlowNodeKey struct {
 	GotoKey   string    `json:"goto_key"`
 	Weight    int64     `json:"weight"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// BizAPIEndpoint — 表 biz_api_endpoints，节点级取数的外部业务接口（AI话术变量改造.md §4.2）
+//
+// 只存定义，不存运行态。sign_secret_enc 不进 JSON：任何接口都不返回密钥明文。
+type BizAPIEndpoint struct {
+	EndpointID   int64          `json:"endpoint_id"`
+	TenantID     string         `json:"tenant_id"`
+	Name         string         `json:"name"`
+	BizLine      string         `json:"biz_line"`
+	FetchKey     string         `json:"fetch_key"`
+	Method       string         `json:"method"`
+	URL          string         `json:"url"`
+	HeadersJSON  map[string]any `json:"headers_json"`
+	Envelope     bool           `json:"envelope"`
+	BodyTemplate string         `json:"body_template"`
+	SignMode     string         `json:"sign_mode"`
+	Adapter      string         `json:"adapter"`
+	TimeoutMs    int64          `json:"timeout_ms"`
+	Retry        int64          `json:"retry"`
+	OnFail       string         `json:"on_fail"`
+	VarMapJSON   map[string]any `json:"var_map_json"`
+	Enabled      bool           `json:"enabled"`
+	CreatedAt    time.Time      `json:"created_at"`
+	UpdatedAt    time.Time      `json:"updated_at"`
+	HasSecret    bool           `json:"has_secret"` // 仅展示：是否已配签名密钥
 }
 
 // NumberGroup — 表 number_groups，号码组（M5）
