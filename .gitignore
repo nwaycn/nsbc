@@ -105,14 +105,11 @@ examples/event_client/go/ai_agent/web/node_modules/
 examples/event_client/go/ai_agent/web/dist/
 examples/event_client/go/ai_agent/web/*.tsbuildinfo
 
-# 例外：前端构建产物必须入库 —— admin 包用 go:embed 在编译期读取 crud-ui，
-# 目录为空会直接导致 `go build` 失败（npm run build 会输出到这里）。
+# 例外：前端构建产物（admin/crud-ui）+ 全部核心 Go 源码必须入库
+# 原因：admin 包用 go:embed 在编译期读取 crud-ui，目录为空会直接 `go build` 失败；
+#      varfetch/session/flow/pg/admin 等核心逻辑必须受版本控制。
 !examples/event_client/go/ai_agent/internal/
-examples/event_client/go/ai_agent/internal/*
-!examples/event_client/go/ai_agent/internal/admin/
-examples/event_client/go/ai_agent/internal/admin/*
-!examples/event_client/go/ai_agent/internal/admin/crud-ui/
-!examples/event_client/go/ai_agent/internal/admin/crud-ui/**
+!examples/event_client/go/ai_agent/internal/**
 
 ai_agent_daemon.exe
 binaries/
