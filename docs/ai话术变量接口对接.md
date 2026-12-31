@@ -561,14 +561,22 @@ Content-Type: application/json
 
 ***
 
-## 11. 真实呼叫 body 示例（2026-12-31 实测）
+## 11. 真实呼叫请求示例（2026-12-31 实测，GET 模式）
 
 以下是一通 1005 软呼 9999、走 `education_invite_v2` 流程的开场白取数，来自 `logs/mock_var_server.log`（对端实际收到的原文）：
+
+```http
+GET /fetch?call_id=fd85bd8fcc790866d5b939af01572e46&callee=9999&caller=1005&direction=inbound&fetch_key=edu_profile&node_key=node_0&round=1&scenario_id=scene-my16w087&tenant_id=acme&ts=1798710127&vars=%7B%22caller_id%22%3A%221005%22%2C%22customer_phone%22%3A%221005%22%2C%22now_date%22%3A%222026-12-31%22%2C%22now_time%22%3A%2217%3A42%22%2C%22scenario_id%22%3A%22scene-my16w087%22%7D HTTP/1.1
+Host: 127.0.0.1:18090
+X-Nsbc-Call-Id: fd85bd8fcc790866d5b939af01572e46
+```
+
+对端解析 query string 后得到的信封（等价于以下 JSON）：
 
 ```json
 {
   "tenant_id": "acme",
-  "call_id": "e5e754714bfa889edb7c0cd65bf34af2",
+  "call_id": "fd85bd8fcc790866d5b939af01572e46",
   "caller": "1005",
   "callee": "9999",
   "direction": "inbound",
@@ -580,16 +588,19 @@ Content-Type: application/json
     "caller_id": "1005",
     "customer_phone": "1005",
     "now_date": "2026-12-31",
-    "now_time": "16:24",
+    "now_time": "17:42",
     "scenario_id": "scene-my16w087"
   },
-  "ts": 1798705444
+  "ts": 1798710127
 }
 ```
 
 对照说明：
 
-- `fetch_key` 是 `edu_profile`（一次取整个学生档案），对端返回 6 个变量（`customer_name`、`student_grade` 等），不是逐字段查。对应日志 `varfetch ok ... key=edu_profile vars=6 code=0 elapsed_ms=1`。
+- **参数按字母序排列**（`call_id, callee, caller, direction, fetch_key, node_key, round, scenario_id, tenant_id, ts, vars`），由 `url.Values.Encode` 保证——对端验签时必须用**原始 query string**（`request.META['QUERY_STRING']` / `r.URL.RawQuery`），不能重新拼装。
+- `vars` 是**整体 JSON 字符串**作为一个参数值（URL 编码后），对端需 `json.loads` 还原。
+- `fetch_key` 是 `edu_profile`（一次取整个学生档案），对端返回 6 个变量（`customer_name`、`student_grade` 等），不是逐字段查。对应日志 `varfetch ok ... key=edu_profile vars=6 code=0 elapsed_ms=2`。
 - `vars` 里只有 5 个内置变量，没有 `org_name` / `customer_name` —— 说明静态变量 `org_name` 没配，号码池反查也没命中（日志 `number record writeback matched nothing`），`customer_name` 完全靠这次取数拿到。
 - `direction`、`scenario_id` 在契约里标"可选"但实际都填了；`node_key` 是**必填**字段（不是可选）——对端能据此判断"edu_invite 场景的开场白节点"。
-- `elapsed_ms=1` 是 mock 本地返回；真实对端（学校 CRM）应控制在 300ms 内。
+- `elapsed_ms=2` 是 mock 本地返回；真实对端（学校 CRM）应控制在 300ms 内。
+- 若对端配置为 **POST**，请求会是 `POST /fetch` + 上述 JSON body（无 query string），签名对象变为原始 body 字节。
