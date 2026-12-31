@@ -21,8 +21,10 @@ AI 话术里的变量（`{{customer_name}}`、`{{due_amount}}`）有两类来源
 
 ```
 客户说话 → 话术节点跳转 → 【取数：HTTP POST 到对端】→ 渲染 {{var}} → TTS 播报 → 节点动作
-                              ↑ 必须在这段内返回，超时=这句话播不出来
+                              ↑ 必须在这段内返回；超时后按 on_fail 处理（见 §4.3）
 ```
+
+超时**不等于"这句话播不出来"**，而是按节点/接口上配的 `on_fail` 处理：可能缺变量继续播（`use_default`）、整句换成兜底句（`fallback_text`）、或播完本节点再挂机/转接（`hangup`/`transfer`）。但无论哪种，都会给客户造成可感知的停顿，所以对端仍应尽量快返回。
 
 **接口必须同步返回**：TTS 要先有文本才能合成，异步回调的结果进不了本轮对话。
 
@@ -50,10 +52,12 @@ sign_mode        -- hmac_sha256 | none
 adapter          -- direct | middleware
 timeout_ms       -- 200~5000，默认 1200
 retry            -- 0~2，重试间隔 200ms
-on_fail          -- use_default | fallback_text | hangup | transfer
+on_fail          -- use_default | fallback_text | hangup | transfer（默认 fallback_text）
 var_map_json     -- 响应字段 → 话术变量名（见 §4.2）
 enabled          -- 停用后该接口不再被调用（取数按失败处理）
 ```
+
+> 注意：`fallback_text` **只在节点 `fetch[]` 上配**（见下表），接口表 `biz_api_endpoints` 没有独立的接口级兜底句字段。接口级失败动作只决定"用哪种策略"（on_fail），具体兜底文案由节点提供。
 
 节点取数声明示例（`flow_nodes.meta_json`）：
 
@@ -74,18 +78,18 @@ enabled          -- 停用后该接口不再被调用（取数按失败处理）
 
 | 字段              | 必填 | 含义                                              |
 | --------------- | -- | ----------------------------------------------- |
-| `key`           | 是  | 本条取数在本节点内的标识，**同时就是信封里的 `fetch_key`**           |
+| `key`           | 是  | 本条取数在本节点内的标识，**同时就是信封里的 `fetch_key`**。**同一节点内必须唯一**（缓存键 = call_id+node_key+fetch_key，重复 key 会互相覆盖） |
 | `endpoint_id`   | 是  | 调哪个接口（`biz_api_endpoints.endpoint_id`）          |
 | `wait_ms`       | 否  | 覆盖接口的 `timeout_ms`；0/缺省=用接口配置                   |
 | `on_fail`       | 否  | 覆盖接口的 `on_fail`（优先级最高）                          |
-| `fallback_text` | 否  | 失败时整句替换成这句（`on_fail=fallback_text` 时用）          |
+| `fallback_text` | 否  | 失败时整句替换成这句（`on_fail=fallback_text` 时用）。**为空时不替换话术**，继续用渲染后的文本播报（缺失变量保留原文） |
 | `deps`          | 否  | 本取数依赖的变量名，仅作声明/排查线索；实际执行顺序 = `fetch[]` 数组顺序（串行） |
 
 ***
 
 ## 3. 标准信封（envelope = TRUE）
 
-`envelope=TRUE` 时，每次取数向 `url` 发一个 `application/json` 的 POST（方法可改为 GET/其他，但 body 语义不变）。
+`envelope=TRUE` 时，每次取数向 `url` 发一个 `application/json` 的 POST（方法可在控制台改为 GET/其他，但**强烈建议统一用 POST**——很多网关/代理会丢弃或拒绝带 JSON body 的 GET 请求）。
 
 ### 3.1 完整示例
 
@@ -111,6 +115,8 @@ enabled          -- 停用后该接口不再被调用（取数按失败处理）
 ```
 
 字段出现顺序固定为：`tenant_id, call_id, caller, callee, (direction), (scenario_id), (template_id), node_key, (node_name), fetch_key, round, (vars), ts`。
+
+> ⚠️ 顺序只是当前实现（Go struct 字段声明序）的**现象**，不是兼容性承诺。**对端不得依赖字段顺序解析**——应按 JSON key 取值。签名也只依赖原始 body 字节（见 §3.4），与键序无关。本端未来新增字段时，对端按 §7.4 忽略未知字段即可。
 
 ### 3.2 字段逐条含义
 
@@ -149,6 +155,15 @@ enabled          -- 停用后该接口不再被调用（取数按失败处理）
 | `ts` | 当前时间戳 | 自动 |
 
 代码位置：`internal/session/session.go` 的 VarFetch 调用处——`NodeKey: step.Node`、`Round: s.Sess.VarsRound`（取数前 `s.Sess.VarsRound++`）。
+
+**`round` 递增规则**（避免对端误判）：
+
+- `round` 取自 `s.Sess.VarsRound`，在每次「走到带取数声明的节点、准备取数」时**无条件 +1**（`prepareVars` 里先 `VarsRound++`，再调取数）。
+- **一个节点一次 +1**，与该节点挂了几条 `fetch[]` 无关——多条共享同一个 `round` 值。
+- **缓存命中**（同节点重播未过 `ttl_sec`）不发 HTTP，但 `round` **已经 +1 了**，因此对端看到的 `round` 序列可能**跳号**（如 1、3、5），属正常现象。
+- **熔断期**同理：`round` +1 但不发请求。
+- **重试**（`retry` 0~2 次）在单次调用内部循环，**不影响 `round`**。
+- 结论：对端**不要把 `round` 当连续序号**，只能用「数值大小」判断先后。
 
 ### 3.3 请求头
 
@@ -206,6 +221,10 @@ def verify(secret: bytes, ts: str, nonce: str, raw_body: bytes, sign: str) -> bo
 - 重试：`retry` 0\~2 次，间隔 200ms。**重试会消耗客户等待时间**，实时性要求高的接口建议 `retry=0`。
 - 对端建议在 300ms 内返回；超过 1s 客户会明显感到"停顿"。
 - 同一通话连续失败 2 次会触发**熔断**：后续节点不再发请求，直接按失败动作处理（避免每个节点都白等超时）。
+  - **熔断粒度 = 整通电话全局**（按 `call_id` 计数，不分 endpoint、不分 fetch_key）。
+  - 一次取数成功后，失败计数**清零**（`resetFail`）。
+  - 重试（`retry` 0~2 次）全部失败才算 **1 次**失败（不是每次重试都计一次）。
+  - 通话结束（`Release`）时清空计数与缓存。
 
 ***
 
@@ -231,37 +250,49 @@ def verify(secret: bytes, ts: str, nonce: str, raw_body: bytes, sign: str) -> bo
 
 | 字段              | 必填 | 含义                                    |
 | --------------- | -- | ------------------------------------- |
-| `code`          | 是  | `0` = 成功；非 0 一律按失败处理（`message` 只用于日志） |
+| `code`          | 是  | `0` = 成功；非 0 一律按失败处理（`message` 只用于日志）。**必须是数字 0**，字符串 `"0"` 不识别 |
 | `message`       | 否  | 失败原因，写日志                              |
-| `vars`          | 是  | 变量键值对象，**不能为空**，空对象视为失败（避免静默播报空值）     |
-| `ttl_sec`       | 否  | 本结果在本通话内的缓存秒数，默认 300。同一节点重播不会重复查询     |
+| `vars`          | 视情况 | 变量键值对象。**`speak` 为空时不能为空对象**（空对象视为失败，避免静默播报空值）；**`speak` 非空时允许为空**——合规声明等固定话术不依赖任何变量，无需再塞占位键 |
+| `ttl_sec`       | 否  | 本结果在本通话内的缓存秒数，默认 300。**≤0 时按默认 300 处理**。同一节点重播不会重复查询     |
 | `speak`         | 否  | 非空时**整句照读**，优先级高于模板渲染（用于合规声明等固定话术）    |
-| `fallback_text` | 否  | 失败兜底句，仅在该次取数失败时使用                     |
+| `fallback_text` | 否  | 失败兜底句。**仅在 HTTP 200 且 code=0 时才会被读取**；HTTP 非 200 或 code≠0 的响应体不解析本字段 |
 | `action_hint`   | 否  | `hangup` / `transfer`，让本节点播完后直接挂机/转接  |
 
 约定：
 
-- HTTP 状态码必须 `200`；非 200（含 3xx/4xx/5xx）一律按失败处理。
-- 响应体上限 1MB。
+- HTTP 状态码必须 `200`；非 200（含 3xx/4xx/5xx）一律按失败处理，**且不解析响应体里的 `fallback_text`/`speak`**。
+- 响应体上限 1MB：本端用 `io.LimitReader` 读到 1MB 为止，**超限部分被截断**，截断后 JSON 通常解析失败，因而按失败处理（不存在"超限仍完整解析"的情况）。
+- `Content-Type` 应是 `application/json`，UTF-8；本端按字节读 body 后 `json.Unmarshal`，不校验 Content-Type，但非 JSON 会失败。
 - 值类型会转成字符串：数字按原样、布尔 `true/false`、`null` → 空串。
+- **嵌套对象/数组**：对端 `vars` 应**扁平化为字符串键值对**。本端不做 JSON 递归摊平——如果 `vars` 里出现对象/数组，会被 `fmt.Sprint` 转成 **Go 格式字符串**（如 `map[grade:二年级]`，不是合法 JSON）作为该键的值，通常不是想要的。需要嵌套数据时，在 `var_map_json` 里用 `$.student.grade` 这类路径显式取叶子值（见 §4.2）。
 - 变量值请**不要**放换行/引号，TTS 会原样读出来。
 
 ### 4.2 字段名不一样怎么办（`var_map_json`）
 
-默认（`var_map_json = {}`）是**全量透传**：对端 `vars` 里的键直接成为话术变量名。
+**路径根 = 对端响应里的 `vars` 对象**（即 §4.1 响应体的 `vars` 字段内部）。写 `$.dueAmount` 或 `$.vars.dueAmount` 等价（本端把 `vars` 包成根再查路径）。
 
-对端字段结构与话术变量名不一致时，配映射（键是路径，值是话术变量名）：
+三种模式，按配置区分：
+
+| 配置 | 行为 |
+| --- | --- |
+| `{}`（空对象，默认） | **全量透传**：`vars` 里所有键直接成为话术变量名 |
+| 非空、且没有任何**值**为 `"*"` 的项 | **白名单模式**：只取列出的路径，未列出的键**全部丢弃** |
+| 含**值**为 `"*"` 的项（如 `"*": "*"`） | 已列出的路径按映射改名，**其余键原样透传** |
+
+> 判定依据是**映射的值**（value）是否为 `"*"`，不是键。写 `{"*": "due_amount"}` 不会触发透传（会去找名为 `*` 的路径，取不到）。
+
+映射写法（键=路径，值=话术变量名）：
 
 ```json
 {
-  "$.vars.dueAmount": "due_amount",
-  "$.vars.student.grade": "student_grade",
-  "*": "raw"
+  "$.dueAmount": "due_amount",
+  "$.student.grade": "student_grade",
+  "*": "*"
 }
 ```
 
-- 路径以对端 `vars` 为根（`$` 或 `$.vars` 前缀均可）。
-- 值写 `*` 表示"其余键全部透传"。
+- 路径以对端 `vars` 为根，支持嵌套取叶子值（`$.student.grade`）。
+- `"*": "*"` 表示"已列映射 + 其余键原样透传"。**不要写成 `"*": "raw"`**——那会把"其余键"塞进一个名为 `raw` 的变量，不是透传。
 - 目标名必须与话术里 `{{变量名}}` 完全一致（区分大小写，只允许 `[A-Za-z_][A-Za-z0-9_]*`）。
 
 ### 4.3 失败动作（`on_fail`）
@@ -271,9 +302,11 @@ def verify(secret: bytes, ts: str, nonce: str, raw_body: bytes, sign: str) -> bo
 | 取值              | 行为                                                                |
 | --------------- | ----------------------------------------------------------------- |
 | `use_default`   | 保留已有变量（静态/上次取到）继续播报；模板里仍缺失的 `{{var}}` 保持原文并打 `tts var missing` 日志 |
-| `fallback_text` | 本节点整句替换成 `fallback_text`（节点或接口上配的），再播                             |
+| `fallback_text` | 本节点整句替换成 `fallback_text`（**只在节点 `fetch[]` 上配**），再播。**节点 `fallback_text` 为空串时不替换**，继续用渲染后的文本（缺失变量保留原文） |
 | `hangup`        | 播完本节点后挂机                                                          |
 | `transfer`      | 播完本节点后转人工                                                         |
+
+> 接口表 `biz_api_endpoints` **没有**独立的接口级 `fallback_text` 字段（只有 `on_fail` 策略）。兜底文案由节点提供。
 
 ***
 
@@ -410,7 +443,7 @@ func publicVars(in map[string]string) map[string]string {
 ### 7.4 兼容性三条铁律
 
 1. 对端必须**忽略未知字段**（本端只会加字段，不会在未通知前删/改语义）。
-2. 本端对响应只强制要求 `code=0` 且 `vars` 非空，其余字段缺失都有默认值。
+2. 本端对响应只强制要求 `code=0`，且 **`vars` 非空（或 `speak` 非空）**，其余字段缺失都有默认值。
 3. 字段语义变更 = 新增字段 + 旧字段保留，不原地改语义。
 
 ***
@@ -418,8 +451,19 @@ func publicVars(in map[string]string) map[string]string {
 ## 8. 一个接口被多个节点使用
 
 - 同一 `endpoint_id` 可被任意多节点的 `fetch[]` 引用；对端靠 `node_key` + `fetch_key` + `round` 区分场景。
-- 执行顺序 = `fetch[]` 数组顺序，串行；后一条可以看到前一条取到的变量（`req.Vars` 会带上）。
+- 执行顺序 = `fetch[]` 数组顺序，**串行**；后一条可以看到前一条取到的变量（`req.Vars` 会带上）。
 - 缓存键是 `call_id + node_key + fetch_key`：同一节点重播（未匹配重放）不会重复请求，除非超过返回的 `ttl_sec`。
+
+### 8.1 同一节点多个 `fetch[]` 的冲突规则
+
+一个节点挂了多条取数（`fetch[]` 数组有多项）时：
+
+1. **串行执行，不短路**：即使某条失败触发了 `fallback_text` 整句替换，**后续 `fetch[]` 仍会继续执行**（`fetch[]` 是数组遍历，没有 break）。
+2. **`speak` / `fallback_text` / `action_hint` 都取"第一个非空"**：代码用 `res.Speak == ""`（及对应字段）判断才覆盖，所以第一条返回非空值后就**锁定**，后续条的同名非空值不再覆盖。最终 `say` 在所有 `fetch[]` 跑完后，由这个锁定的 `Speak`（成功时）或 `FallbackText`（失败时）替换一次。
+3. **`hangup`/`transfer` 优先级**：失败动作里的 `hangup`/`transfer`（`on_fail` 触发）会**覆盖**对端成功返回的 `action_hint`（代码 `if res.Failed` 分支强制改 `hint`）。即"失败要挂机"比"成功要转接"优先。
+4. **失败计数合并**：多条取数只要有一条失败，`res.Failed=true`，整节点按失败动作处理；成功的变量仍合并进 `res.Vars`。
+
+> 简化建议：一个节点尽量只挂一条取数；确需多条时，让对端在第一条就返回全部需要的变量，避免依赖上述覆盖顺序。
 
 ***
 
@@ -455,15 +499,17 @@ Content-Type: application/json
 
 `call_id` / `node_key` / `fetch_key` 都可以省略（自动补 `test-<时间戳>` / `test_node` / 接口的 `fetch_key`）。
 
+> ⚠️ 测试调用**不产生真实呼叫，但会向对端发真实 HTTP 请求**——可能查到对端真实业务数据。建议对端能识别 `call_id` 以 `test-` 开头的请求，走测试数据或只读模式，避免污染业务库。
+
 ### 9.2 日志关键字（`logs/ai_agent_admin.log`）
 
-| 日志                                     | 含义                                     |
-| -------------------------------------- | -------------------------------------- |
-| `varfetch ok ... vars=N elapsed_ms=83` | 取数成功                                   |
-| `varfetch failed ... err=http 500:`    | 对端返回错误，本条按 `on_fail` 处理                |
-| `varfetch endpoint missing`            | `fetch[]` 引用了不存在的 `endpoint_id`，或接口被停用 |
-| `varfetch circuit open`                | 本通已连续失败 2 次，后续节点跳过取数                   |
-| `tts var missing var=xxx`              | 模板里的变量没有被任何来源提供（配置错/对端没返回）             |
+| 日志                                                | 含义                                     |
+| ------------------------------------------------- | -------------------------------------- |
+| `varfetch ok call=.. node=.. key=.. vars=N code=0 elapsed_ms=N` | 取数成功（字段顺序：call/node/key/vars/code/elapsed_ms） |
+| `varfetch failed call=.. node=.. key=.. elapsed_ms=N err=http 500:` | 对端返回错误，本条按 `on_fail` 处理                |
+| `varfetch endpoint missing call=.. node=.. key=.. endpoint=N` | `fetch[]` 引用了不存在的 `endpoint_id`，或接口被停用 |
+| `varfetch circuit open call=.. node=..`            | 本通已连续失败 2 次，后续节点跳过取数                   |
+| `tts var missing var=xxx`                          | 模板里的变量没有被任何来源提供（配置错/对端没返回）             |
 
 ### 9.3 常见问题
 
@@ -481,10 +527,10 @@ Content-Type: application/json
 ## 10. 最小对接清单（给对端）
 
 1. 提供一个 `POST` 接口，接收 §3.1 的 JSON，返回 §4.1 的 JSON。
-2. 必须**忽略未知字段**；`code=0`；`vars` 非空。
+2. HTTP 状态码必须 **200**；必须**忽略未知字段**；`code=0`（数字）；`vars` 非空（`speak` 非空时可空）。
 3. 300ms 内返回（最迟不超过 1s）。
 4. 按 `tenant_id` 隔离数据，按 `caller`/`callee`/`call_id` 定位客户，按 `node_key`+`fetch_key` 决定返回哪些变量。
-5. 验签：用原始 body 校验 `X-Nsbc-Signature`，校验 `X-Nsbc-Timestamp` ±5 分钟，去重 `X-Nsbc-Nonce`。
+5. **仅 `sign_mode=hmac_sha256` 时**验签：用原始 body 校验 `X-Nsbc-Signature`，校验 `X-Nsbc-Timestamp` ±5 分钟，去重 `X-Nsbc-Nonce`；`sign_mode=none` 时没有签名头，靠 `headers_json` 静态凭据。
 6. 不把 `vars` 明文落可共享日志（含客户姓名/号码）。
 7. 上线前用控制台「测试调用」跑通，再在测试话术里跑一通真实呼叫。
 
@@ -520,5 +566,5 @@ Content-Type: application/json
 
 - `fetch_key` 是 `edu_profile`（一次取整个学生档案），对端返回 6 个变量（`customer_name`、`student_grade` 等），不是逐字段查。对应日志 `varfetch ok ... key=edu_profile vars=6 code=0 elapsed_ms=1`。
 - `vars` 里只有 5 个内置变量，没有 `org_name` / `customer_name` —— 说明静态变量 `org_name` 没配，号码池反查也没命中（日志 `number record writeback matched nothing`），`customer_name` 完全靠这次取数拿到。
-- `direction`、`scenario_id`、`node_key` 虽然在契约里标"可选"，实际都填了 —— 对端能据此判断"edu_invite 场景的开场白节点"。
+- `direction`、`scenario_id` 在契约里标"可选"但实际都填了；`node_key` 是**必填**字段（不是可选）——对端能据此判断"edu_invite 场景的开场白节点"。
 - `elapsed_ms=1` 是 mock 本地返回；真实对端（学校 CRM）应控制在 300ms 内。
