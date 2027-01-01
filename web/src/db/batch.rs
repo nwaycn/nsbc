@@ -43,6 +43,8 @@ pub enum DbBatchItem {
         account_key: Option<String>, matched_prefix: Option<String>,
         rate_plan_id: Option<i64>, billing_unit: Option<i64>,
         unit_price_uc: Option<i64>, cycles: Option<i64>, charge_uc: Option<i64>,
+        /* ---- 双腿号码（桥接场景 A/B 腿对端号码，落 metadata JSON） ---- */
+        a_leg_number: Option<String>, b_leg_number: Option<String>,
     },
     Runtime {
         call_id: String, state: String, detail: Option<String>,
@@ -627,6 +629,7 @@ async fn flush_cdrs(
             rule_id, trunk_in, trunk_out, bill_inbound,
             account_key, matched_prefix, rate_plan_id, billing_unit,
             unit_price_uc, cycles, charge_uc,
+            a_leg_number, b_leg_number,
         } = item {
             // cdr.start_time 为 NOT NULL：start_ms==0 时回退当前 UTC 时间戳避免约束报错
             let fallback_ms = std::time::SystemTime::now()
@@ -657,6 +660,9 @@ async fn flush_cdrs(
             if let Some(s) = codec_b   { if !s.is_empty() { meta_obj["codec_b"]   = serde_json::Value::String(s.clone()); } }
             if let Some(s) = a_peer_ip { if !s.is_empty() { meta_obj["a_peer_ip"] = serde_json::Value::String(s.clone()); } }
             if let Some(s) = b_peer_ip { if !s.is_empty() { meta_obj["b_peer_ip"] = serde_json::Value::String(s.clone()); } }
+            /* 双腿号码落 metadata（bridge 场景 to 只剩 B 腿，A 腿号码只在 metadata 里） */
+            if let Some(s) = a_leg_number { if !s.is_empty() { meta_obj["a_leg_number"] = serde_json::Value::String(s.clone()); } }
+            if let Some(s) = b_leg_number { if !s.is_empty() { meta_obj["b_leg_number"] = serde_json::Value::String(s.clone()); } }
             let metadata = meta_obj.to_string();
 
             // 兼容尚未升级的 C 侧：老事件的 cdr_event_t 只有 `trunk`（出局/入局中继组名）

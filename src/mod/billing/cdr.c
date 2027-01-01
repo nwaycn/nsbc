@@ -26,11 +26,21 @@
 #include <stddef.h>
 
 #define CDR_SPOOL_MAGIC   0x43445250u  /* "CDRP" */
-#define CDR_SPOOL_VER     2u           /* v2: call_id[CDR_CALLID_MAX(128)] */
+#define CDR_SPOOL_VER     3u           /* v3: 尾部追加 a_leg_number / b_leg_number */
+#define CDR_SPOOL_VER_V2  2u           /* v2: call_id[CDR_CALLID_MAX(128)]，无双腿号码 */
 #define CDR_SPOOL_VER_V1  1u           /* 历史 v1: call_id[40]，读取时兼容转换 */
 #define CDR_SPOOL_MAX_ENTRIES 65536u
 
-/* 历史 v1 spool 二进制记录布局（除 call_id[40] 外字段顺序与当前 cdr_event_t 完全一致） */
+/* v2 记录字节数 = 追加双腿号码之前的 sizeof(cdr_event_t)。
+ * 追加字段位于结构最尾部且原尾成员是 int64_t（8 字节对齐，无尾部填充），
+ * 因此它恰好等于 a_leg_number 的偏移量。 */
+#define CDR_SPOOL_V2_REC_SZ   offsetof(cdr_event_t, a_leg_number)
+/* v1/v2 共有的尾部字节数（tenant 之后到 charge_uc 结束）—— v1→当前结构转换用，
+ * 不能再用 sizeof(cdr_event_t) 直接拷（会越过 v1 记录尾部读到相邻记录）。 */
+#define CDR_SPOOL_LEGACY_TAIL_SZ \
+    (offsetof(cdr_event_t, a_leg_number) - offsetof(cdr_event_t, tenant))
+
+/* 历史 v1 spool 二进制记录布局（call_id[40]，且不含 v3 尾部追加的双腿号码） */
 typedef struct {
     char        call_id[40];
     char        tenant[CDR_TENANT_MAX];
@@ -257,8 +267,14 @@ static void spool_v1_to_ev(const cdr_event_v1_t *v1, cdr_event_t *ev)
     memset(ev, 0, sizeof(*ev));
     memcpy(ev->call_id, v1->call_id, 40);
     ev->call_id[40] = '\0';
-    memcpy(&ev->tenant, &v1->tenant,
-           sizeof(cdr_event_t) - offsetof(cdr_event_t, tenant));
+    memcpy(&ev->tenant, &v1->tenant, CDR_SPOOL_LEGACY_TAIL_SZ);
+}
+
+/* v2 记录（无双腿号码）→ 当前结构：按原始字节拷贝公共前缀，尾部号码保持 0 */
+static void spool_v2_to_ev(const unsigned char *raw, cdr_event_t *ev)
+{
+    memset(ev, 0, sizeof(*ev));
+    memcpy(ev, raw, CDR_SPOOL_V2_REC_SZ);
 }
 
 /* 校验 12B 文件头与文件长度（需足够容纳 cnt 条对应版本的记录），成功后文件指针定位到偏移 12 */
@@ -267,12 +283,14 @@ static int spool_check_header(FILE *f, uint32_t *ver_out, uint32_t *cnt_out)
     uint32_t magic = 0, ver = 0, cnt = 0;
     if (fread(&magic, 4, 1, f) != 1 || magic != CDR_SPOOL_MAGIC ||
         fread(&ver, 4, 1, f) != 1 ||
-        (ver != CDR_SPOOL_VER && ver != CDR_SPOOL_VER_V1) ||
+        (ver != CDR_SPOOL_VER && ver != CDR_SPOOL_VER_V2 &&
+         ver != CDR_SPOOL_VER_V1) ||
         fread(&cnt, 4, 1, f) != 1 || cnt == 0 || cnt > CDR_SPOOL_MAX_ENTRIES)
         return NSBC_ERR;
 
     size_t rec_sz = (ver == CDR_SPOOL_VER_V1) ? sizeof(cdr_event_v1_t)
-                                             : sizeof(cdr_event_t);
+                  : (ver == CDR_SPOOL_VER_V2) ? (size_t)CDR_SPOOL_V2_REC_SZ
+                  : sizeof(cdr_event_t);
     if (fseek(f, 0, SEEK_END) != 0) return NSBC_ERR;
     long fsize = ftell(f);
     if (fsize < 0 || (unsigned long long)fsize < 12ULL + (unsigned long long)cnt * rec_sz)
@@ -284,11 +302,23 @@ static int spool_check_header(FILE *f, uint32_t *ver_out, uint32_t *cnt_out)
     return NSBC_OK;
 }
 
-/* 从文件偏移 12 起读取 cnt 条记录（兼容 v1 转换到 v2 结构），全部读到才返回 NSBC_OK */
+/* 从文件偏移 12 起读取 cnt 条记录（v1/v2 历史格式转换为当前结构），全部读到才返回 NSBC_OK */
 static int spool_read_records(FILE *f, uint32_t ver, uint32_t cnt, cdr_event_t *dst)
 {
     if (ver == CDR_SPOOL_VER)
         return fread(dst, sizeof(cdr_event_t), cnt, f) == cnt ? NSBC_OK : NSBC_ERR;
+
+    if (ver == CDR_SPOOL_VER_V2) {
+        unsigned char *raw = (unsigned char *)malloc((size_t)CDR_SPOOL_V2_REC_SZ * cnt);
+        if (!raw) return NSBC_NOMEM;
+        size_t got = fread(raw, (size_t)CDR_SPOOL_V2_REC_SZ, cnt, f);
+        if (got == cnt) {
+            for (uint32_t i = 0; i < cnt; ++i)
+                spool_v2_to_ev(raw + (size_t)i * CDR_SPOOL_V2_REC_SZ, &dst[i]);
+        }
+        free(raw);
+        return got == cnt ? NSBC_OK : NSBC_ERR;
+    }
 
     cdr_event_v1_t *v1 = (cdr_event_v1_t *)malloc(sizeof(cdr_event_v1_t) * cnt);
     if (!v1) return NSBC_NOMEM;
@@ -436,10 +466,18 @@ static void spool_replay(cdr_sink_t *s)
         uint32_t want = cnt - done;
         if (want > SPOOL_FEED_CHUNK) want = SPOOL_FEED_CHUNK;
 
-        /* 读 want 条原始记录到临时缓冲（v1 走转换读，v2 直接读入 buf） */
+        /* 读 want 条原始记录到临时缓冲（v1/v2 走转换读，当前版本直接读入 buf） */
         uint32_t real_got = 0;
         if (spool_ver == CDR_SPOOL_VER) {
             real_got = (uint32_t)fread(buf, sizeof(cdr_event_t), want, f);
+        } else if (spool_ver == CDR_SPOOL_VER_V2) {
+            unsigned char *raw = (unsigned char *)malloc((size_t)CDR_SPOOL_V2_REC_SZ * want);
+            if (!raw) { complete_ok = 0; break; }
+            uint32_t r = (uint32_t)fread(raw, (size_t)CDR_SPOOL_V2_REC_SZ, want, f);
+            for (uint32_t i = 0; i < r; ++i)
+                spool_v2_to_ev(raw + (size_t)i * CDR_SPOOL_V2_REC_SZ, &buf[i]);
+            free(raw);
+            real_got = r;
         } else {
             cdr_event_v1_t *v1 = (cdr_event_v1_t *)malloc(sizeof(cdr_event_v1_t) * want);
             if (!v1) { complete_ok = 0; break; }
@@ -716,8 +754,28 @@ void cdr_sink_emit(void *ud, const cdr_event_t *ev)
         o->ev.mos_x1000 = ev->mos_x1000;
         if (ev->rec_path[0] != '\0')
             snprintf(o->ev.rec_path, sizeof(o->ev.rec_path), "%s", ev->rec_path);
+        /* START 造槽时 B 腿可能还没发出 INVITE（originate bridge 模式），
+         * 槽里的 to 会停在 A 腿号码；END 阶段号码最全 → 用 END 的非空值覆盖，
+         * 保证入库话单的主叫/被叫是最终值 */
+        if (ev->from[0] != '\0')
+            snprintf(o->ev.from, sizeof(o->ev.from), "%s", ev->from);
+        if (ev->to[0] != '\0')
+            snprintf(o->ev.to, sizeof(o->ev.to), "%s", ev->to);
         if (ev->trunk[0] != '\0')
             snprintf(o->ev.trunk, sizeof(o->ev.trunk), "%s", ev->trunk);
+        /* 双腿号码：START 时 B 腿可能还没算出（bridge 尚未发出 B 腿 INVITE），
+         * END 的号码才是最全的 → 无条件用 END 覆盖 */
+        if (ev->a_leg_number[0] != '\0')
+            snprintf(o->ev.a_leg_number, sizeof(o->ev.a_leg_number), "%s", ev->a_leg_number);
+        if (ev->b_leg_number[0] != '\0')
+            snprintf(o->ev.b_leg_number, sizeof(o->ev.b_leg_number), "%s", ev->b_leg_number);
+        /* 时间轴兜底：START 槽里的 start_ms 缺失时用 END 的补；
+         * ANSWER 阶段若没发过（例如 originate 老路径），END 的 answer_ms 必须补进槽，
+         * 否则下面 fill_durations 算出的 billsec 恒为 0（通话已接通却计 0 秒）。 */
+        if (o->ev.start_ms == 0 && ev->start_ms != 0)
+            o->ev.start_ms = ev->start_ms;
+        if (ev->answer_ms != 0)
+            o->ev.answer_ms = ev->answer_ms;
         /* billing snapshot filled by billing_cdr_cb at END */
         if (ev->account_key[0] != '\0')
             snprintf(o->ev.account_key, sizeof(o->ev.account_key), "%s", ev->account_key);
@@ -788,6 +846,9 @@ char *cdr_event_to_json(const cdr_event_t *ev)
     if (ev->tenant[0])       cJSON_AddStringToObject(o, "tenant",     ev->tenant);
     cJSON_AddStringToObject(o, "from",       ev->from);
     cJSON_AddStringToObject(o, "to",         ev->to);
+    /* 双腿号码：bridge 场景 to 只剩 B 腿，A 腿号码靠这两个键留痕 */
+    if (ev->a_leg_number[0]) cJSON_AddStringToObject(o, "a_leg_number", ev->a_leg_number);
+    if (ev->b_leg_number[0]) cJSON_AddStringToObject(o, "b_leg_number", ev->b_leg_number);
     if (ev->trunk[0])        cJSON_AddStringToObject(o, "trunk",      ev->trunk);
     if (ev->trunk_in[0])     cJSON_AddStringToObject(o, "trunk_in",   ev->trunk_in);
     if (ev->trunk_out[0])    cJSON_AddStringToObject(o, "trunk_out",  ev->trunk_out);
@@ -913,6 +974,8 @@ int cdr_event_from_json(const char *json, cdr_event_t *out)
     jcopy_str(o, "tenant",     out->tenant,   sizeof(out->tenant));
     jcopy_str(o, "from",       out->from,     sizeof(out->from));
     jcopy_str(o, "to",         out->to,       sizeof(out->to));
+    jcopy_str(o, "a_leg_number", out->a_leg_number, sizeof(out->a_leg_number));
+    jcopy_str(o, "b_leg_number", out->b_leg_number, sizeof(out->b_leg_number));
     jcopy_str(o, "trunk",      out->trunk,    sizeof(out->trunk));
     jcopy_str(o, "trunk_in",   out->trunk_in, sizeof(out->trunk_in));
     jcopy_str(o, "trunk_out",  out->trunk_out,sizeof(out->trunk_out));

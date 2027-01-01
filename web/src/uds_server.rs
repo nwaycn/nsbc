@@ -1106,6 +1106,9 @@ fn submit_cdr(db: &crate::db::Db, v: &serde_json::Value) -> Result<(), String> {
         v.get("unit_price_uc").and_then(|x| x.as_i64()),
         v.get("cycles").and_then(|x| x.as_i64()),
         v.get("charge_uc").and_then(|x| x.as_i64()),
+        /* 双腿号码（桥接场景 A/B 腿对端号码） */
+        opt_str(v, "a_leg_number"),
+        opt_str(v, "b_leg_number"),
     );
     Ok(())
 }

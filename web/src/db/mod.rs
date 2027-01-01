@@ -1272,6 +1272,9 @@ impl Db {
         unit_price_uc: Option<i64>,
         cycles: Option<i64>,
         charge_uc: Option<i64>,
+        /* ---- 双腿号码（桥接场景 A/B 腿对端号码；None = 旧 C 未发送） ---- */
+        a_leg_number: Option<String>,
+        b_leg_number: Option<String>,
     ) {
         let Some(batch) = self.batch.as_ref() else { return; };
         /* 0 → NULL（rule_id）、-1 → NULL（bill_inbound）：报表分组依赖这个收敛 */
@@ -1293,6 +1296,8 @@ impl Db {
         let a_peer_ip_fb = a_peer_ip.clone();
         let b_peer_ip_fb = b_peer_ip.clone();
         let threat_reason_fb = threat_reason.clone();
+        let a_leg_number_fb = a_leg_number.clone();
+        let b_leg_number_fb = b_leg_number.clone();
         let trunk_in_fb = trunk_in.clone();
         let trunk_out_fb = trunk_out.clone();
         let account_key_fb = account_key.clone();
@@ -1337,6 +1342,8 @@ impl Db {
                     if let Some(s) = codec_b_fb.as_deref()   { if !s.is_empty() { meta_obj["codec_b"]   = serde_json::Value::String(s.to_string()); } }
                     if let Some(s) = a_peer_ip_fb.as_deref() { if !s.is_empty() { meta_obj["a_peer_ip"] = serde_json::Value::String(s.to_string()); } }
                     if let Some(s) = b_peer_ip_fb.as_deref() { if !s.is_empty() { meta_obj["b_peer_ip"] = serde_json::Value::String(s.to_string()); } }
+                    if let Some(s) = a_leg_number_fb.as_deref() { if !s.is_empty() { meta_obj["a_leg_number"] = serde_json::Value::String(s.to_string()); } }
+                    if let Some(s) = b_leg_number_fb.as_deref() { if !s.is_empty() { meta_obj["b_leg_number"] = serde_json::Value::String(s.to_string()); } }
                     let metadata = meta_obj.to_string();
 
                     let sql = match backend_owned.as_str() {
@@ -1456,6 +1463,7 @@ impl Db {
             rule_id, trunk_in, trunk_out, bill_inbound,
             account_key, matched_prefix, rate_plan_id, billing_unit,
             unit_price_uc, cycles, charge_uc,
+            a_leg_number, b_leg_number,
         };
         batch.try_send(item, fallback);
     }

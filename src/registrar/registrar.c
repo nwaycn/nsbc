@@ -284,10 +284,17 @@ static void copy_addr(char *dst, size_t cap, const sip_hdr_t *h)
     const char *uri = p;
     size_t ulen = n;
     int wrap = 1;
-    if (p[0] == '<') {
-        const char *gt = memchr(p, '>', n);
-        if (gt && gt > p + 1) {
-            uri = p + 1;
+    /* name-addr 三种写法（`<uri>`、`"显示名" <uri>`、`显示名 <uri>`）统一取 <> 内 URI：
+     * 只判首字符是否 '<' 的旧实现，遇到带 display-name 的 Contact
+     * （MicroSIP：`"1004" <sip:1004@10.0.0.239:50236;ob>`）会走进裸 URI 分支，
+     * 在 display-name 后的空格处截断 → 存成 `<"1004">`。后果：
+     *   1) 200 OK 回显的 Contact 是不可达地址，MicroSIP 判定注册失败 → 一直"注册中"；
+     *   2) signaling.c 的 uri_to_sa(contact) 解析失败 → 呼叫该分机无路由。 */
+    const char *lt = memchr(p, '<', n);
+    if (lt) {
+        const char *gt = memchr(lt, '>', n - (size_t)(lt - p));
+        if (gt && gt > lt + 1) {
+            uri = lt + 1;
             ulen = (size_t)(gt - uri);
         } else {
             wrap = 0;   /* 异常无闭合尖括号：原样拷贝，不重复加 '<' */

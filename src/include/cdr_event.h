@@ -94,6 +94,15 @@ typedef struct {
     int64_t     unit_price_uc;           /* 每周期单价 */
     int         cycles;                  /* 计费周期数 */
     int64_t     charge_uc;               /* 本次话单费用 */
+
+    /* ---- 双腿号码（桥接场景两个被叫都要留痕）----
+     * A 腿 = leg[0] 的对端号码：入呼是主叫（= from），originate 是本机拨出的号码；
+     * B 腿 = leg[1] 的对端号码（= to）。
+     * 例 `originate user/1004 &bridge(user/1005)`：a_leg_number=1004、
+     * b_leg_number=1005 —— 只靠 to 只能看到 1005，1004 无处落地。
+     * 追加在结构尾部：既有字段偏移不变，spool 版本号负责布局区分。 */
+    char        a_leg_number[CDR_NUM_MAX];
+    char        b_leg_number[CDR_NUM_MAX];
 } cdr_event_t;
 
 /* cdr_event_t → JSON（malloc 字符串，调用方 free）。

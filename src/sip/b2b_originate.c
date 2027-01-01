@@ -1575,6 +1575,11 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
         pthread_mutex_unlock(&g_bw_lock);
     }
 
+    /* CDR/ESL START：originate 是自建 call，没有入站 INVITE 的 START 入口，
+     * 此前 start_ms 一直为 0 → 话单 duration 恒 0、ESL 收不到 CHANNEL_CREATE。
+     * 两条腿号码（leg[0].to / leg[1].to）在此都已定好，补发一次。 */
+    b2b_cdr_start(c);
+
     if (out)
         *out = c;
     return NSBC_OK;

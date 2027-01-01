@@ -225,7 +225,7 @@ fn csv_field(s: &str) -> String {
 
 fn cdr_csv(rows: &[CdrRow]) -> String {
     let mut s = String::from(
-        "开始时间,主叫,被叫,计费方向,来源方向,账户,入中继,出中继,规则,费率组,前缀,计费秒,费用(元),终止原因\n",
+        "开始时间,主叫,被叫,A腿号码,B腿号码,计费方向,来源方向,账户,入中继,出中继,规则,费率组,前缀,计费秒,费用(元),终止原因\n",
     );
     for r in rows {
         // 计费方向（bill_inbound）：1=入中继 / 0=出中继 / NULL=内部或未知
@@ -240,10 +240,12 @@ fn cdr_csv(rows: &[CdrRow]) -> String {
             (Some(id), None) => format!("规则#{}", id),
         };
         s.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_field(&r.start_time),
             csv_field(r.caller.as_deref().unwrap_or("")),
             csv_field(r.callee.as_deref().unwrap_or("")),
+            csv_field(r.a_leg_number.as_deref().unwrap_or("")),
+            csv_field(r.b_leg_number.as_deref().unwrap_or("")),
             bill_dir,
             csv_field(r.dir.as_deref().unwrap_or("")),
             csv_field(r.account_key.as_deref().unwrap_or("")),

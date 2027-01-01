@@ -111,6 +111,23 @@ oam:
   metrics_enabled: true
   metrics_bind: "127.0.0.1:9100"
 
+# ---- ESL Event Socket (FreeSWITCH-compatible, nsbcd-only) ----
+# 外部系统（CDR 订阅、呼叫控制、监控）通过此通道接入。
+# 协议：标准 FreeSWITCH ESL（auth → event plain/json → api/bgapi）。
+# 示例客户端：tools/esl_client.py
+esl:
+  enabled: 1                            # 0 = 完全禁用 ESL（UDS + TCP 都不监听）
+  uds_path: "/var/run/nsbc/esl.sock"   # Unix domain socket；本机 root 免认证
+                                        # 空 / "off" / "none" = 禁用 UDS
+  tcp_addr: "127.0.0.1:8021"           # TCP 监听地址
+                                        # 空 / "off" / "none" = 禁用 TCP
+                                        # ⚠️ 仅在配置了 esl.password 时才会真正监听 TCP；
+                                        #    未配密码时即使写了 tcp_addr 也自动跳过 TCP（安全默认）
+                                        # 生产如需远程接入，改为 "0.0.0.0:8021" 并配强密码
+  max_clients: 64                       # 最大并发 ESL 客户端数
+  password: "NsbcEsl_2026_K8xQ9mP7"     # TCP 认证密码；支持 file: 和 enc: 前缀
+                                        # 生产部署务必改成随机值：openssl rand -hex 16
+
 registrar:
   # SIP REGISTER auth secret; empty = use digest_secret default
   # digest_secret: "file:../tls/key.pem"

@@ -1856,15 +1856,20 @@ static void sig_on_end_cb(void *call_key, void *ud)
         const char *prof    = (c->prof && c->prof->name[0])    ? c->prof->name    : "-";
         const char *oprof   = (c->out_prof && c->out_prof->name[0]) ? c->out_prof->name : prof;
         const char *dp_tag  = (c->out_prof) ? "OUT" : "LOCAL";
-        const char *dir_tag = (c->orig_caller_id_num[0] != '\0') ? "OUTBOUND" : "INBOUND";
+        /* 方向：originate（本机 UAC）或规则指定 caller-id 都算外呼 */
+        const char *dir_tag = (c->orig_caller_id_num[0] != '\0' || c->originate_created)
+                              ? "OUTBOUND" : "INBOUND";
+        /* 主被叫号码：与 CDR / CHANNEL_* 事件同一口径（之前只有 orig 且常为空） */
+        char nf[64] = {0}, nt[64] = {0};
+        b2b_nums_compute(c, nf, nt, NULL, NULL);
         const char *term;
         if (c->hangup_by == 1)      term = "A_UA";
         else if (c->hangup_by == 2) term = "B_UA";
         else                        term = "LOCAL";
         obs_event(c->a_final >= 400 && c->a_final < 500 ? 4 : 6,
             "CALL_END",
-            "call_id=%s orig=%s cause=%d duration_s=%u prof=%s oprof=%s dp=%s term=%s dir=%s",
-            call_id,
+            "call_id=%s from=%s to=%s orig=%s cause=%d duration_s=%u prof=%s oprof=%s dp=%s term=%s dir=%s",
+            call_id, nf, nt,
             c->orig_number[0] ? c->orig_number : "",
             c->a_final, dur, prof, oprof, dp_tag, term, dir_tag);
     }

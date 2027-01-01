@@ -144,6 +144,10 @@ static void disarm_sched_hangup_timer(b2b_call_t *c);
 static void sched_hangup_expire_cb(uint64_t cb_now, void *arg);
 static void call_limit_expire_cb(uint64_t cb_now, void *arg);
 static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase);
+/* 两腿桥接完成时的 FreeSWITCH CHANNEL_BRIDGE（定义在 b2b_emit_cdr 之前） */
+static void b2b_fire_channel_bridge(b2b_call_t *c);
+/* CHANNEL_ANSWER 去重推送（入呼 ACK 路径 / originate 媒体起桥路径共用） */
+static void b2b_fire_channel_answer_once(b2b_call_t *c);
 /* AI 转人工座席挂机 → 交还 AI（BYE handler 用，定义在文件末尾 attach_b 之后） */
 static void b2b_ai_resume_after_agent_bye(b2b_call_t *c);
 
@@ -2883,6 +2887,17 @@ static void maybe_start_media(b2b_call_t *c)
         co->cfg.media(c, c->leg[0].offer, c->leg[0].offer_len,
                       c->leg[1].answer, c->leg[1].answer_len,
                       co->cfg.media_ud);
+        /* 两腿都通 = 已接通。originate 没有 A 腿 ACK 入口，answer_ms 一直是 0 →
+         * 话单恒为 noanswer / billsec 0。这里补 answer_ms 并「补发 CDR ANSWER 阶段」
+         * （聚合槽才会拿到 answer_ms）；入呼在 ACK 路径已发过，answer_ms != 0 直接跳过。
+         * 顺序 ANSWER → BRIDGE，与 FS 一致。 */
+        if (c->answer_ms == 0) {
+            c->answer_ms = now_ms();
+            b2b_emit_cdr(c, CDR_PHASE_ANSWER);
+        } else {
+            b2b_fire_channel_answer_once(c);
+        }
+        b2b_fire_channel_bridge(c);   /* 两腿 SDP 齐备 → 真正桥接，推 CHANNEL_BRIDGE */
         arm_call_limit_timer(c); /* REQ-ORIGINATE-005：originate 创建的 call 自动 arm */
         arm_sched_hangup_timer(c); /* REQ-DP-TIMEOUT-001：统一 arm（入站+originate 都可能 arm） */
         return;
@@ -2895,6 +2910,13 @@ static void maybe_start_media(b2b_call_t *c)
                       c->leg[1].answer, c->leg[1].answer_len,
                       co->cfg.media_ud);
         llog(LOG_INFO, "media", "maybe_start_media: originate mode confirmed");
+        /* 单腿 originate（echo/park）：同上补 answer_ms + CDR ANSWER 阶段 */
+        if (c->answer_ms == 0) {
+            c->answer_ms = now_ms();
+            b2b_emit_cdr(c, CDR_PHASE_ANSWER);
+        } else {
+            b2b_fire_channel_answer_once(c);
+        }
         arm_call_limit_timer(c); /* REQ-ORIGINATE-005 */
         arm_sched_hangup_timer(c); /* REQ-DP-TIMEOUT-001 */
     }
@@ -4456,14 +4478,19 @@ static void cli_tu_body(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                         c->leg[1].last_prov_status = m->status;
                         /* ★ OAM：B 腿 180/183 已透传给 A → events 主题可见 */
                         if (m->status == 180) {
+                            /* 主被叫号码：与 CDR/CHANNEL_* 同一口径 */
+                            char nf[CDR_NUM_MAX] = {0}, nt[CDR_NUM_MAX] = {0};
+                            b2b_nums_compute(c, nf, nt, NULL, NULL);
                             obs_event(6, "SIP_RINGING",
-                                "call_id=%s dir=B2A status=180",
-                                c->leg[0].callid);
+                                "call_id=%s dir=B2A status=180 from=%s to=%s",
+                                c->leg[0].callid, nf, nt);
                         } else {
+                            char nf[CDR_NUM_MAX] = {0}, nt[CDR_NUM_MAX] = {0};
+                            b2b_nums_compute(c, nf, nt, NULL, NULL);
                             obs_event(6, "SIP_PROGRESS",
-                                "call_id=%s dir=B2A status=%d sdp=%d",
+                                "call_id=%s dir=B2A status=%d sdp=%d from=%s to=%s",
                                 c->leg[0].callid, m->status,
-                                m->body.len > 0 ? 1 : 0);
+                                m->body.len > 0 ? 1 : 0, nf, nt);
                         }
                         /* RFC 3262 §3：已向 A 发出带 RSeq 的 reliable 1xx，
                          * 必须持续重传直到收到 PRACK（本地 183 已清零
@@ -4889,10 +4916,14 @@ static void cli_tu_body(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                              "B 2xx on answered A (IVR attach_b): 仅桥接媒体 cid=%s",
                              c->leg[0].callid);
                     }
-                    /* ★ OAM：B 腿 2xx 接听 → events 主题可见 */
-                    obs_event(6, "SIP_ANSWER",
-                        "call_id=%s status=%d",
-                        c->leg[0].callid, st);
+                    /* ★ OAM：B 腿 2xx 接听 → events 主题可见（带主被叫号码） */
+                    {
+                        char nf[CDR_NUM_MAX] = {0}, nt[CDR_NUM_MAX] = {0};
+                        b2b_nums_compute(c, nf, nt, NULL, NULL);
+                        obs_event(6, "SIP_ANSWER",
+                            "call_id=%s status=%d from=%s to=%s",
+                            c->leg[0].callid, st, nf, nt);
+                    }
                     {
                         char sess[384];
                         char efrom[256], eruri[256];
@@ -6327,8 +6358,249 @@ static void call_fill_codecs(b2b_call_t *c)
     }
 }
 
+/* FreeSWITCH Hangup-Cause 名（ESL 订阅者按名匹配，映射自 A 腿最终 SIP 状态码） */
+static const char *b2b_hangup_cause_name(int final_status)
+{
+    switch (final_status) {
+    case 200: return "NORMAL_CLEARING";
+    case 403: return "CALL_REJECTED";
+    case 404: return "NO_ROUTE_DESTINATION";
+    case 408: return "NO_USER_RESPONSE";
+    case 480: return "NO_ANSWER";
+    case 486: return "USER_BUSY";
+    case 487: return "ORIGINATOR_CANCEL";
+    case 488: return "INCOMPATIBLE_DESTINATION";
+    case 500: return "NORMAL_TEMPORARY_FAILURE";
+    case 503: return "NETWORK_OUT_OF_ORDER";
+    case 504: return "RECOVERY_ON_TIMER_EXPIRE";
+    case 603: return "CALL_REJECTED";
+    default:  break;
+    }
+    return "UNSPECIFIED";
+}
+
+/* 号码提取（ESL 事件 + 话单共用，一处解析）
+ *   from : A 腿主叫（leg[0].from → orig_number 兜底）
+ *   to   : 最终被叫（leg[1].to → leg[0].to → leg[0].ruri → dst_number）
+ *   a    : A 腿对端号码 —— originate（本机 UAC）时是 leg[0] 拨出的号码，
+ *          入呼时就是主叫 from
+ *   b    : B 腿对端号码 = 最终被叫 to
+ * A/B 腿号码是桥接场景「两个被叫都要留痕」的唯一载体：
+ * `originate user/1004 &bridge(user/1005)` 的 to 只能是 1005。
+ * 四个缓冲均须 >= CDR_NUM_MAX（a/b 传 NULL 表示不需要）。
+ * 非 static：signaling.c 的 CALL_END、以及各 SIP_* 事件也要同一口径的号码。 */
+void b2b_nums_compute(b2b_call_t *c, char *from, char *to, char *a, char *b)
+{
+    /* 内部先算到本地缓冲：调用方可以只关心 from/to（a/b 传 NULL） */
+    char lf[CDR_NUM_MAX] = {0}, lt_no[CDR_NUM_MAX] = {0}, la[CDR_NUM_MAX] = {0};
+    {
+        char user[128] = {0};
+        if (c->leg[0].from[0]) {
+            /* 跳过 `"显示名" <sip:...>` 引号段：originate 没给 caller-id 时
+             * From 是 `"nsbc-api" <sip:nsbc-api@...>`，直接抽 user 会得空串，
+             * 导致 CDR.主叫 / Caller-Caller-ID-Number 一直为空。 */
+            const char *lt = strchr(c->leg[0].from, '<');
+            sip_uri_extract_user(user, sizeof(user), lt ? lt : c->leg[0].from);
+        }
+        /* inbound 场景 leg[0].from 为空或解析不出 user（From 头未存完整 URI），
+         * 回退到 INVITE From 提取的 orig_number，避免话单/事件 from 一直为空 */
+        if (!user[0] && c->orig_number[0])
+            snprintf(user, sizeof(user), "%s", c->orig_number);
+        snprintf(lf, sizeof(lf), "%s", user);
+    }
+    {
+        /* leg[1].to 在 CDR_PHASE_START 时尚未赋值（send_invite_b 在 emit 之后），
+         * fallback 到 A 腿原始 To（已在 L1681 copy_strip_tag 赋值）。
+         * 再兜底 leg[0].ruri → dst_number：扫描器 INVITE 的 To 头可能缺 user 或
+         * 以引号显示名开头（sip_uri_extract_user 见到首字符 '"' 直接返回空），
+         * 导致 ev.to 为空 → C 侧 fmt_one 打成 "to=-" → Web poller 的 cdr.recent
+         * 解析报 "cdr missing to" 整批失败（Rust 侧已做单条容错，此处保证话单
+         * 本身仍带正确的被叫号）。 */
+        const char *t = c->leg[1].to[0] ? c->leg[1].to
+                      : (c->leg[0].to[0] ? c->leg[0].to
+                      : (c->leg[0].ruri[0] ? c->leg[0].ruri : ""));
+        char user[128] = {0};
+        if (t[0]) {
+            const char *lt = strchr(t, '<');   /* 跳过 "显示名" 引号段 */
+            sip_uri_extract_user(user, sizeof(user), lt ? lt : t);
+        }
+        if (!user[0] && c->dst_number[0])
+            snprintf(user, sizeof(user), "%s", c->dst_number);
+        if (user[0])
+            snprintf(lt_no, sizeof(lt_no), "%s", user);
+    }
+    if (c->originate_created) {
+        /* originate：A 腿是先呼的那条 —— bridge 模式在 leg[0]，单腿模式在 leg[1]。
+         * 不能用 orig_caller_id_num 判断来源：它由拨号规则 origination_caller_id_number
+         * 填，ESL originate 不传该参数时为空，A 腿号码会退化成主叫号（看不到 1004）。 */
+        const char *a_uri = c->leg[0].to[0] ? c->leg[0].to
+                          : (c->leg[1].to[0] ? c->leg[1].to : "");
+        char user[128] = {0};
+        if (a_uri[0]) {
+            const char *lt = strchr(a_uri, '<');
+            sip_uri_extract_user(user, sizeof(user), lt ? lt : a_uri);
+        }
+        if (!user[0] && c->dst_number[0])
+            snprintf(user, sizeof(user), "%s", c->dst_number);
+        snprintf(la, sizeof(la), "%s", user);
+    } else {
+        snprintf(la, sizeof(la), "%s", lf);
+    }
+    if (from) snprintf(from, CDR_NUM_MAX, "%s", lf);
+    if (to)   snprintf(to,   CDR_NUM_MAX, "%s", lt_no);
+    if (a)    snprintf(a,    CDR_NUM_MAX, "%s", la);
+    if (b)    snprintf(b,    CDR_NUM_MAX, "%s", lt_no);
+}
+
+/* FreeSWITCH 风格 CHANNEL_* 事件（ESL 侧 `event plain CHANNEL_HANGUP` 可直订）。
+ * 只传一段 JSON 对象：esl_server.c 的 build_plain_body / build_json_body 会把
+ * 每个键转成标准 ESL 头（Unique-ID / Caller-Caller-ID-Number / Hangup-Cause ...），
+ * 因此这里用 FS 头名命名键，不在 ESL 侧另造格式。
+ * 原有 CALL_INCOMING / CALL_ANSWERED / CALL_END 保持不变（nsbc-web events 依赖）。 */
+static void b2b_fire_channel_esl(b2b_call_t *c, cdr_phase_t phase,
+                                 const char *num_from, const char *num_to,
+                                 const char *num_a, const char *num_b)
+{
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    if (!ctx || !ctx->esl_event_fire || !c)
+        return;
+
+    /* 单腿 originate 只有 leg[1]（leg[0] 未使用）→ Unique-ID 取有 callid 的那条 */
+    const char *cid  = c->leg[0].callid[0] ? c->leg[0].callid : c->leg[1].callid;
+    const char *ocid = (cid == c->leg[0].callid) ? c->leg[1].callid : "";
+    const char *from_ip = c->from_ip[0] ? c->from_ip : "";
+    const char *prof = (c->prof && c->prof->name[0]) ? c->prof->name : "-";
+    const char *trunk = c->rt_name[0] ? c->rt_name : "";
+    /* FS 的 Call-Direction 取值 inbound/outbound：originate（本机 UAC）= outbound。
+     * 判据用 originate_created（b2b_originate 置位），不受 caller-id 参数是否传入影响。 */
+    const char *fs_dir = c->originate_created ? "outbound" : "inbound";
+    char jb[768];
+    int jn = -1;
+
+    if (phase == CDR_PHASE_START) {
+        jn = snprintf(jb, sizeof(jb),
+            "{\"Unique-ID\":\"%s\",\"Channel-Name\":\"nsbc/%s/%s\","
+            "\"Channel-State\":\"CS_ROUTING\","
+            "\"Channel-Call-State\":\"RINGING\","
+            "\"Answer-State\":\"ringing\","
+            "\"Call-Direction\":\"%s\","
+            "\"Caller-Caller-ID-Number\":\"%s\","
+            "\"Caller-Destination-Number\":\"%s\","
+            "\"Caller-Network-Addr\":\"%s\","
+            "\"Caller-Profile-Name\":\"%s\","
+            "\"variable_nsbc_trunk\":\"%s\","
+            "\"variable_a_leg_number\":\"%s\","
+            "\"variable_b_leg_number\":\"%s\"}",
+            cid, prof, num_to, fs_dir, num_from, num_to, from_ip, prof,
+            trunk, num_a, num_b);
+    } else if (phase == CDR_PHASE_ANSWER) {
+        jn = snprintf(jb, sizeof(jb),
+            "{\"Unique-ID\":\"%s\",\"Other-Leg-Unique-ID\":\"%s\","
+            "\"Channel-Name\":\"nsbc/%s/%s\","
+            "\"Channel-State\":\"CS_EXECUTE\","
+            "\"Channel-Call-State\":\"ACTIVE\","
+            "\"Answer-State\":\"answered\","
+            "\"Call-Direction\":\"%s\","
+            "\"Caller-Caller-ID-Number\":\"%s\","
+            "\"Caller-Destination-Number\":\"%s\","
+            "\"Caller-Network-Addr\":\"%s\","
+            "\"Caller-Profile-Name\":\"%s\","
+            "\"variable_nsbc_trunk\":\"%s\","
+            "\"variable_a_leg_number\":\"%s\","
+            "\"variable_b_leg_number\":\"%s\"}",
+            cid, ocid, prof, num_to, fs_dir, num_from, num_to, from_ip, prof,
+            trunk, num_a, num_b);
+    } else if (phase == CDR_PHASE_END) {
+        uint32_t dur = 0;
+        if (c->start_ms && c->start_ms <= nsbc_now_ms())
+            dur = (uint32_t)((nsbc_now_ms() - c->start_ms) / 1000u);
+        jn = snprintf(jb, sizeof(jb),
+            "{\"Unique-ID\":\"%s\",\"Other-Leg-Unique-ID\":\"%s\","
+            "\"Channel-State\":\"CS_HANGUP\","
+            "\"Channel-Call-State\":\"HANGUP\","
+            "\"Answer-State\":\"hangup\","
+            "\"Hangup-Cause\":\"%s\","
+            "\"Call-Direction\":\"%s\","
+            "\"Caller-Caller-ID-Number\":\"%s\","
+            "\"Caller-Destination-Number\":\"%s\","
+            "\"Caller-Profile-Name\":\"%s\","
+            "\"variable_nsbc_trunk\":\"%s\","
+            "\"variable_duration\":\"%u\","
+            "\"variable_a_leg_number\":\"%s\","
+            "\"variable_b_leg_number\":\"%s\"}",
+            cid, ocid, b2b_hangup_cause_name(c->a_final), fs_dir,
+            num_from, num_to, prof, trunk, dur, num_a, num_b);
+    }
+
+    if (jn <= 0 || (size_t)jn >= sizeof(jb))
+        return;
+    const char *evname = (phase == CDR_PHASE_START)   ? "CHANNEL_CREATE"
+                       : (phase == CDR_PHASE_ANSWER)  ? "CHANNEL_ANSWER"
+                       : (phase == CDR_PHASE_END)     ? "CHANNEL_HANGUP" : NULL;
+    if (!evname)
+        return;
+    ctx->esl_event_fire(evname, jb, (size_t)jn);
+}
+
+/* CHANNEL_ANSWER 只推一次：入呼在 ACK 路径推（b2b_emit_cdr ANSWER），
+ * originate 没有 ACK 入口 → 由媒体起桥时（两腿都通）兜底推。
+ * 用 esl_ch_answered 去重，避免同一次接通出现两条 CHANNEL_ANSWER。 */
+static void b2b_fire_channel_answer_once(b2b_call_t *c)
+{
+    if (!c || c->esl_ch_answered || c->answer_ms == 0)
+        return;
+    c->esl_ch_answered = 1;
+    char num_from[CDR_NUM_MAX] = {0}, num_to[CDR_NUM_MAX] = {0};
+    char num_a[CDR_NUM_MAX] = {0}, num_b[CDR_NUM_MAX] = {0};
+    b2b_nums_compute(c, num_from, num_to, num_a, num_b);
+    b2b_fire_channel_esl(c, CDR_PHASE_ANSWER, num_from, num_to, num_a, num_b);
+}
+
+/* FreeSWITCH CHANNEL_BRIDGE：两腿真正接通桥接时推一条（单腿 echo/park 不推，
+ * 与 FS 行为一致）。锚点是 maybe_start_media 的 bridge 分支 —— 那里两腿 SDP 齐备。 */
+static void b2b_fire_channel_bridge(b2b_call_t *c)
+{
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    if (!ctx || !ctx->esl_event_fire || !c)
+        return;
+    if (!c->leg[0].callid[0] || !c->leg[1].callid[0])
+        return;
+    char jb[512];
+    int jn = snprintf(jb, sizeof(jb),
+        "{\"Bridge-A-Unique-ID\":\"%s\",\"Bridge-B-Unique-ID\":\"%s\","
+        "\"Unique-ID\":\"%s\",\"Other-Leg-Unique-ID\":\"%s\","
+        "\"Channel-State\":\"CS_EXECUTE\","
+        "\"Channel-Call-State\":\"ACTIVE\"}",
+        c->leg[0].callid, c->leg[1].callid,
+        c->leg[0].callid, c->leg[1].callid);
+    if (jn <= 0 || (size_t)jn >= sizeof(jb))
+        return;
+    ctx->esl_event_fire("CHANNEL_BRIDGE", jb, (size_t)jn);
+}
+
+/* 外部入口（b2b_originate 用）：originate 是自建 call，没有入站 INVITE 的
+ * CDR_PHASE_START 入口 → START 事件、start_ms 全都缺失，话单 duration 恒为 0、
+ * ESL 也收不到 CHANNEL_CREATE。两条腿号码都定好之后由 b2b_originate 调这里补发。 */
+void b2b_cdr_start(b2b_call_t *c)
+{
+    if (c)
+        b2b_emit_cdr(c, CDR_PHASE_START);
+}
+
 static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
 {
+    /* 单调起点必须在 START 落一次：CHANNEL_HANGUP 的 variable_duration、
+     * SESSION_END 的 start_ms、话单 duration_s 全按 c->start_ms 推算，
+     * 之前只在局部算 ev.start_ms 不回写 → 三处全是 0。 */
+    if (phase == CDR_PHASE_START && c->start_ms == 0)
+        c->start_ms = nsbc_now_ms();
+    /* ---- 0. 号码提取（实时事件与话单共用，避免同一 URI 解析两遍）---- */
+    char num_from[CDR_NUM_MAX] = {0};
+    char num_to[CDR_NUM_MAX]   = {0};
+    char num_a[CDR_NUM_MAX]    = {0};
+    char num_b[CDR_NUM_MAX]    = {0};
+    b2b_nums_compute(c, num_from, num_to, num_a, num_b);
+
     /* ---- 1. 实时事件推送（无条件：billing 关掉也要让订阅者看到呼叫状态）----
      * obs_event 内部同时写事件环（obs_events_tail 可拉取）+ 推订阅读端，
      * 两路径都带时间戳；body 附 call 侧的原始字段（src_ip / orig_number / trunk）。
@@ -6347,20 +6619,30 @@ static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
         const char *prof    = (c->prof && c->prof->name[0])    ? c->prof->name    : "-";
         const char *oprof   = (c->out_prof && c->out_prof->name[0]) ? c->out_prof->name : prof;
         const char *dp_tag  = (c->out_prof) ? "OUT" : "LOCAL";
-        /* 呼叫方向：orig_caller_id_num 非空=originate（外呼），空=INVITE（入呼） */
-        const char *dir_tag = (c->orig_caller_id_num[0] != '\0') ? "OUTBOUND" : "INBOUND";
+        /* 呼叫方向：originate（本机 UAC）或拨号规则指定 caller-id = 外呼，否则入呼。
+         * originate_created 必须一起判：ESL originate 不带 caller-id 参数时
+         * orig_caller_id_num 为空，会把外呼错标成 INBOUND。 */
+        const char *dir_tag = (c->orig_caller_id_num[0] != '\0' || c->originate_created)
+                              ? "OUTBOUND" : "INBOUND";
 
         if (phase == CDR_PHASE_START) {
             obs_event(6, "CALL_INCOMING",
-                "call_id=%s orig=%s to=%s src_ip=%s trunk=%s prof=%s oprof=%s dp=%s dir=%s",
-                call_id, orig, to_uri, from_ip, trunk, prof, oprof, dp_tag, dir_tag);
+                "call_id=%s from=%s to=%s to_uri=%s orig=%s src_ip=%s trunk=%s prof=%s oprof=%s dp=%s dir=%s",
+                call_id, num_from, num_to, to_uri, orig, from_ip, trunk, prof, oprof, dp_tag, dir_tag);
         } else if (phase == CDR_PHASE_ANSWER) {
             obs_event(6, "CALL_ANSWERED",
-                "call_id=%s orig=%s to=%s trunk=%s prof=%s oprof=%s dp=%s dir=%s",
-                call_id, orig, to_uri, trunk, prof, oprof, dp_tag, dir_tag);
+                "call_id=%s from=%s to=%s to_uri=%s orig=%s trunk=%s prof=%s oprof=%s dp=%s dir=%s",
+                call_id, num_from, num_to, to_uri, orig, trunk, prof, oprof, dp_tag, dir_tag);
         }
         /* ★ CALL_END 已由 signaling.c sig_on_end_cb 统一 emit（带 duration_s），
          * 此处不再重复发，避免每通电话 CALL_END 在 events 主题出现两次。 */
+
+        /* FreeSWITCH 风格 CHANNEL_CREATE / CHANNEL_ANSWER / CHANNEL_HANGUP
+         * ANSWER 走一次性去重出口：originate 没有 ACK 入口，由媒体起桥时兜底推 */
+        if (phase == CDR_PHASE_ANSWER)
+            b2b_fire_channel_answer_once(c);
+        else
+            b2b_fire_channel_esl(c, phase, num_from, num_to, num_a, num_b);
     }
 
     /* ---- 2. 话单 emit（多槽链，billing/recording/event_handlers 都能收到）---- */
@@ -6368,37 +6650,12 @@ static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
         return;
     cdr_event_t ev; memset(&ev, 0, sizeof(ev));
     snprintf(ev.call_id, sizeof(ev.call_id), "%s", c->leg[0].callid);
-    {
-        char user[128] = {0};
-        if (c->leg[0].from[0])
-            sip_uri_extract_user(user, sizeof(user), c->leg[0].from);
-        /* inbound 场景 leg[0].from 为空或解析不出 user（From 头未存完整 URI），
-         * 回退到 INVITE From 提取的 orig_number，避免话单/事件 from 一直为空 */
-        if (!user[0] && c->orig_number[0])
-            snprintf(user, sizeof(user), "%s", c->orig_number);
-        snprintf(ev.from, sizeof(ev.from), "%s", user);
-    }
-    /* leg[1].to 在 CDR_PHASE_START 时尚未赋值（send_invite_b 在 emit 之后），
-     * fallback 到 A 腿原始 To（已在 L1681 copy_strip_tag 赋值）。
-     * 再兜底 leg[0].ruri → dst_number：扫描器 INVITE 的 To 头可能缺 user 或
-     * 以引号显示名开头（sip_uri_extract_user 见到首字符 '"' 直接返回空），
-     * 导致 ev.to 为空 → C 侧 fmt_one 打成 "to=-" → Web poller 的 cdr.recent
-     * 解析报 "cdr missing to" 整批失败（Rust 侧已做单条容错，此处保证话单
-     * 本身仍带正确的被叫号）。 */
-    const char *to = c->leg[1].to[0] ? c->leg[1].to
-                   : (c->leg[0].to[0] ? c->leg[0].to
-                   : (c->leg[0].ruri[0] ? c->leg[0].ruri : ""));
-    {
-        char user[128] = {0};
-        if (to[0]) {
-            const char *lt = strchr(to, '<');   /* 跳过 "显示名" 引号段 */
-            sip_uri_extract_user(user, sizeof(user), lt ? lt : to);
-        }
-        if (!user[0] && c->dst_number[0])
-            snprintf(user, sizeof(user), "%s", c->dst_number);
-        if (user[0])
-            snprintf(ev.to, sizeof(ev.to), "%s", user);
-    }
+    snprintf(ev.from, sizeof(ev.from), "%s", num_from);
+    snprintf(ev.to,   sizeof(ev.to),   "%s", num_to);
+    /* 双腿号码：A 腿 = leg[0] 对端、B 腿 = 最终被叫（bridge 场景 to 只剩 B 腿，
+     * A 腿号码只有这两个字段能留痕） */
+    snprintf(ev.a_leg_number, sizeof(ev.a_leg_number), "%s", num_a);
+    snprintf(ev.b_leg_number, sizeof(ev.b_leg_number), "%s", num_b);
     /* dir 判定（cdr_dir_t 四值）：
      *   入中继命中            → inbound
      *   OUT 选路命中出中继 / originate → outbound
@@ -6407,7 +6664,7 @@ static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
      * 旧实现只用 orig_caller_id_num 二分，会把分机互拨错标成 inbound。 */
     if (c->cdr_trunk_in[0])
         ev.dir = CDR_DIR_INBOUND;
-    else if (c->cdr_trunk_out[0] || c->orig_caller_id_num[0])
+    else if (c->cdr_trunk_out[0] || c->orig_caller_id_num[0] || c->originate_created)
         ev.dir = CDR_DIR_OUTBOUND;
     else if (c->prof != NULL && c->prof->auth_calls)
         ev.dir = CDR_DIR_INTERNAL;
@@ -8667,11 +8924,14 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         llog(LOG_INFO, "b2b",
              "★BYE_PREP leg=%d leg_state=%d other_state=%d dead=0",
              leg, c->leg[leg].state, c->leg[leg ^ 1].state);
-        /* ★ OAM：BYE 入向请求 → events 主题可见（记录哪条腿发起挂断） */
-        obs_event(6, "SIP_BYE",
-            "call_id=%s leg=%d state=%d from=%s to=%s",
-            c->leg[0].callid, leg, c->leg[leg].state,
-            c->leg[leg].from, c->leg[leg].to);
+        /* ★ OAM：BYE 入向请求 → events 主题可见（记录哪条腿发起挂断 + 主被叫号码） */
+        {
+            char nf[CDR_NUM_MAX] = {0}, nt[CDR_NUM_MAX] = {0};
+            b2b_nums_compute(c, nf, nt, NULL, NULL);
+            obs_event(6, "SIP_BYE",
+                "call_id=%s leg=%d state=%d from=%s to=%s",
+                c->leg[0].callid, leg, c->leg[leg].state, nf, nt);
+        }
         /* ★ BYE 入站 NIST 不挂到 leg->srv_txn，也不绑定 ud/tu：
          *  1) 一旦挂上，call_destroy 的 leg_txn_detach 会 force_terminate，
          *     事务立刻从 hash 摘除 → 主叫重传 BYE 被当成新请求，走

@@ -28,6 +28,10 @@ pub struct CdrRow {
     pub threat_reason: Option<String>,
     /* from_ip 从 metadata JSON 解析 — 前端 Source IP 列显示 + from_ip= 搜索 */
     pub from_ip: Option<String>,
+    /* 双腿号码（从 metadata JSON 解析）：bridge 场景 to 只剩 B 腿，
+     * `originate user/1004 &bridge(user/1005)` 的 1004 只在这两个字段里 */
+    pub a_leg_number: Option<String>,
+    pub b_leg_number: Option<String>,
     /* ---- 计费快照（END 落库；重算公式 charge = unit_price_uc × ceil(billsec/billing_unit)）---- */
     pub account_key: Option<String>,
     pub matched_prefix: Option<String>,
@@ -331,7 +335,7 @@ pub async fn query_cdrs(
 
     let rows: Vec<CdrRow> = rows_raw.into_iter()
         .map(|raw| {
-            let (is_mal, threat_reason, from_ip) = parse_meta(&raw.metadata);
+            let (is_mal, threat_reason, from_ip, a_leg_number, b_leg_number) = parse_meta(&raw.metadata);
             let rule_name = raw.rule_id.and_then(|id| rule_names.get(&id).cloned());
             CdrRow {
                 call_id: raw.call_id,
@@ -352,6 +356,8 @@ pub async fn query_cdrs(
                 is_malicious: is_mal,
                 threat_reason,
                 from_ip,
+                a_leg_number,
+                b_leg_number,
                 account_key: raw.account_key,
                 matched_prefix: raw.matched_prefix,
                 rate_plan_id: raw.rate_plan_id,
@@ -406,13 +412,15 @@ struct CdrRowRaw {
     bill_inbound: Option<i64>,
 }
 
-/// 从 metadata JSON 解析 is_malicious (u8) + threat_reason + from_ip。
+/// 从 metadata JSON 解析 is_malicious (u8) + threat_reason + from_ip + 双腿号码。
 /// metadata 格式固定由 insert_cdr 的 meta_obj 生成：
 ///   {"tenant":..., "is_malicious":0|1, "threat_reason":"ban"|"blacklist"|null, "from_ip":"1.2.3.4", ...}
 /// 解析失败（JSON 损坏 / key 不存在 / 旧数据）→ 默认 is_malicious=0, 其余 None。
-fn parse_meta(meta: &Option<String>) -> (u8, Option<String>, Option<String>) {
-    let Some(s) = meta else { return (0, None, None); };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (0, None, None); };
+type MetaExtra = (u8, Option<String>, Option<String>, Option<String>, Option<String>);
+
+fn parse_meta(meta: &Option<String>) -> MetaExtra {
+    let Some(s) = meta else { return (0, None, None, None, None); };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return (0, None, None, None, None); };
     let is_mal = v.get("is_malicious").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
     let threat = v.get("threat_reason").and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
@@ -420,7 +428,13 @@ fn parse_meta(meta: &Option<String>) -> (u8, Option<String>, Option<String>) {
     let from_ip = v.get("from_ip").and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    (is_mal, threat, from_ip)
+    let a_leg = v.get("a_leg_number").and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let b_leg = v.get("b_leg_number").and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    (is_mal, threat, from_ip, a_leg, b_leg)
 }
 
 // ---------- recordings query (REQ-REC-004 Web REST) ----------

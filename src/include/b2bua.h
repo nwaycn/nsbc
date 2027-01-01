@@ -481,6 +481,9 @@ struct b2b_call {
      * 0=入站 INVITE 创建（Session Timer 控制通话时长）；
      * 1=b2b_originate 创建（走 co->cfg.originate_caller_timeout_ms 控制）。 */
     uint8_t originate_created;
+    /* ESL CHANNEL_ANSWER 是否已推过：入呼在 A 腿 ACK 路径推，
+     * originate 没有 ACK 入口，由媒体起桥（两腿都通）时兜底推 —— 去重防止双发。 */
+    uint8_t esl_ch_answered;
     /* REQ-ORIGINATE-003 待补：originate 尾随 app（&park/&hangup/&echo）。
      * 取值 B2B_APP_*；B2B_APP_NONE 表示普通外呼（无后置动作）。 */
     int post_app;
@@ -826,6 +829,13 @@ typedef struct {
     char video_codecs[128];
 } b2b_orig_t;
 int b2b_originate(b2b_core_t *c, const b2b_orig_t *o, b2b_call_t **out);
+/* 补发 CDR/ESL 的 START（CHANNEL_CREATE + CALL_INCOMING + start_ms）。
+ * originate 自建 call，没有入站 INVITE 的 START 入口 —— b2b_originate 在两条腿
+ * 号码定好后必须调一次，否则话单 duration 恒为 0、ESL 收不到 CHANNEL_CREATE。 */
+void b2b_cdr_start(b2b_call_t *c);
+/* 统一号码提取（主叫/被叫 + A/B 腿号码）：事件与话单共用同一口径。
+ * a/b 传 NULL 表示不需要；四个缓冲均须 >= 48 字节（CDR_NUM_MAX）。 */
+void b2b_nums_compute(b2b_call_t *c, char *from, char *to, char *a, char *b);
 
 /* originate 目标解析（REQ-SIP-012）：经核心装配的 cfg.resolve 把
  * call-url 解析为网络地址 + 改写后 R-URI/To；resolve 未装配返回

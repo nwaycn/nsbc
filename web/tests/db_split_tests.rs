@@ -250,6 +250,9 @@ async fn batch_cdr_merge_and_recordings_query() {
         None,
         0,
         None,
+        /* 双腿号码（桥接 A/B 腿对端号码） */
+        None,
+        None,
     );
     d.submit_cdr(
         "call-batch-001".into(),
@@ -275,6 +278,9 @@ async fn batch_cdr_merge_and_recordings_query() {
         None,
         0,
         None,
+        /* 双腿号码（桥接 A/B 腿对端号码） */
+        None,
+        None,
     );
     d.submit_cdr(
         "call-batch-001".into(),
@@ -299,6 +305,9 @@ async fn batch_cdr_merge_and_recordings_query() {
         None,
         None,
         0,
+        None,
+        /* 双腿号码（桥接 A/B 腿对端号码） */
+        None,
         None,
     );
 

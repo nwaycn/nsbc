@@ -109,6 +109,9 @@
       <thead><tr class="bg-gray-50 border-b">
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Caller') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Callee') }}</th>
+        <!-- 双腿号码：bridge 场景（如 originate user/1004 &bridge(user/1005)）两个被叫都要看得到 -->
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('A-Leg Number') }}</th>
+        <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('B-Leg Number') }}</th>
         <!-- 需求 V1.2 FR-CDR-12：计费方向（bill_inbound）+ 来源方向（dir）+ 中继分列 + 规则 -->
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Billing leg') }}</th>
         <th class="px-3 py-2 text-left font-medium text-gray-600">{{ t('Source direction') }}</th>
@@ -139,6 +142,8 @@
             ]">
           <td class="px-3 py-2 font-mono text-xs">{{ row.caller || '-' }}</td>
           <td class="px-3 py-2 font-mono text-xs">{{ row.callee || '-' }}</td>
+          <td class="px-3 py-2 font-mono text-xs">{{ row.a_leg_number || '-' }}</td>
+          <td class="px-3 py-2 font-mono text-xs">{{ row.b_leg_number || '-' }}</td>
           <td class="px-3 py-2 text-xs">
             <span :class="{
               'text-blue-600': row.bill_inbound === 1,

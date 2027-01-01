@@ -45,6 +45,8 @@ export default {
   "B-State": "B 状态",
   "Call Record": "通话记录",
   "Called Prefix": "被叫前缀",
+  "A-Leg Number": "A 腿号码",
+  "B-Leg Number": "B 腿号码",
   "Callee": "被叫",
   "Callee Number Prefix": "被叫号码前缀",
   "Caller": "主叫",

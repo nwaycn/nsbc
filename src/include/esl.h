@@ -24,6 +24,11 @@
  *     worker 池内通过 oam_exec_line 执行，跨线程事件走有界 MPSC 队列 + eventfd。
  *   - 事件订阅：`event plain` / `event json` 支持任意事件名（大小写不敏感）与 `ALL`，
  *     不再受旧 8 类位图限制；推荐订阅 `CALL_INCOMING CALL_ANSWERED CALL_END SESSION_CREATE SESSION_ANSWER SESSION_END CDR` 或 `ALL`。
+ *   - FreeSWITCH 风格通道事件（b2bua.c 直接 ctx->esl_event_fire 推送）：`CHANNEL_CREATE`
+ *     （起呼）/`CHANNEL_ANSWER`（接通）/`CHANNEL_BRIDGE`（两腿桥接）/`CHANNEL_HANGUP`（挂机），
+ *     头名对齐 FS（Unique-ID / Other-Leg-Unique-ID / Caller-Caller-ID-Number /
+ *     Caller-Destination-Number / Channel-State / Hangup-Cause / variable_a_leg_number ...）；
+ *     `PLAYBACK_START` / `PLAYBACK_STOP` 由 playback_engine 推送。
  *   - `esl_start` 的 `reactor`/`reg` 参数保留兼容不再使用（内部自建 reactor，命令经 oam_exec_line）。
  */
 

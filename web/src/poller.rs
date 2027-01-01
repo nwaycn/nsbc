@@ -79,9 +79,11 @@ where
                             c.b_peer_ip,
                             c.is_malicious as u8,
                             c.threat_reason,
-                            /* 需求 V1.2 新列（cdr.recent 文本行不携带）+ billing snapshot */
+                            /* 需求 V1.2 新列（cdr.recent 文本行不携带）+ billing snapshot
+                             * + 双腿号码（文本行同样不携带） */
                             None, None, None, None,
                             None, None, None, None, None, None, None,
+                            None, None,
                         );
                     }
                 }
