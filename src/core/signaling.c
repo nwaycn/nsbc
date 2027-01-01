@@ -50,6 +50,10 @@ static int conf_dial_originate_cb(void *ud, const char *tenant,
 #include <string.h>
 
 #define SWEEP_INTERVAL_MS 60000
+/* core.max_calls 运行时统一默认值与 signal arena 硬上限：
+ * 与 cfg_schema.c 默认 "20000" 对齐；更高配置允许声明，但启动时钳小并打 LOG_WARN。 */
+#define SIG_MAX_CALLS_DEFAULT 20000L
+#define SIG_MAX_CALLS_HARD_MAX 20000L
 #define CC_TICK_INTERVAL_MS 1000   /* Phase 2：ACD/座席状态机周期（WRAP、溢出、派发） */
 #define URI_MAX 512
 
@@ -121,7 +125,10 @@ static int tr_send_cb(void *ud, const char *buf, size_t len,
         llog(LOG_DEBUG, "txn-send-cb", "→ WS/WSS branch proto=%d", (int)g_ws_bridge_proto);
         return sip_tr_send(s->tr, g_ws_bridge_proto, buf, len, dst);
     }
-    /* P0：TCP/TLS 仅复用入向连接（sip_tr_send 内部匹配），UDP 直发 */
+    /* P0：TCP/TLS 仅复用入向连接（sip_tr_send 内部匹配），UDP 直发。
+     * txn_send_fn 只带 reliable 布尔（TLS 入向事务 reliable=1 传 SIP_TR_TCP）；
+     * sip_tr_send 在无普通 TCP 连接命中 dst 时会按实际连接 c->is_tls 匹配入向 TLS
+     * 连接并由 sip_tcp_flush 走 tls_write 加密发出，入向 TLS 响应不会丢失。 */
     llog(LOG_DEBUG, "txn-send-cb", "→ TCP/UDP branch reliable=%d", reliable);
     return sip_tr_send(s->tr, reliable ? SIP_TR_TCP : SIP_TR_UDP, buf, len,
                        dst);
@@ -560,7 +567,7 @@ static int sig_route_queue_member(sig_runtime_t *s, b2b_call_t *call,
 
     if (strcmp(ep->ext_type, "external") == 0 && ep->trunk_name[0]) {
         /* --- 外部分机：走 trunk 外呼 --- */
-        route_table_t *rt = s->ctx ? s->ctx->rt : NULL;
+        route_table_t *rt = s->ctx ? __atomic_load_n(&s->ctx->rt, __ATOMIC_ACQUIRE) : NULL;
         const trunk_t *tr;
         const char *caller_display;
         const char *dst_num;
@@ -689,8 +696,9 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
      * resolve_cb 可能被多次调用（初始 INVITE + 302 follow）。
      * 如果 call->rt_name 已有值（旧 OUT 层 rt_acquire 占了槽），
      * 先 rt_release 再继续新 resolve 路径——否则旧 trunk in_use 泄漏。 */
-    if (call && call->rt_name[0] && s->ctx && s->ctx->rt) {
-        rt_release(s->ctx->rt, call->rt_name);
+    route_table_t *rt_rel_302 = s->ctx ? __atomic_load_n(&s->ctx->rt, __ATOMIC_ACQUIRE) : NULL;
+    if (call && call->rt_name[0] && rt_rel_302) {
+        rt_release(rt_rel_302, call->rt_name);
         call->rt_name[0] = '\0';
     }
 
@@ -1471,7 +1479,7 @@ static int resolve_cb(b2b_call_t *call, const char *ruri, size_t ruri_len,
          * dres.target = trunk name（dialplan rule 配置的中继名，cfg 格式：
          *   "match_pattern:2:trunk_name[:strip][:add_prefix]"）。
          * rt_trunk_get → trunk_t → 构造 dst_sa + out_ruri + out_to。 */
-        route_table_t *rt = s->ctx ? s->ctx->rt : NULL;
+        route_table_t *rt = s->ctx ? __atomic_load_n(&s->ctx->rt, __ATOMIC_ACQUIRE) : NULL;
         if (!rt) {
             llog(LOG_WARN, "sig", "dp out route: route_table NULL");
             return NSBC_NOENT;
@@ -1811,8 +1819,9 @@ static void sig_on_end_cb(void *call_key, void *ud)
      * 注意：不能清空 c->rt_name——本回调现在先于 b2b_emit_cdr(END) 执行，
      * END ev 的 trunk 字段还要读它（rt_release 只减引用计数，字符串保留无碍）。
      * on_end 每通呼叫只在 call_destroy 里跑一次，无双重释放风险。 */
-    if (c && c->rt_name[0] && s->ctx && s->ctx->rt)
-        rt_release(s->ctx->rt, c->rt_name);
+    route_table_t *rt_rel_end = s->ctx ? __atomic_load_n(&s->ctx->rt, __ATOMIC_ACQUIRE) : NULL;
+    if (c && c->rt_name[0] && rt_rel_end)
+        rt_release(rt_rel_end, c->rt_name);
 
     /* 4) 兜底停录音（dialplan 没发 stop 时的保险），拿 final_path */
     char rec_path[CDR_REC_MAX];
@@ -1906,8 +1915,9 @@ static int sig_cc_dispatch_task(void *arg)
     memset(&meta, 0, sizeof(meta));
     /* 上一次派发若占了 trunk 槽（rt_acquire），重新选路前先归还，
      * 否则重试到内部分机时旧 trunk 的 in_use 会一直挂到呼叫结束。 */
-    if (call->rt_name[0] && ctx->rt) {
-        rt_release(ctx->rt, call->rt_name);
+    route_table_t *rt_rel_q = ctx ? __atomic_load_n(&ctx->rt, __ATOMIC_ACQUIRE) : NULL;
+    if (call->rt_name[0] && rt_rel_q) {
+        rt_release(rt_rel_q, call->rt_name);
         call->rt_name[0] = '\0';
     }
     rc = sig_route_queue_member(a->s, call, a->ext, NULL, &dst,
@@ -2159,18 +2169,31 @@ static int sig_init(struct nsbc_ctx *ctx)
         snprintf(s->local_host, sizeof(s->local_host), "%s", listen_ip);
     }
 
-    long max_calls = 200000;  /* 默认支持 5-10 万活跃呼叫：
+    /* P1-5 更正：上方 20 万 / 5-10 万为历史容量规划目标，现 schema 与运行时统一
+     * 默认 20000，signal arena 硬上限 20000；显式超配启动时打 LOG_WARN 钳小，
+     * 并提示本地 RTP 端口预算（纯音频双腿 relay 每通本地预留 4 端口）。 */
+    long max_calls = SIG_MAX_CALLS_DEFAULT;  /* 默认支持 5-10 万活跃呼叫：
                                * txn_slab = max_calls 个事务（每呼叫 2 txn → 10 万呼叫）
                                * call_session/sdp 各 max_calls
                                * sip_msg = max_calls × 2；pktbuf = max_calls × 4
                                * 内存估算：~200MB slab + ~200MB pktbuf ≈ 400MB
                                * 机器 < 4GB 内存请下调，或设 core.max_calls 覆盖 */
     cfg_get_int(ctx->cfg, "core.max_calls", &max_calls, NULL);
-    /* Hard clamp: 20K × 500B/txn ≈ 10MB, safe for signal arena */
-    if (max_calls > 20000) max_calls = 20000;
     long port_lo = 10000, port_hi = 59999;
     cfg_get_int(ctx->cfg, "rtp.port_start", &port_lo, NULL);
     cfg_get_int(ctx->cfg, "rtp.port_end", &port_hi, NULL);
+    /* Hard clamp: 20K × 500B/txn ≈ 10MB, safe for signal arena */
+    if (max_calls > SIG_MAX_CALLS_HARD_MAX) {
+        llog(LOG_WARN, "sig",
+             "configured max_calls=%ld clamped to %ld (hard limit / signal arena budget; "
+             "rtp port range %ld-%ld reserves 4 local ports per audio relay call)",
+             max_calls, SIG_MAX_CALLS_HARD_MAX, port_lo, port_hi);
+        max_calls = SIG_MAX_CALLS_HARD_MAX;
+    }
+    if (max_calls < 1) {
+        llog(LOG_WARN, "sig", "configured max_calls=%ld clamped to 1 (min limit)", max_calls);
+        max_calls = 1;
+    }
 
     /* 端口表 + 媒体桥 */
     llog(LOG_INFO, "sig", "[step1] ptable_create port_lo=%ld port_hi=%ld", port_lo, port_hi);
@@ -2477,10 +2500,16 @@ static int sig_start(struct nsbc_ctx *ctx)
     bc.tw = ctx->tw;
     bc.sig_arena = ctx->arena[MEM_DOMAIN_SIGNAL];
     bc.pkt_arena = ctx->arena[MEM_DOMAIN_PACKET];
-    long cap = 100000;
+    long cap = SIG_MAX_CALLS_DEFAULT;
     cfg_get_int(cfg, "core.max_calls", &cap, NULL);
     /* Cap b2b to 3000 — each call ~48KB, 3K × 48KB = 144MB, fits arena */
-    if (cap > 3000) cap = 3000;
+    if (cap > 3000) {
+        llog(LOG_WARN, "sig",
+             "configured max_calls=%ld clamped to %ld for b2b session slab (b2b arena budget)",
+             cap, 3000L);
+        cap = 3000;
+    }
+    if (cap < 1) cap = 1;
     bc.capacity = (int)cap;
     bc.local_host = s->local_host;
     bc.local_udp_port = (int)udp_port;
@@ -2543,7 +2572,7 @@ static int sig_start(struct nsbc_ctx *ctx)
     cfg_get_int(cfg, "sip.early_media_max_s", &early_max, NULL);
     bc.early_media_max_s = (uint32_t)(early_max < 0 ? 0 : early_max);
     /* P1-12: route_table -> b2bua.c cli_tu INVITE 401/407 challenge HA1 */
-    bc.rt = ctx->rt;
+    bc.rt = __atomic_load_n(&ctx->rt, __ATOMIC_ACQUIRE);
     if (b2b_core_create(&bc, &s->b2b) != NSBC_OK) {
         llog(LOG_CRIT, "sig", "b2b core create failed");
         /* 创建失败时所有权仍在本地：strdup 的 ext IP 需释放，避免每次启动重试泄漏 */
@@ -2657,19 +2686,19 @@ static int sig_start(struct nsbc_ctx *ctx)
                 free(dup);
             }
             dp_table_sort(tbl);
-            dp_table_t *old = NULL;
-            dp_ctx_publish(&s->dp_ctx, tbl, &old);
-            dp_table_free(old);
+            /* old 传 NULL：由 dialplan.c 内部 60s 退休链接管旧表，严禁立即 free 旧表 */
+            dp_ctx_publish(&s->dp_ctx, tbl, NULL);
             llog(LOG_INFO, "sig", "dialplan loaded %zu rules (from cfg dialplan.rules)", tbl->count);
         }
     }
 
-    llog(LOG_INFO, "sig", "dialplan pre-check: active=%p", (void*)s->dp_ctx.active);
+    dp_table_t *cur_dp = __atomic_load_n(&s->dp_ctx.active, __ATOMIC_ACQUIRE);
+    llog(LOG_INFO, "sig", "dialplan pre-check: active=%p", (void*)cur_dp);
 
     /* §15 Fallback：两条路径都没加载（active 仍 NULL）→ 注入默认规则表。
      * ★ 2026-11-17：加入拨号计划 ai_dialog 触发 — 只有显式匹配
      * 9999 才挂 "answer+ai" app_chain，所有其他分机对打不再误进 AI 管道。 */
-    if (s->dp_ctx.active == NULL) {
+    if (cur_dp == NULL) {
         llog(LOG_NOTICE, "sig", "dialplan fallback: active was NULL, building default rules");
         dp_table_t *tbl = calloc(1, sizeof(*tbl));
         if (tbl && dp_table_init(tbl, 6) == NSBC_OK) {
@@ -2735,20 +2764,20 @@ static int sig_start(struct nsbc_ctx *ctx)
                  "dialplan fallback table: count=%zu "
                  "[9999→AI(prio=0), [123]XX→ext(prio=100), all→ext, external→sipp]",
                  tbl->count);
-            dp_table_t *old = NULL;
-            dp_ctx_publish(&s->dp_ctx, tbl, &old);
-            dp_table_free(old);
+            /* old 传 NULL：由 dialplan.c 内部 60s 退休链接管旧表，严禁立即 free 旧表 */
+            dp_ctx_publish(&s->dp_ctx, tbl, NULL);
             llog(LOG_NOTICE, "sig", "dialplan fallback: published active=%p (AI route ready)",
-                 (void*)s->dp_ctx.active);
+                 (void*)tbl);
         } else {
             llog(LOG_ERR, "sig", "dialplan fallback FAILED: tbl=%p init_rc=%d",
                  (void*)tbl, tbl ? dp_table_init(tbl, 6) : -999);
             if (tbl) dp_table_free(tbl);
         }
     } else {
+        /* cur_dp 在旧表 60s 退休链保护下仍可安全读取 */
         llog(LOG_NOTICE, "sig", "dialplan pre-loaded: active=%p count=%zu first_profile='%s'",
-             (void*)s->dp_ctx.active, s->dp_ctx.active->count,
-             s->dp_ctx.active->count > 0 ? s->dp_ctx.active->rules[0].profile_name : "");
+             (void*)cur_dp, cur_dp->count,
+             cur_dp->count > 0 ? cur_dp->rules[0].profile_name : "");
     }
 
     sweep_arm(s);
@@ -2809,6 +2838,10 @@ static void sig_stop(struct nsbc_ctx *ctx)
         /* REQ-CALL-HANGUP-001：b2b 销毁前先注销 WS 关闭回调，避免 worker 线程
          * 在 b2b_destroy 期间拿着旧指针调用 b2b_terminate_ws_conn。 */
         ws_listener_set_close_cb(NULL, NULL);
+        /* 先停 WS listener（join accept/worker）并摘除其 TLS ctx 引用，
+         * 防止后续 tls_ctx_free(s->tls) 后 WSS accept 线程仍访问旧 ctx（UAF） */
+        ws_listener_set_tls_ctx(NULL);
+        ws_listener_stop();
         b2b_register_hook_rm(reg_on_register, s->reg);
         b2b_sdp_hook_rm(B2B_SDP_OFFER, bridge_offer_hook, s->bridge);
         b2b_sdp_hook_rm(B2B_SDP_ANSWER, bridge_answer_hook, s->bridge);
@@ -2843,6 +2876,7 @@ static void sig_stop(struct nsbc_ctx *ctx)
     }
     if (s->tr) {
         fprintf(stderr, "[sig_stop] sip_tr_destroy... "); fflush(stderr);
+        sip_tr_set_tls_ctx(s->tr, NULL);
         sip_tr_destroy(s->tr);
         s->tr = NULL;
         fprintf(stderr, "done\n"); fflush(stderr);
@@ -2857,10 +2891,7 @@ static void sig_stop(struct nsbc_ctx *ctx)
     fprintf(stderr, "[sig_stop] stun_server_stop... "); fflush(stderr);
     stun_server_stop();
     fprintf(stderr, "done\n"); fflush(stderr);
-    /* ---- WebSocket Listener ---- */
-    fprintf(stderr, "[sig_stop] ws_listener_stop... "); fflush(stderr);
-    ws_listener_stop();
-    fprintf(stderr, "done\n"); fflush(stderr);
+    /* ---- WebSocket Listener 已在前面 b2b/reg/tls 释放前停止 ---- */
     sig_ws_bridge_shutdown();
 }
 

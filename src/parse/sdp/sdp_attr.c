@@ -81,14 +81,14 @@ nsbc_rc_t sdp_parse_conn(const sip_tok_t *v, sdp_conn_t *c)
         c->ttl.p = sl + 1;
         c->ttl.len = (size_t)(sl2 - sl - 1);
         long ttl;
-        if (!sip_parse_ulong(c->ttl.p, c->ttl.len, &ttl))
-            return NSBC_ERR;
+        if (!sdp_parse_ulong_max(c->ttl.p, c->ttl.len, 255, &ttl))
+            return NSBC_ERR; /* 多播 TTL 范围 0..255 */
         if (sl2 < end) {
             sip_tok_t ct;
             ct.p = sl2 + 1;
             ct.len = (size_t)(end - sl2 - 1);
             long cnt;
-            if (!sip_parse_ulong(ct.p, ct.len, &cnt) || cnt == 0)
+            if (!sdp_parse_ulong_max(ct.p, ct.len, 65535, &cnt) || cnt == 0)
                 return NSBC_ERR;
             c->count = (int)cnt;
         }
@@ -109,8 +109,8 @@ nsbc_rc_t sdp_parse_rtpmap_val(const sip_tok_t *v, int *pt,
     if (sp == p)
         return NSBC_ERR;
     long ppt;
-    if (!sip_parse_ulong(p, (size_t)(sp - p), &ppt))
-        return NSBC_ERR;
+    if (!sdp_parse_ulong_max(p, (size_t)(sp - p), 127, &ppt))
+        return NSBC_ERR; /* PT 范围 0..127 */
     *pt = (int)ppt;
 
     const char *e = sip_skip_lws_run(sp, end);
@@ -136,8 +136,8 @@ nsbc_rc_t sdp_parse_rtpmap_val(const sip_tok_t *v, int *pt,
     if (rate->len == 0)
         return NSBC_ERR;
     long r;
-    if (!sip_parse_ulong(rate->p, rate->len, &r))
-        return NSBC_ERR;
+    if (!sdp_parse_ulong_max(rate->p, rate->len, 100000000L, &r) || r <= 0)
+        return NSBC_ERR; /* 时钟频率必须为正整数且不超上界 */
 
     channels->p = NULL;
     channels->len = 0;
@@ -162,8 +162,8 @@ nsbc_rc_t sdp_parse_rtcp_attr(const sdp_attr_t *a, int *port,
     if (sp == p)
         return NSBC_ERR;
     long pv;
-    if (!sip_parse_ulong(p, (size_t)(sp - p), &pv))
-        return NSBC_ERR;
+    if (!sdp_parse_ulong_max(p, (size_t)(sp - p), 65535, &pv) || pv == 0)
+        return NSBC_ERR; /* RTCP 端口范围 1..65535 */
     *port = (int)pv;
     *has_conn = 0;
     if (sp < end) {

@@ -138,11 +138,20 @@ static int render_worker_metrics(char *buf, size_t cap, void *ud)
     uint64_t wait_sum = __atomic_load_n(&p->wait_sum_ns, __ATOMIC_RELAXED);
     unsigned n_active = __atomic_load_n(&p->n_active, __ATOMIC_RELAXED);
 
-    /* 只扫 n_active 槽位——max_workers 可能更大但未初始化 */
+    /* 只扫 n_active 槽位——max_workers 可能更大但未初始化。
+     * 与 wpool_submit 同样持 q_refcnt + 复查 slot_ready/q，防 resize 缩容释放 q 时 UAF。 */
     uint64_t queued = 0;
     for (unsigned i = 0; i < n_active && i < p->max_workers; ++i) {
-        if (p->w[i].slot_ready)
-            queued += mem_mpsc_size(p->w[i].q);
+        worker_t *w = &p->w[i];
+        if (!__atomic_load_n(&w->slot_ready, __ATOMIC_ACQUIRE))
+            continue;
+        __atomic_fetch_add(&w->q_refcnt, 1, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&w->slot_ready, __ATOMIC_ACQUIRE)) {
+            mem_mpsc_t *q = __atomic_load_n(&w->q, __ATOMIC_ACQUIRE);
+            if (q)
+                queued += mem_mpsc_size(q);
+        }
+        __atomic_fetch_sub(&w->q_refcnt, 1, __ATOMIC_RELEASE);
     }
 
     int n = snprintf(buf, cap,

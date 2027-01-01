@@ -174,7 +174,24 @@ typedef struct call_link {
     struct call_link *next;
     struct b2b_call *call;
     int leg;
+    int shard_idx;   /* 实际挂链所在分片号（tbl_unlink 据此摘链，不依赖当前 callid） */
+    int linked;      /* 1=已挂在分片链表中（防重复头插自环，callid 清空也不漏摘） */
 } call_link_t;
+
+/* 由 b2bua.c 做引用配对保护的定时器槽位（ws_lost_node 在 b2b_ctrl.c 自管，不在此列） */
+typedef enum {
+    B2B_TMR_NOANSWER = 0,
+    B2B_TMR_REL1XX,
+    B2B_TMR_CALL_LIMIT,
+    B2B_TMR_SCHED_HANGUP,
+    B2B_TMR_POST_APP,
+    B2B_TMR_REFER_FALLBACK,
+    B2B_TMR_SE_REF0,
+    B2B_TMR_SE_REF1,
+    B2B_TMR_SE_EXP0,
+    B2B_TMR_SE_EXP1,
+    B2B_TMR_SLOT_MAX
+} b2b_tmr_slot_t;
 
 struct b2b_call {
     pthread_mutex_t lock;
@@ -528,6 +545,12 @@ struct b2b_call {
      * 空串 = 该方向没有中继（内部直拨 / 未命中）。 */
     char cdr_trunk_in[32];
     char cdr_trunk_out[32];
+    /* prof->active_calls 已由本呼叫 +1 的归属标记：call_destroy 只据此递减，
+     * 避免外呼（未 +1 但 c->prof 非空）或早期拒绝把 profile 并发计数减成负值。 */
+    int prof_cnt_held;
+    /* 定时器引用配对锁（叶子锁：锁内只调 tw_add/tw_del，不取 call_lock/分片锁） */
+    pthread_mutex_t tmr_lock;
+    int tmr_refs[B2B_TMR_SLOT_MAX];
 };
 typedef struct b2b_call b2b_call_t;
 
@@ -892,6 +915,7 @@ int b2b_respond_leg(b2b_call_t *call, int b_leg, int status,
  * 变量离开作用域（含任意提前 return）时自动 put。 */
 b2b_call_t *b2b_find_callid(b2b_core_t *co, const char *callid, size_t len);
 void b2b_call_put(b2b_call_t *c);
+void b2b_call_ref(b2b_call_t *c);   /* 增加呼叫引用计数（与 b2b_call_put 配对） */
 
 /*  不透明呼叫键存活校验（magic 守卫）。
  * media 层登记的 call_key 是裸指针，生命周期由 b2bua 掌握；异步 resolve

@@ -24,7 +24,13 @@ static const cfg_desc_t k_core[] = {
     {"core.worker_queue", CGT_INT, CGF_RESTART, "4096", NULL, 256, 1048576},
     /* P2/P3: reactor 数量；多 reactor 已实现，保持 CGF_RESTART（reactor 线程启动后不建议热更） */
     {"core.reactors", CGT_INT, CGF_RESTART, "1", NULL, 1, 64},
-    {"core.max_calls", CGT_INT, CGF_RESTART, "100000", NULL, 1, 10000000},
+    /* core.max_calls 默认 20000 与 signaling.c 运行时统一默认值及安全硬上限对齐。
+     * 历史默认 100000 会在启动时被运行时硬钳到 20000（静默截断）；现默认即生效值，
+     * 用户显式配置更高值仍允许声明（上限保留 10000000），启动时若被硬上限钳小会打
+     * LOG_WARN 明示。实际容量同时受 signal arena、B2B slab 及媒体端口预算约束：
+     * 本地 RTP/RTCP 按偶数对预留（rtp.port_start~rtp.port_end 共 50000 端口时，
+     * 单本地 IP 纯音频双中继腿桥接每通占 4 端口，理论约 12500 通，rtcp-mux 不减本地预留）。 */
+    {"core.max_calls", CGT_INT, CGF_RESTART, "20000", NULL, 1, 10000000},
     {"core.timer_tick_ms", CGT_INT, CGF_RESTART, "100", NULL, 10, 1000},
     {"core.drain_max_ms", CGT_INT, CGF_HOT, "30000", NULL, 0, 600000},
     {"core.deploy_profile", CGT_ENUM, CGF_RESTART, "standalone-sbc",
@@ -67,7 +73,9 @@ static const cfg_desc_t k_core[] = {
     {"net.tcp_conn_max", CGT_INT, CGF_HOT, "100000", NULL, 64, 2000000},
     /* 每 IP 并发连接上限，防 SYN flood；0=默认 50 */
     {"net.tcp_conn_per_ip", CGT_INT, CGF_HOT, "50", NULL, 0, 4096},
-    /* TCP/TLS idle 超时毫秒（运营商 NAT 超时通常 60-300s，30000=30s 偏保守） */
+    /* TCP/TLS idle 超时毫秒（运营商 NAT 超时通常 60-300s，30000=30s 偏保守）
+     * 注：当前写入 TCP_USER_TIMEOUT（限制未确认数据重传超时，并非应用层空闲连接
+     * 存活时长）；传输层不据此做 30s 无收包断连，以免误断静默期 SIP TCP 长连接。 */
     {"net.tcp_idle_timeout_ms", CGT_INT, CGF_HOT, "30000", NULL, 5000, 600000},
     {"net.tls_enabled", CGT_BOOL, CGF_RESTART, "false", NULL, 0, 0},
     {"net.tls_cert", CGT_STR, CGF_RESTART, "/etc/nsbc/tls/cert.pem", NULL, 0,
@@ -247,7 +255,18 @@ static const cfg_desc_t k_core[] = {
     {"oam.data_sock", CGT_STR, CGF_RESTART,
      "/var/run/nsbc/data.sock", NULL, 0, 0},
     /* 2026-10-20: oam.esl_sock 已暂停（control.sock 提供全部 OAM，
-     * data.sock 推事件，esl.sock 从未被实际使用）。 */
+     * data.sock 推事件，esl.sock 从未被实际使用）。
+     * 后续补充：统一 ESL/MI 服务通过下方 esl.* 配置按需恢复启用（默认 esl.enabled=1，
+     * 由 oam_module 读取并传入 esl_start；监听地址/端口/口令变更需重启）。
+     * esl.enabled 用 CGT_INT（0/1）而非 CGT_BOOL：读取方使用 cfg_get_int（strtol），
+     * CGT_BOOL 默认 "true" 会被 strtol 解析成 0（与 multiple_registrations 等一致）。
+     * esl.password 带 CGF_SECRET：config show/export 默认脱敏为 ****，禁止在线 config set；
+     * 默认空口令时 esl_server 仅启用本机 0600 UDS，自动关闭 TCP 监听（P0-4 安全约束）。 */
+    {"esl.enabled", CGT_INT, CGF_RESTART, "1", NULL, 0, 1},
+    {"esl.uds_path", CGT_STR, CGF_RESTART, "/var/run/nsbc/esl.sock", NULL, 0, 0},
+    {"esl.tcp_addr", CGT_STR, CGF_RESTART, "127.0.0.1:8021", NULL, 0, 0},
+    {"esl.max_clients", CGT_INT, CGF_RESTART, "64", NULL, 1, 256},
+    {"esl.password", CGT_STR, CGF_SECRET | CGF_RESTART, "", NULL, 0, 0},
 
     /* ---- HA（P0 主备仲裁；Hitless 为 P1） ---- */
     {"ha.enabled", CGT_BOOL, CGF_RESTART, "false", NULL, 0, 0},

@@ -115,8 +115,14 @@ int mixer_process_master(mixer_t *m, const int16_t *const *in, int16_t **out,
     /* 4. 每路输出：
      *   ALL           = 其余活跃成员之和按活跃数归一化（去自身音 + 削波保护）
      *   SINGLE_TALKER = 只放最大声者一路（听不到他人叠加底噪） */
-    int divisor = active_cnt > 0 ? active_cnt : 1;
     for (int j = 0; j < n; ++j) {
+        /* 每路输出分母：除 j 自身外其余活跃发言人数（j 已参与循环排除时
+         * 不能按含自己的 active_cnt 衰减，否则 2 人通话互相听到半音量） */
+        int divisor = active_cnt - ((m->members[j].present && active[j]) ? 1 : 0);
+        if (divisor < 1)
+            divisor = 1;
+        if (!out[j])
+            continue;
         if (!m->members[j].present) {
             memset(out[j], 0, frames * sizeof(int16_t));
             continue;
@@ -124,6 +130,7 @@ int mixer_process_master(mixer_t *m, const int16_t *const *in, int16_t **out,
         if (m->mode == MIX_MODE_SINGLE_TALKER) {
             const int16_t *src = NULL;
             if (m->last_speaker >= 0 && m->last_speaker != j &&
+                m->last_speaker < n &&
                 m->members[m->last_speaker].present &&
                 !m->members[m->last_speaker].muted)
                 src = in[m->last_speaker];
@@ -137,7 +144,7 @@ int mixer_process_master(mixer_t *m, const int16_t *const *in, int16_t **out,
         for (int k = 0; k < frames; ++k) {
             int32_t sum = 0;
             for (int i = 0; i < n; ++i)
-                if (i != j && active[i])
+                if (i != j && active[i] && in[i])
                     sum += in[i][k];
             out[j][k] = sat_s16(sum / divisor);
         }

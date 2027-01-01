@@ -45,6 +45,7 @@
 #include <inttypes.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>   /* strcasecmp */
 #include <unistd.h>
@@ -2369,11 +2370,14 @@ static int cmd_uuid_wait_for_answer(cmd_ctx_t *c, int argc, char **argv, void *u
             c->io_printf(c->io_ud, "ERR timeout:not-an-integer\n");
             return NSBC_INVAL;
         }
-        timeout_ms = atoi(argv[2]);
-        if (timeout_ms <= 0 || timeout_ms > 3600000) {
-            c->io_printf(c->io_ud, "ERR timeout:out-of-range (1..3600000)\n");
+        long tv = strtol(argv[2], NULL, 10);
+        if (tv <= 0) {
+            c->io_printf(c->io_ud, "ERR timeout:out-of-range (1..120000)\n");
             return NSBC_INVAL;
         }
+        /* F#11：上限钳位到 120s，防止长等待占满慢命令 worker */
+        if (tv > 120000) tv = 120000;
+        timeout_ms = (int)tv;
     }
 
     b2b_core_t *b = b2b_from_ctx(ctx_from_ud(ud));
@@ -2386,22 +2390,31 @@ static int cmd_uuid_wait_for_answer(cmd_ctx_t *c, int argc, char **argv, void *u
         return NSBC_NOENT;
     }
 
-    /* 轮询 B 腿 state */
+    /* 轮询 B 腿 state（呼叫销毁/双腿终态提前退出，不死等满 timeout） */
     int waited = 0;
     int step_ms = 20;
     while (waited < timeout_ms) {
-        leg_state_t bs;
+        leg_state_t bs, as;
+        int dead;
         call_lock(call);
         bs = call->leg[1].state;
+        as = call->leg[0].state;
+        dead = __atomic_load_n(&call->dead, __ATOMIC_ACQUIRE);
         call_unlock(call);
 
+        if (dead || as == LEG_TERMINATED) {
+            c->io_printf(c->io_ud, "ERR call terminated before answer\n");
+            log_audit("oam", "uuid-wait-for-answer",
+                      "call-id=%s result=call_dead", callid);
+            return NSBC_ERR;
+        }
         if (bs == LEG_CONFIRMED) {
             c->io_printf(c->io_ud, "OK answered after %d ms\n", waited);
             log_audit("oam", "uuid-wait-for-answer",
                       "call-id=%s waited_ms=%d result=ok", callid, waited);
             return NSBC_OK;
         }
-        if (bs == LEG_TERMINATED) {
+        if (bs == LEG_TERMINATED || bs == LEG_TERMINATING) {
             c->io_printf(c->io_ud, "ERR B-leg failed (state=TERMINATED) before answer\n");
             log_audit("oam", "uuid-wait-for-answer",
                       "call-id=%s result=terminated", callid);

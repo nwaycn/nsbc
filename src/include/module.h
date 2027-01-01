@@ -112,9 +112,9 @@ void modmgr_stop_all(nsbc_modmgr_t *m, struct nsbc_ctx *ctx);
 void modmgr_fini_all(nsbc_modmgr_t *m, struct nsbc_ctx *ctx);
 
 /* Phase 1 MOD1: 动态模块安全卸载
- * 停止 → fini（模块自己 unregister Registry ops）→ dlclose → 标记为 ST_REG
- * CALL_PATH / REQUIRED 模块拒绝卸载（MOD_F_CALL_PATH | MOD_F_REQUIRED）
- * fail-safe：refcnt>0 时等待超时 → 仍继续 dlclose（宁泄漏不 crash）*/
+ * 停止 → fini（模块自己 unregister Registry ops）→ 从 modmgr 表摘除 → dlclose
+ * CALL_PATH / REQUIRED / 静态内建（无 dlopen handle）模块拒绝卸载
+ * 同名重新 load 会 dlopen 全新句柄并重新 register */
 int modmgr_unload(nsbc_modmgr_t *m, const char *name, struct nsbc_ctx *ctx);
 
 /* CLI load/reload：按模块名自动查找 .so 路径（exe_dir/mod, ./mod, build/mod, /etc/nsbc/mod），

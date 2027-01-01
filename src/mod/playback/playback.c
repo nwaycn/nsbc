@@ -46,14 +46,22 @@ static app_rc_t app_playback_exec(app_ctx_t *c, const char *data, void *ud)
             wav_path = tok;
             tok = strtok_r(NULL, "|", &saveptr);
             if (tok) {
-                /* side 参数：0=A, 1=B, both/-1=双腿 */
-                if (strcasecmp(tok, "both") == 0 || strcmp(tok, "-1") == 0)
+                /* side 参数：0=A, 1=B, both/-1=双腿；其余一律拒绝（防 peer[side] 越界） */
+                if (strcasecmp(tok, "both") == 0 || strcmp(tok, "-1") == 0) {
                     side = PB_SIDE_BOTH;
-                else
-                    side = atoi(tok);
+                } else {
+                    char *end = NULL;
+                    long v = strtol(tok, &end, 10);
+                    if (end == tok || *end != '\0' || (v != 0 && v != 1)) {
+                        llog(LOG_WARN, "pb", "app_playback: invalid side '%s'", tok);
+                        free(dup);
+                        return APP_RC_FAILED;
+                    }
+                    side = (int)v;
+                }
                 tok = strtok_r(NULL, "|", &saveptr);
                 if (tok) {
-                    loop = atoi(tok);
+                    loop = atoi(tok) ? 1 : 0;
                 }
             }
         }
@@ -165,7 +173,7 @@ static app_rc_t app_playback_chain_exec(app_ctx_t *c, const char *data, void *ud
 
     pb_stop_if_playing(c->call_key);
 
-    /* P0：依次启动（dup 必须在 pb_start_chain 用完 list[] 后再释放，避免悬垂指针 UAF） */
+    /* pb_start_chain 内部已 strdup/预打开全部文件后，再释放 list 与 dup */
     pb_ctx_t *pb = NULL;
     int rc = pb_start_chain(c->call_key, list, n, PB_SIDE_BOTH, &pb);
     free(list);

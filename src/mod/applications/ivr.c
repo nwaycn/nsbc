@@ -33,16 +33,53 @@ static ivr_profile_t g_ivr_profiles[IVR_MAX_PROFILES];
 static int           g_ivr_nprofiles = 0;
 static pthread_rwlock_t g_ivr_lock = PTHREAD_RWLOCK_INITIALIZER;
 
+/* 线程私有环形快照（4 槽惰性分配，线程退出由 TLS 析构释放）：
+ * 若在 rdlock 内直接返回 g_ivr_profiles 槽位地址，解锁后并发 reload 改写槽内容
+ * 会与读方形成数据竞争/撕裂读；改为锁内拷贝到本线程快照，解锁后写者不影响读者。
+ * 会话侧 ivr_session_start 已再深拷贝到会话私有内存，快照只需覆盖单次调用窗口。 */
+static pthread_once_t g_ivr_snap_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_ivr_snap_key;
+static __thread unsigned g_ivr_snap_rr;
+
+static void ivr_snap_tls_destroy(void *p)
+{
+    ivr_profile_t **ring = (ivr_profile_t **)p;
+    if (!ring) return;
+    for (int i = 0; i < 4; ++i) free(ring[i]);
+    free(ring);
+}
+
+static void ivr_snap_tls_init(void)
+{
+    pthread_key_create(&g_ivr_snap_key, ivr_snap_tls_destroy);
+}
+
 const ivr_profile_t *ivr_profile_find(const char *name, const char *tenant)
 {
     if (!name) return NULL;
+    pthread_once(&g_ivr_snap_once, ivr_snap_tls_init);
+    ivr_profile_t **ring = (ivr_profile_t **)pthread_getspecific(g_ivr_snap_key);
+    if (!ring) {
+        ring = (ivr_profile_t **)calloc(4, sizeof(*ring));
+        if (!ring) return NULL;
+        pthread_setspecific(g_ivr_snap_key, ring);
+    }
+    unsigned idx = g_ivr_snap_rr & 3u;
+    g_ivr_snap_rr = (g_ivr_snap_rr + 1u) & 3u;
+    if (!ring[idx]) {
+        ring[idx] = (ivr_profile_t *)malloc(sizeof(ivr_profile_t));
+        if (!ring[idx]) return NULL;
+    }
+    ivr_profile_t *out = ring[idx];
+
     pthread_rwlock_rdlock(&g_ivr_lock);
     for (int i = 0; i < g_ivr_nprofiles; ++i) {
         if (strcmp(g_ivr_profiles[i].name, name) == 0) {
             if (!tenant || !tenant[0] || !g_ivr_profiles[i].tenant[0] ||
                 strcmp(g_ivr_profiles[i].tenant, tenant) == 0) {
+                memcpy(out, &g_ivr_profiles[i], sizeof(*out));
                 pthread_rwlock_unlock(&g_ivr_lock);
-                return &g_ivr_profiles[i];
+                return out;
             }
         }
     }
@@ -255,32 +292,18 @@ static const char *jobj_at(const char *json, const char *key, size_t *out_len)
     return NULL;
 }
 
-int ivr_reload_json(const char *name, const char *tenant,
-                    const char *nodes_json, const char *entry_node)
+/* 纯 JSON → profile 解析（不碰全局表、不加锁），供锁外预解析后原子发布 */
+static int ivr_parse_profile_into(const char *name, const char *tenant,
+                                  const char *nodes_json, const char *entry_node,
+                                  ivr_profile_t *dst)
 {
-    if (!name || !nodes_json) return NSBC_INVAL;
-    pthread_rwlock_wrlock(&g_ivr_lock);
-    int slot = -1;
-    for (int i = 0; i < g_ivr_nprofiles; ++i) {
-        if (strcmp(g_ivr_profiles[i].name, name) == 0 &&
-            (!tenant || !tenant[0] || !g_ivr_profiles[i].tenant[0] ||
-             strcmp(g_ivr_profiles[i].tenant, tenant) == 0)) {
-            slot = i; break;
-        }
-    }
-    if (slot < 0) {
-        if (g_ivr_nprofiles >= IVR_MAX_PROFILES) {
-            pthread_rwlock_unlock(&g_ivr_lock);
-            return NSBC_NOMEM;
-        }
-        slot = g_ivr_nprofiles++;
-    }
-    memset(&g_ivr_profiles[slot], 0, sizeof(ivr_profile_t));
-    snprintf(g_ivr_profiles[slot].name, sizeof(g_ivr_profiles[slot].name), "%s", name);
-    snprintf(g_ivr_profiles[slot].entry, sizeof(g_ivr_profiles[slot].entry), "%s",
+    if (!name || !nodes_json || !dst) return NSBC_INVAL;
+    memset(dst, 0, sizeof(*dst));
+    snprintf(dst->name, sizeof(dst->name), "%s", name);
+    snprintf(dst->entry, sizeof(dst->entry), "%s",
              (entry_node && entry_node[0]) ? entry_node : "main");
     if (tenant && tenant[0])
-        snprintf(g_ivr_profiles[slot].tenant, sizeof(g_ivr_profiles[slot].tenant), "%s", tenant);
+        snprintf(dst->tenant, sizeof(dst->tenant), "%s", tenant);
 
     /* 解析 nodes 数组 */
     int n = 0;
@@ -292,7 +315,7 @@ int ivr_reload_json(const char *name, const char *tenant,
         if (elem_len >= sizeof(buf)) elem_len = sizeof(buf) - 1;
         memcpy(buf, elem, elem_len); buf[elem_len] = '\0';
 
-        ivr_node_t *nd = &g_ivr_profiles[slot].nodes[n];
+        ivr_node_t *nd = &dst->nodes[n];
         jstr(buf, "name", nd->name, sizeof(nd->name));
         jstr(buf, "prompt", nd->prompt, sizeof(nd->prompt));
         nd->initial_timeout_s    = jint(buf, "initial_timeout_s", 5);
@@ -411,7 +434,7 @@ int ivr_reload_json(const char *name, const char *tenant,
 
         n++;
     }
-    g_ivr_profiles[slot].n_nodes = n;
+    dst->n_nodes = n;
     if (n >= IVR_NODE_MAX) {
         size_t extra = 0;
         if (jarray_at(nodes_json, IVR_NODE_MAX, &extra) != NULL)
@@ -419,7 +442,41 @@ int ivr_reload_json(const char *name, const char *tenant,
                  "profile '%s' nodes exceed IVR_NODE_MAX=%d, extra nodes ignored",
                  name, IVR_NODE_MAX);
     }
+    return NSBC_OK;
+}
+
+/* 单条 upsert：锁外解析到临时缓冲，wrlock 内只做定长 memcpy 换槽，
+ * 避免写锁内逐节点解析长时间阻塞读侧，且读侧永远看到完整 profile。 */
+int ivr_reload_json(const char *name, const char *tenant,
+                    const char *nodes_json, const char *entry_node)
+{
+    if (!name || !nodes_json) return NSBC_INVAL;
+    ivr_profile_t *tmp = (ivr_profile_t *)calloc(1, sizeof(*tmp));
+    if (!tmp) return NSBC_NOMEM;
+    int rc = ivr_parse_profile_into(name, tenant, nodes_json, entry_node, tmp);
+    if (rc != NSBC_OK) { free(tmp); return rc; }
+
+    pthread_rwlock_wrlock(&g_ivr_lock);
+    int slot = -1;
+    for (int i = 0; i < g_ivr_nprofiles; ++i) {
+        if (strcmp(g_ivr_profiles[i].name, name) == 0 &&
+            (!tenant || !tenant[0] || !g_ivr_profiles[i].tenant[0] ||
+             strcmp(g_ivr_profiles[i].tenant, tenant) == 0)) {
+            slot = i; break;
+        }
+    }
+    if (slot < 0) {
+        if (g_ivr_nprofiles >= IVR_MAX_PROFILES) {
+            pthread_rwlock_unlock(&g_ivr_lock);
+            free(tmp);
+            return NSBC_NOMEM;
+        }
+        slot = g_ivr_nprofiles++;
+    }
+    memcpy(&g_ivr_profiles[slot], tmp, sizeof(*tmp));
+    int n = tmp->n_nodes;
     pthread_rwlock_unlock(&g_ivr_lock);
+    free(tmp);
     llog(LOG_INFO, "ivr", "reload profile name=%s tenant=%s nodes=%d",
          name, tenant ? tenant : "-", n);
     return NSBC_OK;
@@ -1089,15 +1146,14 @@ int ivr_menus_reload_json(const char *json, char *err, size_t errsz)
     if (!json) return NSBC_INVAL;
     if (err && errsz) err[0] = '\0';
 
-    /* P1：reload 全量替换 — 先清空旧表再填充。
-     * 短暂空窗期（清空→填充之间）若有呼叫查 profile 返回 NULL，
-     * ivr_session_start 会走 NSBC_NOENT 降级。reload 通常毫秒级完成。 */
-    pthread_rwlock_wrlock(&g_ivr_lock);
-    g_ivr_nprofiles = 0;
-    memset(g_ivr_profiles, 0, sizeof(g_ivr_profiles));
-    pthread_rwlock_unlock(&g_ivr_lock);
-
-    int n_ok = 0, n_fail = 0;
+    /* P1：reload 全量替换 — 先在锁外解析到暂存数组，最后单次 wrlock 原子换表。
+     * 消除旧实现"先清表解锁、再逐条填充"导致的全空/半表空窗期。 */
+    ivr_profile_t *staged = (ivr_profile_t *)calloc(IVR_MAX_PROFILES, sizeof(*staged));
+    if (!staged) {
+        if (err && errsz) snprintf(err, errsz, "nomem");
+        return NSBC_NOMEM;
+    }
+    int n_ok = 0, n_fail = 0, n_staged = 0;
     for (int i = 0; ; ++i) {
         size_t len = 0;
         const char *elem = jarray_at(json, i, &len);
@@ -1148,16 +1204,44 @@ int ivr_menus_reload_json(const char *json, char *err, size_t errsz)
             n_fail++;
             continue;
         }
-        int rc = ivr_reload_json(name, tenant, nodes, entry);
+        int slot = -1;
+        for (int j = 0; j < n_staged; ++j) {
+            if (strcmp(staged[j].name, name) == 0 &&
+                (!tenant[0] || !staged[j].tenant[0] ||
+                 strcmp(staged[j].tenant, tenant) == 0)) {
+                slot = j; break;
+            }
+        }
+        int is_new = (slot < 0);
+        if (is_new) {
+            if (n_staged >= IVR_MAX_PROFILES) {
+                free(buf); free(nodes);
+                llog(LOG_WARN, "ivr",
+                     "reload_json profile table full (%d), skip '%s'",
+                     IVR_MAX_PROFILES, name);
+                n_fail++;
+                continue;
+            }
+            slot = n_staged;
+        }
+        int rc = ivr_parse_profile_into(name, tenant, nodes, entry, &staged[slot]);
         free(buf); free(nodes);
-        if (rc == NSBC_OK) n_ok++;
-        else {
+        if (rc == NSBC_OK) {
+            if (is_new) n_staged++;
+            n_ok++;
+        } else {
             llog(LOG_WARN, "ivr",
-                 "reload_json elem[%d] ivr_reload_json rc=%d name='%s'",
+                 "reload_json elem[%d] ivr_parse rc=%d name='%s'",
                  i, rc, name);
             n_fail++;
         }
     }
+    /* 单次 wrlock 整表原子替换（staged 为 calloc 零尾表，多余旧槽一并清零） */
+    pthread_rwlock_wrlock(&g_ivr_lock);
+    memcpy(g_ivr_profiles, staged, sizeof(g_ivr_profiles));
+    g_ivr_nprofiles = n_staged;
+    pthread_rwlock_unlock(&g_ivr_lock);
+    free(staged);
     llog(LOG_INFO, "ivr", "reload_json: ok=%d fail=%d", n_ok, n_fail);
     if (err && errsz) snprintf(err, errsz, "ok=%d fail=%d", n_ok, n_fail);
     return n_fail > 0 ? NSBC_ERR : NSBC_OK;

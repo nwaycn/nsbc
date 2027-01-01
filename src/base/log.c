@@ -383,9 +383,9 @@ static void *logger_main(void *arg)
             }
         }
 
-        if (!g_running && !any) break;
+        if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE) && !any) break;
         pthread_mutex_lock(&g_wake);
-        if (!g_running) {
+        if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&g_wake);
             break;
         }
@@ -414,8 +414,15 @@ int log_init(const char *path, log_level_t level, uint32_t ring_slots)
         g_log_path[0] = '\0';
     }
     int nfd = -1;
+    off_t new_size = 0;
     if (path && *path) {
-        mkdir_p(path);
+        char dir_buf[PATH_MAX];
+        snprintf(dir_buf, sizeof(dir_buf), "%s", path);
+        char *sl = strrchr(dir_buf, '/');
+        if (sl && sl != dir_buf) {
+            *sl = '\0';
+            mkdir_p(dir_buf);
+        }
         nfd = open(path, LOG_OPEN_FLAGS, LOG_OPEN_MODE);
         if (nfd < 0) {
             fprintf(stderr, "log_init: open(%s) failed errno=%d (%s)\n",
@@ -423,20 +430,23 @@ int log_init(const char *path, log_level_t level, uint32_t ring_slots)
             return NSBC_ERR;
         }
         struct stat st;
-        g_cur_size = (fstat(nfd, &st) == 0) ? st.st_size : 0;
-    } else {
-        g_cur_size = 0;
+        new_size = (fstat(nfd, &st) == 0) ? st.st_size : 0;
     }
-    if (g_running) {
-        int old = g_fd;
+    if (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+        /* 锁内先切 g_fd 再关旧 fd：logger 与 log_audit 持同一把 reg_lock 读写 fd，
+         * 不会写到已关闭或刚被其它 open 复用 fd 号的文件。 */
         reg_lock();
+        int old = g_fd;
+        g_fd = nfd;
+        g_cur_size = new_size;
+        g_write_errs = 0;
         if (old >= 0) close(old);
         reg_unlock();
-        g_fd = nfd;
         return NSBC_OK;
     }
     g_fd = nfd;
-    g_running = 1;
+    g_cur_size = new_size;
+    __atomic_store_n(&g_running, 1, __ATOMIC_RELEASE);
     {
         pthread_condattr_t cattr;
         pthread_condattr_init(&cattr);
@@ -458,9 +468,13 @@ int log_init(const char *path, log_level_t level, uint32_t ring_slots)
     }
     pthread_once(&g_key_once, key_once);
     if (pthread_create(&g_thr, NULL, logger_main, NULL) != 0) {
-        g_running = 0;
-        if (g_fd >= 0)
+        __atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
+        reg_lock();
+        if (g_fd >= 0) {
             close(g_fd);
+            g_fd = -1;
+        }
+        reg_unlock();
         return NSBC_ERR;
     }
     atexit(log_stop);
@@ -476,14 +490,24 @@ int log_audit_open(const char *path)
 {
     if (!path || !*path)
         return NSBC_OK;
-    mkdir_p(path);
+    char adir_buf[PATH_MAX];
+    snprintf(adir_buf, sizeof(adir_buf), "%s", path);
+    char *asl = strrchr(adir_buf, '/');
+    if (asl && asl != adir_buf) {
+        *asl = '\0';
+        mkdir_p(adir_buf);
+    }
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
     if (fd < 0) {
         fprintf(stderr, "log_audit_open: open(%s) failed errno=%d (%s)\n",
                 path, errno, strerror(errno));
         return NSBC_ERR;
     }
+    reg_lock();
+    int old = g_audit_fd;
     g_audit_fd = fd;
+    if (old >= 0) close(old);
+    reg_unlock();
     return NSBC_OK;
 }
 
@@ -504,17 +528,18 @@ void log_set_rotate(long long max_bytes, int keep)
 
 void log_stop(void)
 {
-    if (!g_running)
+    if (!__atomic_exchange_n(&g_running, 0, __ATOMIC_ACQ_REL))
         return;
-    g_running = 0;
     wake_logger();
     pthread_join(g_thr, NULL);
+    reg_lock();
     if (g_fd >= 0)
         close(g_fd);
     g_fd = -1;
     if (g_audit_fd >= 0)
         close(g_audit_fd);
     g_audit_fd = -1;
+    reg_unlock();
 }
 
 static const char level_chars[] = "EACEWNID";
@@ -584,9 +609,13 @@ void log_audit(const char *actor, const char *action, const char *fmt, ...)
     n += m;
     if (n < (int)sizeof(buf) - 1)
         buf[n++] = '\n';
+    /* 持 reg_lock 完成选 fd + write，与轮转/reopen/log_stop 的 close 互斥，防 fd 号复用串写。
+     * 注意：锁内只 write 不调用任何会打日志/拿其他锁的函数，无锁顺序反转。 */
+    reg_lock();
     int fd = g_audit_fd >= 0 ? g_audit_fd : (g_fd >= 0 ? g_fd : 2);
     ssize_t w = write(fd, buf, (size_t)n);
     (void)w;
+    reg_unlock();
 }
 
 uint64_t log_dropped(void) { return sat_read(g_dropped); }

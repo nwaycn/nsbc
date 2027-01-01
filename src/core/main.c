@@ -154,11 +154,17 @@ static void *ticker_main(void *p)
                 static long last_workers = -1;
                 long cur_workers = 0;
                 cfg_get_int(t->ctx->cfg, "core.workers", &cur_workers, NULL);
-                if (cur_workers > 0 && cur_workers != last_workers
+                long want_w = cur_workers;
+                if (want_w == 0) {
+                    /* schema 约定 0=按 CPU 核数，热更恢复 0 同样生效 */
+                    want_w = sysconf(_SC_NPROCESSORS_ONLN);
+                    if (want_w < 1) want_w = 1;
+                }
+                if (cur_workers >= 0 && cur_workers != last_workers
                     && !ctx_stopping(t->ctx)) {
                     unsigned max = wpool_max_size(t->ctx->wpool);
-                    unsigned target = (unsigned)cur_workers > max ? max : (unsigned)cur_workers;
-                    if (wpool_resize(t->ctx->wpool, target) == NSBC_OK)
+                    unsigned target = (unsigned)want_w > max ? max : (unsigned)want_w;
+                    if (target > 0 && wpool_resize(t->ctx->wpool, target) == NSBC_OK)
                         last_workers = cur_workers;
                 }
             }
@@ -210,6 +216,8 @@ static const char *g_cfgpath;
 
 /* 前向声明：signaling.c — SIGHUP reload 证书续期时调用 */
 int sig_reload_tls_certs(struct nsbc_ctx *ctx);
+void obs_control_admin_lock(void);
+void obs_control_admin_unlock(void);
 
 /* ★ P1-24 FIX: SIGHUP reload worker — reactor 线程不内联阻塞。
  * 原 on_signal 在 reactor 线程内联执行 cfg_reload_file + TLS 重载 +
@@ -224,12 +232,19 @@ static void reload_exec_once(void)
     /* 配合 logrotate：nsbcd_signal_init 接管了 SIGHUP，这里显式重开日志文件 */
     log_reopen();
     const char *bad = NULL;
+    int sync_rc = NSBC_OK;
+    /* 与 OAM config.reload / *.reload 共用递归管理锁互斥，防止 SIGHUP worker 与
+     * 多个命令 worker 并发换表（本函数在 wpool worker 执行，不阻塞 reactor/ticker） */
+    obs_control_admin_lock();
     int rc = cfg_reload_file(g_ctx->cfg, g_cfgpath, &bad);
+    if (rc == NSBC_OK) {
+        sig_reload_tls_certs(g_ctx);
+        sync_rc = cfg_sync_after_reload();
+    }
+    obs_control_admin_unlock();
     if (rc == NSBC_OK) {
         log_audit("system", "config-reload", "SIGHUP reload success");
         llog(LOG_NOTICE, "core", "config reloaded: %s (async, reactor unblocked)", g_cfgpath);
-        sig_reload_tls_certs(g_ctx);
-        int sync_rc = cfg_sync_after_reload();
         if (sync_rc != NSBC_OK) {
             llog(LOG_WARN, "core", "reload: DB sync failed (web not ready?)");
         } else {
@@ -308,11 +323,15 @@ static void on_signal(int fd, uint32_t ev, void *arg)
     (void)fd;
     (void)ev;
     (void)arg;
-    unsigned char b[16];
-    int n = read(nsbcd_signal_fd(), b, sizeof(b));  /* 先手动读，避免 nsbcd_signal_ack 把 pipe 空了再 reload 检查 */
-    (void)n;
-    if (nsbcd_signal_reload_pending()) {
-        nsbcd_signal_reload_clear();
+    unsigned char b[64];
+    ssize_t n;
+    /* 先排空管道至 EAGAIN，再原子 exchange 取走并清零 reload 标志：
+     * 此后新到的 SIGHUP 要么被本次 exchange 合并（配置在本次 reload 之后才读取），
+     * 要么留在 g_reload=1 且管道有新字节触发下一次唤醒，绝不丢 reload。 */
+    do {
+        n = read(nsbcd_signal_fd(), b, sizeof(b));
+    } while (n == (ssize_t)sizeof(b));
+    if (nsbcd_signal_take_reload()) {
         /* ★ P1-24 FIX + 串行去重：已有 reload 在途时仅标记 pending，避免并发重入静态 g_reload_job */
         if (__atomic_exchange_n(&g_reload_inflight, 1, __ATOMIC_ACQ_REL) != 0) {
             __atomic_store_n(&g_reload_pending, 1, __ATOMIC_RELEASE);
@@ -630,7 +649,11 @@ int main(int argc, char **argv)
         cfg_resolve_path(cfg, sp, logpath, sizeof(logpath));
     if (cfg_get_str(cfg, "log.audit_path", &sp, NULL) == NSBC_OK && sp && *sp)
         cfg_resolve_path(cfg, sp, auditpath, sizeof(auditpath));
-    if (log_init(logpath, (log_level_t)lv, 512) != NSBC_OK) {
+    long ring_slots = 512;
+    cfg_get_int(cfg, "log.ring_slots", &ring_slots, NULL);
+    if (ring_slots < 128 || ring_slots > 8192 || (ring_slots & (ring_slots - 1)) != 0)
+        ring_slots = 512;
+    if (log_init(logpath, (log_level_t)lv, (uint32_t)ring_slots) != NSBC_OK) {
         fprintf(stderr, "log reopen failed: %s\n", logpath);
         return 1;
     }
@@ -985,9 +1008,11 @@ int main(int argc, char **argv)
      *   2. reactor_stop + drain[0] —— drain reactor[0]
      *   3. modmgr_stop_all         —— rtp_relay_stop 通过 reactor_call 安全触达
      *                                仍存活的 reactor[1..n-1]
-     *   4. drain active calls      —— 等待活跃呼叫结束
-     *   5. reactor_mgr_join       —— 线程 drain 后退出（不自 destroy）
-     *   6. reactor_mgr_destroy     —— 此刻才 destroy 所有 reactors[0..n-1]
+     *   4. drain active calls      —— 等待活跃呼叫结束（期间 ticker 继续跑时间轮兜底超时）
+     *   5. ticker_stop             —— drain 结束后、释放模块/slab 前先停 ticker，
+     *                                保证 tw_advance/rcu_advance/billing_tick 不再并发
+     *   6. reactor_mgr_join       —— 线程 drain 后退出（不自 destroy）
+     *   7. reactor_mgr_destroy     —— 此刻才 destroy 所有 reactors[0..n-1]
      */
     if (ctx.mgr) reactor_mgr_stop_all(ctx.mgr);
     reactor_stop(ctx.re);
@@ -1005,6 +1030,10 @@ int main(int argc, char **argv)
         llog(LOG_WARN, "core", "drain timeout, %ld calls still active",
              (long)sat_read(ctx.active_calls));
     log_audit("system", "shutdown-complete", "drain finished");
+
+    /* drain 结束后立即停 ticker：之后 modmgr_fini_all / tw_fini / wpool_destroy /
+     * mem_rcu_destroy 期间绝不再有时间轮回调、RCU advance 或 worker resize 并发执行。 */
+    ticker_stop(&tick);
 
     /* P3: 现在再 join reactor[1..n-1] 线程——此时没有 rtp_relay_stop 会触达它们 */
     if (ctx.mgr) reactor_mgr_join(ctx.mgr);
@@ -1024,7 +1053,6 @@ int main(int argc, char **argv)
         stub_mods_reload_fini();
     }
     nsbc_srtp_global_shutdown();
-    ticker_stop(&tick);
     tw_fini(ctx.tw);
     free(ctx.tw);
     wpool_destroy(ctx.wpool);
@@ -1046,6 +1074,7 @@ int main(int argc, char **argv)
 
 shutdown_failed:
     log_audit("system", "boot-failed", "rc=%d", rc);
+    ticker_stop(&tick); /* 先停 ticker，再清理模块内存，防 tw_advance 并发触达已释放节点 */
     modmgr_stop_all(mm, &ctx); /* 已 STARTED 的模块先摘流量 */
     modmgr_fini_all(mm, &ctx);
     /* route_table 所有权统一在 main.c：destroy 当前代 ctx.rt + drain reload 链残留 */
@@ -1058,7 +1087,6 @@ shutdown_failed:
         stub_mods_reload_fini();
     }
     nsbc_srtp_global_shutdown();
-    ticker_stop(&tick);
     tw_fini(ctx.tw);
     free(ctx.tw);
     wpool_destroy(ctx.wpool);

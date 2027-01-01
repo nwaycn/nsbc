@@ -47,13 +47,18 @@
  * Part A: app_registry 骨架
  * ================================================================*/
 
+/* 固定槽位条目：槽位地址永不因删除而 swap 移动，槽位仅在 refcnt==0 时回收复用，
+ * 因此 refcnt 始终绑定同一 app 条目对象，与表内位置/下标变化彻底解耦。 */
+typedef struct app_entry {
+    app_desc_t desc;
+    int refcnt;
+    int unloading;
+    int used;
+} app_entry_t;
+
 struct app_reg {
-    app_desc_t apps[APP_MAX];
-    int n;
+    app_entry_t entries[APP_MAX];
     pthread_mutex_t lock;
-    /* Phase 1 SAFE1: 安全卸载并行字段（每个 app slot 一条）*/
-    volatile int refcnt[APP_MAX];
-    volatile int unloading[APP_MAX];
 };
 
 int app_reg_create(app_reg_t **out)
@@ -69,58 +74,117 @@ int app_reg_create(app_reg_t **out)
 void app_reg_destroy(app_reg_t *r)
 {
     if (!r) return;
+    /* 拒绝新调用并有界等待在飞执行退出，避免销毁时线程仍在 fn 内运行 */
+    pthread_mutex_lock(&r->lock);
+    for (int i = 0; i < APP_MAX; ++i)
+        if (r->entries[i].used)
+            __atomic_store_n(&r->entries[i].unloading, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&r->lock);
+
+    uint64_t deadline = nsbc_now_ms() + 1000;
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < APP_MAX; ++i) {
+            if (r->entries[i].used &&
+                __atomic_load_n(&r->entries[i].refcnt, __ATOMIC_ACQUIRE) > 0) {
+                busy = 1;
+                break;
+            }
+        }
+        if (!busy || nsbc_now_ms() >= deadline)
+            break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+
     pthread_mutex_destroy(&r->lock);
     free(r);
 }
 
-static app_desc_t *app_find(app_reg_t *r, const char *name)
+/* 调用方持 r->lock */
+static int app_find_slot_locked(app_reg_t *r, const char *name)
 {
-    for (int i = 0; i < r->n; ++i)
-        if (strcmp(r->apps[i].name, name) == 0)
-            return &r->apps[i];
-    return NULL;
+    for (int i = 0; i < APP_MAX; ++i) {
+        if (r->entries[i].used && r->entries[i].desc.name[0] &&
+            strcmp(r->entries[i].desc.name, name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* 调用方持 r->lock：回收已无引用的退休墓碑槽位，返回可用空槽下标（无则 -1） */
+static int app_alloc_slot_locked(app_reg_t *r)
+{
+    int free_idx = -1;
+    for (int i = 0; i < APP_MAX; ++i) {
+        if (!r->entries[i].used) {
+            if (free_idx < 0) free_idx = i;
+            continue;
+        }
+        if (!r->entries[i].desc.name[0] &&
+            __atomic_load_n(&r->entries[i].refcnt, __ATOMIC_ACQUIRE) == 0) {
+            r->entries[i].used = 0;
+            __atomic_store_n(&r->entries[i].unloading, 0, __ATOMIC_RELEASE);
+            if (free_idx < 0) free_idx = i;
+        }
+    }
+    return free_idx;
 }
 
 int app_register(app_reg_t *r, const app_desc_t *d)
 {
     if (!r || !d || d->name[0] == '\0' || !d->fn) return NSBC_INVAL;
+    if (strnlen(d->name, APP_NAME_MAX) >= APP_NAME_MAX) return NSBC_INVAL;
+    app_desc_t copy = *d;
+    copy.name[APP_NAME_MAX - 1] = '\0';
+    copy.help[APP_HELP_MAX - 1] = '\0';
+
     pthread_mutex_lock(&r->lock);
-    app_desc_t *slot = app_find(r, d->name);
-    if (slot) {
-        *slot = *d;
-        /* Phase 1 SAFE1: 覆盖注册时重置卸载标记 —— 假设覆盖场景无并发执行中 */
-        int idx = (int)(slot - r->apps);
-        __atomic_store_n(&r->refcnt[idx], 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&r->unloading[idx], 0, __ATOMIC_RELAXED);
+    int idx = app_find_slot_locked(r, d->name);
+    if (idx >= 0) {
+        app_entry_t *e = &r->entries[idx];
+        if (__atomic_load_n(&e->refcnt, __ATOMIC_ACQUIRE) == 0) {
+            /* 无在途执行且槽位不移动：直接原位覆盖安全 */
+            e->desc = copy;
+            __atomic_store_n(&e->unloading, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&r->lock);
+            return NSBC_OK;
+        }
+        /* 旧 fn 仍在执行：绝不重置其 refcnt。将旧槽转为退休墓碑（摘除名字查找），
+         * 新 app 放入新槽位；旧槽等 refcnt 自然归零后由后续注册回收。 */
+        int slot = app_alloc_slot_locked(r);
+        if (slot < 0) {
+            pthread_mutex_unlock(&r->lock);
+            return NSBC_NOSPC;
+        }
+        e->desc.name[0] = '\0';
+        __atomic_store_n(&e->unloading, 1, __ATOMIC_RELEASE);
+        r->entries[slot].desc = copy;
+        r->entries[slot].used = 1;
+        __atomic_store_n(&r->entries[slot].refcnt, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->entries[slot].unloading, 0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&r->lock);
         return NSBC_OK;
     }
-    if (r->n >= APP_MAX) {
+
+    int slot = app_alloc_slot_locked(r);
+    if (slot < 0) {
         pthread_mutex_unlock(&r->lock);
         return NSBC_NOSPC;
     }
-    r->apps[r->n] = *d;
-    /* Phase 1 SAFE1: 首次注册初始化并行字段 */
-    __atomic_store_n(&r->refcnt[r->n], 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&r->unloading[r->n], 0, __ATOMIC_RELAXED);
-    ++r->n;
+    r->entries[slot].desc = copy;
+    r->entries[slot].used = 1;
+    __atomic_store_n(&r->entries[slot].refcnt, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->entries[slot].unloading, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&r->lock);
     return NSBC_OK;
 }
 
-/* Phase 1 SAFE1: 前向声明 —— app_unregister 需要调用 */
-int app_registry_unload_wait(app_reg_t *r, const char *name, int timeout_ms);
-
 int app_unregister(app_reg_t *r, const char *name)
 {
     if (!r || !name) return NSBC_INVAL;
-    /* Phase 1 SAFE1: 复用 unload_wait 的自旋 wait 逻辑（5s 默认超时）*/
-    int rc = app_registry_unload_wait(r, name, 5000);
-    if (rc == NSBC_BUSY)
-        return NSBC_BUSY;  /* unload 超时：仍有 in-flight 执行 */
-    if (rc != NSBC_OK)
-        return rc;
-    return NSBC_OK;
+    /* 复用 unload_wait 等待逻辑（5s 默认超时，超时会回滚 unloading=0） */
+    return app_registry_unload_wait(r, name, 5000);
 }
 
 int app_execute(app_reg_t *r, const char *name, app_ctx_t *c,
@@ -128,32 +192,24 @@ int app_execute(app_reg_t *r, const char *name, app_ctx_t *c,
 {
     if (!r || !name || !c) return NSBC_INVAL;
     pthread_mutex_lock(&r->lock);
-    int idx = -1;
-    for (int i = 0; i < r->n; ++i) {
-        if (strcmp(r->apps[i].name, name) == 0) {
-            idx = i;
-            break;
-        }
-    }
+    int idx = app_find_slot_locked(r, name);
     if (idx < 0) {
         pthread_mutex_unlock(&r->lock);
         return NSBC_NOENT;
     }
-    /* Phase 1 SAFE1: 检查卸载标记 —— unloading 中的 app 拒绝新调用 */
-    if (__atomic_load_n(&r->unloading[idx], __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&r->entries[idx].unloading, __ATOMIC_ACQUIRE)) {
         pthread_mutex_unlock(&r->lock);
         return NSBC_BUSY;
     }
-    app_fn_t fn = r->apps[idx].fn;
-    void *ud = r->apps[idx].ud;
-    /* Phase 1 SAFE1: 锁内先递增 refcnt —— 保证卸载等待能看到这次执行 */
-    __atomic_fetch_add(&r->refcnt[idx], 1, __ATOMIC_ACQ_REL);
+    app_fn_t fn = r->entries[idx].desc.fn;
+    void *ud = r->entries[idx].desc.ud;
+    /* 槽位固定且 refcnt>0 期间绝不复用：解锁执行 fn 后仍对同一槽位递减 */
+    __atomic_add_fetch(&r->entries[idx].refcnt, 1, __ATOMIC_ACQ_REL);
     pthread_mutex_unlock(&r->lock);
 
     app_rc_t rc = fn(c, data ? data : "", ud);
 
-    /* Phase 1 SAFE1: 执行完递减 refcnt */
-    __atomic_fetch_sub(&r->refcnt[idx], 1, __ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&r->entries[idx].refcnt, 1, __ATOMIC_ACQ_REL);
     if (rc_out) *rc_out = rc;
     return NSBC_OK;
 }
@@ -162,111 +218,114 @@ int app_help(app_reg_t *r, const char *prefix,
              int (*io_printf)(void *, const char *, ...), void *ud)
 {
     if (!r || !io_printf) return NSBC_INVAL;
+    app_desc_t *tmp = (app_desc_t *)malloc(sizeof(*tmp) * APP_MAX);
+    if (!tmp) return NSBC_NOMEM;
     int n = 0;
-    for (int i = 0; i < r->n; ++i) {
-        if (prefix && prefix[0] &&
-            strncmp(r->apps[i].name, prefix, strlen(prefix)) != 0)
+    pthread_mutex_lock(&r->lock);
+    for (int i = 0; i < APP_MAX; ++i) {
+        if (!r->entries[i].used || !r->entries[i].desc.name[0])
             continue;
-        io_printf(ud, "%-24s %s\n", r->apps[i].name, r->apps[i].help);
-        ++n;
+        if (prefix && prefix[0] &&
+            strncmp(r->entries[i].desc.name, prefix, strlen(prefix)) != 0)
+            continue;
+        tmp[n++] = r->entries[i].desc;
     }
+    pthread_mutex_unlock(&r->lock);
+
+    for (int i = 0; i < n; ++i)
+        io_printf(ud, "%-24s %s\n", tmp[i].name, tmp[i].help);
+    free(tmp);
     return n;
 }
 
 int app_count(app_reg_t *r)
 {
-    return r ? r->n : 0;
+    if (!r) return 0;
+    int n = 0;
+    pthread_mutex_lock(&r->lock);
+    for (int i = 0; i < APP_MAX; ++i)
+        if (r->entries[i].used && r->entries[i].desc.name[0]) ++n;
+    pthread_mutex_unlock(&r->lock);
+    return n;
 }
 
 /* Phase 1 SAFE1: app_registry_find_inc —— 卸载安全 find + refcnt++
- * 给需要长持有 app 指针的场景用（如 reload 期间保持旧表）。
- * 返回 slot 索引（-1 表示未找到或正在 unloading）；
- * 调用方用完必须调 app_registry_dec。 */
+ * 返回稳定槽位索引（-1 表示未找到或正在 unloading），调用方用完调 app_registry_dec。 */
 int app_registry_find_inc(app_reg_t *r, const char *name, int *out_slot)
 {
     if (!r || !name || !out_slot) return -1;
     pthread_mutex_lock(&r->lock);
-    for (int i = 0; i < r->n; ++i) {
-        if (strcmp(r->apps[i].name, name) == 0) {
-            if (__atomic_load_n(&r->unloading[i], __ATOMIC_ACQUIRE)) {
-                pthread_mutex_unlock(&r->lock);
-                return -1;
-            }
-            __atomic_fetch_add(&r->refcnt[i], 1, __ATOMIC_ACQ_REL);
-            *out_slot = i;
-            pthread_mutex_unlock(&r->lock);
-            return i;
-        }
+    int idx = app_find_slot_locked(r, name);
+    if (idx < 0 ||
+        __atomic_load_n(&r->entries[idx].unloading, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&r->lock);
+        return -1;
     }
+    __atomic_add_fetch(&r->entries[idx].refcnt, 1, __ATOMIC_ACQ_REL);
+    *out_slot = idx;
     pthread_mutex_unlock(&r->lock);
-    return -1;
+    return idx;
 }
 
-/* Phase 1 SAFE1: app_registry_dec —— 配对 find_inc 使用 */
+/* Phase 1 SAFE1: app_registry_dec —— 配对 find_inc 使用（槽位在 refcnt>0 期间不复用） */
 void app_registry_dec(app_reg_t *r, int slot)
 {
     if (!r || slot < 0 || slot >= APP_MAX) return;
-    __atomic_fetch_sub(&r->refcnt[slot], 1, __ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&r->entries[slot].refcnt, 1, __ATOMIC_ACQ_REL);
 }
 
-/* Phase 1 SAFE1: app_registry_unload_wait —— 置 unloading=true → 自旋 wait refcnt→0 → swap 删除
- * 注意 swap 删除 apps[i] ↔ apps[n-1] 时，refcnt/unloading 也跟着一起 swap，
- * 保证 index 始终对应同一 app。 */
+/* Phase 1 SAFE1: app_registry_unload_wait —— 置 unloading=true → 等待 refcnt→0 → 摘槽删除。
+ * 超时时必须回滚 unloading=0（按稳定槽位指针，绝不错改其它 app），避免永久拒绝新呼叫。 */
 int app_registry_unload_wait(app_reg_t *r, const char *name, int timeout_ms)
 {
     if (!r || !name) return NSBC_INVAL;
 
-    /* 1. 持锁找 app，置 unloading */
+    int deadline_ms = timeout_ms > 0 ? timeout_ms : 5000;
+    uint64_t start_ms = nsbc_now_ms();
+
     pthread_mutex_lock(&r->lock);
-    int idx = -1;
-    for (int i = 0; i < r->n; ++i) {
-        if (strcmp(r->apps[i].name, name) == 0) {
-            idx = i;
-            break;
-        }
-    }
+    int idx = app_find_slot_locked(r, name);
     if (idx < 0) {
         pthread_mutex_unlock(&r->lock);
         return NSBC_NOENT;
     }
-    __atomic_store_n(&r->unloading[idx], 1, __ATOMIC_RELEASE);
+    app_entry_t *target = &r->entries[idx];   /* 固定槽位地址，全程稳定 */
+    app_fn_t orig_fn = target->desc.fn;
+    __atomic_store_n(&target->unloading, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&r->lock);
 
-    /* 2. 自旋等待 refcnt→0 */
-    int spins = 0;
-    int deadline = timeout_ms > 0 ? timeout_ms : 5000;
-    while (__atomic_load_n(&r->refcnt[idx], __ATOMIC_ACQUIRE) > 0) {
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000 * 1000 };
-        nanosleep(&ts, NULL);
-        if (++spins >= deadline) {
-            llog(LOG_ERR, "app", "unload timeout '%s' refcnt=%d — fail-safe leak",
-                 name, __atomic_load_n(&r->refcnt[idx], __ATOMIC_ACQUIRE));
+    while (__atomic_load_n(&target->refcnt, __ATOMIC_ACQUIRE) > 0) {
+        if (nsbc_now_ms() - start_ms >= (uint64_t)deadline_ms) {
+            int rcnt;
+            pthread_mutex_lock(&r->lock);
+            rcnt = __atomic_load_n(&target->refcnt, __ATOMIC_ACQUIRE);
+            /* 仅回滚仍是同一代 app 且仍处于卸载中的槽位，防误伤并发覆盖注册 */
+            if (target->used &&
+                __atomic_load_n(&target->unloading, __ATOMIC_ACQUIRE) &&
+                target->desc.name[0] &&
+                strcmp(target->desc.name, name) == 0 &&
+                target->desc.fn == orig_fn) {
+                __atomic_store_n(&target->unloading, 0, __ATOMIC_RELEASE);
+            }
+            pthread_mutex_unlock(&r->lock);
+            llog(LOG_WARN, "app", "unload timeout '%s' refcnt=%d — rollback unloading=0",
+                 name, rcnt);
             return NSBC_BUSY;
         }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000 * 1000 };
+        nanosleep(&ts, NULL);
     }
 
-    /* 3. 持锁重新按 name 定位（swap 可能改变 index），然后 swap 删除 */
     pthread_mutex_lock(&r->lock);
-    idx = -1;
-    for (int i = 0; i < r->n; ++i) {
-        if (strcmp(r->apps[i].name, name) == 0) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx >= 0) {
-        int last = r->n - 1;
-        if (idx != last) {
-            r->apps[idx] = r->apps[last];
-            /* Phase 1 SAFE1: swap 并行字段，保证 index→app 身份一致 */
-            int tmp_refcnt = r->refcnt[idx];
-            int tmp_unld   = r->unloading[idx];
-            r->refcnt[idx]   = r->refcnt[last];
-            r->unloading[idx] = r->unloading[last];
-            r->refcnt[last]   = tmp_refcnt;
-            r->unloading[last] = tmp_unld;
-        }
-        --r->n;
+    /* refcnt 已归零且槽位仍处卸载态（含被覆盖转为墓碑的情况）→ 安全回收槽位 */
+    if (target->used &&
+        __atomic_load_n(&target->unloading, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&target->refcnt, __ATOMIC_ACQUIRE) == 0) {
+        target->used = 0;
+        target->desc.name[0] = '\0';
+        target->desc.fn = NULL;
+        target->desc.ud = NULL;
+        __atomic_store_n(&target->unloading, 0, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&r->lock);
     return NSBC_OK;
@@ -369,6 +428,7 @@ app_rc_t dp_execute_app_chain(app_reg_t *reg, app_ctx_t *ctx,
 static int cv_call_alive(const app_ctx_t *c)
 {
     if (!c || !c->call_key) return 0;
+    if (!b2b_call_is_alive(c->call_key)) return 0;
     /* call_key 是不透明 b2b_call_t*——我们调 b2b_leg_state 验证：
      * 已终止 leg 返回 LEG_TERMINATED/LEG_TERMINATING */
     leg_state_t la = b2b_leg_state((b2b_call_t *)c->call_key, 0);
@@ -638,11 +698,12 @@ static app_rc_t app_read(app_ctx_t *c, const char *data, void *ud)
 
 typedef struct {
     int         in_use;
-    void       *call_key;          /* b2b_call_t* */
+    void       *call_key;          /* b2b_call_t*（表内持有 1 份 b2b_call_ref） */
     ivr_sess_t *sess;
     uint64_t    relay_deadline;    /* 等 relay 的截止时刻 */
     int         begun;             /* 已进入口节点（提示音已开始/已 arm） */
     int         was_playing;       /* 上一 tick 是否在放音（1→0 = 提示音播完） */
+    int         in_begin;          /* ivr_session_begin 正在锁外执行，期间暂停处理该会话 DTMF */
 } ivr_glue_t;
 
 static ivr_glue_t      g_ivr_glue[IVR_GLUE_MAX];
@@ -666,12 +727,14 @@ static void ivr_glue_ensure_lock(void)
     pthread_once(&g_ivr_glue_once, ivr_glue_lock_init);
 }
 
-/* 从活跃表摘除并返回会话（调用方持锁） */
-static ivr_sess_t *ivr_glue_take_locked(void *call_key)
+/* 从活跃表摘除并返回会话（调用方持锁）。
+ * out_cref 接收表内原持有的 1 份 call 引用所有权，调用方须在解锁后 b2b_call_put。 */
+static ivr_sess_t *ivr_glue_take_locked(void *call_key, b2b_call_t **out_cref)
 {
     for (int i = 0; i < IVR_GLUE_MAX; ++i) {
         if (g_ivr_glue[i].in_use && g_ivr_glue[i].call_key == call_key) {
             ivr_sess_t *s = g_ivr_glue[i].sess;
+            if (out_cref) *out_cref = (b2b_call_t *)g_ivr_glue[i].call_key;
             memset(&g_ivr_glue[i], 0, sizeof(g_ivr_glue[i]));
             return s;
         }
@@ -1249,7 +1312,10 @@ static void ivr_http_poll(void)
                     keep = 1;
                     ivr_glue_finish(c, s, &act);
                 } else if (r == 0) {
-                    keep = ivr_glue_reattach(c, s);   /* 进菜单：继续收键 */
+                    /* 进菜单：reattach 成功由表接管引用；失败内部已 end 该引用，
+                     * 两种结果本函数都不再重复释放，避免失败路径 double session_end。 */
+                    (void)ivr_glue_reattach(c, s);
+                    keep = 1;
                 } else {
                     llog(LOG_WARN, "ivr", "http result: state error → 挂机");
                     (void)ivr_ops_hangup(NULL, c);
@@ -1271,7 +1337,7 @@ static void ivr_http_poll(void)
     }
 }
 
-/* 把会话挂回活跃表（调用方持锁） */
+/* 把会话挂回活跃表（调用方持锁，表取得会话的 1 份引用所有权 + 1 份 call 引用） */
 static int ivr_glue_attach_locked(void *call_key, ivr_sess_t *s,
                                   int begun, int was_playing)
 {
@@ -1282,7 +1348,9 @@ static int ivr_glue_attach_locked(void *call_key, ivr_sess_t *s,
             g_ivr_glue[i].sess           = s;
             g_ivr_glue[i].begun          = begun;
             g_ivr_glue[i].was_playing    = was_playing;
+            g_ivr_glue[i].in_begin       = 0;
             g_ivr_glue[i].relay_deadline = nsbc_now_ms() + IVR_RELAY_WAIT_MS;
+            b2b_call_ref((b2b_call_t *)call_key);
             return 1;
         }
     }
@@ -1290,18 +1358,25 @@ static int ivr_glue_attach_locked(void *call_key, ivr_sess_t *s,
 }
 
 /* 把会话重新挂回活跃表（异步 HTTP 查询后进入菜单节点）。
- * 返回 1=已挂回（调用方负责释放任务的临时引用）；0=表满已挂机并释放会话。 */
+ * 无论返回 1 或 0 均消费调用方传入的 1 份会话引用（1=转交表持有；0=内部已 end 释放）。 */
 static int ivr_glue_reattach(void *call_key, ivr_sess_t *s)
 {
     b2b_call_t *c = (b2b_call_t *)call_key;
+    /* pb_status 取 pb 锁，放到 glue 锁外调用 */
+    int playing = pb_status(call_key, NULL, NULL) ? 1 : 0;
     pthread_mutex_lock(&g_ivr_glue_lock);
-    if (c && c->ivr_sess != s) c->ivr_sess = s;
-    int ok = ivr_glue_attach_locked(call_key, s, /*begun=*/1,
-                                    pb_status(call_key, NULL, NULL) ? 1 : 0);
+    int dead = c ? __atomic_load_n(&c->dead, __ATOMIC_ACQUIRE) : 1;
+    int ok = 0;
+    if (!dead && ivr_glue_attach_locked(call_key, s, /*begun=*/1, playing)) {
+        c->ivr_sess = s;
+        ok = 1;
+    }
     pthread_mutex_unlock(&g_ivr_glue_lock);
     if (!ok) {
-        llog(LOG_WARN, "ivr", "reattach failed (table full) call=%p → 挂机", call_key);
-        (void)ivr_ops_hangup(NULL, call_key);
+        if (!dead) {
+            llog(LOG_WARN, "ivr", "reattach failed (table full) call=%p → 挂机", call_key);
+            (void)ivr_ops_hangup(NULL, call_key);
+        }
         ivr_session_end(s);
         return 0;
     }
@@ -1310,15 +1385,24 @@ static int ivr_glue_reattach(void *call_key, ivr_sess_t *s)
 
 /* 终态动作执行 + 会话回收。
  * PLAY 终态例外：提示音还在放，会话保留到 sweep 检测播完 → 输出 HANGUP。
- * 转接失败例外：按节点配置放失败提示音 / 跳回菜单，会话保留。 */
+ * 转接失败例外：按节点配置放失败提示音 / 跳回菜单，会话保留。
+ * 调用方须保证 call_key 在执行期间有引用保活（cref 或 b2b_find_callid）。 */
 static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
                             const ivr_action_t *act)
 {
     b2b_call_t *c = (b2b_call_t *)call_key;
     if (!s) return;
-    /* 先摘 call->ivr_sess：转接/挂机动作可能同步销毁呼叫（b2b_terminate
-     * → call_destroy），动作返回后再解引用 call 就是 UAF。 */
+    if (!act) { ivr_session_end(s); return; }
+    /* 先摘 call->ivr_sess（持锁与 cleanup/on_dtmf 一致）：转接/挂机动作可能同步销毁呼叫 */
+    pthread_mutex_lock(&g_ivr_glue_lock);
     if (c && c->ivr_sess == s) c->ivr_sess = NULL;
+    pthread_mutex_unlock(&g_ivr_glue_lock);
+
+    /* 呼叫已销毁/挂断中：不再发 REFER/BYE/放音/HTTP，只消费传入的 1 份会话引用 */
+    if (!c || __atomic_load_n(&c->dead, __ATOMIC_ACQUIRE) || !b2b_call_is_alive(c)) {
+        ivr_session_end(s);
+        return;
+    }
 
     /* 收号后的 HTTP 查询：入队给 worker，sweep 收到结果后再转接/挂断/进菜单。
      * 绝不能在这里同步调 HTTP —— 本函数跑在 media_bridge 收包路径上。
@@ -1332,10 +1416,15 @@ static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
     int rc = ivr_exec_action(s, act);
     if (rc == NSBC_OK && act->act == IVR_ACT_PLAY) {
         /* 放音中：挂回活跃表，播完由 ivr_on_prompt_end 输出 HANGUP */
+        int attached = 0;
         pthread_mutex_lock(&g_ivr_glue_lock);
-        if (c && c->ivr_sess != s) c->ivr_sess = s;
-        (void)ivr_glue_attach_locked(call_key, s, /*begun=*/1, /*was_playing=*/1);
+        if (!__atomic_load_n(&c->dead, __ATOMIC_ACQUIRE) &&
+            ivr_glue_attach_locked(call_key, s, /*begun=*/1, /*was_playing=*/1)) {
+            c->ivr_sess = s;
+            attached = 1;
+        }
         pthread_mutex_unlock(&g_ivr_glue_lock);
+        if (!attached) ivr_session_end(s);   /* 未挂回表：释放本次会话引用防泄漏 */
         return;
     }
     if (rc != NSBC_OK && act->act == IVR_ACT_TRANSFER) {
@@ -1343,19 +1432,20 @@ static void ivr_glue_finish(void *call_key, ivr_sess_t *s,
          * 注：REFER 已发出后的异步拒绝由 b2b 内部回退看门狗处理，这里收不到。 */
         ivr_action_t fail;
         memset(&fail, 0, sizeof(fail));
-        int fr = ivr_on_transfer_fail(s, &fail);
+        int fr = __atomic_load_n(&c->dead, __ATOMIC_ACQUIRE) ? -1 : ivr_on_transfer_fail(s, &fail);
         llog(LOG_WARN, "ivr",
              "transfer '%s' rc=%d → fail ret=%d act=%d arg=%s call=%p",
              act->arg, rc, fr, (int)fail.act, fail.arg, call_key);
         if (fr == 0) {
-            if (ivr_glue_reattach(call_key, s)) return;
-            return;   /* 表满：reattach 已挂机并释放会话 */
+            (void)ivr_glue_reattach(call_key, s);   /* 无论成败 reattach 均已消费表引用 */
+            return;
         }
-        if (fr == 1) (void)ivr_exec_action(s, &fail);
+        if (fr == 1 && !__atomic_load_n(&c->dead, __ATOMIC_ACQUIRE))
+            (void)ivr_exec_action(s, &fail);
         ivr_session_end(s);
         return;
     }
-    if (rc != NSBC_OK) {
+    if (rc != NSBC_OK && !__atomic_load_n(&c->dead, __ATOMIC_ACQUIRE)) {
         llog(LOG_WARN, "ivr", "action act=%d arg=%s rc=%d → 挂机兜底",
              (int)act->act, act->arg, rc);
         (void)ivr_ops_hangup(NULL, call_key);
@@ -1399,52 +1489,57 @@ static void ivr_glue_start_sweep(void)
  * 既不播提示音也不触发超时，主叫只会听到静音直到自己挂断）。 */
 static int ivr_glue_register(void *call_key, ivr_sess_t *s)
 {
+    b2b_call_t *c = (b2b_call_t *)call_key;
     ivr_glue_ensure_lock();
     pthread_mutex_lock(&g_ivr_glue_lock);
-    for (int i = 0; i < IVR_GLUE_MAX; ++i) {
-        if (!g_ivr_glue[i].in_use) {
-            g_ivr_glue[i].in_use         = 1;
-            g_ivr_glue[i].call_key       = call_key;
-            g_ivr_glue[i].sess           = s;
-            g_ivr_glue[i].begun          = 0;
-            g_ivr_glue[i].was_playing    = 0;
-            g_ivr_glue[i].relay_deadline = nsbc_now_ms() + IVR_RELAY_WAIT_MS;
-            pthread_mutex_unlock(&g_ivr_glue_lock);
-            return 1;
-        }
+    int ok = 0;
+    if (c && !__atomic_load_n(&c->dead, __ATOMIC_ACQUIRE)) {
+        ok = ivr_glue_attach_locked(call_key, s, 0, 0);
+        if (ok)
+            c->ivr_sess = s;   /* 入表与发布 ivr_sess 同锁原子完成 */
     }
     pthread_mutex_unlock(&g_ivr_glue_lock);
-    llog(LOG_WARN, "ivr", "glue table full (%d) call=%p", IVR_GLUE_MAX, call_key);
-    return 0;
+    if (!ok)
+        llog(LOG_WARN, "ivr", "glue table full or call dead (%d) call=%p", IVR_GLUE_MAX, call_key);
+    return ok;
 }
 
 /* 从活跃表摘除 + 清 call->ivr_sess + 临时引用（调用方持锁）。
  * 摘表后所有权交给执行方：cleanup 再进来时既找不到表项也找不到 call 指针，
  * 不会并发释放；临时引用保证执行期间 sessions 存活。 */
-static ivr_sess_t *ivr_glue_detach_locked(void *call_key)
+static ivr_sess_t *ivr_glue_detach_locked(void *call_key, b2b_call_t **out_cref)
 {
-    ivr_sess_t *s = ivr_glue_take_locked(call_key);
-    if (!s) return NULL;
+    b2b_call_t *cref = NULL;
+    ivr_sess_t *s = ivr_glue_take_locked(call_key, &cref);
+    if (!s) {
+        if (out_cref) *out_cref = NULL;
+        return NULL;
+    }
     b2b_call_t *c = (b2b_call_t *)call_key;
-    if (c && c->ivr_sess == s) c->ivr_sess = NULL;
+    if (c->ivr_sess == s) c->ivr_sess = NULL;
     ivr_session_ref(s);
+    if (out_cref) *out_cref = cref;
     return s;
 }
 
 /* 200ms sweep：relay 就绪启动 → 提示音结束检测 → 收号超时
  * ★ 状态推进持锁，动作执行在锁外：b2b_terminate / b2b_refer_to_ua 会取 call 锁，
  *   而 call_destroy（已持 call 锁）回调 ivr_glue_call_cleanup 要取 glue 锁，
- *   持 glue 锁执行动作会锁序反转死锁。 */
+ *   持 glue 锁执行动作会锁序反转死锁；ops.play / pb_status 等也一律放锁外。 */
 typedef struct {
     void        *call_key;
     ivr_sess_t  *sess;
+    b2b_call_t  *cref;          /* 本项独占 1 份 call 引用，处理完 b2b_call_put */
     ivr_action_t act;
+    int          do_begin;      /* 1=锁外执行 ivr_session_begin（会话留表） */
 } ivr_pend_t;
 
 static void ivr_glue_tick(uint64_t now_ms)
 {
     nsbc_ctx_t *ctx = nsbc_get_ctx();
     ivr_pend_t pend[8];
+    b2b_call_t *drop_c[IVR_GLUE_MAX];
+    int ndrop = 0;
     int npend = 0;
 
     /* 先收割上一轮异步 HTTP 查询结果（转接/挂断） */
@@ -1454,14 +1549,21 @@ static void ivr_glue_tick(uint64_t now_ms)
     pthread_mutex_lock(&g_ivr_glue_lock);
     for (int i = 0; i < IVR_GLUE_MAX && npend < (int)(sizeof(pend)/sizeof(pend[0])); ++i) {
         if (!g_ivr_glue[i].in_use) continue;
+        if (g_ivr_glue[i].in_begin) continue;   /* 锁外 begin 进行中 */
         void       *ck = g_ivr_glue[i].call_key;
         ivr_sess_t *s  = g_ivr_glue[i].sess;
         b2b_call_t *c  = (b2b_call_t *)ck;
-        if (!s || !c) { memset(&g_ivr_glue[i], 0, sizeof(g_ivr_glue[i])); continue; }
+        if (!s || !c) {
+            if (c && ndrop < IVR_GLUE_MAX) drop_c[ndrop++] = c; /* 归还表内 call ref */
+            memset(&g_ivr_glue[i], 0, sizeof(g_ivr_glue[i]));
+            continue;
+        }
 
         /* 呼叫已结束：call_destroy 会调 ivr_glue_call_cleanup 回收，这里不碰 */
         leg_state_t la = b2b_leg_state(c, 0);
-        if (la == LEG_TERMINATED || la == LEG_TERMINATING) continue;
+        if (la == LEG_TERMINATED || la == LEG_TERMINATING ||
+            __atomic_load_n(&c->dead, __ATOMIC_ACQUIRE))
+            continue;
 
         if (!g_ivr_glue[i].begun) {
             rtp_relay_t *relay = NULL;
@@ -1470,18 +1572,26 @@ static void ivr_glue_tick(uint64_t now_ms)
                 bridge_lookup_relay((bridge_mgr_t *)ctx->bridge, ck, &relay, peer) == NSBC_OK
                 && relay != NULL;
             if (have_relay && (la == LEG_EARLY || la == LEG_CONFIRMED)) {
-                /* enter_node → ops.play → pb_start（只碰 pb 引擎，无 SIP 调用） */
-                ivr_session_begin(s);
+                /* ivr_session_begin → ops.play 移到锁外执行（避免 glue 锁 ↔ pb 锁 AB-BA） */
                 g_ivr_glue[i].begun = 1;
-                g_ivr_glue[i].was_playing = pb_status(ck, NULL, NULL);
-                llog(LOG_INFO, "ivr", "session begin call=%p (relay ready, leg_state=%d)",
-                     ck, (int)la);
+                g_ivr_glue[i].in_begin = 1;
+                ivr_session_ref(s);          /* 锁外 begin 临时保活 */
+                b2b_call_ref(c);             /* pend[i].cref 独立引用 */
+                pend[npend].do_begin = 1;
+                pend[npend].call_key = ck;
+                pend[npend].sess = s;
+                pend[npend].cref = c;
+                memset(&pend[npend].act, 0, sizeof(pend[npend].act));
+                ++npend;
             } else if (now_ms >= g_ivr_glue[i].relay_deadline) {
-                (void)ivr_glue_detach_locked(ck);
+                b2b_call_t *cref = NULL;
+                (void)ivr_glue_detach_locked(ck, &cref);
                 memset(&pend[npend].act, 0, sizeof(pend[npend].act));
                 pend[npend].act.act = IVR_ACT_HANGUP;
                 pend[npend].call_key = ck;
                 pend[npend].sess = s;
+                pend[npend].cref = cref;
+                pend[npend].do_begin = 0;
                 ++npend;
                 llog(LOG_WARN, "ivr", "媒体 %dms 未就绪 → 挂机 call=%p",
                      IVR_RELAY_WAIT_MS, ck);
@@ -1497,10 +1607,13 @@ static void ivr_glue_tick(uint64_t now_ms)
             ivr_action_t act;
             memset(&act, 0, sizeof(act));
             if (ivr_on_prompt_end(s, &act) == 1) {
-                (void)ivr_glue_detach_locked(ck);
+                b2b_call_t *cref = NULL;
+                (void)ivr_glue_detach_locked(ck, &cref);
                 pend[npend].call_key = ck;
                 pend[npend].sess = s;
+                pend[npend].cref = cref;
                 pend[npend].act = act;
+                pend[npend].do_begin = 0;
                 ++npend;
             }
             continue;
@@ -1510,29 +1623,63 @@ static void ivr_glue_tick(uint64_t now_ms)
         memset(&act, 0, sizeof(act));
         int trc = ivr_compute_timeout(s, now_ms, &act);
         if (trc > 0) {
-            (void)ivr_glue_detach_locked(ck);
+            b2b_call_t *cref = NULL;
+            (void)ivr_glue_detach_locked(ck, &cref);
             pend[npend].call_key = ck;
             pend[npend].sess = s;
+            pend[npend].cref = cref;
             pend[npend].act = act;
+            pend[npend].do_begin = 0;
             ++npend;
             llog(LOG_INFO, "ivr", "timeout → act=%d arg=%s call=%p",
                  (int)act.act, act.arg, ck);
         } else if (trc < 0) {
-            (void)ivr_glue_detach_locked(ck);
+            b2b_call_t *cref = NULL;
+            (void)ivr_glue_detach_locked(ck, &cref);
             memset(&pend[npend].act, 0, sizeof(pend[npend].act));
             pend[npend].act.act = IVR_ACT_HANGUP;
             pend[npend].call_key = ck;
             pend[npend].sess = s;
+            pend[npend].cref = cref;
+            pend[npend].do_begin = 0;
             ++npend;
             llog(LOG_WARN, "ivr", "timeout state error → 挂机 call=%p", ck);
         }
     }
     pthread_mutex_unlock(&g_ivr_glue_lock);
 
-    /* 锁外执行终态动作（转接/挂机/放音后挂机） */
+    for (int i = 0; i < ndrop; ++i)
+        b2b_call_put(drop_c[i]);
+
+    /* 锁外执行锁内收集的动作 */
     for (int i = 0; i < npend; ++i) {
+        if (pend[i].do_begin) {
+            b2b_call_t *c = pend[i].cref;
+            ivr_sess_t *s = pend[i].sess;
+            int playing = 0;
+            int la_state = (int)b2b_leg_state(c, 0);
+            if (!__atomic_load_n(&c->dead, __ATOMIC_ACQUIRE) && b2b_call_is_alive(c)) {
+                (void)ivr_session_begin(s);
+                playing = pb_status(c, NULL, NULL);
+            }
+            pthread_mutex_lock(&g_ivr_glue_lock);
+            for (int j = 0; j < IVR_GLUE_MAX; ++j) {
+                if (g_ivr_glue[j].in_use && g_ivr_glue[j].call_key == (void *)c &&
+                    g_ivr_glue[j].sess == s) {
+                    g_ivr_glue[j].in_begin = 0;
+                    g_ivr_glue[j].was_playing = playing;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_ivr_glue_lock);
+            llog(LOG_DEBUG, "ivr", "session begin call=%p leg_state=%d", (void *)c, la_state);
+            ivr_session_end(s);              /* 释放 begin 临时引用 */
+            b2b_call_put(c);                 /* 释放 pend[i].cref 引用 */
+            continue;
+        }
         ivr_glue_finish(pend[i].call_key, pend[i].sess, &pend[i].act);
-        ivr_session_end(pend[i].sess);   /* 释放 detach 时的临时引用 */
+        ivr_session_end(pend[i].sess);       /* 释放 detach 时的临时引用 */
+        if (pend[i].cref) b2b_call_put(pend[i].cref);
     }
 }
 
@@ -1542,48 +1689,77 @@ int ivr_glue_on_dtmf(void *call_key, char digit)
     if (!call_key) return NSBC_INVAL;
     ivr_glue_ensure_lock();
     pthread_mutex_lock(&g_ivr_glue_lock);
-    b2b_call_t *c = (b2b_call_t *)call_key;
-    ivr_sess_t *s = (ivr_sess_t *)c->ivr_sess;
-    if (!s) {
+    int slot = -1;
+    for (int i = 0; i < IVR_GLUE_MAX; ++i) {
+        if (g_ivr_glue[i].in_use && g_ivr_glue[i].call_key == call_key) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
         pthread_mutex_unlock(&g_ivr_glue_lock);
         return NSBC_NOENT;
+    }
+    b2b_call_t *c = (b2b_call_t *)call_key;
+    ivr_sess_t *s = g_ivr_glue[slot].sess;
+    if (!s || __atomic_load_n(&c->dead, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_ivr_glue_lock);
+        return NSBC_NOENT;
+    }
+    if (g_ivr_glue[slot].in_begin) {
+        /* 入口提示音正在锁外启动，忽略极短窗口内的早期按键（s 仍受表引用保护） */
+        pthread_mutex_unlock(&g_ivr_glue_lock);
+        return NSBC_BUSY;
     }
     ivr_action_t act;
     memset(&act, 0, sizeof(act));
     int rc = ivr_on_dtmf(s, digit, &act);
     if (rc == 1) {
-        (void)ivr_glue_detach_locked(call_key);
+        b2b_call_t *cref = NULL;
+        (void)ivr_glue_detach_locked(call_key, &cref);
         pthread_mutex_unlock(&g_ivr_glue_lock);
         llog(LOG_INFO, "ivr", "DTMF '%c' → act=%d arg=%s call=%p",
              digit, (int)act.act, act.arg, call_key);
         ivr_glue_finish(call_key, s, &act);
         ivr_session_end(s);   /* 释放 detach 时的临时引用 */
+        if (cref) b2b_call_put(cref);
         return 1;
+    }
+    char digits_buf[IVR_DIGITS_MAX];
+    if (rc == 0) {
+        /* 锁内先把 digits 拷到栈上：解锁后并发 cleanup/tick 可能释放 s，绝不再读 s */
+        snprintf(digits_buf, sizeof(digits_buf), "%s", ivr_digits(s));
+    } else {
+        digits_buf[0] = '\0';
     }
     pthread_mutex_unlock(&g_ivr_glue_lock);
     if (rc == 0) {
-        llog(LOG_INFO, "ivr", "DTMF '%c' buffered digits='%s' call=%p",
-             digit, ivr_digits(s), call_key);
+        llog(LOG_DEBUG, "ivr", "DTMF '%c' buffered digits='%s' call=%p",
+             digit, digits_buf, call_key);
     }
     return rc;
 }
 
-/* b2bua call_destroy：释放会话（防泄漏 / 防悬垂指针） */
+/* b2bua call_destroy：取消未完成 sleep 并释放 IVR 会话（防泄漏 / 防悬垂指针） */
 void ivr_glue_call_cleanup(void *call_key)
 {
     if (!call_key) return;
+    /* 呼叫销毁钩子（b2bua.c call_destroy 在 dead=1 后调用）同步取消挂起的 dp_sleep，
+     * 无需改 b2bua.c 即可保证挂断取消 sleep 定时器。调用时不持 glue 锁，锁序独立。 */
+    (void)dp_sleep_cancel(call_key);
+
     ivr_glue_ensure_lock();
     pthread_mutex_lock(&g_ivr_glue_lock);
-    ivr_sess_t *s = ivr_glue_take_locked(call_key);
+    b2b_call_t *cref = NULL;
+    ivr_sess_t *s = ivr_glue_take_locked(call_key, &cref);
     b2b_call_t *c = (b2b_call_t *)call_key;
-    if (c && c->ivr_sess) {
-        if (!s) s = (ivr_sess_t *)c->ivr_sess;
-        c->ivr_sess = NULL;
-    }
+    if (c->ivr_sess == s) c->ivr_sess = NULL;
     pthread_mutex_unlock(&g_ivr_glue_lock);
-    if (s) {
+    if (s)
         ivr_session_end(s);
-        llog(LOG_INFO, "ivr", "session cleanup call=%p", call_key);
+    if (cref) {
+        b2b_call_put(cref);
+        llog(LOG_DEBUG, "ivr", "session cleanup call=%p", call_key);
     }
 }
 
@@ -1623,7 +1799,7 @@ static app_rc_t app_ivr(app_ctx_t *c, const char *data, void *ud)
 
     /* 2. 创建待启动会话（此时 relay 未建立，放音在 sweep 里做） */
     b2b_call_t *call = (b2b_call_t *)c->call_key;
-    if (call->ivr_sess) ivr_glue_call_cleanup(call);   /* 幂等：清旧会话 */
+    ivr_glue_call_cleanup(call);   /* 幂等：清旧会话（含取消旧 sleep） */
 
     ivr_sess_t *sess = NULL;
     int rc = ivr_session_start_pending(p, entry, c->call_key, &g_ivr_ops, &sess);
@@ -1633,14 +1809,12 @@ static app_rc_t app_ivr(app_ctx_t *c, const char *data, void *ud)
         return APP_RC_FAILED;
     }
 
-    /* 3. ★ 关键：存到 call->ivr_sess —— media_bridge 靠这个喂 DTMF */
-    call->ivr_sess = sess;
+    /* 3. ★ 关键：ivr_glue_register 在同一把锁内完成入表 + 写 call->ivr_sess（喂 DTMF），
+     * 避免先写指针后入表窗口与 call_destroy cleanup 并发释放会话。 */
     if (!ivr_glue_register(c->call_key, sess)) {
-        /* 活跃表满：sweep 不会接管这条会话（无放音/无超时/永不挂机），
-         * 与其让主叫听静音挂着，不如直接拒绝本条 IVR 流程（上层回错误应答）。 */
-        call->ivr_sess = NULL;
+        /* 活跃表满或呼叫已死：拒绝本条 IVR 流程（上层回错误应答）。 */
         ivr_session_end(sess);
-        llog(LOG_WARN, "ivr", "glue table full → reject menu=%s call=%p", menu, call);
+        llog(LOG_WARN, "ivr", "glue table full or call dead → reject menu=%s call=%p", menu, call);
         return APP_RC_FAILED;
     }
     ivr_glue_start_sweep();
@@ -1867,38 +2041,104 @@ static app_rc_t app_gentones(app_ctx_t *c, const char *data, void *ud)
  *        单侧 inbound 还没 answer 时执行 → relay 不存在 → 返回 FAILED。
  * data 参数：可空；传入时长秒（如 "30"）会在 N 秒后自动关闭 echo 恢复正常转发。
  *           当前实现忽略 data（全程 echo 直到通话挂断），P1 实装 auto-timeout。 */
+/* echo 非阻塞重试状态：reactor/ticker 严禁 usleep，改为 tw 50ms 定时异步重查 relay */
+typedef struct echo_retry_state {
+    tw_node_t    node;
+    tw_t        *tw;
+    b2b_call_t  *call;       /* 持有 b2b_call_ref，释放时配对 b2b_call_put */
+    bridge_mgr_t *bmgr;
+    int          retries_left;
+} echo_retry_state_t;
+
+static void echo_retry_free(echo_retry_state_t *st)
+{
+    if (!st) return;
+    if (st->call) b2b_call_put(st->call);
+    free(st);
+}
+
+static void echo_retry_cb(uint64_t now_ms, void *arg)
+{
+    (void)now_ms;
+    echo_retry_state_t *st = (echo_retry_state_t *)arg;
+    if (!st) return;
+
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    if (!ctx || ctx_stopping(ctx) ||
+        __atomic_load_n(&st->call->dead, __ATOMIC_ACQUIRE) ||
+        !b2b_call_is_alive(st->call)) {
+        echo_retry_free(st);
+        return;
+    }
+
+    rtp_relay_t *relay = NULL;
+    nsbc_sa_t peer[2];
+    int lrc = bridge_lookup_relay(st->bmgr, st->call, &relay, peer);
+    if (lrc == NSBC_OK && relay) {
+        rtp_relay_set_echo(relay, 1);
+        llog(LOG_INFO, "app", "echo: RTP loopback ON (async) call=%p", (void *)st->call);
+        echo_retry_free(st);
+        return;
+    }
+
+    if (st->retries_left > 0 && !ctx_stopping(ctx)) {
+        st->retries_left--;
+        tw_node_init(&st->node);
+        uint64_t exp = nsbc_now_ms() + 50;
+        if (exp <= now_ms) exp = now_ms + 100;
+        if (tw_add(st->tw, &st->node, exp, echo_retry_cb, st) == NSBC_OK)
+            return; /* 重挂成功：st 所有权继续归定时器 */
+    }
+
+    llog(LOG_DEBUG, "app",
+         "echo: relay not ready after retry, give up call=%p", (void *)st->call);
+    echo_retry_free(st);
+}
+
 static app_rc_t app_echo(app_ctx_t *c, const char *data, void *ud)
 {
     (void)ud;
     if (!cv_call_alive(c)) return APP_RC_FAILED;
 
     nsbc_ctx_t *ctx = nsbc_get_ctx();
-    if (!ctx || !ctx->bridge) {
-        llog(LOG_WARN, "app", "echo: no bridge_mgr (media bridge not loaded)");
+    if (!ctx || !ctx->bridge || ctx_stopping(ctx)) {
+        llog(LOG_WARN, "app", "echo: no bridge_mgr or stopping (media bridge not loaded)");
         return APP_RC_FAILED;
     }
 
     bridge_mgr_t *m = (bridge_mgr_t *)ctx->bridge;
     rtp_relay_t *relay = NULL;
     nsbc_sa_t peer_unused[2];
-    /* REQ-ORIGINATE-003 race 修复：inbound 来电 answer 后 WebRTC DTLS
-     * async build relay，加重试循环（每 50ms，最多 2s）。 */
-    int lrc = NSBC_NOENT;
-    for (int retry = 0; retry < 40; retry++) {
-        lrc = bridge_lookup_relay(m, c->call_key, &relay, peer_unused);
-        if (lrc == NSBC_OK && relay) break;
-        usleep(50000);
+    int lrc = bridge_lookup_relay(m, c->call_key, &relay, peer_unused);
+    if (lrc == NSBC_OK && relay) {
+        rtp_relay_set_echo(relay, 1);
+        llog(LOG_INFO, "app", "echo: RTP loopback ON call_key=%p data=%s",
+             c->call_key, data ? data : "(no auto-timeout)");
+        return APP_RC_OK;
     }
-    if (lrc != NSBC_OK || !relay) {
+
+    /* REQ-ORIGINATE-003 race 非阻塞修复：relay（如 WebRTC DTLS）尚未异步建好，
+     * 挂 50ms 定时器在后台异步重试（上限约 2s），绝不在 reactor/ticker 上 usleep。 */
+    if (!ctx->tw) {
         llog(LOG_WARN, "app",
-             "echo: relay lookup rc=%d (not yet built or bypass mode) call_key=%p",
+             "echo: relay lookup rc=%d and no tw (bypass mode) call_key=%p",
              lrc, c->call_key);
         return APP_RC_FAILED;
     }
-
-    rtp_relay_set_echo(relay, 1);
-    llog(LOG_INFO, "app", "echo: RTP loopback ON call_key=%p data=%s",
-         c->call_key, data ? data : "(no auto-timeout)");
+    echo_retry_state_t *st = (echo_retry_state_t *)calloc(1, sizeof(*st));
+    if (!st) return APP_RC_FAILED;
+    st->tw = ctx->tw;
+    st->call = (b2b_call_t *)c->call_key;
+    st->bmgr = m;
+    st->retries_left = 40;
+    b2b_call_ref(st->call);
+    tw_node_init(&st->node);
+    if (tw_add(ctx->tw, &st->node, nsbc_now_ms() + 50, echo_retry_cb, st) != NSBC_OK) {
+        echo_retry_free(st);
+        llog(LOG_WARN, "app", "echo: arm retry timer failed call_key=%p", c->call_key);
+        return APP_RC_FAILED;
+    }
+    llog(LOG_DEBUG, "app", "echo: relay pending, async retry armed call_key=%p", c->call_key);
     return APP_RC_OK;
 }
 

@@ -16,6 +16,17 @@
 #include <string.h>
 #include <strings.h>
 
+/* 清事务槽并 detach：原子换出槽位（保证唯一释放方）→ 清 ud 防悬垂 → 强制终止摘 hash
+ * → 释放槽位引用。txn_force_terminate 跳过 TU 回调，持锁调用不会自死锁。 */
+static void xfer_slot_detach(sip_txn_t **slot)
+{
+    sip_txn_t *old = __atomic_exchange_n(slot, NULL, __ATOMIC_ACQ_REL);
+    if (!old) return;
+    txn_set_ud(old, NULL);
+    txn_force_terminate(old);
+    txn_unref(old);
+}
+
 /* ====== RFC 3515 REFER NOTIFY (event=refer, subscription-state=active/terminated) ======
  *
  * 每发出一次 NOTIFY 就推进一次 REFER 订阅状态：
@@ -60,41 +71,57 @@ int b2b__send_refer_notify(b2b_call_t *c, int refer_leg,
     char out[SIP_MAX_MSG * 2];
     int n = 0;
     sip_txn_t *t = NULL;
+    nsbc_sa_t dst_sa;
+    memset(&dst_sa, 0, sizeof(dst_sa));
+    int dst_reliable = 0;
+
+    call_lock(c);
+    if (c->dead) { call_unlock(c); return NSBC_NOENT; }
 
     if (c->refer_ua_callid[0] && c->refer_ua_uri[0]) {
         /* ★ 首选：用 REFER 接受时快照的 A dialog 标识构造 NOTIFY。
-         *   BYE A 后 leg[refer_leg] 已被重置给 C，l->dlg/from/dst 均不再属于 A，
-         *   不能再走 b2b__build_dlg_req，否则会把 NOTIFY 发到 C 的 dialog 上。 */
+         * CSeq 分配/同步与字段快照在锁内完成，构造与发事务放锁外，避免并发 CSeq 重号。 */
+        char ua_uri[B2B_HDR_MAX], ua_from[B2B_HDR_MAX], ua_to[B2B_HDR_MAX];
+        char ua_callid[DLG_CALLID_MAX], adv_host[128], tr[8];
         struct sip_profile *op = c->out_prof ? c->out_prof : c->prof;
         int is_ext = (op && op->name[0] && strcasecmp(op->name, "external") == 0);
-        const char *adv_host = co->cfg.local_host;
+        const char *ah = co->cfg.local_host;
         if (is_ext) {
             const char *pe = (op->external_sip_ip[0]) ? op->external_sip_ip
                                                       : co->cfg.external_sip_ip;
-            if (pe && pe[0]) adv_host = pe;
+            if (pe && pe[0]) ah = pe;
         }
+        snprintf(adv_host, sizeof(adv_host), "%s", ah ? ah : "");
+        snprintf(ua_uri, sizeof(ua_uri), "%s", c->refer_ua_uri);
+        snprintf(ua_from, sizeof(ua_from), "%s", c->refer_ua_from);
+        snprintf(ua_to, sizeof(ua_to), "%s", c->refer_ua_to);
+        snprintf(ua_callid, sizeof(ua_callid), "%s", c->refer_ua_callid);
+        snprintf(tr, sizeof(tr), "%s",
+                 c->refer_ua_proto == SIP_TR_TCP ? "TCP"
+                : c->refer_ua_proto == SIP_TR_TLS ? "TLS"
+                : c->refer_ua_proto == SIP_TR_WSS ? "WSS"
+                : c->refer_ua_proto == SIP_TR_WS  ? "WS" : "UDP");
+        dst_sa = c->refer_ua_dst;
+        dst_reliable = c->refer_ua_reliable;
+        long cs = ++c->refer_ua_cseq;
+        /* NOTIFY 与随后的 BYE A 在同一 dialog 内，CSeq 必须单调递增 */
+        if (c->refer_ua_cseq > l->cseq) l->cseq = c->refer_ua_cseq;
         int adv_port = (c->prof && c->prof->sip_udp_port)
                        ? c->prof->sip_udp_port : co->cfg.local_udp_port;
-        const char *tr = c->refer_ua_proto == SIP_TR_TCP ? "TCP"
-                        : c->refer_ua_proto == SIP_TR_TLS ? "TLS"
-                        : c->refer_ua_proto == SIP_TR_WSS ? "WSS"
-                        : c->refer_ua_proto == SIP_TR_WS  ? "WS" : "UDP";
-        char contact_buf[128];
+        call_unlock(c);
+
+        char contact_buf[160];
         snprintf(contact_buf, sizeof(contact_buf), "<sip:%s:%d>",
                  adv_host, adv_port);
-
         sip_req_spec_t s;
         memset(&s, 0, sizeof(s));
         s.method = "NOTIFY";
-        s.ruri = c->refer_ua_uri;
-        s.from = c->refer_ua_from;
-        s.to = c->refer_ua_to;
+        s.ruri = ua_uri;
+        s.from = ua_from;
+        s.to = ua_to;
         s.contact = contact_buf;
-        s.callid = c->refer_ua_callid;
-        s.cseq = ++c->refer_ua_cseq;
-        /* NOTIFY 与随后的 BYE A 在同一 dialog 内，CSeq 必须单调递增：
-         * 同步 leg 的本地 CSeq，避免 BYE 复用较小 CSeq 被对端丢/回 500。 */
-        if (c->refer_ua_cseq > l->cseq) l->cseq = c->refer_ua_cseq;
+        s.callid = ua_callid;
+        s.cseq = cs;
         s.via_host = adv_host;
         s.via_port = adv_port;
         s.transport = tr;
@@ -108,13 +135,12 @@ int b2b__send_refer_notify(b2b_call_t *c, int refer_leg,
         n = sip_build_request(out, sizeof(out), &s);
         if (n > 0) {
             t = txn_client_new(co->cfg.txn, TXN_NICT, branch, strlen(branch),
-                               SIP_M_NOTIFY, &c->refer_ua_dst,
-                               c->refer_ua_reliable, out, (size_t)n,
-                               b2b__cli_tu, c, nsbc_now_ms());
+                               SIP_M_NOTIFY, &dst_sa, dst_reliable,
+                               out, (size_t)n, NULL, NULL, nsbc_now_ms());
         }
     } else {
         /* 无快照（异常路径）：退回当前 dialog 内构造 */
-        if (!l->dlg) return NSBC_NOENT;
+        if (!l->dlg) { call_unlock(c); return NSBC_NOENT; }
         long cs = ++l->cseq;
         char to_with_tag[DLG_URI_MAX + DLG_TAG_MAX + 16];
         snprintf(to_with_tag, sizeof(to_with_tag), "%s;tag=%s",
@@ -124,28 +150,30 @@ int b2b__send_refer_notify(b2b_call_t *c, int refer_leg,
         n = b2b__build_dlg_req(co, l, SIP_M_NOTIFY, cs, ruri, to_with_tag,
                           branch, extra, sipfrag, (size_t)sf_len,
                           "application/sipfrag", out, sizeof(out));
+        dst_sa = l->dst;
+        dst_reliable = l->reliable;
+        call_unlock(c);
         if (n > 0) {
             t = txn_client_new(co->cfg.txn, TXN_NICT, branch, strlen(branch),
-                               SIP_M_NOTIFY, &l->dst, l->reliable,
-                               out, (size_t)n, b2b__cli_tu, c, nsbc_now_ms());
+                               SIP_M_NOTIFY, &dst_sa, dst_reliable,
+                               out, (size_t)n, NULL, NULL, nsbc_now_ms());
         }
     }
 
     if (n <= 0 || !t) {
         llog(LOG_WARN, "b2b",
-             "REFER NOTIFY build/send failed: leg=%d status=%d n=%d cid=%s",
-             refer_leg, sipfrag_status, n, c->leg[0].callid);
+             "REFER NOTIFY build/send failed: leg=%d status=%d n=%d",
+             refer_leg, sipfrag_status, n);
         return NSBC_ERR;
     }
 
-    /* ★ 不把 NOTIFY 事务存进 leg->out_txn：b2b__cli_tu 的 out_txn 分支会把
-     * NOTIFY 响应当成 BYE 终态处理（可能误拆话）。
-     * 改存 call->refer_txn：该槽在 b2b__call_destroy 时 b2b__leg_txn_detach（L1300），
-     * 且事务终结回调里会 b2b__leg_txn_drop（L606），可保证 ud 指向的 call 不被悬垂引用。 */
-    b2b__leg_txn_store(&c->refer_txn, t);
+    /* NOTIFY 不占 c->refer_txn（该槽由 cli_tu 按 REFER 响应处理，混存 NOTIFY 会误触发
+     * 服务端补腿转接/重置 REFER 看门狗），也不放 out_txn（避免当成 BYE 终态拆话）。
+     * NICT 以 tu=NULL/ud=NULL 创建：不引用 call、响应无需上送，靠自身 hash+定时器引用
+     * 在收到响应或 Timer K/F 到期后自动回收，呼叫销毁时也不存在悬垂 ud。 */
     llog(LOG_INFO, "b2b",
-         "REFER NOTIFY sent: sipfrag=%d substate='%s' leg=%d cid=%s",
-         sipfrag_status, subscription_state, refer_leg, c->leg[0].callid);
+         "REFER NOTIFY sent: sipfrag=%d substate='%s' leg=%d",
+         sipfrag_status, subscription_state, refer_leg);
     return NSBC_OK;
 }
 
@@ -593,13 +621,14 @@ void b2b__xfer_adopt(b2b_call_t *c)
         ul->peer_rseq = 0;
         ul->last_prov_status = 0;
         ul->offer_len = 0;
-        /* 清掉 A dialog 关联的事务槽（REFER/BYE 的 srv/out txn 等），
-         * 只释放引用，不 detach（持锁 detach 会同步回调再取锁 → 自死锁）。 */
-        b2b__leg_txn_store(&ul->out_txn, NULL);
-        b2b__leg_txn_store(&ul->srv_txn, NULL);
-        b2b__leg_txn_store(&ul->cancel_txn, NULL);
-        b2b__leg_txn_store(&ul->refresh_txn, NULL);
-        b2b__leg_txn_store(&c->xfer_inv_txn, NULL);
+        /* 清掉 A dialog 关联的事务槽（REFER/BYE 的 srv/out txn 等）及 C 腿临时
+         * xfer_inv_txn：detach + 清 ud，避免遗留 Timer D/终态事务持 c 指针游离在
+         * call_destroy 清理范围之外（txn_force_terminate 不调 TU，不会自死锁）。 */
+        xfer_slot_detach(&ul->out_txn);
+        xfer_slot_detach(&ul->srv_txn);
+        xfer_slot_detach(&ul->cancel_txn);
+        xfer_slot_detach(&ul->refresh_txn);
+        xfer_slot_detach(&c->xfer_inv_txn);
     }
     c->xfer_active = 0;
     c->xfer_bye_pending = 0;
@@ -628,7 +657,7 @@ void b2b__xfer_fail(b2b_call_t *c, int status, const char *substate)
         dlg_close(co->cfg.dlg, c->xfer_dlg);
         c->xfer_dlg = NULL;
     }
-    b2b__leg_txn_store(&c->xfer_inv_txn, NULL);  /* 持锁：仅释放引用，避免自死锁 */
+    xfer_slot_detach(&c->xfer_inv_txn);  /* detach + 清 ud，防 Timer D 游离引用 c */
     c->xfer_active = 0;
     c->xfer_bye_pending = 0;
     c->xfer_answer_ready = 0;
@@ -733,10 +762,10 @@ int b2b__attended_transfer(b2b_call_t *c, int ua_leg)
                     /* 移交 C 腿 dialog 所有权 */
                     c_dlg = cl->dlg;
                     cl->dlg = NULL;
-                    b2b__leg_txn_store(&cl->inv_txn, NULL);
-                    b2b__leg_txn_store(&cl->out_txn, NULL);
-                    b2b__leg_txn_store(&cl->srv_txn, NULL);
-                    b2b__leg_txn_store(&cl->cancel_txn, NULL);
+                    xfer_slot_detach(&cl->inv_txn);
+                    xfer_slot_detach(&cl->out_txn);
+                    xfer_slot_detach(&cl->srv_txn);
+                    xfer_slot_detach(&cl->cancel_txn);
                     cl->state = LEG_TERMINATED;
                     c_dst = cl->dst;
                     c_proto = cl->proto;

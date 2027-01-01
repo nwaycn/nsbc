@@ -6,13 +6,13 @@
  *       + 自适应阈值 + 三态表驱动 FSM + 1s trace ring + 200ms pre-roll
  *
  * 热路径约束：vad_on_rtp_frame 是 media_bug global consumer 回调
- *   —— 必须无锁、无阻塞、无 I/O、无 malloc。
+ *   —— 零 malloc、零文件/网络 I/O、不打印 INFO 级逐帧日志。
  *
- * 并发模型（继承 + 增强）：
- *   - g_states 数组加全局 pthread_mutex_t g_states_lock — OAM 线程
- *     （vad_start_for_call/vad_stop_for_call）和热路径（vad_on_rtp_frame）
- *     并发读写 g_states[idx].active/call_key/threshold/state 时持锁。
- *     锁内只做简单赋值（<10ns），不会阻塞；
+ * 并发模型：
+ *   - g_states_lock 仅保护哈希槽查找/分配（含墓碑）；HPF/WebRTC/能量/FSM 在每槽
+ *     独立锁 slot.lock 内执行；锁序严格为 g_states_lock → slot.lock（绝不反向）；
+ *   - 所有 llog、WebRtcVad_Create/Free、解码器 fini 均在锁外执行；
+ *   - 所有互斥锁与条件变量进程级常驻初始化一次，绝不 destroy。
  *   - g_ring.shutdown 从 volatile 改成 _Atomic int，跨线程可见性保证。
  *   - 热路径 producer 无锁写 ring.tail（atomic store_release），
  *     consumer 侧读 tail（atomic load_acquire）后取事件。
@@ -31,6 +31,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,14 +140,26 @@ typedef struct {
     /* --- 非 G.711 解码器（lazy 创建，每 leg 独立；PCM tap 未启用时兜底）--- */
     codec_sess_t      *dec[VAD_LEGS_PER_CALL];
     const codec_ops_t *dec_ops[VAD_LEGS_PER_CALL];
+    int                dec_slot[VAD_LEGS_PER_CALL]; /* find_inc 配对槽位（dec 引用计数）*/
+
+    /* --- 每 leg 诊断日志限频时间戳（ms）--- */
+    uint64_t     last_diag_ms[VAD_LEGS_PER_CALL];
 
     /* --- 1s Trace ring（每 leg 独立环形缓冲）--- */
     int          trace_wpos[VAD_LEGS_PER_CALL];
     short        trace_data[VAD_LEGS_PER_CALL][VAD_TRACE_SIZE];
+
+    /* 每槽独立锁：HPF/WebRTC/能量/FSM 移出全局锁后在槽锁内串行执行。
+     * 必须放在结构体最后：清零槽字段用 offsetof(lock) 之前的字节，绝不动互斥锁本身。
+     * 锁序约定：g_states_lock → slot.lock → g_ring.lock；绝不在持 slot.lock 时加 g_states_lock。 */
+    pthread_mutex_t lock;
 } vad_call_state_t;
 
+/* 哈希开放寻址：NULL = 从未占用的真空槽（探查终止）；TOMBSTONE = 删除墓碑（继续探查、插入可复用） */
+#define VAD_SLOT_TOMBSTONE ((void *)(uintptr_t)-1)
+
 static vad_call_state_t g_states[VAD_MAX_CALLS];
-static pthread_mutex_t g_states_lock;  /* OAM 线程持有，热路径快速查询 */
+static pthread_mutex_t g_states_lock = PTHREAD_MUTEX_INITIALIZER; /* 进程级常驻，绝不 destroy */
 
 /* ============================================================================
  * ===== MPSC ring（状态变化异步推送）=====
@@ -166,8 +179,24 @@ typedef struct {
     _Atomic int  shutdown;
 } vad_ring_t;
 
-static vad_ring_t g_ring;
+static vad_ring_t g_ring = {
+    .head = 0, .tail = 0,
+    .not_empty = PTHREAD_COND_INITIALIZER,
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .shutdown = 0
+};
 static pthread_t g_worker_tid;
+static int g_worker_started = 0; /* 受 g_vad_lifecycle_lock 保护 */
+
+/* 生命周期互斥锁 + 初始化状态：init/shutdown 幂等，未初始化时拒绝 OAM 控制操作 */
+static pthread_mutex_t g_vad_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int g_vad_inited = 0;
+static pthread_once_t g_slot_locks_once = PTHREAD_ONCE_INIT;
+
+static void vad_slot_locks_once_init(void) {
+    for (int i = 0; i < VAD_MAX_CALLS; ++i)
+        pthread_mutex_init(&g_states[i].lock, NULL);
+}
 
 /* ============================================================================
  * ===== 工具函数 =====
@@ -178,37 +207,58 @@ static inline uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-/* call_key → 槽索引（线性探查，空槽 = NULL）
+/* 清零槽数据字段但保留末尾的 slot.lock 互斥锁；调用者须已持 g_states_lock */
+static void reset_slot_fields(vad_call_state_t *s, void *call_key) {
+    memset(s, 0, offsetof(vad_call_state_t, lock));
+    s->call_key = call_key;
+    for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
+        s->state[leg] = VAD_STATE_SILENCE;
+        s->threshold[leg] = VAD_ACTIVE_VOLUME_THRESHOLD;
+        s->far_power[leg] = 30.0;
+        s->dec_slot[leg] = 0;
+        vad_hpf_init(&s->hpf[leg], (float)VAD_HPF_CUTOFF_HZ, 8000.0f);
+    }
+    s->active = call_key ? 1 : 0;
+}
+
+/* call_key → 槽索引（线性探查越过墓碑，插入优先复用墓碑槽）
  * 调用者须已持 g_states_lock。*/
 static int find_or_alloc_slot(void *call_key) {
     uintptr_t h = ((uintptr_t)call_key) >> 4;
+    int first_tomb = -1;
     for (int i = 0; i < VAD_MAX_CALLS; ++i) {
-        int idx = (h + i) % VAD_MAX_CALLS;
-        if (!g_states[idx].call_key) {
-            memset(&g_states[idx], 0, sizeof(g_states[idx]));
-            g_states[idx].call_key = call_key;
-            for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
-                g_states[idx].state[leg] = VAD_STATE_SILENCE;
-                g_states[idx].threshold[leg] = VAD_ACTIVE_VOLUME_THRESHOLD;
-                g_states[idx].far_power[leg] = 30.0;  /* 背景噪声 EMA 合理初值（PCMA 静音 avg abs ≈ 0-20）*/
-                vad_hpf_init(&g_states[idx].hpf[leg], (float)VAD_HPF_CUTOFF_HZ, 8000.0f);
-            }
-            g_states[idx].active = 1;
-            return idx;
+        int idx = (int)((h + (uintptr_t)i) % (uintptr_t)VAD_MAX_CALLS);
+        void *k = g_states[idx].call_key;
+        if (k == NULL) {
+            int use = (first_tomb >= 0) ? first_tomb : idx;
+            reset_slot_fields(&g_states[use], call_key);
+            return use;
         }
-        if (g_states[idx].call_key == call_key && g_states[idx].active)
+        if (k == VAD_SLOT_TOMBSTONE) {
+            if (first_tomb < 0) first_tomb = idx;
+            continue;
+        }
+        if (k == call_key && g_states[idx].active)
             return idx;
+    }
+    /* 表全满（可能全是墓碑）：复用第一个墓碑槽，避免 tombstone 堆积耗尽表 */
+    if (first_tomb >= 0) {
+        reset_slot_fields(&g_states[first_tomb], call_key);
+        return first_tomb;
     }
     return -1;
 }
 
 static int find_slot(void *call_key) {
+    if (!call_key || call_key == VAD_SLOT_TOMBSTONE) return -1;
     uintptr_t h = ((uintptr_t)call_key) >> 4;
     for (int i = 0; i < VAD_MAX_CALLS; ++i) {
-        int idx = (h + i) % VAD_MAX_CALLS;
-        if (!g_states[idx].call_key) return -1;
-        if (g_states[idx].call_key == call_key && g_states[idx].active)
+        int idx = (int)((h + (uintptr_t)i) % (uintptr_t)VAD_MAX_CALLS);
+        void *k = g_states[idx].call_key;
+        if (k == NULL) return -1;   /* 真空槽 ⇒ 该哈希探测链到此结束 */
+        if (k == call_key && g_states[idx].active)
             return idx;
+        /* TOMBSTONE：跳过继续向后探查，解决删除留空洞截断探测链问题 */
     }
     return -1;
 }
@@ -257,10 +307,10 @@ static inline double far_ave(vad_call_state_t *cs, int leg) {
  * ==========================================================================*/
 static inline uint16_t compute_rms_pcm(const int16_t *pcm, size_t samples) {
     if (!pcm || samples == 0) return 0;
-    int32_t sum_sq = 0;
+    uint64_t sum_sq = 0;   /* int64/uint64 平方和：正常语音 RMS > 3668 时 int32 必溢出 */
     for (size_t i = 0; i < samples; ++i) {
-        int32_t s = (int32_t)pcm[i];
-        sum_sq += s * s;
+        int64_t s = (int64_t)pcm[i];
+        sum_sq += (uint64_t)(s * s);
     }
     double mean = (double)sum_sq / (double)samples;
     return (uint16_t)(mean > 0.0 ? sqrt(mean) : 0.0);
@@ -579,124 +629,148 @@ void vad_on_rtp_frame(media_bug_frame_t *frame, void *ud) {
     (void)ud;
     static __thread int vd_ent = 0;
     if (vd_ent++ < 3)
-        llog(LOG_NOTICE, "vad", "vad_on_rtp_frame ENTRY call=%p leg=%d len=%zu",
+        llog(LOG_DEBUG, "vad", "vad_on_rtp_frame ENTRY call=%p leg=%d len=%zu",
              frame ? frame->call_key : NULL, frame ? frame->leg : -1,
              frame ? frame->data_len : 0);
-    if (!frame || !frame->call_key) return;
+    if (!frame || !frame->call_key || !atomic_load(&g_vad_inited)) return;
     if (frame->leg != 0 && frame->leg != 1) return;
 
-    rtp_pkt_t pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    pkt.pt = -1;
-
-    /* 2) 取 PCM：
-     *    a) PCM tap（BUG_PCM_READ）已由框架解码 → 直接用（首选路径，
-     *       不依赖 PT，G.729/G.722/Opus 等都能覆盖）；
-     *    b) 兼容旧路径：原始 RTP → G.711 查表 / 其他静态 PT lazy 解码；
-     *       动态 PT（96-127）没有名字无法可靠解码，必须走 PCM tap。 */
-    int16_t pcm_stack[320];  /* 最多 320 字节 payload = 320 samples = 640B */
-    int16_t *pcm = pcm_stack;
-    size_t pcm_cap = sizeof(pcm_stack) / sizeof(pcm_stack[0]);
+    int leg = frame->leg;
+    static __thread int16_t pcm8[8192];   /* 线程私有最终 8k mono 缓冲（HPF 在此原地处理）*/
+    static __thread int16_t pcm_work[8192];
+    const int16_t *src_pcm = NULL;
     size_t samples = 0;
     int pcm_rate = 8000;
     int pcm_ch = 1;
+    int pkt_pt = -1;
 
     if (frame->pcm != NULL && frame->samples > 0) {
-        pcm = (int16_t *)(uintptr_t)frame->pcm;
-        samples = frame->samples;
+        /* PCM tap 已由框架解码：拷贝到线程私有缓冲，绝不写 frame->pcm（只读契约）*/
+        size_t n = frame->samples;
+        size_t in_ch = (size_t)(frame->channels > 0 ? frame->channels : 1);
+        if (n > 16384 / in_ch) n = 16384 / in_ch;
+        src_pcm = frame->pcm;
+        samples = n;
         pcm_rate = frame->rate > 0 ? frame->rate : 8000;
         pcm_ch = frame->channels > 0 ? frame->channels : 1;
-        goto pcm_ready;
-    }
-
-    if (frame->data == NULL || frame->data_len < 12) return;
-
-    /* 1) RTP parse（旧路径兜底） */
-    nsbc_rc_t prc = rtp_parse(frame->data, frame->data_len, &pkt);
-    if (prc != NSBC_OK) {
-        static __thread int vd_pf = 0;
-        if (vd_pf++ < 3)
-            llog(LOG_WARN, "vad", "vad_on_rtp_frame rtp_parse FAIL rc=%d call=%p",
-                 (int)prc, frame->call_key);
-        return;
-    }
-    if (pkt.pt != 0 && pkt.pt != 8) {
-        static __thread int vd_pt2 = 0;
-        if (vd_pt2++ < 3)
-            llog(LOG_NOTICE, "vad",
-                 "pt=%d 非 G.711，尝试 codec 解码 call=%p",
-                 (int)pkt.pt, frame->call_key);
-    }
-
-    if (pkt.pt == 0 || pkt.pt == 8) {
-        if (pkt.payload_len > pcm_cap) {
-            static __thread int16_t pcm_large[8192];
-            pcm = pcm_large;
-            pcm_cap = sizeof(pcm_large) / sizeof(pcm_large[0]);
-            if (pkt.payload_len > pcm_cap) return;
-        }
-        samples = (pkt.pt == 0)
-                ? g711_ulaw_decode(pkt.payload, pkt.payload_len, pcm)
-                : g711_alaw_decode(pkt.payload, pkt.payload_len, pcm);
     } else {
-        const codec_ops_t *ops = codec_find_by_pt_kind(pkt.pt, CODEC_KIND_AUDIO);
-        static __thread int16_t pcm_dec[4096];
-        if (ops == NULL || ops->decode == NULL || ops->init == NULL) {
-            static __thread int vd_pt = 0;
-            if (vd_pt++ < 3)
-                llog(LOG_WARN, "vad",
-                     "pt=%d 无可用解码器（动态 PT 请启用 PCM tap）call=%p",
-                     (int)pkt.pt, frame->call_key);
+        if (frame->data == NULL || frame->data_len < 12) return;
+        rtp_pkt_t pkt;
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.pt = -1;
+        nsbc_rc_t prc = rtp_parse(frame->data, frame->data_len, &pkt);
+        if (prc != NSBC_OK) {
+            static __thread int vd_pf = 0;
+            if (vd_pf++ < 3)
+                llog(LOG_WARN, "vad", "vad_on_rtp_frame rtp_parse FAIL rc=%d call=%p",
+                     (int)prc, frame->call_key);
             return;
         }
-        pthread_mutex_lock(&g_states_lock);
-        {
+        pkt_pt = (int)pkt.pt;
+        if (pkt.pt == 0 || pkt.pt == 8) {
+            if (pkt.payload_len > 8192) return;
+            samples = (pkt.pt == 0)
+                    ? g711_ulaw_decode(pkt.payload, pkt.payload_len, pcm_work)
+                    : g711_alaw_decode(pkt.payload, pkt.payload_len, pcm_work);
+            src_pcm = pcm_work;
+        } else {
+            /* 非 G.711 原始 RTP 兜底：槽锁内保护解码器实例，引用钉住模块 ops */
+            const codec_ops_t *ops0 = codec_find_by_pt_kind(pkt.pt, CODEC_KIND_AUDIO);
+            static __thread int vd_pt = 0;
+            if (ops0 == NULL || ops0->decode == NULL || ops0->init == NULL) {
+                if (vd_pt++ < 3)
+                    llog(LOG_DEBUG, "vad",
+                         "pt=%d 无可用解码器（动态 PT 请启用 PCM tap）call=%p",
+                         pkt_pt, frame->call_key);
+                return;
+            }
+            int cslot = 0;
+            const codec_ops_t *ops = codec_registry_find_inc(ops0->id, &cslot);
+            if (!ops) return;
+
+            static __thread int16_t pcm_dec[4096];
+            size_t d_samples = 0;
+            int d_rate = 8000;
+            int owns_new_ref = 0;
+            codec_sess_t *old_dec = NULL;
+            const codec_ops_t *old_dops = NULL;
+            int old_dslot = 0;
+
+            pthread_mutex_lock(&g_states_lock);
             int di = find_slot(frame->call_key);
             if (di >= 0) {
+                pthread_mutex_lock(&g_states[di].lock);
+                pthread_mutex_unlock(&g_states_lock);
                 vad_call_state_t *dcs = &g_states[di];
-                if (dcs->dec_ops[frame->leg] != ops) {
-                    if (dcs->dec[frame->leg] && dcs->dec_ops[frame->leg] &&
-                        dcs->dec_ops[frame->leg]->fini)
-                        dcs->dec_ops[frame->leg]->fini(dcs->dec[frame->leg]);
-                    dcs->dec[frame->leg] = NULL;
-                    dcs->dec_ops[frame->leg] = ops;
-                    ops->init(NULL, &dcs->dec[frame->leg]);
+                if (dcs->active &&
+                    (dcs->dec[leg] == NULL || dcs->dec_ops[leg] != ops) &&
+                    ops->init != NULL) {
+                    codec_sess_t *ns = NULL;
+                    int irc = ops->init(NULL, &ns);
+                    if (irc == NSBC_OK && ns != NULL) {
+                        old_dec = dcs->dec[leg];
+                        old_dops = dcs->dec_ops[leg];
+                        old_dslot = dcs->dec_slot[leg];
+                        dcs->dec[leg] = ns;
+                        dcs->dec_ops[leg] = ops;
+                        dcs->dec_slot[leg] = cslot;
+                        owns_new_ref = 1;
+                    }
                 }
-                if (dcs->dec[frame->leg] != NULL) {
+                if (dcs->active && dcs->dec[leg] != NULL && dcs->dec_ops[leg] != NULL) {
+                    const codec_ops_t *dops = dcs->dec_ops[leg];
                     media_frame_t mf;
                     memset(&mf, 0, sizeof(mf));
                     mf.pcm = pcm_dec;
                     mf.samples = 0;
-                    mf.rate = codec_pcm_sample_rate(ops);
+                    mf.cap_samples = sizeof(pcm_dec) / sizeof(pcm_dec[0]);
+                    mf.rate = codec_pcm_sample_rate(dops);
                     mf.channels = 1;
-                    if (ops->decode(dcs->dec[frame->leg], pkt.payload,
-                                    pkt.payload_len, &mf) == NSBC_OK) {
-                        samples = mf.samples;
-                        pcm = pcm_dec;
-                        pcm_rate = mf.rate > 0 ? mf.rate : 8000;
-                        pcm_ch = 1;
+                    if (dops->decode(dcs->dec[leg], pkt.payload, pkt.payload_len, &mf) == NSBC_OK &&
+                        mf.samples <= sizeof(pcm_dec) / sizeof(pcm_dec[0])) {
+                        d_samples = mf.samples;
+                        d_rate = mf.rate > 0 ? mf.rate : 8000;
                     }
                 }
+                pthread_mutex_unlock(&dcs->lock);
+            } else {
+                pthread_mutex_unlock(&g_states_lock);
             }
-        }
-        pthread_mutex_unlock(&g_states_lock);
-        if (samples > sizeof(pcm_dec) / sizeof(pcm_dec[0])) samples = 0;
-    }
-    if (samples == 0) return;
 
-pcm_ready:
-    /* 2.2) 统一到 8k 单声道（VAD 内部固定 8k / 10ms 子帧）：
-     *      多声道先混单，再按整数倍抽取；只做能量/包络分析，无需高质量重采样。 */
-    if (pcm_ch > 1 || pcm_rate != 8000) {
-        static __thread int16_t pcm8[8192];
+            /* 锁外释放被替换的旧解码器与未转移的临时引用，无锁内回调/llog */
+            if (old_dec != NULL && old_dops != NULL && old_dops->fini != NULL)
+                old_dops->fini(old_dec);
+            if (old_dslot > CODEC_NONE) codec_registry_dec(old_dslot);
+            if (!owns_new_ref) codec_registry_dec(cslot);
+
+            if (d_samples == 0) {
+                static __thread unsigned vd_derr = 0;
+                unsigned prev = __atomic_fetch_add(&vd_derr, 1u, __ATOMIC_RELAXED);
+                if (prev < 5 || (prev + 1) % 1000 == 0)
+                    llog(LOG_DEBUG, "vad",
+                         "non-G711 decode empty/err pt=%d call=%p (seq=%u)",
+                         pkt_pt, frame->call_key, prev + 1);
+                return;
+            }
+            src_pcm = pcm_dec;
+            samples = d_samples;
+            pcm_rate = d_rate;
+            pcm_ch = 1;
+        }
+    }
+    if (src_pcm == NULL || samples == 0) return;
+
+    /* 统一到 8k 单声道写入线程私有 pcm8（绝不修改外部 frame->pcm）：
+     * 多声道先混单，再按整数倍抽取；只做能量/包络分析，无需高质量重采样。 */
+    {
         size_t cap8 = sizeof(pcm8) / sizeof(pcm8[0]);
-        size_t i, o = 0;
         size_t ch = pcm_ch > 0 ? (size_t)pcm_ch : 1;
+        if (samples > 16384 / ch) samples = 16384 / ch;
+        size_t i, o = 0;
         for (i = 0; i < samples && o < cap8; ++i) {
             int32_t acc = 0;
-            size_t c;
-            for (c = 0; c < ch; ++c)
-                acc += pcm[i * ch + c];
+            for (size_t c = 0; c < ch; ++c)
+                acc += src_pcm[i * ch + c];
             pcm8[o++] = (int16_t)(acc / (int32_t)ch);
         }
         if (pcm_rate > 8000) {
@@ -706,94 +780,105 @@ pcm_ready:
             for (i = 0; i < o && n8 < cap8; i += step)
                 pcm8[n8++] = pcm8[i];
             o = n8;
+        } else if (pcm_rate < 8000 && pcm_rate > 0) {
+            /* 窄带低采样率（如 6k）线性保持：按 8000 拉伸重复最近样本，防越界 */
+            size_t need = (o * 8000u) / (size_t)pcm_rate;
+            if (need > cap8) need = cap8;
+            size_t w = o;
+            while (w < need && w < cap8) {
+                pcm8[w] = (w > 0) ? pcm8[w - 1] : 0;
+                w++;
+            }
+            o = w;
         }
-        pcm = pcm8;
         samples = o;
         if (samples == 0) return;
     }
 
-    /* 2.5) 诊断：每 50 帧打一次 pt/payload_len/samples/rms_before_hpf */
-    static __thread int dec_cnt = 0;
-    if ((dec_cnt++ % 50) == 0) {
-        uint16_t rms_raw = compute_rms_pcm(pcm, samples);
-        int16_t first = pcm[0], mid = pcm[samples/2], last = pcm[samples-1];
-        llog(LOG_INFO, "vad",
-             "DECODE call=%p leg=%d pt=%d payload_len=%zu samples=%zu "
-             "rms_raw=%u first=%d mid=%d last=%d",
-             frame->call_key, frame->leg, (int)pkt.pt,
-             frame->data_len, samples, (unsigned)rms_raw,
-             (int)first, (int)mid, (int)last);
-    }
-
-    /* 3) HPF strip DC + mains — zero-malloc hot path, per-leg state from cs->hpf[leg] */
-    /* 锁内取 hp 指针，但 HPF 本身是无状态处理（只读写 hpf->x1/y1 等）
-     * 这里 hpf 的 x1/y1/x2/y2 读写和 cs 其他字段一起被 g_states_lock 保护 */
-
-    /* 4) RMS（诊断）—— 在 HPF 之后计算，干净的 PCM */
-    uint16_t rms = compute_rms_pcm(pcm, samples);
-
-    /* 5) 持锁：查槽 → HPF → 能量 → FSM */
+    /* 持锁范围收窄：g_states_lock 仅做 find_slot，随后槽锁内做 HPF/WebRTC/能量/FSM */
     pthread_mutex_lock(&g_states_lock);
     int idx = find_slot(frame->call_key);
+    if (idx >= 0)
+        pthread_mutex_lock(&g_states[idx].lock);
+    pthread_mutex_unlock(&g_states_lock);
+
     if (idx < 0) {
         static __thread int vd_nf = 0;
-        if (vd_nf++ < 3)
-            llog(LOG_WARN, "vad", "vad_on_rtp_frame find_slot MISS call=%p (vad_start 未命中?)",
+        if (vd_nf++ < 3 || vd_nf % 1000 == 0)
+            llog(LOG_DEBUG, "vad",
+                 "vad_on_rtp_frame find_slot MISS call=%p (vad_start 未命中?)",
                  frame->call_key);
+        return;
     }
-    if (idx >= 0) {
-        vad_call_state_t *cs = &g_states[idx];
-        int leg = frame->leg;
 
-        /* 5a) HPF 处理 */
-        vad_hpf_process(&cs->hpf[leg], pcm, samples);
+    vad_call_state_t *cs = &g_states[idx];
+    if (!cs->active) {
+        pthread_mutex_unlock(&cs->lock);
+        return;
+    }
 
-        /* 5a.5) WebRTC VAD 二级判据：按 10ms 子帧投票（过半才算语音）。
-         *       没有实例（创建失败）→ fail-open，退化为纯能量 VAD。
-         *       作用：敲桌子/敲门是宽带瞬态，能量判据会误判，频谱 GMM 判据能压掉。*/
-        int wvad_speech = 1;
-        if (cs->wvad[leg]) {
-            int votes = 0, total = 0;
-            for (size_t off = 0; off + VAD_WEBRTC_FRAME <= samples; off += VAD_WEBRTC_FRAME) {
-                if (WebRtcVad_Process(cs->wvad[leg], VAD_WEBRTC_RATE,
-                                      pcm + off, VAD_WEBRTC_FRAME) > 0) {
-                    votes++;
-                }
-                total++;
+    /* 5a) HPF 处理（输入 pcm8 为线程私有副本） */
+    vad_hpf_process(&cs->hpf[leg], pcm8, samples);
+
+    /* 4) RMS（诊断）—— 确实在 HPF 之后计算干净的 PCM（与注释契约一致） */
+    uint16_t rms = compute_rms_pcm(pcm8, samples);
+
+    /* 5a.5) WebRTC VAD 二级判据：按 10ms 子帧投票（过半才算语音）。
+     *       没有实例（创建失败）→ fail-open，退化为纯能量 VAD。 */
+    int wvad_speech = 1;
+    if (cs->wvad[leg]) {
+        int votes = 0, total = 0;
+        for (size_t off = 0; off + VAD_WEBRTC_FRAME <= samples; off += VAD_WEBRTC_FRAME) {
+            if (WebRtcVad_Process(cs->wvad[leg], VAD_WEBRTC_RATE,
+                                  pcm8 + off, VAD_WEBRTC_FRAME) > 0) {
+                votes++;
             }
-            wvad_speech = (total == 0) ? 1 : (votes * 2 >= total);
+            total++;
         }
-
-        /* 5b) 双窗口能量更新（滑窗 + trace ring）*/
-        power_update_sliding(cs, leg, pcm, samples);
-
-        /* 5c) 取 avg */
-        double near_a = near_ave(cs, leg);
-        double far_a  = far_ave(cs, leg);
-
-        /* 5d) FSM step —— 可能推 ring（状态变化时）
-         * samples = 本帧实际 PCM 样本数（G.711 默认 160，异常时可能不同）*/
-        fsm_step(cs, leg, rms, near_a, far_a, (double)cs->threshold[leg], (int)samples,
-                 wvad_speech);
-
-        /* 5e) 每 50 帧打一次诊断（1s @20ms/frame）—— 观察 near/far/active_count 关系 */
-        static __thread int diag_cnt = 0;
-        if ((diag_cnt++ % 50) == 0) {
-            llog(LOG_INFO, "vad",
-                 "DIAG call=%p leg=%d state=%d rms=%u thr=%u "
-                 "near=%.1f far=%.1f above_nf=%d wvad=%d "
-                 "act_cnt=%d sil_cnt=%d act_begin_far=%.1f",
-                 frame->call_key, leg, cs->state[leg],
-                 (unsigned)rms, (unsigned)cs->threshold[leg],
-                 near_a, far_a, (near_a > far_a) ? 1 : 0, wvad_speech,
-                 cs->active_count[leg], cs->silence_count[leg],
-                 cs->active_begin_far[leg]);
-        }
-
-        /* 5f) 更新诊断 RMS */
-        cs->last_rms[leg] = rms;
+        wvad_speech = (total == 0) ? 1 : (votes * 2 >= total);
     }
-    pthread_mutex_unlock(&g_states_lock);
+
+    /* 5b) 双窗口能量更新（滑窗 + trace ring）*/
+    power_update_sliding(cs, leg, pcm8, samples);
+
+    /* 5c) 取 avg */
+    double near_a = near_ave(cs, leg);
+    double far_a  = far_ave(cs, leg);
+
+    /* 5d) FSM step —— 可能推 ring（状态变化时） */
+    fsm_step(cs, leg, rms, near_a, far_a, (double)cs->threshold[leg], (int)samples,
+             wvad_speech);
+
+    /* 5e) 诊断日志：每呼叫每 leg 最多每秒 1 条 LOG_DEBUG，锁外输出 */
+    uint64_t now_ms_d = now_ns() / 1000000ULL;
+    int do_diag = (cs->last_diag_ms[leg] == 0 ||
+                   now_ms_d - cs->last_diag_ms[leg] >= 1000);
+    int d_state = 0, d_speech = wvad_speech, d_act = 0, d_sil = 0;
+    uint32_t d_thr = 0;
+    double d_na = 0.0, d_fa = 0.0, d_abf = 0.0;
+    if (do_diag) {
+        cs->last_diag_ms[leg] = now_ms_d;
+        d_state = cs->state[leg];
+        d_thr = (uint32_t)cs->threshold[leg];
+        d_na = near_a;
+        d_fa = far_a;
+        d_act = cs->active_count[leg];
+        d_sil = cs->silence_count[leg];
+        d_abf = cs->active_begin_far[leg];
+    }
+
+    /* 5f) 更新诊断 RMS */
+    cs->last_rms[leg] = rms;
+    pthread_mutex_unlock(&cs->lock);
+
+    if (do_diag)
+        llog(LOG_DEBUG, "vad",
+             "DIAG call=%p leg=%d state=%d rms=%u thr=%u "
+             "near=%.1f far=%.1f above_nf=%d wvad=%d "
+             "act_cnt=%d sil_cnt=%d act_begin_far=%.1f",
+             frame->call_key, leg, d_state, (unsigned)rms, (unsigned)d_thr,
+             d_na, d_fa, (d_na > d_fa) ? 1 : 0, d_speech,
+             d_act, d_sil, d_abf);
 }
 
 /* ============================================================================
@@ -871,52 +956,125 @@ static const media_bug_consumer_t kVadConsumer = {
     .ud        = NULL,
 };
 
+/* 释放指定槽位的 wvad 与 dec 资源：锁内摘除指针，锁外执行 Free/fini/dec。
+ * expected_key == NULL 表示通配（stop_all/shutdown 用）；to_null=1 清回真空槽（仅 shutdown 用），
+ * 否则留墓碑保持开放寻址探测链不断裂。 */
+static void purge_slot(int idx, void *expected_key, int to_null) {
+    VadInst *wv[VAD_LEGS_PER_CALL] = { NULL, NULL };
+    codec_sess_t *ds[VAD_LEGS_PER_CALL] = { NULL, NULL };
+    const codec_ops_t *dops[VAD_LEGS_PER_CALL] = { NULL, NULL };
+    int dslot[VAD_LEGS_PER_CALL] = { 0, 0 };
+
+    pthread_mutex_lock(&g_states_lock);
+    vad_call_state_t *s = &g_states[idx];
+    void *k = s->call_key;
+    if (k == NULL || k == VAD_SLOT_TOMBSTONE ||
+        (expected_key != NULL && k != expected_key)) {
+        pthread_mutex_unlock(&g_states_lock);
+        return;
+    }
+    pthread_mutex_lock(&s->lock);
+    s->active = 0;
+    for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
+        wv[leg] = s->wvad[leg];        s->wvad[leg] = NULL;
+        ds[leg] = s->dec[leg];         s->dec[leg] = NULL;
+        dops[leg] = s->dec_ops[leg];   s->dec_ops[leg] = NULL;
+        dslot[leg] = s->dec_slot[leg]; s->dec_slot[leg] = 0;
+    }
+    s->call_key = to_null ? NULL : VAD_SLOT_TOMBSTONE;
+    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&g_states_lock);
+
+    for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
+        if (wv[leg]) WebRtcVad_Free(wv[leg]);
+        if (ds[leg] && dops[leg] && dops[leg]->fini) dops[leg]->fini(ds[leg]);
+        if (dslot[leg] > CODEC_NONE) codec_registry_dec(dslot[leg]);
+    }
+}
+
 int vad_engine_init(void) {
-    int rc = media_bug_register_global_consumer(&kVadConsumer);
-    if (rc != 0) {
-        llog(LOG_ERR, "vad", "media_bug_register_global_consumer rc=%d", rc);
-        return rc;
+    pthread_mutex_lock(&g_vad_lifecycle_lock);
+    if (atomic_load(&g_vad_inited)) {
+        pthread_mutex_unlock(&g_vad_lifecycle_lock);
+        return 0;   /* 幂等：重复 init 不重复注册 consumer / 不覆盖锁 */
     }
 
-    pthread_mutex_init(&g_states_lock, NULL);
-    memset(g_states, 0, sizeof(g_states));
+    /* 所有锁与条件变量进程级只初始化一次，绝不 destroy（兼容 media_bug 注销等待超时后的迟到回调） */
+    pthread_once(&g_slot_locks_once, vad_slot_locks_once_init);
 
-    memset(&g_ring, 0, sizeof(g_ring));
-    pthread_mutex_init(&g_ring.lock, NULL);
-    pthread_cond_init(&g_ring.not_empty, NULL);
+    pthread_mutex_lock(&g_states_lock);
+    for (int i = 0; i < VAD_MAX_CALLS; ++i)
+        reset_slot_fields(&g_states[i], NULL);
+    pthread_mutex_unlock(&g_states_lock);
 
-    pthread_create(&g_worker_tid, NULL, vad_worker, NULL);
+    pthread_mutex_lock(&g_ring.lock);
+    g_ring.head = 0;
+    g_ring.tail = 0;
+    atomic_store(&g_ring.shutdown, 0);
+    pthread_mutex_unlock(&g_ring.lock);
 
+    int prc = pthread_create(&g_worker_tid, NULL, vad_worker, NULL);
+    if (prc != 0) {
+        pthread_mutex_unlock(&g_vad_lifecycle_lock);
+        llog(LOG_ERR, "vad", "vad worker pthread_create failed prc=%d", prc);
+        return -1;
+    }
+    g_worker_started = 1;
+    atomic_store(&g_vad_inited, 1);
+
+    /* 最后一步注册 consumer：此前已完成全部状态/锁/worker 初始化 */
+    int rc = media_bug_register_global_consumer(&kVadConsumer);
+    if (rc != 0) {
+        atomic_store(&g_vad_inited, 0);
+        pthread_mutex_lock(&g_ring.lock);
+        atomic_store(&g_ring.shutdown, 1);
+        pthread_cond_broadcast(&g_ring.not_empty);
+        pthread_mutex_unlock(&g_ring.lock);
+        pthread_join(g_worker_tid, NULL);
+        g_worker_started = 0;
+        pthread_mutex_unlock(&g_vad_lifecycle_lock);
+        llog(LOG_ERR, "vad", "media_bug_register_global_consumer rc=%d (rolled back)", rc);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_vad_lifecycle_lock);
     llog(LOG_NOTICE, "vad", "vad_engine v2 initialized (adaptive VAD + HPF + trace ring + table-driven FSM)");
     return 0;
 }
 
 void vad_engine_shutdown(void) {
-    /* shutdown 标志与 signal 同锁，防止消费者刚判断完谓词就永久 sleep */
+    pthread_mutex_lock(&g_vad_lifecycle_lock);
+    if (!atomic_load(&g_vad_inited)) {
+        pthread_mutex_unlock(&g_vad_lifecycle_lock);
+        return;   /* 幂等：未初始化或已关闭 */
+    }
+    /* 先阻断新入口并注销 consumer（内部等待在途回调引用计数归零） */
+    atomic_store(&g_vad_inited, 0);
+    media_bug_unregister_global_consumer(&kVadConsumer);
+
+    /* 再停 worker：shutdown 标志与 signal 同锁，防止消费者刚判断完谓词就永久 sleep */
     pthread_mutex_lock(&g_ring.lock);
     atomic_store(&g_ring.shutdown, 1);
     pthread_cond_broadcast(&g_ring.not_empty);
     pthread_mutex_unlock(&g_ring.lock);
-    pthread_join(g_worker_tid, NULL);
-
-    pthread_mutex_destroy(&g_ring.lock);
-    pthread_cond_destroy(&g_ring.not_empty);
-
-    media_bug_unregister_global_consumer(&kVadConsumer);
-
-    pthread_mutex_lock(&g_states_lock);
-    for (int i = 0; i < VAD_MAX_CALLS; ++i) {
-        for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
-            if (g_states[i].wvad[leg]) {
-                WebRtcVad_Free(g_states[i].wvad[leg]);
-                g_states[i].wvad[leg] = NULL;
-            }
-        }
+    if (g_worker_started) {
+        pthread_join(g_worker_tid, NULL);
+        g_worker_started = 0;
     }
-    memset(g_states, 0, sizeof(g_states));
-    pthread_mutex_unlock(&g_states_lock);
-    pthread_mutex_destroy(&g_states_lock);
 
+    /* 释放所有 wvad 与 dec，并清零槽字段（末尾互斥锁保持常驻不销毁） */
+    for (int i = 0; i < VAD_MAX_CALLS; ++i)
+        purge_slot(i, NULL, 1);
+    pthread_mutex_lock(&g_states_lock);
+    for (int i = 0; i < VAD_MAX_CALLS; ++i)
+        reset_slot_fields(&g_states[i], NULL);
+    pthread_mutex_unlock(&g_states_lock);
+
+    pthread_mutex_lock(&g_ring.lock);
+    g_ring.head = 0;
+    g_ring.tail = 0;
+    pthread_mutex_unlock(&g_ring.lock);
+
+    pthread_mutex_unlock(&g_vad_lifecycle_lock);
     llog(LOG_NOTICE, "vad", "vad_engine v2 shutdown complete");
 }
 
@@ -924,111 +1082,105 @@ void vad_engine_shutdown(void) {
  * ===== OAM 控制 =====
  * ==========================================================================*/
 int vad_start_for_call(void *call_key, int leg_mask, uint16_t threshold) {
-    if (!call_key) return -1;
+    if (!call_key || call_key == VAD_SLOT_TOMBSTONE || !atomic_load(&g_vad_inited)) return -1;
+
+    /* WebRTC VAD Create/Init/Free 均放到锁外执行 */
+    VadInst *new_wv[VAD_LEGS_PER_CALL] = { NULL, NULL };
+    int wv_fail[VAD_LEGS_PER_CALL] = { 0, 0 };
+    for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
+        if (!(leg_mask & (1 << leg))) continue;
+        VadInst *vi = WebRtcVad_Create();
+        if (vi && WebRtcVad_Init(vi) == 0 && WebRtcVad_set_mode(vi, VAD_WEBRTC_MODE) == 0) {
+            new_wv[leg] = vi;
+        } else {
+            if (vi) WebRtcVad_Free(vi);
+            wv_fail[leg] = 1;
+        }
+    }
+
+    VadInst *old_wv[VAD_LEGS_PER_CALL] = { NULL, NULL };
+    uint32_t thr_log = 0;
+    int wvad_on_log = 0;
+
     pthread_mutex_lock(&g_states_lock);
     int idx = find_or_alloc_slot(call_key);
     if (idx < 0) {
         pthread_mutex_unlock(&g_states_lock);
+        for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg)
+            if (new_wv[leg]) WebRtcVad_Free(new_wv[leg]);
         llog(LOG_WARN, "vad", "VAD state table full (%d slots)", VAD_MAX_CALLS);
         return -1;
     }
+    pthread_mutex_lock(&g_states[idx].lock);
+    pthread_mutex_unlock(&g_states_lock);
 
-    /* leg_mask 控制哪些 leg 启用 VAD（0=A, 1=B）—— v2 简化：两 leg 都启 */
+    vad_call_state_t *cs = &g_states[idx];
     for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
         if (!(leg_mask & (1 << leg))) continue;
-        g_states[idx].state[leg] = VAD_STATE_SILENCE;
-        g_states[idx].threshold[leg] = threshold > 0 ? threshold : VAD_ACTIVE_VOLUME_THRESHOLD;
-        g_states[idx].last_rms[leg] = 0;
-        g_states[idx].near_power[leg] = 0;
-        g_states[idx].far_power[leg]  = 30.0;  /* 背景噪声 EMA 合理初值（PCMA 静音 avg abs ≈ 0-20）*/
-        g_states[idx].active_begin_far[leg] = 0;
-        g_states[idx].active_count[leg] = 0;
-        g_states[idx].silence_count[leg] = 0;
-        g_states[idx].last_silence_trace[leg] = 0;
-        g_states[idx].active_begin_trace[leg] = 0;
-        g_states[idx].trace_wpos[leg] = 0;
-        memset(g_states[idx].trace_data[leg], 0, sizeof(g_states[idx].trace_data[leg]));
-        vad_hpf_init(&g_states[idx].hpf[leg], (float)VAD_HPF_CUTOFF_HZ, 8000.0f);
+        cs->state[leg] = VAD_STATE_SILENCE;
+        cs->threshold[leg] = threshold > 0 ? threshold : VAD_ACTIVE_VOLUME_THRESHOLD;
+        cs->last_rms[leg] = 0;
+        cs->near_power[leg] = 0;
+        cs->far_power[leg]  = 30.0;
+        cs->active_begin_far[leg] = 0;
+        cs->active_count[leg] = 0;
+        cs->silence_count[leg] = 0;
+        cs->last_silence_trace[leg] = 0;
+        cs->active_begin_trace[leg] = 0;
+        cs->trace_wpos[leg] = 0;
+        memset(cs->trace_data[leg], 0, sizeof(cs->trace_data[leg]));
+        cs->last_diag_ms[leg] = 0;
+        vad_hpf_init(&cs->hpf[leg], (float)VAD_HPF_CUTOFF_HZ, 8000.0f);
 
-        /* WebRTC VAD 二级判据实例（每 leg 独立）。失败只降级为纯能量 VAD，不影响业务。 */
-        if (g_states[idx].wvad[leg]) {
-            WebRtcVad_Free(g_states[idx].wvad[leg]);
-            g_states[idx].wvad[leg] = NULL;
-        }
-        VadInst *vi = WebRtcVad_Create();
-        if (vi && WebRtcVad_Init(vi) == 0 && WebRtcVad_set_mode(vi, VAD_WEBRTC_MODE) == 0) {
-            g_states[idx].wvad[leg] = vi;
-        } else {
-            if (vi) WebRtcVad_Free(vi);
-            llog(LOG_WARN, "vad", "WebRTC VAD create/init failed leg=%d → 退化为纯能量 VAD", leg);
-        }
+        old_wv[leg] = cs->wvad[leg];
+        cs->wvad[leg] = new_wv[leg];
+        new_wv[leg] = NULL;
     }
-    g_states[idx].active = 1;
+    cs->active = 1;
+    thr_log = (uint32_t)cs->threshold[0];
+    wvad_on_log = (cs->wvad[0] || cs->wvad[1]) ? 1 : 0;
+    pthread_mutex_unlock(&cs->lock);
 
+    for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
+        if (old_wv[leg]) WebRtcVad_Free(old_wv[leg]);
+        if (wv_fail[leg])
+            llog(LOG_WARN, "vad", "WebRTC VAD create/init failed leg=%d → 退化为纯能量 VAD", leg);
+    }
     llog(LOG_NOTICE, "vad", "vad_start call=%p leg_mask=%d threshold=%u slot=%d wvad=%s(mode=%d)",
-         call_key, leg_mask, g_states[idx].threshold[0], idx,
-         (g_states[idx].wvad[0] || g_states[idx].wvad[1]) ? "on" : "off",
-         VAD_WEBRTC_MODE);
-    pthread_mutex_unlock(&g_states_lock);
+         call_key, leg_mask, (unsigned)thr_log, idx,
+         wvad_on_log ? "on" : "off", VAD_WEBRTC_MODE);
     return 0;
 }
 
 int vad_stop_for_call(void *call_key) {
     if (!call_key) return -1;
+    if (!atomic_load(&g_vad_inited)) return 0;
     pthread_mutex_lock(&g_states_lock);
     int idx = find_slot(call_key);
-    if (idx >= 0) {
-        for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
-            if (g_states[idx].wvad[leg]) {
-                WebRtcVad_Free(g_states[idx].wvad[leg]);
-                g_states[idx].wvad[leg] = NULL;
-            }
-            if (g_states[idx].dec[leg]) {
-                if (g_states[idx].dec_ops[leg] && g_states[idx].dec_ops[leg]->fini)
-                    g_states[idx].dec_ops[leg]->fini(g_states[idx].dec[leg]);
-                g_states[idx].dec[leg] = NULL;
-                g_states[idx].dec_ops[leg] = NULL;
-            }
-        }
-        g_states[idx].active = 0;
-        g_states[idx].call_key = NULL;
-    }
     pthread_mutex_unlock(&g_states_lock);
-    return idx >= 0 ? 0 : 0;
+    if (idx >= 0)
+        purge_slot(idx, call_key, 0);   /* 留墓碑并锁外释放 wvad 与 dec */
+    return 0;
 }
 
 int vad_query_for_call(void *call_key, int leg, vad_state_t *state_out, uint16_t *rms_out) {
     if (!call_key || !state_out || leg < 0 || leg >= VAD_LEGS_PER_CALL) return -1;
+    if (!atomic_load(&g_vad_inited)) return -1;
     pthread_mutex_lock(&g_states_lock);
     int idx = find_slot(call_key);
     if (idx < 0 || !g_states[idx].active) { pthread_mutex_unlock(&g_states_lock); return -1; }
+    pthread_mutex_lock(&g_states[idx].lock);
     *state_out = g_states[idx].state[leg];
     if (rms_out) *rms_out = g_states[idx].last_rms[leg];
+    pthread_mutex_unlock(&g_states[idx].lock);
     pthread_mutex_unlock(&g_states_lock);
     return 0;
 }
 
 void vad_stop_all(void) {
-    pthread_mutex_lock(&g_states_lock);
-    for (int i = 0; i < VAD_MAX_CALLS; ++i) {
-        if (g_states[i].active) {
-            for (int leg = 0; leg < VAD_LEGS_PER_CALL; ++leg) {
-                if (g_states[i].wvad[leg]) {
-                    WebRtcVad_Free(g_states[i].wvad[leg]);
-                    g_states[i].wvad[leg] = NULL;
-                }
-                if (g_states[i].dec[leg]) {
-                    if (g_states[i].dec_ops[leg] && g_states[i].dec_ops[leg]->fini)
-                        g_states[i].dec_ops[leg]->fini(g_states[i].dec[leg]);
-                    g_states[i].dec[leg] = NULL;
-                    g_states[i].dec_ops[leg] = NULL;
-                }
-            }
-            g_states[i].active = 0;
-            g_states[i].call_key = NULL;
-        }
-    }
-    pthread_mutex_unlock(&g_states_lock);
+    if (!atomic_load(&g_vad_inited)) return;
+    for (int i = 0; i < VAD_MAX_CALLS; ++i)
+        purge_slot(i, NULL, 0);
 }
 
 /* v2 新增：取 pre-roll 数据（从 trace ring 向前回溯 200ms）
@@ -1047,10 +1199,12 @@ int vad_get_preroll(void *call_key, int leg,
     if (!call_key || !out_ring_ptr || !out_start_idx || !out_samples
         || leg < 0 || leg >= VAD_LEGS_PER_CALL)
         return -1;
+    if (!atomic_load(&g_vad_inited)) return -1;
 
     pthread_mutex_lock(&g_states_lock);
     int idx = find_slot(call_key);
     if (idx < 0 || !g_states[idx].active) { pthread_mutex_unlock(&g_states_lock); return -1; }
+    pthread_mutex_lock(&g_states[idx].lock);
 
     short *ring = g_states[idx].trace_data[leg];
     int wpos    = g_states[idx].trace_wpos[leg];
@@ -1068,21 +1222,32 @@ int vad_get_preroll(void *call_key, int leg,
     *out_start_idx  = start;
     *out_samples    = pr;
 
+    pthread_mutex_unlock(&g_states[idx].lock);
     pthread_mutex_unlock(&g_states_lock);
     return 0;
 }
 
 /* OAM 状态输出 */
 int vad_status(char *out, size_t outsz) {
+    if (!out || outsz == 0) return 0;
     int active = 0;
+    unsigned rh = 0, rt = 0;
     pthread_mutex_lock(&g_states_lock);
     for (int i = 0; i < VAD_MAX_CALLS; ++i)
         if (g_states[i].active) ++active;
     pthread_mutex_unlock(&g_states_lock);
 
-    return snprintf(out, outsz,
+    pthread_mutex_lock(&g_ring.lock);
+    rh = (unsigned)g_ring.head;
+    pthread_mutex_unlock(&g_ring.lock);
+    rt = (unsigned)__atomic_load_n(&g_ring.tail, __ATOMIC_RELAXED);
+
+    int n = snprintf(out, outsz,
         "vad_engine v2: active_calls=%d ring_head=%u ring_tail=%u\n",
-        active, g_ring.head, g_ring.tail);
+        active, rh, rt);
+    if (n < 0) return 0;
+    if ((size_t)n >= outsz) return (int)(outsz - 1);
+    return n;
 }
 
 /*

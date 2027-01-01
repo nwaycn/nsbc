@@ -218,8 +218,9 @@ void mem_rcu_read_lock(mem_rcu_reader_t *rd);
 void mem_rcu_read_unlock(mem_rcu_reader_t *rd);
 
 /* 写者：对象从读者可见结构中摘除（release 发布）后调用 retire 延迟
- * 释放；内部自动尝试推进宽限期，推进不动则保留（写者承担背压）。
- * 也可显式调用 mem_rcu_advance 驱动（如周期性回收线程）。 */
+ * 释放；内部每次最多尝试推进 1 个 epoch（不保证本次调用即回收）。
+ * 建议由周期性 mem_rcu_advance 驱动（如 ticker 每秒推进）以跨完整宽限期回收；
+ * 宽限期保护以读者进入 mem_rcu_read_lock / read_unlock 临界区为前提。 */
 void mem_rcu_retire(mem_rcu_t *r, void *ptr, mem_rcu_free_fn fn);
 int mem_rcu_advance(mem_rcu_t *r); /* NSBC_OK=推进了一个宽限期 */
 uint64_t mem_rcu_pending(const mem_rcu_t *r);

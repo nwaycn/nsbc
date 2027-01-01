@@ -14,10 +14,17 @@ typedef struct {
     size_t  size;
 } curl_buf_t;
 
+#define AI_HTTP_MAX_BODY (8u * 1024u * 1024u)   /* 8MB 响应上限，防异常对端无限灌流撑爆堆 */
+
 static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *ud)
 {
-    size_t total = size * nmemb;
     curl_buf_t *b = (curl_buf_t *)ud;
+    if (!b || size == 0 || nmemb == 0) return 0;
+    if (size != 0 && nmemb > ((size_t)-1) / size) return 0;
+    size_t total = size * nmemb;
+    /* 超上限返回 0 让 curl 立即中止（CURLE_WRITE_ERROR），由 curl_do 判失败 */
+    if (b->size > AI_HTTP_MAX_BODY || total > AI_HTTP_MAX_BODY - b->size)
+        return 0;
     char *np = (char *)realloc(b->data, b->size + total);
     if (!np) return 0;
     b->data = np;
@@ -31,14 +38,23 @@ static curl_buf_t curl_do(CURL *h, ai_http_resp_t *out)
     curl_buf_t b = {0};
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &b);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+#if LIBCURL_VERSION_NUM >= 0x075500L   /* libcurl >= 7.85.0：CURLOPT_PROTOCOLS 已弃用，避免 -Werror=deprecated-declarations */
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
     CURLcode rc = curl_easy_perform(h);
     long code = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
     out->http_code = code;
+    out->memory = NULL;
+    out->size = 0;
     if (rc != CURLE_OK) {
         llog(LOG_WARN, "ai_http", "curl_easy_perform failed: %s", curl_easy_strerror(rc));
         curl_buf_t empty = {0};
         free(b.data);
+        out->http_code = -1;   /* 明确标记网络层失败，避免 http_code=0 <400 被误判成功 */
         return empty;
     }
     b.data ? (out->memory = b.data, out->size = b.size) : (out->memory = NULL, out->size = 0);
@@ -54,7 +70,9 @@ int ai_http_post_json(const char *url, const char *api_key,
                       const char *json_body, size_t body_len,
                       ai_http_resp_t *out)
 {
-    if (!url || !json_body || !out) return NSBC_INVAL;
+    if (!out) return NSBC_INVAL;
+    out->memory = NULL; out->size = 0; out->http_code = 0;
+    if (!url || !json_body || body_len > (size_t)2147483647L) return NSBC_INVAL;
 
     CURL *h = curl_easy_init();
     if (!h) { llog(LOG_ERR, "ai_http", "curl_easy_init null"); return NSBC_ERR; }
@@ -81,7 +99,8 @@ int ai_http_post_json(const char *url, const char *api_key,
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(h);
 
-    if (out->http_code >= 400) {
+    if (out->http_code < 200 || out->http_code >= 400) {
+        if (out->memory) { free(out->memory); out->memory = NULL; out->size = 0; }
         llog(LOG_WARN, "ai_http", "POST %s HTTP %ld", url, out->http_code);
         return NSBC_ERR;
     }
@@ -92,7 +111,9 @@ int ai_http_post_multipart(const char *url, const char *api_key,
                            const char *audio_path, const char *extra_json,
                            ai_http_resp_t *out)
 {
-    if (!url || !audio_path || !out) return NSBC_INVAL;
+    if (!out) return NSBC_INVAL;
+    out->memory = NULL; out->size = 0; out->http_code = 0;
+    if (!url || !audio_path) return NSBC_INVAL;
 
     CURL *h = curl_easy_init();
     if (!h) { llog(LOG_ERR, "ai_http", "curl_easy_init null"); return NSBC_ERR; }
@@ -136,7 +157,8 @@ int ai_http_post_multipart(const char *url, const char *api_key,
     curl_mime_free(mime);
     curl_easy_cleanup(h);
 
-    if (out->http_code >= 400) {
+    if (out->http_code < 200 || out->http_code >= 400) {
+        if (out->memory) { free(out->memory); out->memory = NULL; out->size = 0; }
         llog(LOG_WARN, "ai_http", "POST multipart %s HTTP %ld", url, out->http_code);
         return NSBC_ERR;
     }
@@ -146,7 +168,9 @@ int ai_http_post_multipart(const char *url, const char *api_key,
 int ai_http_get_raw(const char *url, const char *api_key,
                     const char *extra_headers[], ai_http_resp_t *out)
 {
-    if (!url || !out) return NSBC_INVAL;
+    if (!out) return NSBC_INVAL;
+    out->memory = NULL; out->size = 0; out->http_code = 0;
+    if (!url) return NSBC_INVAL;
 
     CURL *h = curl_easy_init();
     if (!h) { llog(LOG_ERR, "ai_http", "curl_easy_init null"); return NSBC_ERR; }
@@ -172,7 +196,8 @@ int ai_http_get_raw(const char *url, const char *api_key,
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(h);
 
-    if (out->http_code >= 400) {
+    if (out->http_code < 200 || out->http_code >= 400) {
+        if (out->memory) { free(out->memory); out->memory = NULL; out->size = 0; }
         llog(LOG_WARN, "ai_http", "GET %s HTTP %ld", url, out->http_code);
         return NSBC_ERR;
     }

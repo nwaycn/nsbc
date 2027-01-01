@@ -77,6 +77,7 @@ static void frame_flush(vid_reasm_t *r)
         r->cb(r->ud, r->buf, r->len, r->ts);
     r->len      = 0;
     r->have_ts  = 0;
+    r->have_seq = 0;  /* 帧间不保留跨帧 seq 基线，防迟到包把空闲态误判进 dropping */
     r->dropping = 0;
     r->in_fu    = 0;
 }
@@ -153,12 +154,18 @@ void vid_reasm_feed(vid_reasm_t *r, const uint8_t *payload, size_t len,
         }
     }
 
-    /* ★ P0：seq 丢失/乱序/重复检测（花屏根因）。
+    /* 帧间空闲态（上一帧已 marker flush）：同 ts 的迟到尾包/重复包只丢当前包本身，
+     * 不进 frame_drop/dropping、不置 need_pli，也不写入缓存（否则下一帧 ts 变化会把
+     * 这包孤立尾片当成一帧 AU 误 flush 落盘）。 */
+    if (!r->have_ts && r->last_ms != 0 && ts == r->ts)
+        return;
+
+    /* ★ P0：seq 丢失/乱序/重复检测（花屏根因）——仅对正在累积的当前帧检查。
      *   diff > 1 —— 中间包丢失（无重传/无 FEC），当前帧必然缺片，
      *              半截 NAL 落盘 → 解码器参考链断裂 → 花屏/画面冻结。
      *   diff < 0 —— 乱序/重传：当前帧按缺片处理，丢整帧。
      *   diff == 0 —— 重复包：静默丢弃（重复分片落盘同样花屏）。 */
-    if (r->have_seq) {
+    if (r->have_seq && r->have_ts && r->len > 0) {
         int16_t diff = (int16_t)(seq - r->last_seq);
         if (diff == 0)
             return;              /* 重复包 —— 不落盘不丢帧 */

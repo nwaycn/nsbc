@@ -13,6 +13,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <arpa/inet.h>
 
 /* ---- 测试 1: snprintf 安全（替换 strncpy 后自动 null-terminate）----
  * security_set_yaml_path 内部: snprintf(g_yaml_path, sizeof(g_yaml_path), "%s", path);

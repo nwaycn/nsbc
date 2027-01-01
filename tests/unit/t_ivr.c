@@ -171,6 +171,7 @@ static void test_full_reload_clear(void)
 static volatile int g_concurrent_pass = 1;
 static void *reader_thread(void *arg)
 {
+    (void)arg;
     int iterations = 10000;
     for (int i = 0; i < iterations; ++i) {
         const ivr_profile_t *p = ivr_profile_find("menu_b", "1");
@@ -186,6 +187,7 @@ static void *reader_thread(void *arg)
 
 static void *reloader_thread(void *arg)
 {
+    (void)arg;
     int iterations = 50;
     for (int i = 0; i < iterations; ++i) {
         const char *full_json =

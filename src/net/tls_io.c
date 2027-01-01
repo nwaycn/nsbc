@@ -5,6 +5,7 @@
 
 #ifdef NSBC_WITH_OPENSSL
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include "tls_io.h"
@@ -27,6 +28,10 @@ static void tls_log_openssl_err(const char *where)
 struct tls_ctx {
     SSL_CTX *ssl;
 };
+
+/* 保护所有 tls_ctx->ssl 槽位的读取（SSL_new）与释放（SSL_CTX_free + 置 NULL）。
+ * 注意 tls_ctx 外层壳不随热重载 free（见 tls_ctx_free 注释），因此全局锁足够消除 UAF。 */
+static pthread_mutex_t g_tls_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
 
 struct tls_conn {
     SSL *ssl;
@@ -163,16 +168,40 @@ fail:
 
 void *tls_ctx_get_ssl(tls_ctx_t *ctx)
 {
+    void *p;
     if (!ctx) return NULL;
-    return ctx->ssl;
+    pthread_mutex_lock(&g_tls_ctx_mu);
+    p = (void *)ctx->ssl;
+    pthread_mutex_unlock(&g_tls_ctx_mu);
+    return p;
 }
 
 void tls_ctx_free(tls_ctx_t *ctx)
 {
+    SSL_CTX *old;
     if (!ctx)
         return;
-    SSL_CTX_free(ctx->ssl);
-    free(ctx);
+    pthread_mutex_lock(&g_tls_ctx_mu);
+    old = ctx->ssl;
+    ctx->ssl = NULL;
+    pthread_mutex_unlock(&g_tls_ctx_mu);
+    /* 老连接持有的 SSL* 内部已引用 SSL_CTX，SSL_CTX_free 仅减我们这份引用 */
+    if (old)
+        SSL_CTX_free(old);
+    /* 故意不 free(ctx)：并发线程可能已从 t->cfg.tls_ctx / g_ws.tls_ctx 原子读出壳指针，
+     * 壳保留（仅 sizeof(SSL_CTX*) 字节）使其进入锁后看到 ctx->ssl==NULL 安全返回，杜绝 UAF。 */
+}
+
+void *tls_ssl_new(tls_ctx_t *ctx)
+{
+    SSL *ssl = NULL;
+    if (!ctx)
+        return NULL;
+    pthread_mutex_lock(&g_tls_ctx_mu);
+    if (ctx->ssl)
+        ssl = SSL_new(ctx->ssl);   /* SSL_new 内部 up_ref SSL_CTX */
+    pthread_mutex_unlock(&g_tls_ctx_mu);
+    return (void *)ssl;
 }
 
 tls_conn_t *tls_conn_accept(tls_ctx_t *ctx, int fd)
@@ -180,7 +209,10 @@ tls_conn_t *tls_conn_accept(tls_ctx_t *ctx, int fd)
     tls_conn_t *c = calloc(1, sizeof(*c));
     if (!c)
         return NULL;
-    c->ssl = SSL_new(ctx->ssl);
+    pthread_mutex_lock(&g_tls_ctx_mu);
+    if (ctx && ctx->ssl)
+        c->ssl = SSL_new(ctx->ssl);   /* 锁内 SSL_new：ctx->ssl 不会被并发 tls_ctx_free 释放 */
+    pthread_mutex_unlock(&g_tls_ctx_mu);
     if (!c->ssl) {
         free(c);
         return NULL;
@@ -262,6 +294,7 @@ tls_ctx_t *tls_ctx_server_new(const tls_cfg_t *cfg)
 }
 void tls_ctx_free(tls_ctx_t *ctx) { (void)ctx; }
 void *tls_ctx_get_ssl(tls_ctx_t *ctx) { (void)ctx; return NULL; }
+void *tls_ssl_new(tls_ctx_t *ctx) { (void)ctx; return NULL; }
 tls_conn_t *tls_conn_accept(tls_ctx_t *ctx, int fd)
 {
     (void)ctx;

@@ -25,6 +25,16 @@ void obs_event(int level, const char *domain_action, const char *fmt, ...);
 /* 取最近事件（最多 max 条），以 "\n" 分隔；返回写出长度 */
 int obs_events_tail(char *buf, size_t cap, int max);
 
+/* obs_event 实时旁听钩子（供 ESL 等订阅把 domain_action + 格式化 body 推给外部客户端）。
+ * 回调在 obs_event 写环完成之后、g_ev.lock 之外调用；内部持 hook 锁同步调用，
+ * 因此 unregister 返回后保证不再有该回调在执行或将被调用（回调内不得重入 obs_event_hook_*）。
+ * 回调必须非阻塞、快速返回，绝不能在回调内做 socket I/O。
+ * register 返回 NSBC_OK（重复注册幂等返回 NSBC_OK）或 NSBC_INVAL/NSBC_NOSPC。 */
+typedef void (*obs_event_hook_fn)(const char *domain_action,
+                                  const char *body, size_t body_len, void *ud);
+int  obs_event_hook_register(obs_event_hook_fn fn, void *ud);
+void obs_event_hook_unregister(obs_event_hook_fn fn, void *ud);
+
 /* REQ-OAM-008 / §8：暴露 cmd_reg 给 ESL/playback/security 等模块注册命令。
  * 返回 NULL 表示 obs_control 未启动或注册表不存在。 */
 cmd_reg_t *obs_control_get_cmd_reg(void);

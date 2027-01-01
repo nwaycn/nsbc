@@ -10,7 +10,7 @@
  * 并发模型（P1 修复）：
  *  - fraud_guard_t 内部加 pthread_rwlock_t；
  *  - 所有公开入口持写锁（subj_get 可能写 n_subs，用读锁会遗漏并发创建）；
- *  - fraud_rule_add/remove 有独立保护（任务要求不动）。
+ *  - fraud_rule_add/remove 同样持写锁，与 fraud_check 的规则遍历互斥。
  */
 #include "fraud.h"
 
@@ -76,43 +76,55 @@ static subj_slot_t *subj_get(fraud_guard_t *g, const char *key)
 int fraud_rule_add(fraud_guard_t *g, const char *key,
                    const fraud_rule_t *r)
 {
-    int i;
+    int i, rc = NSBC_OK;
     if (g == NULL || key == NULL || r == NULL)
         return NSBC_INVAL;
+    pthread_rwlock_wrlock(&g->rwlock);
     for (i = 0; i < g->n_rules; ++i) {
         if (g->rules[i].used && strcmp(g->rules[i].key, key) == 0 &&
             g->rules[i].rule.kind == r->kind &&
             strcmp(g->rules[i].rule.prefix, r->prefix) == 0) {
             g->rules[i].rule = *r;
-            return NSBC_OK;
+            goto out;
         }
     }
-    if (g->n_rules >= FRAUD_RULE_CAP)
-        return NSBC_NOSPC;
+    if (g->n_rules >= FRAUD_RULE_CAP) {
+        rc = NSBC_NOSPC;
+        goto out;
+    }
     {
-        rule_slot_t *s = &g->rules[g->n_rules++];
-        s->used = 1;
+        rule_slot_t *s = &g->rules[g->n_rules];
         snprintf(s->key, sizeof(s->key), "%s", key);
         s->rule = *r;
+        s->used = 1;
+        g->n_rules++;
     }
-    return NSBC_OK;
+out:
+    pthread_rwlock_unlock(&g->rwlock);
+    return rc;
 }
 
 int fraud_rule_remove(fraud_guard_t *g, const char *key,
                       fraud_rule_kind_t kind, const char *prefix)
 {
-    int i;
+    int i, rc = NSBC_NOENT;
     if (g == NULL || key == NULL || prefix == NULL)
         return NSBC_INVAL;
+    pthread_rwlock_wrlock(&g->rwlock);
     for (i = 0; i < g->n_rules; ++i) {
         if (g->rules[i].used && strcmp(g->rules[i].key, key) == 0 &&
             g->rules[i].rule.kind == kind &&
             strcmp(g->rules[i].rule.prefix, prefix) == 0) {
-            g->rules[i] = g->rules[--g->n_rules];
-            return NSBC_OK;
+            --g->n_rules;
+            if (i != g->n_rules)
+                g->rules[i] = g->rules[g->n_rules];
+            g->rules[g->n_rules].used = 0;
+            rc = NSBC_OK;
+            break;
         }
     }
-    return NSBC_NOENT;
+    pthread_rwlock_unlock(&g->rwlock);
+    return rc;
 }
 
 static int prefix_hit(const char *prefix, const char *called)

@@ -22,6 +22,7 @@
 #define _GNU_SOURCE
 #endif
 #include "cmd_registry.h"
+#include "oam_internal.h"
 #include "log.h"
 #include "sip_profile.h"
 #include "sip_transport.h"
@@ -95,6 +96,7 @@ static int cmd_reload_generic(
      *   int rc = ext_table_reload_json(json_buf, err, sizeof(err)); */
     char err[256] = {0};
     int rc;
+    obs_control_admin_lock();
     if (strcmp(module, "extensions") == 0)       rc = ext_table_reload_json(json_buf, err, sizeof(err));
     else if (strcmp(module, "gateways") == 0)    rc = gw_table_reload_json(json_buf, err, sizeof(err));
     else if (strcmp(module, "trunks") == 0)     rc = trunk_table_reload_json(json_buf, err, sizeof(err));
@@ -105,23 +107,24 @@ static int cmd_reload_generic(
     else if (strcmp(module, "conference") == 0) rc = conf_rooms_reload_json(json_buf, err, sizeof(err));
     else { rc = NSBC_INVAL; snprintf(err, sizeof(err), "unknown module %s", module); }
 
+    if (rc == NSBC_OK && strcmp(module, "profiles") == 0) {
+        nsbc_ctx_t *ctx = nsbc_get_ctx();
+        if (ctx && ctx->sip_tr) {
+            int src = sip_tr_sync_from_profiles((sip_transport_t *)ctx->sip_tr);
+            llog(LOG_INFO, "oam", "profiles.reload → sip_tr_sync_from_profiles rc=%d", src);
+            if (src != NSBC_OK) {
+                rc = src;
+                snprintf(err, sizeof(err), "listener sync failed rc=%d", src);
+            }
+        } else {
+            llog(LOG_WARN, "oam", "profiles.reload: sip_tr not ready, skip listener sync");
+        }
+    }
+    obs_control_admin_unlock();
+
     if (rc == NSBC_OK) {
         c->io_printf(c->io_ud, "OK %s.reload success\n", module);
         log_audit("oam", "control-config-reload", "module=%s result=ok", module);
-
-        /* ---- profiles.reload 成功后：同步 transport 监听端口 ----
-         * profile 只存储配置数据不拥有 socket；transport 才是唯一监听者。
-         * Web UI 改了 external profile 端口（5080），这里必须把新端口
-         * 追加到 transport，否则新端口没人监听 → external profile 收不到包。 */
-        if (strcmp(module, "profiles") == 0) {
-            nsbc_ctx_t *ctx = nsbc_get_ctx();
-            if (ctx && ctx->sip_tr) {
-                int src = sip_tr_sync_from_profiles((sip_transport_t *)ctx->sip_tr);
-                llog(LOG_INFO, "oam", "profiles.reload → sip_tr_sync_from_profiles rc=%d", src);
-            } else {
-                llog(LOG_WARN, "oam", "profiles.reload: sip_tr not ready, skip listener sync");
-            }
-        }
     } else {
         c->io_printf(c->io_ud, "ERR %s.reload failed: %s\n", module, err[0] ? err : "unknown");
         log_audit("oam", "control-config-reload",
@@ -180,20 +183,21 @@ static int cmd_profiles_list(cmd_ctx_t *c, int argc, char **argv, void *ud)
 
 /* ---- trunks.list：遍历 route_table，输出所有已加载 trunk ----
  * 列：NAME / KIND / HOST:PORT / ENABLED / OPEN / IN_USE / PROFILE
- * route_table 由 trunk_table_reload_json 原子替换，OAM 命令读 ctx->rt 即可
- * （命令执行期间不会被替换——reload 走同一条 control.sock 串行命令通道）。 */
+ * route_table 由 reload 原子替换：入口一次 ACQUIRE 读入局部 rt 复用（消除判空与
+ * 传参两次裸读撕裂），旧表由换表方 60s 退休链保护宽限期内遍历安全。 */
 static int cmd_trunks_list(cmd_ctx_t *c, int argc, char **argv, void *ud)
 {
     (void)argc; (void)argv; (void)ud;
     if (!c || !c->io_printf) return NSBC_INVAL;
 
     nsbc_ctx_t *ctx = nsbc_get_ctx();
-    if (!ctx || !ctx->rt) {
+    route_table_t *rt = ctx ? __atomic_load_n(&ctx->rt, __ATOMIC_ACQUIRE) : NULL;
+    if (!rt) {
         c->io_printf(c->io_ud, "trunks=0 (no route_table)\n");
         return NSBC_OK;
     }
 
-    int n = rt_trunk_count(ctx->rt);
+    int n = rt_trunk_count(rt);
     if (n == 0) {
         c->io_printf(c->io_ud, "trunks=0\n");
         return NSBC_OK;
@@ -203,7 +207,7 @@ static int cmd_trunks_list(cmd_ctx_t *c, int argc, char **argv, void *ud)
                  "%-24s %-12s %-32s %-8s %-6s %-8s %-16s\n",
                  "NAME", "KIND", "HOST:PORT", "ENABLED", "OPEN", "IN_USE", "PROFILE");
     for (int i = 0; i < n; ++i) {
-        const trunk_t *tr = rt_trunk_at(ctx->rt, i);
+        const trunk_t *tr = rt_trunk_at(rt, i);
         if (!tr) continue;
         const char *kind = (tr->kind == TRUNK_STATIC_PEER) ? "static" :
                            (tr->kind == TRUNK_REGISTER)    ? "register" :
@@ -212,18 +216,18 @@ static int cmd_trunks_list(cmd_ctx_t *c, int argc, char **argv, void *ud)
                      "%-24s %-12s %-16s:%-5u %-8d %-6s %-8lu %-16s\n",
                      tr->name, kind, tr->host, tr->port,
                      tr->enabled,
-                     rt_trunk_is_open(ctx->rt, i) ? "open" : "CLOSED",
-                     (unsigned long)rt_trunk_in_use(ctx->rt, i),
+                     rt_trunk_is_open(rt, i) ? "open" : "CLOSED",
+                     (unsigned long)rt_trunk_in_use(rt, i),
                      tr->profile_name[0] ? tr->profile_name : "-");
     }
     c->io_printf(c->io_ud, "-- %d trunks\n", n);
 
     /* 同时列出 trunk groups（如有） */
-    int ng = rt_group_count(ctx->rt);
+    int ng = rt_group_count(rt);
     if (ng > 0) {
         c->io_printf(c->io_ud, "\n%-24s %-8s %s\n", "GROUP", "MEMBERS", "STICKY");
         for (int i = 0; i < ng; ++i) {
-            const trunk_group_t *g = rt_group_at(ctx->rt, i);
+            const trunk_group_t *g = rt_group_at(rt, i);
             if (!g) continue;
             c->io_printf(c->io_ud, "%-24s %-8d %s\n",
                          g->name, g->nmembers,
@@ -382,7 +386,57 @@ static void rl_fill_rate(cJSON *o, rate_entry_t *r, int is_plan_entry)
         snprintf(r->weekdays, sizeof(r->weekdays), "%s", s);
 }
 
-/* 全量替换费率条目：plan_entries=0 → 全局条目（plan 0）；1 → 所有费率组条目 */
+/* 遍历回调上下文（只读收集，绝不回调 billing 写接口以免 rdlock 重入死锁） */
+typedef struct {
+    int plan_entries;             /* 1=目标为费率组(rate_plan_id!=0)，0=全局(rate_plan_id==0) */
+    const rate_entry_t *list;     /* 新快照条目 */
+    int n_list;
+    int keep_n;                   /* 不属于目标组、需保留的条目数 */
+    struct { char prefix[RATE_PREFIX_MAX]; int64_t plan_id; } *del_keys;
+    int n_del;
+    int collect_del;              /* 0=只统计 keep_n，1=收集待删旧 key */
+} rl_rate_scan_t;
+
+static int rl_rate_in_new_list(const rl_rate_scan_t *sc, const rate_entry_t *r)
+{
+    for (int i = 0; i < sc->n_list; ++i) {
+        if (strcmp(sc->list[i].prefix, r->prefix) == 0 &&
+            sc->list[i].rate_plan_id == r->rate_plan_id &&
+            sc->list[i].direction == r->direction)
+            return 1;
+    }
+    return 0;
+}
+
+static int rl_rate_scan_cb(const rate_entry_t *r, void *ud)
+{
+    rl_rate_scan_t *sc = (rl_rate_scan_t *)ud;
+    int in_target = sc->plan_entries ? (r->rate_plan_id != 0) : (r->rate_plan_id == 0);
+    if (!in_target) {
+        if (!sc->collect_del) sc->keep_n++;
+        return NSBC_OK;
+    }
+    if (!sc->collect_del || rl_rate_in_new_list(sc, r))
+        return NSBC_OK;
+    /* 该旧条目三元组不在新快照中：其 (prefix, plan_id) 需清理（之后统一回补新条目）。
+     * 按 (prefix, plan_id) 去重，避免 rate_delete 不区分 direction 误删后遗漏。 */
+    for (int i = 0; i < sc->n_del; ++i) {
+        if (sc->del_keys[i].plan_id == r->rate_plan_id &&
+            strcmp(sc->del_keys[i].prefix, r->prefix) == 0)
+            return NSBC_OK;
+    }
+    if (sc->n_del >= RATE_PLAN_MAX)
+        return NSBC_ERR;
+    snprintf(sc->del_keys[sc->n_del].prefix, sizeof(sc->del_keys[sc->n_del].prefix),
+             "%s", r->prefix);
+    sc->del_keys[sc->n_del].plan_id = r->rate_plan_id;
+    sc->n_del++;
+    return NSBC_OK;
+}
+
+/* 全量替换费率条目：plan_entries=0 → 全局条目（plan 0）；1 → 所有费率组条目
+ * F#14：先离线解析校验临时数组（非法即拒，绝不清旧表）；落表采用“先 upsert 新条目 →
+ * 再删快照外旧 key → 再 upsert 回补”的无全局空窗方式，避免先 clear 后逐条插导致计费空窗。 */
 static int rl_rate_reload(cmd_ctx_t *c, int argc, char **argv, int plan_entries)
 {
     billing_t *b = rl_billing();
@@ -405,18 +459,113 @@ static int rl_rate_reload(cmd_ctx_t *c, int argc, char **argv, int plan_entries)
         return NSBC_INVAL;
     }
 
-    rate_clear_plan(b, plan_entries ? -1 : 0);
+    int arr_n = cJSON_GetArraySize(arr);
+    rate_entry_t *list = NULL;
+    if (arr_n > 0) {
+        list = (rate_entry_t *)calloc((size_t)arr_n, sizeof(*list));
+        if (!list) {
+            cJSON_Delete(arr);
+            c->io_printf(c->io_ud, "ERR %s.reload: out of memory\n",
+                         plan_entries ? "rate_plan_entries" : "rate");
+            return NSBC_NOMEM;
+        }
+    }
 
-    int loaded = 0, skipped = 0;
+    int valid = 0, skipped = 0;
     cJSON *it = NULL;
     cJSON_ArrayForEach(it, arr) {
         rate_entry_t r;
+        if (!cJSON_IsObject(it)) { skipped++; continue; }
         rl_fill_rate(it, &r, plan_entries);
-        if (r.prefix[0] == '\0') { skipped++; continue; }
-        if (rate_upsert(b, &r) == NSBC_OK) loaded++;
-        else skipped++;
+        /* 与 rate_upsert 校验口径一致，先离线校验 */
+        if (r.prefix[0] == '\0' || r.unit_price_uc < 0 ||
+            r.price_per_min_uc < 0 || r.bill_inc_s <= 0) {
+            skipped++;
+            continue;
+        }
+        /* 同 (prefix, rate_plan_id, direction) 去重（与 rate_upsert 覆盖语义一致） */
+        int dup = 0;
+        for (int k = 0; k < valid; ++k) {
+            if (list[k].rate_plan_id == r.rate_plan_id &&
+                list[k].direction == r.direction &&
+                strcmp(list[k].prefix, r.prefix) == 0) {
+                list[k] = r;
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) list[valid++] = r;
     }
     cJSON_Delete(arr);
+
+    /* 非空输入但存在非法/被跳过条目（含全部非法）→ 拒绝整批并保留旧表 */
+    if (arr_n > 0 && (valid == 0 || skipped > 0)) {
+        free(list);
+        c->io_printf(c->io_ud,
+                     "ERR %s.reload rejected: invalid entries (skipped=%d), old table kept\n",
+                     plan_entries ? "rate_plan_entries" : "rate", skipped);
+        log_audit("oam", "control-config-reload",
+                  "module=%s result=err reason=invalid_entries skipped=%d",
+                  plan_entries ? "rate_plan_entries" : "rate", skipped);
+        return NSBC_INVAL;
+    }
+
+    obs_control_admin_lock();
+    rl_rate_scan_t sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.plan_entries = plan_entries;
+    sc.list = list;
+    sc.n_list = valid;
+
+    bill_foreach_rate(b, rl_rate_scan_cb, &sc);
+    if (sc.keep_n + valid > RATE_PLAN_MAX) {
+        obs_control_admin_unlock();
+        free(list);
+        c->io_printf(c->io_ud,
+                     "ERR %s.reload capacity exceeded (need=%d max=%d), old table kept\n",
+                     plan_entries ? "rate_plan_entries" : "rate",
+                     sc.keep_n + valid, (int)RATE_PLAN_MAX);
+        log_audit("oam", "control-config-reload",
+                  "module=%s result=err reason=nospc", plan_entries ? "rate_plan_entries" : "rate");
+        return NSBC_NOSPC;
+    }
+
+    int rc = NSBC_OK;
+    int loaded = 0;
+    for (int i = 0; i < valid; ++i) {
+        int urc = rate_upsert(b, &list[i]);
+        if (urc != NSBC_OK) { rc = urc; break; }
+        loaded++;
+    }
+
+    if (rc == NSBC_OK) {
+        /* 删除快照之外的旧条目并回补可能同 key 的新条目 */
+        sc.del_keys = calloc(RATE_PLAN_MAX, sizeof(*sc.del_keys));
+        if (sc.del_keys) {
+            sc.collect_del = 1;
+            bill_foreach_rate(b, rl_rate_scan_cb, &sc);
+            for (int i = 0; i < sc.n_del; ++i)
+                rate_delete(b, sc.del_keys[i].prefix, sc.del_keys[i].plan_id);
+            free(sc.del_keys);
+            for (int i = 0; i < valid; ++i) {
+                int urc = rate_upsert(b, &list[i]);
+                if (urc != NSBC_OK && rc == NSBC_OK) rc = urc;
+            }
+        } else {
+            /* 无法分配删除清单时退回直接报错，不再继续误删 */
+            rc = NSBC_NOMEM;
+        }
+    }
+    obs_control_admin_unlock();
+    free(list);
+
+    if (rc != NSBC_OK) {
+        c->io_printf(c->io_ud, "ERR %s.reload failed rc=%d loaded=%d\n",
+                     plan_entries ? "rate_plan_entries" : "rate", rc, loaded);
+        log_audit("oam", "control-config-reload",
+                  "module=%s result=err rc=%d", plan_entries ? "rate_plan_entries" : "rate", rc);
+        return rc;
+    }
 
     c->io_printf(c->io_ud, "OK %s.reload loaded=%d skipped=%d\n",
                  plan_entries ? "rate_plan_entries" : "rate", loaded, skipped);
@@ -455,7 +604,9 @@ static int cmd_accounts_reload(cmd_ctx_t *c, int argc, char **argv, void *ud)
         c->io_printf(c->io_ud, "ERR usage: accounts.reload <json array>\n");
         return NSBC_INVAL;
     }
+    obs_control_admin_lock();
     int rc = account_reload_json(b, json);
+    obs_control_admin_unlock();
     free(json);
     if (rc == NSBC_OK) {
         c->io_printf(c->io_ud, "OK accounts.reload success\n");

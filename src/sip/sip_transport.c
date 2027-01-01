@@ -180,10 +180,19 @@ udp_cl_rc_t sip_udp_cl_check(const char *buf, size_t len, size_t max_msg)
 /* ------------------------------------------------------------------ */
 /* 连接表（TCP/TLS）                                                    */
 /* ------------------------------------------------------------------ */
+/* 发送队列初始 4KB，按需倍增，上限 256KB（超上限判定慢消费者并关闭连接） */
+#define TCP_SBUF_INIT (4 * 1024)
+#define TCP_SBUF_MAX  (256 * 1024)
+/* 接收分帧缓冲初始 4KB、空闲回落上限 8KB，按需倍增至 max_msg*2+16 */
+#define TCP_RBUF_INIT     (4 * 1024)
+#define TCP_RBUF_IDLE_CAP (8 * 1024)
+
 typedef struct tr_conn {
     int fd;
     int in_use;
     int dead;                  /* 置 1 = conn_close 已执行独占清理，禁止新路径访问 */
+    int close_pending;         /* 慢消费者待关闭标记（仅用 __atomic_* 访问），置 1 后拒绝新入队 */
+    int ev_added;              /* reactor_add 已在 owner 线程完成（__atomic_* 访问） */
     nsbc_atomic_t refcount;    /* 引用计数；free(c) 延迟到 refcount==0 */
     int is_tls;
     tls_conn_t *tls;
@@ -191,7 +200,9 @@ typedef struct tr_conn {
     nsbc_sa_t peer;
     reactor_t *home_reactor;  /* P3: 路由归属的 reactor —— accept 时选定，所有 FD 操作必须经此 reactor */
     tcp_framer_t fr;
-    uint8_t fbuf[1]; /* 柔性：实际分配 max_msg*2 */
+    /* 原柔性接收缓冲（柔性：实际分配 max_msg*2）不再内嵌在结构体尾部：
+     * 改由 c->fr.buf / c->fr.cap 指向独立堆缓冲（初始 4KB，按需倍增至 max_msg*2+16，
+     * 空闲回落 8KB），conn 结构体本身固定大小分配，c 指针绝不 realloc。 */
     /* ---- (proto, peer) → conn* 哈希表链 ----
      * 单桶链地址法，conn_index 锁保护整个 idx_next 链表操作。 */
     struct tr_conn *idx_next;
@@ -201,8 +212,12 @@ typedef struct tr_conn {
     size_t   sbuf_head;
     size_t   sbuf_tail;
     int      sbuf_want_epollout;
+    int      tls_want_read;      /* tls_write 返回 WANT_READ：暂不挂 EPOLLOUT 防空转，等 EPOLLIN 重试（owner/sbuf_lock 内改） */
     pthread_mutex_t sbuf_lock;
 } tr_conn_t;
+
+static int sip_tcp_enqueue(sip_transport_t *t, tr_conn_t *c,
+                           const uint8_t *data, size_t len);
 
 /* ------------------------------------------------------------------ */
 /* P5-2：sip_tr_reply_last（boundary reply，privacy 424 等 txn 未建立场景）
@@ -235,7 +250,7 @@ static void sip_tr_reply_ctx_set(sip_transport_t *t, tr_conn_t *c,
 /* P5-2 公开 API：boundary reply。用 reactor 线程缓存的"最后一次 recvfrom"上下文
  * 直接回包。必须在 sip_transport rx 回调调用链内调用（同一 reactor 线程）。
  *
- * TCP/TLS → pthread_mutex_lock(conn) + write(conn->fd) 复用入向 conn 回包
+ * TCP/TLS → sip_tcp_enqueue 复用入向 conn 的 sbuf 队列回包（TLS 走 tls_write）
  * UDP     → sip_tr_send(g_reply_tr_last, UDP, buf, len, &peer)
  * WS/WSS  → NSBC_NOTSUP（WS 会话上下文不在 transport 层）
  *
@@ -244,39 +259,23 @@ int sip_tr_reply_last(const char *buf, size_t len)
 {
     if (!buf || len == 0) return NSBC_INVAL;
 
-    /* TCP/TLS：用缓存的 conn fd 直接回包（对端主动建立连接，复用同一 conn）
-     * ★ P0-2 RACE-FIX：用 send(MSG_NOSIGNAL) 替代裸 write()。
-     * 同文件 sip_tcp_flush(L548) 已证明 fd 是非阻塞的，send 在 TCP 窗口满时
-     * 返回 EAGAIN 而非阻塞 reactor 线程。424 是 boundary reject，丢了只是没拒
-     * — 对端重传时 txn 会收到，或顶层会再尝试回复，无需重发。 */
-    if (g_reply_conn_last && g_reply_conn_last->fd >= 0
+    /* TCP/TLS：走 sbuf 发送队列复用入向 conn 回包（sip_tcp_flush 按 c->is_tls 选择
+     * tls_write 或 send）。原裸 send(fd) 会在 TLS 上发明文、插队到 sbuf 未发完字节之前，
+     * 且部分写/EAGAIN 无法可靠处理；入队后由 owner reactor 统一注册 EPOLLOUT flush。
+     * 本函数在 owner reactor 收包回调链内同步执行，conn_close 不会并发释放该 conn。 */
+    if (g_reply_tr_last && g_reply_conn_last && g_reply_conn_last->fd >= 0
         && !g_reply_conn_last->dead) {
-        pthread_mutex_lock(&g_reply_conn_last->sbuf_lock);
-        ssize_t sent = send(g_reply_conn_last->fd, buf, len, MSG_NOSIGNAL);
-        pthread_mutex_unlock(&g_reply_conn_last->sbuf_lock);
-        if (sent == (ssize_t)len) {
+        int rc = sip_tcp_enqueue(g_reply_tr_last, g_reply_conn_last,
+                                 (const uint8_t *)buf, len);
+        if (rc == 0) {
             char ip[INET6_ADDRSTRLEN] = {0};
             nsbc_sa_fmt(&g_reply_conn_last->peer, ip, sizeof(ip));
-            llog(LOG_DEBUG, "tr", "reply_last TCP/TLS → %s:%d len=%zu",
+            llog(LOG_DEBUG, "tr", "reply_last TCP/TLS enqueue → %s:%d len=%zu",
                  ip, nsbc_sa_port(&g_reply_conn_last->peer), len);
             return NSBC_OK;
         }
-        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            /* 非阻塞 fd 上 TCP 窗口满 — 丢包不拒（boundary reply，对端重传时
-             * txn 路由 / b2b_on_rx 还会到达，424 不是必须送达的业务关键包）*/
-            char ip[INET6_ADDRSTRLEN] = {0};
-            nsbc_sa_fmt(&g_reply_conn_last->peer, ip, sizeof(ip));
-            static _Thread_local int eagain_dropped = 0;
-            if (eagain_dropped++ < 5) {
-                llog(LOG_WARN, "tr",
-                     "reply_last TCP/TLS EAGAIN (TCP window full), drop → %s:%d",
-                     ip, nsbc_sa_port(&g_reply_conn_last->peer));
-            }
-            return NSBC_ERR;
-        }
-        llog(LOG_WARN, "tr",
-             "reply_last TCP/TLS send fail sent=%zd expect=%zu errno=%d(%s)",
-             sent, len, errno, strerror(errno));
+        llog(LOG_WARN, "tr", "reply_last TCP/TLS enqueue fail fd=%d len=%zu",
+             g_reply_conn_last->fd, len);
         return NSBC_ERR;
     }
 
@@ -328,11 +327,25 @@ typedef struct conn_index {
  * 各一对 UDP/TCP = 4；预留到 16 足够未来扩展 */
 #define SIP_TR_FD_MAX 16
 
+/* per-IP 精确 key 开放寻址表项：used 0=空槽（探测终止）/ 1=占用 / 2=墓碑（跳过不终止探测）。
+ * key 为完整 IP 地址（IPv4 存 lo 低 32 位，IPv6 存 hi/lo 各 64 位）+ family，消除桶碰撞误判。 */
+typedef struct {
+    uint64_t key_hi;
+    uint64_t key_lo;
+    uint32_t count;
+    uint8_t  used;
+    uint8_t  family;
+} ip_conn_slot_t;
+
+#define IP_HT_CAP        65536u   /* 2^16 槽，2 的幂便于位掩码取模 */
+#define IP_HT_MAX_PROBE  64u      /* 最大线性探测窗口：插入与查找/删除共用同一上界，保证不跨空槽漏找 */
+
 struct sip_transport {
     sip_tr_cfg_t cfg;
     /* 多 fd 数组：启动时按 global cfg 创建第一组，reload profiles 后用
      * sip_tr_add_listeners() 追加。内部去重——同一端口不重复监听。 */
     int udp_fds[SIP_TR_FD_MAX];
+    reactor_t *udp_fd_re[SIP_TR_FD_MAX]; /* 与 udp_fds 平行：fd 注册 epoll 所属的 reactor（sync 删除时定位 owner） */
     int udp_fd_count;
     /* P3-15：源端口 → fd 的惰性缓存。多 UDP listener 时，发送路径原需每个报文
      * 循环 getsockname 找匹配端口；改为 fd 集合变化时失效、首次发送时构建一次。 */
@@ -364,11 +377,15 @@ struct sip_transport {
     int conns_n;
     pthread_mutex_t conn_lock; /* P3: 保护 conns[]/conns_n/conns_cap —— conn_accept( reactor[0] )
                                 * 与 conn_close（c->home_reactor 可能 != reactor[0]）在多 reactor 下并发访问 */
-    pthread_mutex_t clock; /* worker 外呼发送与 reactor 线程互斥 */
+    pthread_mutex_t clock; /* 保护监听 fd 数组（udp_fds/udp_fd_re/tcp_lfds/tls_lfds/pend_*）跨线程增删读；
+                            * 短临界区专用，持本锁期间严禁 reactor_call 或阻塞等待 */
     conn_index_t idx;      /* (proto, peer) → conn* 哈希表 */
-    /* per-IP 连接计数：4096 桶，hash(ip) % BUCKETS —— 防单 IP SYN flood 打满全局 conn_max */
-#define IP_BUCKETS 4096
-    uint32_t ip_conn_count[IP_BUCKETS];
+    /* per-IP 连接计数 —— 防单 IP SYN flood 打满全局 conn_max。
+     * 原 4096 桶 XOR 哈希存在不同 IP 碰撞互相挤占配额问题，改为精确 IP key 开放寻址表
+     * （ip_conn_lock 保护；该锁同时复用于 udp_port_cache_valid 惰性构建短临界区）。 */
+    ip_conn_slot_t *ip_slots;
+    uint32_t ip_live;      /* 当前活跃（used==1）的不同 IP 数 */
+    uint32_t ip_tombs;     /* 当前墓碑槽（used==2）数，供观测/调试 */
     pthread_mutex_t ip_conn_lock;
 };
 
@@ -381,6 +398,154 @@ static int conn_idx(sip_transport_t *t, int fd)
         return -1;
     tr_conn_t *c = t->conns[fd];
     return (c && c->in_use) ? fd : -1;
+}
+
+/* 从 nsbc_sa_t 提取不含端口的精确 IP key（用 memcpy 避免对齐/别名问题） */
+static void ip_key_from_sa(const nsbc_sa_t *sa, uint8_t *family,
+                          uint64_t *hi, uint64_t *lo)
+{
+    int fam = nsbc_sa_family(sa);
+    *family = (uint8_t)fam;
+    *hi = 0;
+    *lo = 0;
+    if (fam == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&sa->ss;
+        uint32_t v = 0;
+        memcpy(&v, &sin->sin_addr, sizeof(v));
+        *lo = (uint64_t)v;
+    } else if (fam == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&sa->ss;
+        memcpy(hi, sin6->sin6_addr.s6_addr, sizeof(*hi));
+        memcpy(lo, sin6->sin6_addr.s6_addr + 8, sizeof(*lo));
+    } else {
+        /* 非 INET 族兜底：按原始地址族结构前 16 字节区分，family 已隔离不同族 */
+        uint64_t a = 0, b = 0;
+        size_t n = (size_t)sa->len > sizeof(sa->ss) ? sizeof(sa->ss) : (size_t)sa->len;
+        if (n > 16) n = 16;
+        if (n > 8) memcpy(&b, (const uint8_t *)&sa->ss + 8, n - 8);
+        if (n > 0) memcpy(&a, &sa->ss, n > 8 ? 8 : n);
+        *hi = a;
+        *lo = b;
+    }
+}
+
+static uint32_t ip_slot_hash(uint8_t family, uint64_t hi, uint64_t lo)
+{
+    /* splitmix64 预混 + MurmurHash3 32 位 finalizer，IPv4/IPv6 均均匀散布 */
+    uint64_t h = lo ^ (hi * 0x9e3779b97f4a7c15ULL)
+                 ^ ((uint64_t)family * 0xbf58476d1ce4e5b9ULL);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    uint32_t x = (uint32_t)(h ^ (h >> 32));
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    x *= 0xc2b2ae35u;
+    x ^= x >> 16;
+    return x;
+}
+
+/** 精确 key per-IP 计数 +1（调用前不持任何锁）。
+ *  @return 1=已计数；0=该 IP 达 per_ip_max 上限； -1=哈希表满/64 探测窗口饱和（防 DoS 拒绝新 IP）。
+ *  live_out（可 NULL）返回当前表内活跃 IP 总数。
+ *  不变式：任何 key 插入槽距 home 的探测偏移恒 < IP_HT_MAX_PROBE，且插入路径不跨越
+ *  used==0 空槽（只复用墓碑槽），故 dec 在同一探测窗口内必先遇到该 key 或永不到空槽误判。 */
+static int ip_conn_try_inc(sip_transport_t *t, const nsbc_sa_t *sa,
+                          uint32_t per_ip_max, uint32_t *live_out)
+{
+    uint8_t family = 0;
+    uint64_t hi = 0, lo = 0;
+    ip_key_from_sa(sa, &family, &hi, &lo);
+    uint32_t home = ip_slot_hash(family, hi, lo) & (IP_HT_CAP - 1u);
+    int rc = -1;
+
+    pthread_mutex_lock(&t->ip_conn_lock);
+    uint32_t first_tomb = IP_HT_CAP;
+    for (uint32_t probe = 0; probe < IP_HT_MAX_PROBE; ++probe) {
+        uint32_t idx = (home + probe) & (IP_HT_CAP - 1u);
+        ip_conn_slot_t *s = &t->ip_slots[idx];
+        if (s->used == 0) {
+            uint32_t target = (first_tomb != IP_HT_CAP) ? first_tomb : idx;
+            s = &t->ip_slots[target];
+            s->key_hi = hi;
+            s->key_lo = lo;
+            s->family = family;
+            s->count = 1;
+            s->used = 1;
+            ++t->ip_live;
+            if (first_tomb != IP_HT_CAP)
+                --t->ip_tombs;
+            rc = 1;
+            break;
+        }
+        if (s->used == 2) {
+            if (first_tomb == IP_HT_CAP)
+                first_tomb = idx;
+            continue;
+        }
+        if (s->family == family && s->key_hi == hi && s->key_lo == lo) {
+            if (s->count >= per_ip_max) {
+                rc = 0;
+            } else {
+                ++s->count;
+                rc = 1;
+            }
+            break;
+        }
+    }
+    /* 整个 64 探测窗口全是其它 key 或墓碑：仍可复用窗口内首个墓碑，否则拒绝新 IP */
+    if (rc == -1 && first_tomb != IP_HT_CAP) {
+        ip_conn_slot_t *s = &t->ip_slots[first_tomb];
+        s->key_hi = hi;
+        s->key_lo = lo;
+        s->family = family;
+        s->count = 1;
+        s->used = 1;
+        ++t->ip_live;
+        --t->ip_tombs;
+        rc = 1;
+    }
+    if (live_out)
+        *live_out = t->ip_live;
+    pthread_mutex_unlock(&t->ip_conn_lock);
+    return rc;
+}
+
+/** 精确 key per-IP 计数 -1（conn_close 及 accept 各失败回滚路径专用，不嵌套其它锁）。 */
+static void ip_conn_dec(sip_transport_t *t, const nsbc_sa_t *sa)
+{
+    uint8_t family = 0;
+    uint64_t hi = 0, lo = 0;
+    ip_key_from_sa(sa, &family, &hi, &lo);
+    uint32_t home = ip_slot_hash(family, hi, lo) & (IP_HT_CAP - 1u);
+
+    pthread_mutex_lock(&t->ip_conn_lock);
+    for (uint32_t probe = 0; probe < IP_HT_MAX_PROBE; ++probe) {
+        uint32_t idx = (home + probe) & (IP_HT_CAP - 1u);
+        ip_conn_slot_t *s = &t->ip_slots[idx];
+        if (s->used == 0)
+            break;   /* 空槽：key 不存在（不变式保证插入点之前无空槽） */
+        if (s->used == 1 && s->family == family &&
+            s->key_hi == hi && s->key_lo == lo) {
+            if (s->count > 0)
+                --s->count;
+            if (s->count == 0) {
+                /* 减到 0 置墓碑而非空槽，避免截断后续其它 key 的线性探测链 */
+                s->used = 2;
+                s->family = 0;
+                s->key_hi = 0;
+                s->key_lo = 0;
+                ++t->ip_tombs;
+                if (t->ip_live > 0)
+                    --t->ip_live;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&t->ip_conn_lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -402,6 +567,7 @@ static void conn_release(tr_conn_t *c)
     if (!c) return;
     if (sat_sub(c->refcount, 1) == 0) {
         free(c->sbuf);
+        free(c->fr.buf);
         pthread_mutex_destroy(&c->sbuf_lock);
         free(c);
     }
@@ -449,23 +615,7 @@ static void conn_close(sip_transport_t *t, int fd)
     close(fd);
     c->in_use = 0;
     /* per-IP 计数减一（必须在 free(c) 之前，否则 use-after-free） */
-    {
-        uint32_t bucket = 0;
-        int fam = nsbc_sa_family(&c->peer);
-        if (fam == AF_INET) {
-            uint32_t ip = ((struct sockaddr_in *)&c->peer.ss)->sin_addr.s_addr;
-            bucket = (ip ^ (ip >> 8) ^ (ip >> 16) ^ (ip >> 24)) % IP_BUCKETS;
-        } else {
-            const uint8_t *p = ((struct sockaddr_in6 *)&c->peer.ss)->sin6_addr.s6_addr;
-            uint32_t h = 0;
-            for (int k = 0; k < 16; k++) h ^= ((uint32_t)p[k]) << ((k % 4) * 8);
-            bucket = h % IP_BUCKETS;
-        }
-        pthread_mutex_lock(&t->ip_conn_lock);
-        if (t->ip_conn_count[bucket] > 0)
-            t->ip_conn_count[bucket]--;
-        pthread_mutex_unlock(&t->ip_conn_lock);
-    }
+    ip_conn_dec(t, &c->peer);
     /* 释放初始 refcount=1；如无人并发持有 → 立即 free */
     conn_release(c);
 }
@@ -479,117 +629,270 @@ static void conn_close(sip_transport_t *t, int fd)
 /* 队列非空时：生产者入队 → 不重复注册 EPOLLOUT → reactor 继续 flush     */
 /* ------------------------------------------------------------------ */
 
+/* 慢消费者关闭任务：投递到 c->home_reactor 的 owner 线程执行 conn_close。
+ * conn_close / reactor_del 只允许 owner 线程执行，严禁非 owner 直接调用。 */
+typedef struct {
+    sip_transport_t *t;
+    tr_conn_t *expect;   /* 期望关闭的 conn（调用方持临时 ref，地址在任务执行期间不被复用） */
+    int fd;
+} tcp_close_task_t;
+
+static int tcp_close_task_fn(void *arg)
+{
+    tcp_close_task_t *a = (tcp_close_task_t *)arg;
+    int match = 0;
+    pthread_mutex_lock(&a->t->conn_lock);
+    if (a->fd >= 0 && a->fd < a->t->conns_cap &&
+        a->t->conns[a->fd] == a->expect && a->expect->in_use &&
+        __atomic_load_n(&a->expect->ev_added, __ATOMIC_ACQUIRE)) {
+        match = 1;
+    }
+    pthread_mutex_unlock(&a->t->conn_lock);
+    /* 校验 fd 槽仍指向原 conn（防 fd 关闭后被新连接复用误杀新连接）后再关 */
+    if (match)
+        conn_close(a->t, a->fd);
+    return NSBC_OK;
+}
+
+/* 计算连接的基础 epoll 掩码：始终保留 EPOLLIN|EPOLLRDHUP；
+ * 发送队列有待发数据且不处于 TLS 写等待读（避免 EPOLLOUT 空转）时合并 EPOLLOUT。
+ * 所有对已入队连接的 reactor_mod 都须在 c->sbuf_lock 内调用本函数，
+ * 使掩码计算与 epoll_ctl 相对并发生产者入队原子完成，杜绝“置位→MOD”丢失通知。 */
+static uint32_t tcp_base_events(const tr_conn_t *c)
+{
+    uint32_t ev = EPOLLIN | EPOLLRDHUP;
+    if (c->sbuf_want_epollout && !c->tls_want_read)
+        ev |= EPOLLOUT;
+    return ev;
+}
+
 /** 生产者入队 —— 把一段字节追加到 conn 的发送缓冲尾部
- *  @return 0=成功，-1=内存不足或 conn 已关闭 */
+ *  @return 0=成功，-1=内存不足或 conn 已关闭，或发送缓冲超 TCP_SBUF_MAX（触发关闭慢连接） */
 static int sip_tcp_enqueue(sip_transport_t *t, tr_conn_t *c,
                            const uint8_t *data, size_t len)
 {
-    (void)t;  /* 回调签名要求，实现只操作 conn */
     /* dead=1 表示 conn_close 已执行独占清理（close fd / 清 sbuf 等），
      * 跨 reactor 路径持有的 conn 引用可能已经被清理，必须拒绝入队 */
-    if (!c || c->dead || !data || len == 0) return -1;
+    if (!c || c->dead || !data || len == 0 ||
+        __atomic_load_n(&c->close_pending, __ATOMIC_RELAXED))
+        return -1;
+
+    int too_big = 0;
+    size_t used_log = 0;
+    int cfd = c->fd;
 
     pthread_mutex_lock(&c->sbuf_lock);
     size_t used = c->sbuf_tail - c->sbuf_head;
-    size_t free_room = c->sbuf_cap - used;
-
-    /* 空间不够 → 扩容（先压缩再判断，避免 realloc 无意义触发） */
-    if (len > free_room) {
-        if (c->sbuf_head > 0) {
-            memmove(c->sbuf, c->sbuf + c->sbuf_head, used);
-            c->sbuf_tail = used;
-            c->sbuf_head = 0;
-            free_room = c->sbuf_cap - used;
-        }
-        if (len > free_room) {
-            size_t new_cap = c->sbuf_cap;
-            while (new_cap - used < len)
-                new_cap *= 2;
-            uint8_t *nb = realloc(c->sbuf, new_cap);
-            if (!nb) {
-                pthread_mutex_unlock(&c->sbuf_lock);
-                return -1;
-            }
-            c->sbuf = nb;
-            c->sbuf_cap = new_cap;
-        }
+    if (c->dead || __atomic_load_n(&c->close_pending, __ATOMIC_RELAXED)) {
+        pthread_mutex_unlock(&c->sbuf_lock);
+        return -1;
     }
+    used_log = used;
 
-    memcpy(c->sbuf + c->sbuf_tail, data, len);
-    c->sbuf_tail += len;
+    /* 防加法溢出的容量判定：used + len 不得超过 TCP_SBUF_MAX */
+    if (used > TCP_SBUF_MAX || len > TCP_SBUF_MAX - used) {
+        too_big = 1;
+    } else {
+        size_t need = used + len;   /* 此处必有 need <= TCP_SBUF_MAX */
+        size_t free_room = c->sbuf_cap - used;
 
-    /* 队列先前为空 → 向 reactor 注册 EPOLLOUT（如果还没注册） */
-    if (!c->sbuf_want_epollout) {
-        c->sbuf_want_epollout = 1;
-        int want = c->is_tls ? (EPOLLIN | EPOLLOUT | EPOLLRDHUP)
-                             : (EPOLLIN | EPOLLOUT | EPOLLRDHUP);
-        reactor_mod(c->home_reactor, c->fd, want);
+        /* 空间不够 → 扩容（先压缩再判断，避免 realloc 无意义触发） */
+        if (len > free_room) {
+            if (c->sbuf_head > 0) {
+                memmove(c->sbuf, c->sbuf + c->sbuf_head, used);
+                c->sbuf_tail = used;
+                c->sbuf_head = 0;
+                free_room = c->sbuf_cap - used;
+            }
+            if (len > free_room) {
+                size_t new_cap = c->sbuf_cap < TCP_SBUF_INIT ? TCP_SBUF_INIT : c->sbuf_cap;
+                while (new_cap < need) {
+                    if (new_cap > TCP_SBUF_MAX / 2) {
+                        new_cap = TCP_SBUF_MAX;
+                        break;
+                    }
+                    new_cap *= 2;
+                }
+                if (new_cap < need || new_cap > TCP_SBUF_MAX) {
+                    too_big = 1;
+                } else {
+                    uint8_t *nb = realloc(c->sbuf, new_cap);
+                    if (!nb) {
+                        pthread_mutex_unlock(&c->sbuf_lock);
+                        return -1;
+                    }
+                    c->sbuf = nb;
+                    c->sbuf_cap = new_cap;
+                }
+            }
+        }
+
+        if (!too_big) {
+            memcpy(c->sbuf + c->sbuf_tail, data, len);
+            c->sbuf_tail += len;
+
+            /* 队列先前为空 → 在 sbuf_lock 内同步置位并注册 EPOLLOUT（消费者关 EPOLLOUT 也在锁内） */
+            if (!c->sbuf_want_epollout) {
+                c->sbuf_want_epollout = 1;
+                (void)reactor_mod(c->home_reactor, c->fd, tcp_base_events(c));
+            }
+        }
     }
 
     pthread_mutex_unlock(&c->sbuf_lock);
-    return 0;
+    if (!too_big)
+        return 0;
+
+    /* 超限慢消费者：限频 LOG_WARN，且只让首个发现者调度关闭（其余并发者靠 close_pending 快速拒绝） */
+    static uint32_t s_sbuf_full_log = 0;
+    uint32_t seq = __atomic_add_fetch(&s_sbuf_full_log, 1u, __ATOMIC_RELAXED);
+    if (seq <= 16u || (seq % 1024u) == 0u) {
+        llog(LOG_WARN, "sip",
+             "tcp send buffer over limit, closing slow consumer: fd=%d used=%zu len=%zu max=%u (n=%u)",
+             cfd, used_log, len, (unsigned)TCP_SBUF_MAX, seq);
+    }
+    if (t && !__atomic_exchange_n(&c->close_pending, 1, __ATOMIC_RELAXED)) {
+        tcp_close_task_t ca;
+        ca.t = t;
+        ca.expect = c;
+        ca.fd = cfd;
+        /* 临时持引用：确保 reactor_call 同步等待/内联执行期间 c 内存不被释放复用。
+         * 注意此处已释放 sbuf_lock 且不持 idx.lock / conn_lock，不会与 conn_close 死锁。 */
+        sat_add(c->refcount, 1);
+        int crc = reactor_call(c->home_reactor, tcp_close_task_fn, &ca);
+        conn_release(c);
+        if (crc != NSBC_OK) {
+            /* reactor_call 未执行（reactor 未启动/队列满/已退出）：
+             * 不跨线程调 reactor_del/conn_close；在 conn_lock 内确认 fd 未关闭复用后
+             * shutdown 触发读侧事件，交由 owner 线程走正常 conn_close。 */
+            pthread_mutex_lock(&t->conn_lock);
+            if (cfd >= 0 && cfd < t->conns_cap && t->conns[cfd] == c) {
+                (void)shutdown(cfd, SHUT_RDWR);
+                (void)reactor_mod(c->home_reactor, cfd, EPOLLIN | EPOLLRDHUP);
+            }
+            pthread_mutex_unlock(&t->conn_lock);
+        }
+    }
+    return -1;
 }
 
-/** 消费者 flush —— reactor EPOLLOUT 触发时调用
- *  @return 0=全部发完 / EAGAIN 留待下次，-1=致命错误（对端断开）*/
+/** 消费者 flush —— 仅在 home_reactor owner 线程执行（reactor EPOLLOUT/EPOLLIN 或 owner 收尾补调）
+ *  @return 0=全部发完或留待下次唤醒 / EAGAIN，-1=致命错误（对端断开） */
 static int sip_tcp_flush(sip_transport_t *t, tr_conn_t *c)
 {
     (void)t;  /* 回调签名要求，实现只操作 conn */
-    for (;;) {
+    /* 并发优化：sbuf_lock 内只短拷贝 ≤16KB 到栈缓冲并推进 head，锁外做非阻塞 send/tls_write。
+     * 此前整个 send/tls_write（含 TLS 加密切片与 syscall）都持 sbuf_lock，慢 socket 或大积压时会
+     * 卡住其它 reactor/worker 线程的 sip_tcp_enqueue。发送期间 c->tls / c->fd 仅 owner 线程操作，
+     * conn_close 也只在 owner 线程执行，故锁外发送无 SSL/fd 生命周期竞态。 */
+    uint8_t flush_chunk[16 * 1024];
+    /* TLS 握手中不走裸 send 发明文；留 EPOLLIN 等握手推进后重试（owner 线程独占字段，无锁读取安全） */
+    if (c->is_tls && !c->tls_ok) {
+        (void)reactor_mod(c->home_reactor, c->fd, EPOLLIN | EPOLLRDHUP);
+        return 0;
+    }
+    for (int iter = 0; iter < 64; ++iter) { /* 单次调用最多 drain 1MB，避免饥饿同 reactor 其它 fd */
         pthread_mutex_lock(&c->sbuf_lock);
+        if (c->dead || !c->in_use) {
+            pthread_mutex_unlock(&c->sbuf_lock);
+            return -1;
+        }
         size_t used = c->sbuf_tail - c->sbuf_head;
         if (used == 0) {
-            /* 队列空 → 关掉 EPOLLOUT，保留 EPOLLIN */
+            /* 队列空 → 在锁内清标志并关 EPOLLOUT（保留 EPOLLIN），防止解锁后生产者刚挂上又被删 */
             c->sbuf_want_epollout = 0;
+            c->tls_want_read = 0;
+            (void)reactor_mod(c->home_reactor, c->fd, tcp_base_events(c));
             pthread_mutex_unlock(&c->sbuf_lock);
-            reactor_mod(c->home_reactor, c->fd,
-                        c->is_tls ? (EPOLLIN | EPOLLRDHUP)
-                                  : (EPOLLIN | EPOLLRDHUP));
             return 0;
         }
-        /* ★ P0-2 RACE-FIX：整个发送过程持有 sbuf_lock。
-         * 原实现取 p 后立刻解锁再 send，生产者线程可在锁内 realloc/memmove
-         * 同一缓冲 → send/tls_write 读到已释放或已搬移内存（UAF + 字节流错乱）。
-         * 现在是非阻塞 socket，send/tls_write 不会长时间阻塞，持锁发送代价可接受。
-         * 所有返回路径都必须先解锁。 */
-        uint8_t *p = c->sbuf + c->sbuf_head;
+        size_t chunk = used < sizeof(flush_chunk) ? used : sizeof(flush_chunk);
+        memcpy(flush_chunk, c->sbuf + c->sbuf_head, chunk);
+        c->sbuf_head += chunk;
+        if (c->sbuf_head == c->sbuf_tail)
+            c->sbuf_head = c->sbuf_tail = 0;
+        c->sbuf_want_epollout = 1; /* 发送完成确认前保持置位，防与生产者重复/漏挂 EPOLLOUT */
+        pthread_mutex_unlock(&c->sbuf_lock);
 
-        ssize_t n;
+        ssize_t n = -1;
+        int again = 0;
+        int fatal = 0;
+        int tls_want_read = 0;
+
 #ifdef NSBC_WITH_OPENSSL
-        if (c->is_tls && c->tls) {
-            int want = 0;
-            n = tls_write(c->tls, p, used, &want);
-            if (n == NSBC_AGAIN) {
-                /* TLS 层需要等 WANT_READ/WRITE — reactor 对应关注位 */
-                uint32_t want_ev = (want == TLS_WANT_WRITE) ? EPOLLOUT : EPOLLIN;
-                pthread_mutex_unlock(&c->sbuf_lock);
-                reactor_mod(c->home_reactor, c->fd, want_ev | EPOLLRDHUP);
-                return 0; /* 留待下次 */
+        if (c->is_tls) {
+            if (!c->tls) {
+                return -1; /* TLS 会话对象缺失，绝不裸 send 明文，交由 conn_close */
             }
-            if (n <= 0) {
-                pthread_mutex_unlock(&c->sbuf_lock);
-                return -1; /* TLS 写失败 → conn_close 处理 */
+            if (!c->tls_ok) {
+                /* TLS 握手中不走裸 send 发明文：本批未发字节退回队首，留 EPOLLIN 等握手推进 */
+                tls_want_read = 1;
+                again = 1;
+            } else {
+                int want = 0;
+                n = tls_write(c->tls, flush_chunk, chunk, &want);
+                if (n == NSBC_AGAIN) {
+                    /* WANT_READ 暂摘 EPOLLOUT 防空转；WANT_WRITE 保留 EPOLLOUT */
+                    tls_want_read = (want == TLS_WANT_READ) ? 1 : 0;
+                    again = 1;
+                } else if (n <= 0) {
+                    fatal = 1;
+                } else {
+                    tls_want_read = 0;
+                }
             }
         } else
 #endif
         {
-            n = send(c->fd, p, used, MSG_NOSIGNAL);
+            n = send(c->fd, flush_chunk, chunk, MSG_NOSIGNAL);
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                pthread_mutex_unlock(&c->sbuf_lock);
-                return 0; /* 留待下次 EPOLLOUT */
-            }
-            if (n <= 0) {
-                pthread_mutex_unlock(&c->sbuf_lock);
-                return -1;
+                again = 1;
+            } else if (n <= 0) {
+                fatal = 1;
             }
         }
 
-        /* 成功发出 n 字节 → 推进 head，满队列清零 */
-        c->sbuf_head += (size_t)n;
-        if (c->sbuf_head == c->sbuf_tail)
-            c->sbuf_head = c->sbuf_tail = 0;
+        if (fatal) {
+            /* 致命写错误立即返回 -1 交调用方 conn_close，无需回填 */
+            return -1;
+        }
+
+        /* 部分写出或 EAGAIN/WANT：未发出的 rem 字节退回 sbuf 头部。
+         * 安全性：只有 owner flush 消费推进 head，生产者只在 tail 追加新字节，
+         * 因此退回队首的 rem 字节仍在后续生产者新入队字节之前，字节序严格不乱；
+         * 且退回操作与生产者的 realloc/memmove 均在 sbuf_lock 内串行完成，无 UAF。 */
+        size_t sent = (n > 0) ? (size_t)n : 0;
+        size_t rem = chunk - sent;
+        pthread_mutex_lock(&c->sbuf_lock);
+        if (rem > 0) {
+            size_t cur_used = c->sbuf_tail - c->sbuf_head;
+            if (c->sbuf_head < rem) {
+                memmove(c->sbuf, c->sbuf + c->sbuf_head, cur_used);
+                c->sbuf_head = 0;
+                c->sbuf_tail = cur_used;
+            }
+            if (c->sbuf_cap - c->sbuf_head < rem) {
+                pthread_mutex_unlock(&c->sbuf_lock);
+                return -1;
+            }
+            c->sbuf_head -= rem;
+            memcpy(c->sbuf + c->sbuf_head, flush_chunk + sent, rem);
+        }
+        c->tls_want_read = tls_want_read;
+        size_t left = c->sbuf_tail - c->sbuf_head;
+        if (left == 0 && !tls_want_read) {
+            c->sbuf_want_epollout = 0;
+        } else {
+            c->sbuf_want_epollout = 1;
+        }
+        (void)reactor_mod(c->home_reactor, c->fd, tcp_base_events(c));
         pthread_mutex_unlock(&c->sbuf_lock);
+
+        if (again || rem > 0)
+            return 0; /* 留待下次 EPOLLOUT（或 TLS EPOLLIN 唤醒后补 flush） */
+        /* 本批完整发完，若队列还有积压则继续下一批（每批均短持锁拷贝） */
     }
+    return 0;
 }
 
 static int frame_cb(void *ud, const uint8_t *msg, size_t len)
@@ -641,6 +944,18 @@ static int feed_framer(sip_transport_t *t, tr_conn_t *c)
         conn_close(t, c->fd);
         return -1;
     }
+    /* 空闲回落：分帧缓冲按需扩容后，未消费字节已不超出空闲上限则收缩回去，
+     * 避免偶发大报文让长连接永久背负大缓冲（realloc 失败静默保留原缓冲不断连）。 */
+    size_t max_cap = t->cfg.max_msg * 2 + 16;
+    size_t idle_cap = max_cap < TCP_RBUF_IDLE_CAP ? max_cap : TCP_RBUF_IDLE_CAP;
+    if (idle_cap < 1) idle_cap = 1;
+    if (c->fr.cap > idle_cap && c->fr.end <= idle_cap) {
+        uint8_t *nb = realloc(c->fr.buf, idle_cap);
+        if (nb) {
+            c->fr.buf = nb;
+            c->fr.cap = idle_cap;
+        }
+    }
     return 0;
 }
 
@@ -658,21 +973,28 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
 
 #ifdef NSBC_WITH_OPENSSL
     if (c->is_tls && c->tls && !c->tls_ok) {
-        /* 非阻塞握手：WANT_READ/WRITE 切换 epoll 关注位 */
+        /* 非阻塞握手：WANT_READ/WRITE 切换 epoll 关注位（掩码修改统一在 sbuf_lock 内） */
         for (;;) {
             tls_hs_state_t hs = tls_handshake_step(c->tls);
             if (hs == TLS_HS_OK) {
                 c->tls_ok = 1;
-                reactor_mod(c->home_reactor, fd, EPOLLIN | EPOLLRDHUP);
+                pthread_mutex_lock(&c->sbuf_lock);
+                (void)reactor_mod(c->home_reactor, fd, tcp_base_events(c));
+                pthread_mutex_unlock(&c->sbuf_lock);
                 break;
             }
             if (hs == TLS_HS_WANT_READ) {
-                reactor_mod(c->home_reactor, fd, EPOLLIN | EPOLLRDHUP);
+                /* 握手 WANT_READ 不挂 EPOLLOUT 防空转；握手完成后恢复 tcp_base_events */
+                pthread_mutex_lock(&c->sbuf_lock);
+                (void)reactor_mod(c->home_reactor, fd, EPOLLIN | EPOLLRDHUP);
+                pthread_mutex_unlock(&c->sbuf_lock);
                 return;
             }
             if (hs == TLS_HS_WANT_WRITE) {
-                reactor_mod(c->home_reactor, fd,
-                            EPOLLIN | EPOLLOUT | EPOLLRDHUP);
+                pthread_mutex_lock(&c->sbuf_lock);
+                (void)reactor_mod(c->home_reactor, fd,
+                                  EPOLLIN | EPOLLOUT | EPOLLRDHUP);
+                pthread_mutex_unlock(&c->sbuf_lock);
                 return;
             }
             conn_close(t, fd);
@@ -681,8 +1003,10 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
     }
 #endif
 
-    /* ---- EPOLLOUT：发送队列 flush（必须在 TLS 握手 OK 之后） ---- */
-    if ((ev & EPOLLOUT) && c->sbuf_want_epollout) {
+    /* ---- 发送队列 flush（必须在 TLS 握手 OK 之后） ----
+     * EPOLLOUT 常规触发；TLS 写曾因 WANT_READ 暂摘 EPOLLOUT 时，在 EPOLLIN 到达补一次 flush。 */
+    if ((!c->is_tls || c->tls_ok) && c->sbuf_want_epollout &&
+        ((ev & EPOLLOUT) || ((ev & EPOLLIN) && c->tls_want_read))) {
         int rc = sip_tcp_flush(t, c);
         if (rc < 0) {
             conn_close(t, fd);
@@ -693,26 +1017,61 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
     /* ---- EPOLLIN：数据接收 ---- */
     for (;;) {
         size_t off = c->fr.end;
-        size_t room = c->fr.cap - off;
+        size_t room = off < c->fr.cap ? c->fr.cap - off : 0;
         if (room == 0) {
             if (feed_framer(t, c) < 0)
                 return;
             off = c->fr.end;
-            room = c->fr.cap - off;
+            room = off < c->fr.cap ? c->fr.cap - off : 0;
             if (room == 0) {
-                conn_close(t, fd);
-                return;
+                /* 喂给分帧器后仍无空间：按需倍增接收分帧缓冲（上限 max_msg*2+16）；
+                 * 全程只用数值偏移 off，realloc 后从 c->fr.buf 重新取地址，不跨 realloc 用旧指针。 */
+                size_t max_cap = t->cfg.max_msg * 2 + 16;
+                size_t old_cap = c->fr.cap;
+                size_t new_cap = (old_cap > max_cap / 2) ? max_cap : old_cap * 2;
+                if (new_cap <= old_cap || new_cap > max_cap || off >= max_cap) {
+                    static uint32_t s_rbuf_ovf_log = 0;
+                    uint32_t seq = __atomic_add_fetch(&s_rbuf_ovf_log, 1u, __ATOMIC_RELAXED);
+                    if (seq <= 16u || (seq % 1024u) == 0u) {
+                        llog(LOG_WARN, "sip",
+                             "tcp rbuf full over limit, close fd=%d cap=%zu max=%zu (n=%u)",
+                             fd, old_cap, max_cap, seq);
+                    }
+                    conn_close(t, fd);
+                    return;
+                }
+                uint8_t *nb = realloc(c->fr.buf, new_cap);
+                if (!nb) {
+                    static uint32_t s_rbuf_nomem_log = 0;
+                    uint32_t seq = __atomic_add_fetch(&s_rbuf_nomem_log, 1u, __ATOMIC_RELAXED);
+                    if (seq <= 16u || (seq % 1024u) == 0u) {
+                        /* 日志在 conn_close 之前打印：conn_close 后 c 可能已 free，绝不再访问 c */
+                        llog(LOG_WARN, "sip",
+                             "tcp rbuf realloc OOM, close fd=%d old_cap=%zu new_cap=%zu (n=%u)",
+                             fd, old_cap, new_cap, seq);
+                    }
+                    conn_close(t, fd);
+                    return;
+                }
+                c->fr.buf = nb;
+                c->fr.cap = new_cap;
+                off = c->fr.end;
+                room = c->fr.cap - off;
             }
         }
         ssize_t r;
 #ifdef NSBC_WITH_OPENSSL
         if (c->is_tls && c->tls) {
             int want = 0;
-            r = tls_read(c->tls, c->fbuf + off, room, &want);
+            r = tls_read(c->tls, c->fr.buf + off, room, &want);
             if (r == NSBC_AGAIN) {
-                reactor_mod(c->home_reactor, fd,
-                            (want == TLS_WANT_WRITE ? EPOLLOUT : EPOLLIN) |
-                                EPOLLRDHUP);
+                /* 保留发送队列仍需的 EPOLLOUT（sbuf_want_epollout 且非写卡 WANT_READ） */
+                pthread_mutex_lock(&c->sbuf_lock);
+                uint32_t rd_ev = tcp_base_events(c);
+                if (want == TLS_WANT_WRITE)
+                    rd_ev |= EPOLLOUT;
+                (void)reactor_mod(c->home_reactor, fd, rd_ev);
+                pthread_mutex_unlock(&c->sbuf_lock);
                 break;
             }
             if (r == 0) {
@@ -726,7 +1085,7 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
         } else
 #endif
         {
-            r = recv(fd, c->fbuf + off, room, 0);
+            r = recv(fd, c->fr.buf + off, room, 0);
             if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
                 break;
             if (r == 0) {
@@ -742,6 +1101,14 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
         if (feed_framer(t, c) < 0)
             return;
     }
+    /* 上面 tls_read 可能已在 OpenSSL 内部消化了唤醒 tls_write 所需的控制记录（socket 上不再触发新 EPOLLIN），
+     * 若发送仍卡在 tls_want_read 且有积压数据，收尾再补试一次 flush（仅此一次，不循环自旋）。
+     * 能走到这里说明本轮未调用 conn_close，c 仍存活；仍判 dead/in_use 防御回调内关闭。 */
+    if (!c->dead && c->in_use && c->is_tls && c->tls_ok &&
+        c->tls_want_read && c->sbuf_want_epollout) {
+        if (sip_tcp_flush(t, c) < 0 && !c->dead)
+            conn_close(t, fd);
+    }
 }
 
 /* F-04 修复：TCP accept 在 reactor[0] 线程，但新连接的 home_reactor
@@ -754,12 +1121,23 @@ typedef struct {
     reactor_cb_fn cb;
     void *ud;
     int result;
+    tr_conn_t *c;    /* reactor_add 成功后在 owner 线程内置 ev_added=1 */
 } tcp_accept_add_args_t;
 
 static int tcp_accept_add_fn(void *arg)
 {
     tcp_accept_add_args_t *a = (tcp_accept_add_args_t *)arg;
     a->result = reactor_add(a->r, a->fd, a->events, a->cb, a->ud);
+    if (a->result == NSBC_OK && a->c) {
+        __atomic_store_n(&a->c->ev_added, 1, __ATOMIC_RELEASE);
+        /* reactor_add 前可能已有并发入队但因未入 epoll 导致 MOD 失败：补同步一次 EPOLLOUT */
+        pthread_mutex_lock(&a->c->sbuf_lock);
+        uint32_t m = tcp_base_events(a->c);
+        if (a->c->is_tls && !a->c->tls_ok)
+            m |= EPOLLOUT;
+        (void)reactor_mod(a->r, a->fd, m);
+        pthread_mutex_unlock(&a->c->sbuf_lock);
+    }
     return NSBC_OK;  /* task 本身成功，结果在 a->result 中 */
 }
 
@@ -775,35 +1153,30 @@ static tr_conn_t *conn_accept(sip_transport_t *t, int lfd, int is_tls)
              t->cfg.tcp_conn_max);
         return NULL;
     }
-    /* per-IP 连接计数（防单 IP SYN flood 打满全局 conn_max） */
-    uint32_t ip_bucket = 0;
-    int ip_counted = 0;
-    {
-        int per_ip_max = t->cfg.tcp_conn_per_ip > 0 ? t->cfg.tcp_conn_per_ip : 50;
-        /* IP hash：IPv4 直接取 4 字节 XOR；IPv6 取前 16 字节 XOR */
-        uint32_t bucket = 0;
-        int fam = nsbc_sa_family(&peer);
-        if (fam == AF_INET) {
-            uint32_t ip = ((struct sockaddr_in *)&peer.ss)->sin_addr.s_addr;
-            bucket = (ip ^ (ip >> 8) ^ (ip >> 16) ^ (ip >> 24)) % IP_BUCKETS;
-        } else {
-            const uint8_t *p = ((struct sockaddr_in6 *)&peer.ss)->sin6_addr.s6_addr;
-            uint32_t h = 0;
-            for (int k = 0; k < 16; k++) h ^= ((uint32_t)p[k]) << ((k % 4) * 8);
-            bucket = h % IP_BUCKETS;
+    /* per-IP 连接计数（防单 IP SYN flood 打满全局 conn_max）
+     * 精确 IP key 开放寻址表：不同 IP 不再因哈希碰撞互相挤占配额。
+     * 成功后此计数必然 +1，后续所有失败回滚路径统一调 ip_conn_dec(t, &peer)。 */
+    uint32_t ip_live = 0;
+    int per_ip_max = t->cfg.tcp_conn_per_ip > 0 ? t->cfg.tcp_conn_per_ip : 50;
+    int prc = ip_conn_try_inc(t, &peer, (uint32_t)per_ip_max, &ip_live);
+    if (prc <= 0) {
+        close(fd);
+        static uint32_t s_ip_rej_log = 0;
+        uint32_t seq = __atomic_add_fetch(&s_ip_rej_log, 1u, __ATOMIC_RELAXED);
+        if (seq <= 16u || (seq % 256u) == 0u) {
+            char pip[INET6_ADDRSTRLEN] = {0};
+            nsbc_sa_fmt(&peer, pip, sizeof(pip));
+            if (prc == 0) {
+                llog(LOG_WARN, "sip",
+                     "tcp per-IP conn limit %d exceeded, reject peer=%s (live_ips=%u n=%u)",
+                     per_ip_max, pip, ip_live, seq);
+            } else {
+                llog(LOG_WARN, "sip",
+                     "tcp per-IP table full/probe saturated, reject peer=%s (live_ips=%u cap=%u n=%u)",
+                     pip, ip_live, (unsigned)IP_HT_CAP, seq);
+            }
         }
-        pthread_mutex_lock(&t->ip_conn_lock);
-        if (t->ip_conn_count[bucket] >= (uint32_t)per_ip_max) {
-            pthread_mutex_unlock(&t->ip_conn_lock);
-            close(fd);
-            llog(LOG_WARN, "sip", "tcp per-IP conn limit %d, reject bucket=%u",
-                 per_ip_max, bucket);
-            return NULL;
-        }
-        t->ip_conn_count[bucket]++;
-        ip_bucket = bucket;
-        ip_counted = 1;
-        pthread_mutex_unlock(&t->ip_conn_lock);
+        return NULL;
     }
     /* P3: conn_lock 保护 conns_cap realloc（与 conn_close 并发） */
     pthread_mutex_lock(&t->conn_lock);
@@ -811,35 +1184,24 @@ static tr_conn_t *conn_accept(sip_transport_t *t, int lfd, int is_tls)
         int cap = t->conns_cap ? t->conns_cap * 2 : 256;
         while (cap <= fd)
             cap *= 2;
-        tr_conn_t **nv = realloc(t->conns, cap * sizeof(*nv));
+        tr_conn_t **nv = realloc(t->conns, (size_t)cap * sizeof(*nv));
         if (!nv) {
             pthread_mutex_unlock(&t->conn_lock);
             /* 回退 per-IP 连接计数，否则分配失败一次就永久占用该 IP 的配额 */
-            if (ip_counted) {
-                pthread_mutex_lock(&t->ip_conn_lock);
-                if (t->ip_conn_count[ip_bucket] > 0)
-                    t->ip_conn_count[ip_bucket]--;
-                pthread_mutex_unlock(&t->ip_conn_lock);
-            }
+            ip_conn_dec(t, &peer);
             close(fd);
             return NULL;
         }
         memset(nv + t->conns_cap, 0,
-               (cap - t->conns_cap) * sizeof(*nv));
+               (size_t)(cap - t->conns_cap) * sizeof(*nv));
         t->conns = nv;
         t->conns_cap = cap;
     }
     pthread_mutex_unlock(&t->conn_lock);
-    size_t fcap = t->cfg.max_msg * 2 + 16;
-    tr_conn_t *c = calloc(1, sizeof(*c) + fcap - 1);
+    tr_conn_t *c = calloc(1, sizeof(*c));
     if (!c) {
         /* 回退 per-IP 连接计数，否则分配失败一次就永久占用该 IP 的配额 */
-        if (ip_counted) {
-            pthread_mutex_lock(&t->ip_conn_lock);
-            if (t->ip_conn_count[ip_bucket] > 0)
-                t->ip_conn_count[ip_bucket]--;
-            pthread_mutex_unlock(&t->ip_conn_lock);
-        }
+        ip_conn_dec(t, &peer);
         close(fd);
         return NULL;
     }
@@ -878,20 +1240,32 @@ static tr_conn_t *conn_accept(sip_transport_t *t, int lfd, int is_tls)
         (void)uto;
 #endif
     }
-    tcp_framer_init(&c->fr, c->fbuf, fcap, t->cfg.max_msg);
+    /* 分帧接收缓冲独立堆分配：初始 4KB（若 max_msg 预算更小则按预算），
+     * on_conn_event 按需倍增至 max_msg*2+16，feed_framer 空闲时回落。 */
+    size_t max_fcap = t->cfg.max_msg * 2 + 16;
+    size_t rinit_cap = max_fcap < TCP_RBUF_INIT ? max_fcap : TCP_RBUF_INIT;
+    if (rinit_cap == 0) rinit_cap = 1;
+    uint8_t *rbuf = malloc(rinit_cap);
+    if (!rbuf) {
+        ip_conn_dec(t, &peer);
+        free(c);
+        close(fd);
+        llog(LOG_WARN, "sip",
+             "conn_accept: rbuf alloc failed fd=%d, per-IP count rolled back", fd);
+        return NULL;
+    }
+    tcp_framer_init(&c->fr, rbuf, rinit_cap, t->cfg.max_msg);
     /* 发送缓冲初始 32KB，最大单 SIP 消息 ~6KB × 多帧缓冲足够；
-     * 不够时自动扩容（sip_tcp_enqueue 里 realloc）。 */
-    c->sbuf_cap = 32 * 1024;
+     * 不够时自动扩容（sip_tcp_enqueue 里 realloc）。
+     * 更新：初始改为 4KB（TCP_SBUF_INIT）按需倍增，上限 256KB（TCP_SBUF_MAX）。 */
+    c->sbuf_cap = TCP_SBUF_INIT;
     c->sbuf = malloc(c->sbuf_cap);
     if (!c->sbuf) {
         /* P2-12：回退 per-IP 连接计数。此时 conns_n 尚未 ++（在函数末尾），
-         * 不能再 --，否则计数变负导致 conn limit 失效。 */
-        if (ip_counted) {
-            pthread_mutex_lock(&t->ip_conn_lock);
-            if (t->ip_conn_count[ip_bucket] > 0)
-                t->ip_conn_count[ip_bucket]--;
-            pthread_mutex_unlock(&t->ip_conn_lock);
-        }
+         * 不能再 --，否则计数变负导致 conn limit 失效。
+         * 此时 sbuf_lock 尚未 pthread_mutex_init，绝不能 destroy 它。 */
+        ip_conn_dec(t, &peer);
+        free(c->fr.buf);
         free(c);
         t->conns[fd] = NULL;
         close(fd);
@@ -902,17 +1276,8 @@ static tr_conn_t *conn_accept(sip_transport_t *t, int lfd, int is_tls)
     c->sbuf_head = c->sbuf_tail = 0;
     c->sbuf_want_epollout = 0;
     pthread_mutex_init(&c->sbuf_lock, NULL);
-    /* ---- 插入 (proto, peer) 哈希表 ---- */
+    /* ---- 插入 (proto, peer) 哈希表（延后到 c->tls 创建完成后，见下方 reactor_add 之前） ---- */
     c->idx_next = NULL;
-    if (t->idx.slots) {
-        pthread_mutex_lock(&t->idx.lock);
-        uint64_t h = conn_key_hash(is_tls, &peer);
-        size_t bucket = h & (CONN_IDX_CAP - 1);
-        c->idx_next = t->idx.slots[bucket];
-        t->idx.slots[bucket] = c;
-        ++t->idx.n;
-        pthread_mutex_unlock(&t->idx.lock);
-    }
     /* P3: conn_lock 保护 conns[] 写入（与 conn_close 并发） */
     pthread_mutex_lock(&t->conn_lock);
     t->conns[fd] = c;
@@ -935,11 +1300,14 @@ static tr_conn_t *conn_accept(sip_transport_t *t, int lfd, int is_tls)
                     pthread_mutex_unlock(&t->idx.lock);
                 }
                 free(c->sbuf); pthread_mutex_destroy(&c->sbuf_lock);
-                free(c);
+                free(c->fr.buf);
                 pthread_mutex_lock(&t->conn_lock);
                 t->conns[fd] = NULL;
                 --t->conns_n;
                 pthread_mutex_unlock(&t->conn_lock);
+                /* 补回原路径遗漏的 per-IP 计数回滚（在 conn_lock 外、free(c) 前） */
+                ip_conn_dec(t, &peer);
+                free(c);
                 close(fd);
                 return NULL;
             }
@@ -958,14 +1326,32 @@ static tr_conn_t *conn_accept(sip_transport_t *t, int lfd, int is_tls)
             if (*pp) { *pp = c->idx_next; --t->idx.n; }
             pthread_mutex_unlock(&t->idx.lock);
         }
-        free(c->sbuf); pthread_mutex_destroy(&c->sbuf_lock);
-        free(c);
+        pthread_mutex_lock(&t->conn_lock);
         t->conns[fd] = NULL;
         --t->conns_n;
+        pthread_mutex_unlock(&t->conn_lock);
+        free(c->sbuf); pthread_mutex_destroy(&c->sbuf_lock);
+        free(c->fr.buf);
+        /* 补回原路径遗漏的 per-IP 计数回滚，并给 conns[] 清理补 conn_lock */
+        ip_conn_dec(t, &peer);
+        free(c);
         close(fd);
         return NULL;
     }
 #endif
+    /* 在 c->tls 就绪后、reactor_add 前插入 (proto, peer) 哈希表：
+     * - 保证 sip_tr_send 查到连接时 c->tls 已创建，不会误走裸 send；
+     * - reactor_add 若稍后才完成，tcp_accept_add_fn 会补同步 sbuf 需要的 EPOLLOUT；
+     * - 同时保持“先 idx 后 reactor_add”的原有次序，conn_close 摘除计数对称。 */
+    if (t->idx.slots) {
+        pthread_mutex_lock(&t->idx.lock);
+        uint64_t h = conn_key_hash(is_tls, &peer);
+        size_t bucket = h & (CONN_IDX_CAP - 1);
+        c->idx_next = t->idx.slots[bucket];
+        t->idx.slots[bucket] = c;
+        ++t->idx.n;
+        pthread_mutex_unlock(&t->idx.lock);
+    }
     /* F-04 修复：通过 reactor_call 在 home_reactor owner 线程执行 reactor_add。
      * 跨线程直接调 reactor_add 会并发写 owner-only 的 callback slot 表。 */
     {
@@ -977,6 +1363,7 @@ static tr_conn_t *conn_accept(sip_transport_t *t, int lfd, int is_tls)
         aa.cb = on_conn_event;
         aa.ud = t;
         aa.result = NSBC_OK;
+        aa.c = c;
         int rc = reactor_call(c->home_reactor, tcp_accept_add_fn, &aa);
         if (rc != NSBC_OK || aa.result != NSBC_OK) {
             llog(LOG_ERR, "sip",
@@ -995,11 +1382,14 @@ static tr_conn_t *conn_accept(sip_transport_t *t, int lfd, int is_tls)
 #ifdef NSBC_WITH_OPENSSL
             if (c->tls) tls_conn_free(c->tls);
 #endif
-            free(c->sbuf); pthread_mutex_destroy(&c->sbuf_lock);
             pthread_mutex_lock(&t->conn_lock);
             t->conns[fd] = NULL;
             --t->conns_n;
             pthread_mutex_unlock(&t->conn_lock);
+            free(c->sbuf); pthread_mutex_destroy(&c->sbuf_lock);
+            free(c->fr.buf);
+            /* 补回原路径遗漏的 per-IP 计数回滚（在 conn_lock 外、free(c) 前） */
+            ip_conn_dec(t, &peer);
             free(c);
             close(fd);
             return NULL;
@@ -1046,11 +1436,13 @@ static void on_tcp_accept(int fd, uint32_t ev, void *arg)
 {
     (void)ev;
     sip_transport_t *t = (sip_transport_t *)arg;
-    /* 判断 fd 是否属于 TLS listener：遍历 tls_lfds 数组 */
+    /* 判断 fd 是否属于 TLS listener：遍历 tls_lfds 数组（clock 保护） */
     int is_tls = 0;
+    pthread_mutex_lock(&t->clock);
     for (int i = 0; i < t->tls_count; ++i) {
         if (t->tls_lfds[i] == fd) { is_tls = 1; break; }
     }
+    pthread_mutex_unlock(&t->clock);
     for (;;) {
         if (!conn_accept(t, fd, is_tls))
             break;
@@ -1064,13 +1456,14 @@ static void on_udp_event(int fd, uint32_t ev, void *arg)
 {
     (void)ev;
     sip_transport_t *t = (sip_transport_t *)arg;
-    /* P3: 通过 fd 反查 reactor index —— udp_fds[i] 绑定 reactor[i]（UDP 创建循环 i 次）。
-     * 找到后用对应的 per-reactor rx/dg 组（修复多 reactor 并发写 t->rx/t->dg 的 data race）。 */
-    int rx_idx = -1;
+    /* 校验 fd 是否为当前已知监听（clock 保护，与 add/sync 增删互斥） */
+    int known_fd = 0;
+    pthread_mutex_lock(&t->clock);
     for (int i = 0; i < t->udp_fd_count; ++i) {
-        if (t->udp_fds[i] == fd) { rx_idx = i; break; }
+        if (t->udp_fds[i] == fd) { known_fd = 1; break; }
     }
-    if (rx_idx < 0) {
+    pthread_mutex_unlock(&t->clock);
+    if (!known_fd) {
         /* 真 ghost：udp_fds[] 完全找不到这个 fd
          * （不是 add_listeners 的问题，是 close race / fd 复用）
          *
@@ -1101,15 +1494,26 @@ static void on_udp_event(int fd, uint32_t ev, void *arg)
         return;
     }
 
-    /* REQ-FIX: sip_tr_add_listeners 加 UDP fd 时只增 udp_fd_count 不增 n_rx
-     * 这些 fd 全部加到 reactor[0] 上（L1270: reactor_add(t->cfg.re, fd, ...)），
-     * 所以 udp_fds[rx_idx] 有效但 rx_idx >= n_rx（n_rx=reactor 数量）。
-     *
-     * 修复：对这些动态添加的 listener，用 rx_idx % n_rx 复用已有的 per_reactor_rx/dg 槽位
-     * （因为 add_listeners 的 fd 都加在 reactor[0] 上，rx_idx % n_rx 也会落到 reactor[0] 槽位）
-     *
-     * 这比扩展 per_reactor 数组安全——不会 realloc 已在 reactor 回调里使用的数组。 */
-    int effective_rx_idx = (rx_idx >= t->n_rx) ? (rx_idx % t->n_rx) : rx_idx;
+    /* per_reactor_rx/dg 按 reactor 下标独占分配（0..n_rx-1），每个 reactor 线程只能用本 reactor 的组。
+     * 不能再用 udp_fds 数组下标（% n_rx）：动态 add_listeners 的 fd 全挂在 reactor[0]、
+     * sync_from_profiles 关闭旧 fd 又会左移压缩 udp_fds，都会使数组下标与所属 reactor 错位，
+     * 导致两个 reactor 并发写同一 rx/dg 串包。这里按当前执行线程的 reactor_is_current 定位槽位，
+     * 动态添加（全部在 reactor[0]）自然落到 0 号专属槽，与 reactor[k] 的槽位永不冲突。 */
+    int effective_rx_idx = -1;
+    if (t->cfg.mgr) {
+        unsigned n = reactor_mgr_count(t->cfg.mgr);
+        for (unsigned k = 0; k < n && k < (unsigned)t->n_rx; ++k) {
+            reactor_t *rk = reactor_mgr_get(t->cfg.mgr, k);
+            if (rk && reactor_is_current(rk)) {
+                effective_rx_idx = (int)k;
+                break;
+            }
+        }
+    } else if (t->cfg.re && reactor_is_current(t->cfg.re)) {
+        effective_rx_idx = 0;
+    }
+    if (effective_rx_idx < 0)
+        effective_rx_idx = 0; /* 兜底（正常 epoll 回调必命中上面某个 reactor） */
     net_rx_t *rx = &t->per_reactor_rx[effective_rx_idx];
     net_dgram_t *dg = t->per_reactor_dg[effective_rx_idx];
     /* 先用 fd 拿监听端口，后面填到每个 dgram 的 local.port 上 */
@@ -1200,13 +1604,16 @@ int sip_tr_create(const sip_tr_cfg_t *cfg, sip_transport_t **out)
     }
     pthread_mutex_init(&t->conn_lock, NULL);
     pthread_mutex_init(&t->clock, NULL);
-    /* per-IP 连接计数表 */
+    /* per-IP 连接计数表：哈希槽数组在所有互斥锁 init 之后分配，
+     * 以便失败时安全走 sip_tr_destroy 统一清理。 */
     pthread_mutex_init(&t->ip_conn_lock, NULL);
-    memset(t->ip_conn_count, 0, sizeof(t->ip_conn_count));
     /* ---- 初始化 (proto, peer) 哈希表 ---- */
     pthread_mutex_init(&t->idx.lock, NULL);
     t->idx.slots = calloc(CONN_IDX_CAP, sizeof(tr_conn_t *));
-    if (!t->idx.slots) {
+    t->ip_slots = calloc(IP_HT_CAP, sizeof(*t->ip_slots));
+    t->ip_live = 0;
+    t->ip_tombs = 0;
+    if (!t->idx.slots || !t->ip_slots) {
         sip_tr_destroy(t);
         return NSBC_NOMEM;
     }
@@ -1244,6 +1651,7 @@ int sip_tr_create(const sip_tr_cfg_t *cfg, sip_transport_t **out)
     t->udp_fd_count = t->tcp_count = t->tls_count = 0;
     for (int i = 0; i < SIP_TR_FD_MAX; ++i) {
         t->udp_fds[i] = -1;
+        t->udp_fd_re[i] = NULL;
         t->tcp_lfds[i] = -1;
         t->tls_lfds[i] = -1;
     }
@@ -1275,15 +1683,15 @@ int sip_tr_create(const sip_tr_cfg_t *cfg, sip_transport_t **out)
             if (fd < 0) {
                 llog(LOG_CRIT, "sip", "udp listen %s:%u [reactor %u] failed",
                      cfg->listen_ip, cfg->udp_port, i);
-                /* rollback：关闭已创建的 UDP fds */
-                for (int j = 0; j < t->udp_fd_count; ++j)
-                    if (t->udp_fds[j] >= 0) close(t->udp_fds[j]);
+                /* rollback：已创建的 UDP fds 统一由 sip_tr_destroy 关闭（勿在此先 close 造成二次 close） */
                 sip_tr_destroy(t);
                 return NSBC_ERR;
             }
-            t->udp_fds[t->udp_fd_count++] = fd;
-            __atomic_store_n(&t->udp_port_cache_valid, 0, __ATOMIC_RELEASE);
             reactor_t *r = cfg->mgr ? reactor_mgr_get(cfg->mgr, i) : cfg->re;
+            t->udp_fds[t->udp_fd_count] = fd;
+            t->udp_fd_re[t->udp_fd_count] = r;
+            t->udp_fd_count++;
+            __atomic_store_n(&t->udp_port_cache_valid, 0, __ATOMIC_RELEASE);
             reactor_add(r, fd, EPOLLIN, on_udp_event, t);
             llog(LOG_INFO, "sip", "udp fd=%d bound reactor[%u]", fd, i);
         }
@@ -1355,6 +1763,7 @@ void sip_tr_destroy(sip_transport_t *t)
 #endif
                 close(c->fd);
                 free(c->sbuf);
+                free(c->fr.buf);
                 pthread_mutex_destroy(&c->sbuf_lock);
                 free(c);
             }
@@ -1363,6 +1772,7 @@ void sip_tr_destroy(sip_transport_t *t)
     }
     /* ---- 释放哈希表 ---- */
     free(t->idx.slots);
+    free(t->ip_slots);
     pthread_mutex_destroy(&t->idx.lock);
     /* P3: per-reactor rx/dg 清理 */
     if (t->per_reactor_dg) {
@@ -1383,6 +1793,8 @@ void sip_tr_destroy(sip_transport_t *t)
 int sip_tr_send(sip_transport_t *t, sip_tr_proto_t proto,
                 const char *buf, size_t len, const nsbc_sa_t *dst)
 {
+    if (!t || !buf || len == 0 || !dst)
+        return NSBC_INVAL;
     /* SIP trace TX（开关 g_sip_trace=1 时才打） */
     if (g_sip_trace && dst) {
         char dip[INET6_ADDRSTRLEN] = {0};
@@ -1481,7 +1893,7 @@ int sip_tr_send(sip_transport_t *t, sip_tr_proto_t proto,
     /* ---- SIP over WebSocket (RFC 7118) ---- */
     if (proto == SIP_TR_WS || proto == SIP_TR_WSS) {
         void *conn = sig_ws_bridge_conn_from_sa(dst);
-        llog(LOG_INFO, "sip-tr", "WS send proto=%d conn=%p dst_fam=%d",
+        llog(LOG_DEBUG, "sip-tr", "WS send proto=%d conn=%p dst_fam=%d",
              (int)proto, conn, dst ? dst->ss.ss_family : -1);
         if (!conn) {
             llog(LOG_WARN, "ws", "send: no ws_conn in dst sa");
@@ -1498,7 +1910,7 @@ int sip_tr_send(sip_transport_t *t, sip_tr_proto_t proto,
             return NSBC_ERR;
         }
         int rc = ws_conn_send(conn, buf, len);
-        llog(LOG_INFO, "sip-tr", "WS send rc=%d", rc);
+        llog(LOG_DEBUG, "sip-tr", "WS send rc=%d", rc);
         if (rc < 0) {
             llog(LOG_WARN, "sip-tr",
                  "WS send FAIL conn=%p rc=%d (conn may have closed between alive check and send)",
@@ -1507,20 +1919,31 @@ int sip_tr_send(sip_transport_t *t, sip_tr_proto_t proto,
         }
         return NSBC_OK;
     }
-    /* TCP/TLS：仅复用入向连接（P0；主动外呼连接管理 P1） */
-    int want_tls = (proto == SIP_TR_TLS);
+    /* TCP/TLS：仅复用入向连接（P0；主动外呼连接管理 P1）。
+     * 实际发送方式由连接自身 c->is_tls 决定（sip_tcp_flush 据此走 tls_write 或 send），
+     * proto 只决定优先查找的连接池：
+     * - SIP_TR_TLS：仅匹配 TLS 连接（不会把要求 TLS 的流量发进裸 TCP）；
+     * - SIP_TR_TCP：先匹配普通 TCP，未命中再按同一 peer 匹配 TLS 连接——事务层
+     *   cfg.send 只传 reliable 布尔，tr_send_cb 对 TLS 入向事务也传 SIP_TR_TCP，
+     *   此处按实际连接 is_tls 兜底匹配后由 sip_tcp_flush 走 TLS 加密发出。 */
+    int want_tls_first = (proto == SIP_TR_TLS) ? 1 : 0;
     pthread_mutex_lock(&t->idx.lock);
     tr_conn_t *found = NULL;
-    uint64_t h = conn_key_hash(want_tls, dst);
-    size_t bucket = h & (CONN_IDX_CAP - 1);
-    for (tr_conn_t *c = t->idx.slots[bucket]; c; c = c->idx_next) {
-        /* dead=1 的 conn 可能还没从 idx 表摘掉（conn_close 先 dead=1 再摘链），
-         * 必须跳过；同时 sat_add 持引用，保护解锁后 conn 不会被 free */
-        if (!c->dead && c->in_use &&
-            (c->is_tls == want_tls) && nsbc_sa_eq(&c->peer, dst)) {
-            found = c;
-            sat_add(c->refcount, 1);  /* 持有跨 reactor 引用 */
-            break;
+    for (int pass = 0; pass < 2 && !found; ++pass) {
+        int want_tls = (pass == 0) ? want_tls_first : 1;
+        if (pass == 1 && want_tls_first == 1)
+            break; /* SIP_TR_TLS 不降级到裸 TCP */
+        uint64_t h = conn_key_hash(want_tls, dst);
+        size_t bucket = h & (CONN_IDX_CAP - 1);
+        for (tr_conn_t *c = t->idx.slots[bucket]; c; c = c->idx_next) {
+            /* dead=1 的 conn 可能还没从 idx 表摘掉（conn_close 先 dead=1 再摘链），
+             * 必须跳过；同时 sat_add 持引用，保护解锁后 conn 不会被 free */
+            if (!c->dead && c->in_use &&
+                (c->is_tls == want_tls) && nsbc_sa_eq(&c->peer, dst)) {
+                found = c;
+                sat_add(c->refcount, 1);  /* 持有跨 reactor 引用 */
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&t->idx.lock);
@@ -1554,6 +1977,79 @@ int sip_tr_udp_fd_at(const sip_transport_t *t, int idx)
     return t->udp_fds[idx];
 }
 
+/* kind: 0=udp, 1=tcp, 2=tls。调用方须持有 t->clock。 */
+static int lfd_is_dup_locked(sip_transport_t *t, int kind, const char *ip, uint16_t port)
+{
+    int cnt = (kind == 0) ? t->udp_fd_count
+                         : (kind == 1) ? t->tcp_count : t->tls_count;
+    for (int i = 0; i < cnt; ++i) {
+        int fd = (kind == 0) ? t->udp_fds[i]
+                            : (kind == 1) ? t->tcp_lfds[i] : t->tls_lfds[i];
+        if (fd < 0) continue;
+        struct sockaddr_in sin; socklen_t sl = sizeof(sin);
+        if (getsockname(fd, (struct sockaddr *)&sin, &sl) == 0 &&
+            ntohs(sin.sin_port) == port) {
+            uint32_t bound_ip = sin.sin_addr.s_addr;
+            if (strcmp(ip, "0.0.0.0") == 0 ||
+                ntohl(bound_ip) == INADDR_ANY ||
+                inet_addr(ip) == bound_ip)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* 挂入 pend_udp/pend_tcp（loop 启动前延迟注册；TCP/TLS 共用 pend_tcp + on_tcp_accept），
+ * 防重并确认 fd 仍在对应监听数组中。返回当前对应 pending 数量。调用方须持有 t->clock。 */
+static int lfd_add_pending_locked(sip_transport_t *t, int kind, int fd)
+{
+    int is_udp = (kind == 0);
+    int *pend = is_udp ? t->pend_udp : t->pend_tcp;
+    int *pn = is_udp ? &t->pend_udp_n : &t->pend_tcp_n;
+    int cnt = (kind == 0) ? t->udp_fd_count
+                         : (kind == 1) ? t->tcp_count : t->tls_count;
+    const int *lfds = (kind == 0) ? t->udp_fds
+                                 : (kind == 1) ? t->tcp_lfds : t->tls_lfds;
+
+    int in_list = 0, in_pend = 0;
+    for (int i = 0; i < cnt; ++i)
+        if (lfds[i] == fd) { in_list = 1; break; }
+    for (int i = 0; i < *pn; ++i)
+        if (pend[i] == fd) { in_pend = 1; break; }
+    if (in_list && !in_pend && *pn < SIP_TR_FD_MAX)
+        pend[(*pn)++] = fd;
+    return *pn;
+}
+
+/* 在监听数组中追加新 fd（二次去重防 OAM worker 池并发 reload 重复 bind/越界）。
+ * 成功返回新 count；未插入返回 -1（fd 未关闭，由调用方 close）。
+ * 调用方不持 t->clock；本函数内部短暂加锁。 */
+static int lfd_insert_new(sip_transport_t *t, int kind, const char *ip,
+                          uint16_t port, int fd)
+{
+    pthread_mutex_lock(&t->clock);
+    int cnt = (kind == 0) ? t->udp_fd_count
+                         : (kind == 1) ? t->tcp_count : t->tls_count;
+    if (lfd_is_dup_locked(t, kind, ip, port) || cnt >= SIP_TR_FD_MAX) {
+        pthread_mutex_unlock(&t->clock);
+        return -1;
+    }
+    if (kind == 0) {
+        t->udp_fds[cnt] = fd;
+        t->udp_fd_re[cnt] = t->cfg.re;
+        t->udp_fd_count = cnt + 1;
+        __atomic_store_n(&t->udp_port_cache_valid, 0, __ATOMIC_RELEASE);
+    } else if (kind == 1) {
+        t->tcp_lfds[cnt] = fd;
+        t->tcp_count = cnt + 1;
+    } else {
+        t->tls_lfds[cnt] = fd;
+        t->tls_count = cnt + 1;
+    }
+    pthread_mutex_unlock(&t->clock);
+    return cnt + 1;
+}
+
 /* 动态添加一组 UDP/TCP 监听（profile reload 后追加端口用）。
  * 内部按 (ip, port) 组合去重——同一 IP:port 已存在直接跳过。 */
 int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
@@ -1566,122 +2062,120 @@ int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
                         t->cfg.sndbuf_kb * 1024, 1, 1};
 
     int added = 0;
+    int cur_udp = 0, cur_tcp = 0, cur_tls = 0;
+    pthread_mutex_lock(&t->clock);
+    cur_udp = t->udp_fd_count; cur_tcp = t->tcp_count; cur_tls = t->tls_count;
+    pthread_mutex_unlock(&t->clock);
 
     /* ---- UDP：按 (ip, port) 去重（getsockname 查 bind 结果） ---- */
     if (udp_port > 0) {
-        int dup = 0;
-        for (int i = 0; i < t->udp_fd_count; ++i) {
-            struct sockaddr_in sin; socklen_t sl = sizeof(sin);
-            if (getsockname(t->udp_fds[i], (struct sockaddr *)&sin, &sl) == 0 &&
-                ntohs(sin.sin_port) == udp_port) {
-                uint32_t bound_ip = sin.sin_addr.s_addr;
-                if (strcmp(listen_ip, "0.0.0.0") == 0 ||
-                    ntohl(bound_ip) == INADDR_ANY ||
-                    inet_addr(listen_ip) == bound_ip) {
-                    dup = 1; break;
-                }
-            }
-        }
-        if (!dup && t->udp_fd_count < SIP_TR_FD_MAX) {
+        int dup = 0, cnt = 0;
+        pthread_mutex_lock(&t->clock);
+        dup = lfd_is_dup_locked(t, 0, listen_ip, udp_port);
+        cnt = t->udp_fd_count;
+        pthread_mutex_unlock(&t->clock);
+        if (!dup && cnt < SIP_TR_FD_MAX) {
             int fd = net_udp_open(listen_ip, udp_port, &uc);
             if (fd < 0) {
                 llog(LOG_WARN, "sip", "add udp listen %s:%u failed",
                      listen_ip, udp_port);
                 return NSBC_ERR;
             }
-            t->udp_fds[t->udp_fd_count++] = fd;
-            __atomic_store_n(&t->udp_port_cache_valid, 0, __ATOMIC_RELEASE);
-            int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_udp_event, t);
-            if (arc != NSBC_OK) {
-                /* loop 未启动（reactor_call → NSBC_AGAIN）：fd 已 bind 能发包，
-                 * 但不能丢——挂起等 main 线程补注册，否则入站永远收不到。 */
-                if (t->pend_udp_n < SIP_TR_FD_MAX)
-                    t->pend_udp[t->pend_udp_n++] = fd;
-                llog(LOG_WARN, "sip",
-                     "udp %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
-                     listen_ip, udp_port, arc, t->pend_udp_n);
+            int new_cnt = lfd_insert_new(t, 0, listen_ip, udp_port, fd);
+            if (new_cnt < 0) {
+                close(fd);
             } else {
-                llog(LOG_NOTICE, "sip", "added udp listener %s:%u (total=%d)",
-                     listen_ip, udp_port, t->udp_fd_count);
+                cur_udp = new_cnt;
+                int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_udp_event, t);
+                if (arc != NSBC_OK) {
+                    /* loop 未启动（reactor_call → NSBC_AGAIN）：fd 已 bind 能发包，
+                     * 但不能丢——挂起等 main 线程补注册，否则入站永远收不到。 */
+                    pthread_mutex_lock(&t->clock);
+                    int pn = lfd_add_pending_locked(t, 0, fd);
+                    pthread_mutex_unlock(&t->clock);
+                    llog(LOG_WARN, "sip",
+                         "udp %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
+                         listen_ip, udp_port, arc, pn);
+                } else {
+                    llog(LOG_NOTICE, "sip", "added udp listener %s:%u (total=%d)",
+                         listen_ip, udp_port, new_cnt);
+                }
+                added++;
             }
-            added++;
         }
     }
 
     /* ---- TCP：按 (ip, port) 去重 ---- */
     if (tcp_port > 0) {
-        int dup = 0;
-        for (int i = 0; i < t->tcp_count; ++i) {
-            struct sockaddr_in sin; socklen_t sl = sizeof(sin);
-            if (getsockname(t->tcp_lfds[i], (struct sockaddr *)&sin, &sl) == 0 &&
-                ntohs(sin.sin_port) == tcp_port) {
-                uint32_t bound_ip = sin.sin_addr.s_addr;
-                if (strcmp(listen_ip, "0.0.0.0") == 0 ||
-                    ntohl(bound_ip) == INADDR_ANY ||
-                    inet_addr(listen_ip) == bound_ip) {
-                    dup = 1; break;
-                }
-            }
-        }
-        if (!dup && t->tcp_count < SIP_TR_FD_MAX) {
+        int dup = 0, cnt = 0;
+        pthread_mutex_lock(&t->clock);
+        dup = lfd_is_dup_locked(t, 1, listen_ip, tcp_port);
+        cnt = t->tcp_count;
+        pthread_mutex_unlock(&t->clock);
+        if (!dup && cnt < SIP_TR_FD_MAX) {
             int fd = net_tcp_listen(listen_ip, tcp_port, 4096, t->cfg.reuseport);
             if (fd < 0) {
                 llog(LOG_WARN, "sip", "add tcp listen %s:%u failed",
                      listen_ip, tcp_port);
                 return NSBC_ERR;
             }
-            t->tcp_lfds[t->tcp_count++] = fd;
-            int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t);
-            if (arc != NSBC_OK) {
-                if (t->pend_tcp_n < SIP_TR_FD_MAX)
-                    t->pend_tcp[t->pend_tcp_n++] = fd;
-                llog(LOG_WARN, "sip",
-                     "tcp %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
-                     listen_ip, tcp_port, arc, t->pend_tcp_n);
+            int new_cnt = lfd_insert_new(t, 1, listen_ip, tcp_port, fd);
+            if (new_cnt < 0) {
+                close(fd);
             } else {
-                llog(LOG_NOTICE, "sip", "added tcp listener %s:%u (total=%d)",
-                     listen_ip, tcp_port, t->tcp_count);
+                cur_tcp = new_cnt;
+                int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t);
+                if (arc != NSBC_OK) {
+                    pthread_mutex_lock(&t->clock);
+                    int pn = lfd_add_pending_locked(t, 1, fd);
+                    pthread_mutex_unlock(&t->clock);
+                    llog(LOG_WARN, "sip",
+                         "tcp %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
+                         listen_ip, tcp_port, arc, pn);
+                } else {
+                    llog(LOG_NOTICE, "sip", "added tcp listener %s:%u (total=%d)",
+                         listen_ip, tcp_port, new_cnt);
+                }
+                added++;
             }
-            added++;
         }
     }
 
     /* ---- TLS：按 (ip, port) 去重（复用 on_tcp_accept handler，
      * handler 内部遍历 tls_lfds[] 判断 is_tls） ---- */
     if (tls_port > 0) {
-        int dup = 0;
-        for (int i = 0; i < t->tls_count; ++i) {
-            struct sockaddr_in sin; socklen_t sl = sizeof(sin);
-            if (getsockname(t->tls_lfds[i], (struct sockaddr *)&sin, &sl) == 0 &&
-                ntohs(sin.sin_port) == tls_port) {
-                uint32_t bound_ip = sin.sin_addr.s_addr;
-                if (strcmp(listen_ip, "0.0.0.0") == 0 ||
-                    ntohl(bound_ip) == INADDR_ANY ||
-                    inet_addr(listen_ip) == bound_ip) {
-                    dup = 1; break;
-                }
-            }
-        }
-        if (!dup && t->tls_count < SIP_TR_FD_MAX) {
+        int dup = 0, cnt = 0;
+        pthread_mutex_lock(&t->clock);
+        dup = lfd_is_dup_locked(t, 2, listen_ip, tls_port);
+        cnt = t->tls_count;
+        pthread_mutex_unlock(&t->clock);
+        if (!dup && cnt < SIP_TR_FD_MAX) {
             int fd = net_tcp_listen(listen_ip, tls_port, 4096, t->cfg.reuseport);
             if (fd < 0) {
                 llog(LOG_WARN, "sip", "add tls listen %s:%u failed",
                      listen_ip, tls_port);
                 return NSBC_ERR;
             }
-            t->tls_lfds[t->tls_count++] = fd;
-            int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t);
-            if (arc != NSBC_OK) {
-                if (t->pend_tcp_n < SIP_TR_FD_MAX)
-                    t->pend_tcp[t->pend_tcp_n++] = fd;
-                llog(LOG_WARN, "sip",
-                     "tls %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
-                     listen_ip, tls_port, arc, t->pend_tcp_n);
+            int new_cnt = lfd_insert_new(t, 2, listen_ip, tls_port, fd);
+            if (new_cnt < 0) {
+                close(fd);
             } else {
-                llog(LOG_NOTICE, "sip", "added tls listener %s:%u (total=%d)",
-                     listen_ip, tls_port, t->tls_count);
+                cur_tls = new_cnt;
+                int arc = sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t);
+                if (arc != NSBC_OK) {
+                    pthread_mutex_lock(&t->clock);
+                    /* TLS 与 TCP 共用 pend_tcp 延迟补注册列表（flush_pending 用 on_tcp_accept） */
+                    int pn = lfd_add_pending_locked(t, 2, fd);
+                    pthread_mutex_unlock(&t->clock);
+                    llog(LOG_WARN, "sip",
+                         "tls %s:%u bind ok but reactor add deferred rc=%d (pending=%d)",
+                         listen_ip, tls_port, arc, pn);
+                } else {
+                    llog(LOG_NOTICE, "sip", "added tls listener %s:%u (total=%d)",
+                         listen_ip, tls_port, new_cnt);
+                }
+                added++;
             }
-            added++;
         }
     }
 
@@ -1690,11 +2184,11 @@ int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
     if (added > 0)
         llog(LOG_NOTICE, "sip",
              "add_listeners done: added=%d udp=%d tcp=%d tls=%d",
-             added, t->udp_fd_count, t->tcp_count, t->tls_count);
+             added, cur_udp, cur_tcp, cur_tls);
     else
         llog(LOG_DEBUG, "sip",
              "add_listeners done (dup): added=0 udp=%d tcp=%d tls=%d",
-             t->udp_fd_count, t->tcp_count, t->tls_count);
+             cur_udp, cur_tcp, cur_tls);
     return NSBC_OK;
 }
 
@@ -1705,30 +2199,134 @@ int sip_tr_add_listeners(sip_transport_t *t, const char *listen_ip,
 int sip_tr_flush_pending(sip_transport_t *t)
 {
     if (!t) return NSBC_INVAL;
-    int ok = 0, i = 0;
-    while (i < t->pend_udp_n) {
-        int fd = t->pend_udp[i];
-        if (sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_udp_event, t) == NSBC_OK) {
-            t->pend_udp[i] = t->pend_udp[--t->pend_udp_n]; /* swap-remove */
-            ++ok;
-        } else {
-            ++i;
+    int ok = 0;
+    /* 数组摘取/移除在 clock 内，reactor_add 投递放锁外，避免与 OAM 增删监听互斥死锁 */
+    for (int kind = 0; kind < 2; ++kind) {
+        int i = 0;
+        for (;;) {
+            int fd = -1;
+            int pn = 0;
+            pthread_mutex_lock(&t->clock);
+            int *pend = kind == 0 ? t->pend_udp : t->pend_tcp;
+            pn = kind == 0 ? t->pend_udp_n : t->pend_tcp_n;
+            if (i < pn)
+                fd = pend[i];
+            pthread_mutex_unlock(&t->clock);
+            if (fd < 0)
+                break;
+            reactor_cb_fn cb = kind == 0 ? on_udp_event : on_tcp_accept;
+            if (sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, cb, t) == NSBC_OK) {
+                pthread_mutex_lock(&t->clock);
+                int *pw = kind == 0 ? t->pend_udp : t->pend_tcp;
+                int *pw_n = kind == 0 ? &t->pend_udp_n : &t->pend_tcp_n;
+                for (int j = 0; j < *pw_n; ++j) {
+                    if (pw[j] == fd) {
+                        pw[j] = pw[--(*pw_n)];
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&t->clock);
+                ++ok;
+            } else {
+                ++i;
+            }
         }
     }
-    i = 0;
-    while (i < t->pend_tcp_n) {
-        int fd = t->pend_tcp[i];
-        if (sip_tr_reactor_add(t->cfg.re, fd, EPOLLIN, on_tcp_accept, t) == NSBC_OK) {
-            t->pend_tcp[i] = t->pend_tcp[--t->pend_tcp_n];
-            ++ok;
-        } else {
-            ++i;
-        }
-    }
-    if (ok > 0 || t->pend_udp_n || t->pend_tcp_n)
+    int rem_u = 0, rem_t = 0;
+    pthread_mutex_lock(&t->clock);
+    rem_u = t->pend_udp_n; rem_t = t->pend_tcp_n;
+    pthread_mutex_unlock(&t->clock);
+    if (ok > 0 || rem_u || rem_t)
         llog(LOG_NOTICE, "sip",
              "flush pending listeners: registered=%d remain(udp=%d tcp=%d)",
-             ok, t->pend_udp_n, t->pend_tcp_n);
+             ok, rem_u, rem_t);
+    return NSBC_OK;
+}
+
+/* sync_from_profiles 删除过期监听的任务参数（经 reactor_call 在 fd 所属 reactor owner 线程执行） */
+typedef struct {
+    sip_transport_t *t;
+    reactor_t *r;      /* 该 fd 所属 epoll 的 reactor（reactor_del 必须在其 owner 线程做） */
+    int fd;
+    int kind;          /* 0=udp, 1=tcp, 2=tls */
+    int closed;        /* 任务内实际完成关闭才置 1 */
+} sync_close_lfd_t;
+
+/* 在目标 reactor owner 线程执行：先从数组摘除并清出 pend 列表，再 reactor_del + close。
+ * reactor_del 会先清 slots[fd].cb/arg 再做 epoll_ctl(DEL)：即使 fd 尚在 pend 未入 epoll
+ * 导致 epoll_ctl 返回 ENOENT，cb/arg 也已清空且 close 后内核摘除 epoll 关注，不会误分发。
+ * reactor_call 未执行本函数（未启动/队列满/停机拒绝）时调用方保留 fd 不 close。 */
+static int sync_close_lfd_fn(void *arg)
+{
+    sync_close_lfd_t *a = (sync_close_lfd_t *)arg;
+    sip_transport_t *t = a->t;
+    int found = 0;
+
+    pthread_mutex_lock(&t->clock);
+    if (a->kind == 0) {
+        for (int i = 0; i < t->udp_fd_count; ++i) {
+            if (t->udp_fds[i] == a->fd) {
+                for (int j = i; j < t->udp_fd_count - 1; ++j) {
+                    t->udp_fds[j] = t->udp_fds[j + 1];
+                    t->udp_fd_re[j] = t->udp_fd_re[j + 1];
+                }
+                t->udp_fd_count--;
+                t->udp_fds[t->udp_fd_count] = -1;
+                t->udp_fd_re[t->udp_fd_count] = NULL;
+                __atomic_store_n(&t->udp_port_cache_valid, 0, __ATOMIC_RELEASE);
+                found = 1;
+                break;
+            }
+        }
+        for (int i = 0; i < t->pend_udp_n; ) {
+            if (t->pend_udp[i] == a->fd)
+                t->pend_udp[i] = t->pend_udp[--t->pend_udp_n];
+            else
+                ++i;
+        }
+    } else if (a->kind == 1) {
+        for (int i = 0; i < t->tcp_count; ++i) {
+            if (t->tcp_lfds[i] == a->fd) {
+                for (int j = i; j < t->tcp_count - 1; ++j)
+                    t->tcp_lfds[j] = t->tcp_lfds[j + 1];
+                t->tcp_count--;
+                t->tcp_lfds[t->tcp_count] = -1;
+                found = 1;
+                break;
+            }
+        }
+        for (int i = 0; i < t->pend_tcp_n; ) {
+            if (t->pend_tcp[i] == a->fd)
+                t->pend_tcp[i] = t->pend_tcp[--t->pend_tcp_n];
+            else
+                ++i;
+        }
+    } else {
+        for (int i = 0; i < t->tls_count; ++i) {
+            if (t->tls_lfds[i] == a->fd) {
+                for (int j = i; j < t->tls_count - 1; ++j)
+                    t->tls_lfds[j] = t->tls_lfds[j + 1];
+                t->tls_count--;
+                t->tls_lfds[t->tls_count] = -1;
+                found = 1;
+                break;
+            }
+        }
+        for (int i = 0; i < t->pend_tcp_n; ) {
+            if (t->pend_tcp[i] == a->fd)
+                t->pend_tcp[i] = t->pend_tcp[--t->pend_tcp_n];
+            else
+                ++i;
+        }
+    }
+    pthread_mutex_unlock(&t->clock);
+
+    if (!found)
+        return NSBC_OK; /* 已被并发同步删除，禁止重复 close（fd 号可能已被复用） */
+
+    (void)reactor_del(a->r, a->fd);
+    close(a->fd);
+    a->closed = 1;
     return NSBC_OK;
 }
 
@@ -1804,79 +2402,61 @@ int sip_tr_sync_from_profiles(sip_transport_t *t)
     llog(LOG_INFO, "sip", "sync_from_profiles: target %d udp %d tcp %d tls unique (ip,port) combos",
          udp_n, tcp_n, tls_n);
 
-    /* ---- 差集：关闭不在目标集合里的旧 fd ---- */
+    /* ---- 差集：关闭不在目标集合里的旧 fd ----
+     * 本函数在 OAM worker（非 reactor owner）线程执行：绝不能直接 reactor_del + close。
+     * 初始 UDP fd 绑定在各自 reactor[i]，动态 UDP/TCP/TLS 绑定在 t->cfg.re（reactor[0]）。
+     * 先持 clock 收集待删 (fd, 所属 reactor, kind)，再逐个 reactor_call 投递到各自 owner
+     * 线程原子完成摘表 + reactor_del + close；reactor_call 失败则保留不 close。 */
     int closed = 0;
+    struct { int fd; reactor_t *r; int kind; } stale[SIP_TR_FD_MAX * 3];
+    int nstale = 0;
 
-    /* UDP 差集 */
-    for (int i = t->udp_fd_count - 1; i >= 0; --i) {
-        int fd = t->udp_fds[i];
-        if (fd < 0) continue;
-        struct sockaddr_in sin; socklen_t sl = sizeof(sin);
-        if (getsockname(fd, (struct sockaddr *)&sin, &sl) != 0) continue;
-        uint16_t cur_port = ntohs(sin.sin_port);
-        int keep = 0;
-        for (int k = 0; k < udp_n; ++k)
-            if (udp_combo[k].port == cur_port) { keep = 1; break; }
-        if (!keep) {
-            llog(LOG_NOTICE, "sip", "sync_from_profiles: close stale udp fd=%d port=%u",
-                 fd, cur_port);
-            reactor_del(t->cfg.re, fd);
-            close(fd);
-            t->udp_fds[i] = -1;
-            for (int j = i; j < t->udp_fd_count - 1; ++j)
-                t->udp_fds[j] = t->udp_fds[j + 1];
-            t->udp_fds[t->udp_fd_count - 1] = -1;
-            t->udp_fd_count--;
-            __atomic_store_n(&t->udp_port_cache_valid, 0, __ATOMIC_RELEASE);
-            closed++;
+    pthread_mutex_lock(&t->clock);
+    for (int kind = 0; kind < 3 && nstale < SIP_TR_FD_MAX * 3; ++kind) {
+        int cnt = (kind == 0) ? t->udp_fd_count
+                             : (kind == 1) ? t->tcp_count : t->tls_count;
+        for (int i = 0; i < cnt && nstale < SIP_TR_FD_MAX * 3; ++i) {
+            int fd = (kind == 0) ? t->udp_fds[i]
+                                : (kind == 1) ? t->tcp_lfds[i] : t->tls_lfds[i];
+            if (fd < 0) continue;
+            struct sockaddr_in sin; socklen_t sl = sizeof(sin);
+            if (getsockname(fd, (struct sockaddr *)&sin, &sl) != 0) continue;
+            uint16_t cur_port = ntohs(sin.sin_port);
+            int keep = 0;
+            for (int k = 0; k < (kind == 0 ? udp_n : (kind == 1 ? tcp_n : tls_n)); ++k) {
+                uint16_t kp = (kind == 0) ? udp_combo[k].port
+                                          : (kind == 1) ? tcp_combo[k].port
+                                                        : tls_combo[k].port;
+                if (kp == cur_port) { keep = 1; break; }
+            }
+            if (!keep) {
+                stale[nstale].fd = fd;
+                stale[nstale].r = (kind == 0 && t->udp_fd_re[i])
+                                  ? t->udp_fd_re[i] : t->cfg.re;
+                stale[nstale].kind = kind;
+                nstale++;
+            }
         }
     }
+    pthread_mutex_unlock(&t->clock);
 
-    /* TCP 差集 */
-    for (int i = t->tcp_count - 1; i >= 0; --i) {
-        int fd = t->tcp_lfds[i];
-        if (fd < 0) continue;
-        struct sockaddr_in sin; socklen_t sl = sizeof(sin);
-        if (getsockname(fd, (struct sockaddr *)&sin, &sl) != 0) continue;
-        uint16_t cur_port = ntohs(sin.sin_port);
-        int keep = 0;
-        for (int k = 0; k < tcp_n; ++k)
-            if (tcp_combo[k].port == cur_port) { keep = 1; break; }
-        if (!keep) {
-            llog(LOG_NOTICE, "sip", "sync_from_profiles: close stale tcp fd=%d port=%u",
-                 fd, cur_port);
-            reactor_del(t->cfg.re, fd);
-            close(fd);
-            t->tcp_lfds[i] = -1;
-            for (int j = i; j < t->tcp_count - 1; ++j)
-                t->tcp_lfds[j] = t->tcp_lfds[j + 1];
-            t->tcp_lfds[t->tcp_count - 1] = -1;
-            t->tcp_count--;
+    for (int i = 0; i < nstale; ++i) {
+        if (!stale[i].r) continue;
+        sync_close_lfd_t ca;
+        ca.t = t;
+        ca.r = stale[i].r;
+        ca.fd = stale[i].fd;
+        ca.kind = stale[i].kind;
+        ca.closed = 0;
+        int crc = reactor_call(stale[i].r, sync_close_lfd_fn, &ca);
+        if (crc == NSBC_OK && ca.closed) {
             closed++;
-        }
-    }
-
-    /* TLS 差集 */
-    for (int i = t->tls_count - 1; i >= 0; --i) {
-        int fd = t->tls_lfds[i];
-        if (fd < 0) continue;
-        struct sockaddr_in sin; socklen_t sl = sizeof(sin);
-        if (getsockname(fd, (struct sockaddr *)&sin, &sl) != 0) continue;
-        uint16_t cur_port = ntohs(sin.sin_port);
-        int keep = 0;
-        for (int k = 0; k < tls_n; ++k)
-            if (tls_combo[k].port == cur_port) { keep = 1; break; }
-        if (!keep) {
-            llog(LOG_NOTICE, "sip", "sync_from_profiles: close stale tls fd=%d port=%u",
-                 fd, cur_port);
-            reactor_del(t->cfg.re, fd);
-            close(fd);
-            t->tls_lfds[i] = -1;
-            for (int j = i; j < t->tls_count - 1; ++j)
-                t->tls_lfds[j] = t->tls_lfds[j + 1];
-            t->tls_lfds[t->tls_count - 1] = -1;
-            t->tls_count--;
-            closed++;
+            llog(LOG_NOTICE, "sip", "sync_from_profiles: close stale lfd=%d kind=%d",
+                 ca.fd, ca.kind);
+        } else if (crc != NSBC_OK) {
+            llog(LOG_WARN, "sip",
+                 "sync_from_profiles: skip close fd=%d, reactor_call failed rc=%d",
+                 ca.fd, crc);
         }
     }
 

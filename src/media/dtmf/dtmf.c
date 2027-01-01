@@ -12,6 +12,8 @@ struct dtmf_rx {
     char          cur;
     uint16_t      cur_dur;
     int           armed;
+    uint16_t      end_dur;      /* 上次上报 end 包的 duration（tick 单位，与入参一致） */
+    uint64_t      end_ms;       /* 上次上报 end 事件的单调毫秒时刻 */
     dtmf_event_t  last;
 };
 
@@ -66,20 +68,40 @@ int dtmf_rx_on_rfc4733(dtmf_rx_t *r, const rtp_dtmf_t *d, dtmf_event_t *out)
      * 结束包(end=1)只出一次 —— 对端会重传 3 个 end 包(duration 不变)，
      * 若每次都上送，IVR 会把一次按键当成多次（例如子菜单跳转后
      * 立即又在子菜单里触发同一按键的转接）。 */
+    uint64_t now_ms = nsbc_now_ms();
     if (digit != r->cur) {
         r->cur = digit;
         r->cur_dur = 0;
         r->armed = 0;
+        r->end_dur = 0;
+        r->end_ms = 0;
     }
-    if (d->duration > r->cur_dur)
-        r->cur_dur = d->duration;
     if (!d->end) {
-        r->armed = 0;
+        /* 迟到非 end 包不得无条件清 armed：否则 end#1 上送后穿插一个迟到 end=0，
+         * 随后的 end#2/end#3 重传会再次上送 IVR。
+         * 仅在距上次 end 上报 ≥150ms（超出发送端 3 连发重传时间窗）且 duration 较上次 end
+         * 回退时，才认定为同号新一次按压的开始而重新布防。 */
+        if (r->armed) {
+            uint64_t delta = (now_ms >= r->end_ms) ? (now_ms - r->end_ms) : 0;
+            if (delta >= 150 && d->duration < r->end_dur) {
+                r->armed = 0;
+                r->end_dur = 0;
+            }
+        }
+        if (d->duration > r->cur_dur)
+            r->cur_dur = d->duration;
         return 0;
     }
     if (r->armed && d->duration <= r->last.duration_ms)
-        return 0;   /* 同一按键的 end 重传 */
+        return 0;   /* 同一按键的 end 重传（armed 未被迟到非 end 清掉，此处稳定拦截） */
+    if (r->armed) {
+        uint64_t delta = (now_ms >= r->end_ms) ? (now_ms - r->end_ms) : 0;
+        if (delta < 150)
+            return 0;   /* 去抖窗口内的异常变长包，防同键尾部抖动重复出键 */
+    }
     r->armed = 1;
+    r->end_dur = d->duration;
+    r->end_ms = now_ms;
     r->last = *out;
     return 1;
 }

@@ -22,8 +22,12 @@
 static const codec_ops_t *g_ops[CODEC__MAX];
 static volatile int g_ops_refcnt[CODEC__MAX];
 static volatile int g_ops_unloading[CODEC__MAX];
+static unsigned g_ops_gen[CODEC__MAX];  /* 注册代次（g_reg_lock 写，g_cb_lock 内读）*/
 static unsigned g_count;
 static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+/* 回调读写锁：rdlock 内校验代次并调用 .so 回调；register/unload 持 wrlock 更新指针，
+ * unload 返回前再以 wrlock 屏障确保 media_codec.c 内已无在途回调进入 .so。 */
+static pthread_rwlock_t g_cb_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* 名称归一化比较：忽略大小写与 '.', '_', '-'（H264 == H.264 == h-264） */
 static int name_norm_eq(const char *a, size_t alen, const char *b, size_t blen)
@@ -66,6 +70,8 @@ static int aliases_match(const char *aliases,
 static const codec_ops_t *ops_load(codec_id_t id)
 {
     if (id <= CODEC_NONE || id >= CODEC__MAX) return NULL;
+    if (__atomic_load_n(&g_ops_unloading[id], __ATOMIC_ACQUIRE) != 0)
+        return NULL;
     return __atomic_load_n(&g_ops[id], __ATOMIC_ACQUIRE);
 }
 
@@ -92,11 +98,14 @@ int codec_registry_register(const codec_ops_t *ops)
         pthread_mutex_unlock(&g_reg_lock);
         return NSBC_EXISTS;
     }
+    pthread_rwlock_wrlock(&g_cb_lock);
     if (g_ops[id] == NULL)
         __atomic_add_fetch(&g_count, 1, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ops_refcnt[id], 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ops_unloading[id], 0, __ATOMIC_RELAXED);
+    /* refcnt 是跨代未配对引用计数，重注册绝不重置，防止旧引用 dec 打成负数 */
+    __atomic_add_fetch(&g_ops_gen[id], 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_ops_unloading[id], 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ops[id], ops, __ATOMIC_RELEASE);
+    pthread_rwlock_unlock(&g_cb_lock);
     pthread_mutex_unlock(&g_reg_lock);
     return NSBC_OK;
 }
@@ -136,10 +145,12 @@ codec_id_t codec_register(codec_ops_t *ops)
             if (ops->encode) ops->caps |= CODEC_CAP_ENC;
         }
     }
-    __atomic_store_n(&g_ops_refcnt[id], 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_ops_unloading[id], 0, __ATOMIC_RELAXED);
+    pthread_rwlock_wrlock(&g_cb_lock);
+    __atomic_add_fetch(&g_ops_gen[id], 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_ops_unloading[id], 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_ops[id], ops, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_count, 1, __ATOMIC_RELAXED);
+    pthread_rwlock_unlock(&g_cb_lock);
     pthread_mutex_unlock(&g_reg_lock);
     return id;
 }
@@ -557,20 +568,26 @@ int codec_can_encode(codec_id_t id)
 }
 
 /* 卸载安全接口 */
+static const codec_ops_t *codec_acquire(codec_id_t id, int *out_slot,
+                                        unsigned *out_gen)
+{
+    const codec_ops_t *ops = NULL;
+    if (id <= CODEC_NONE || id >= CODEC__MAX) return NULL;
+    pthread_mutex_lock(&g_reg_lock);
+    if (g_ops[id] != NULL &&
+        __atomic_load_n(&g_ops_unloading[id], __ATOMIC_ACQUIRE) == 0) {
+        ops = g_ops[id];
+        __atomic_fetch_add(&g_ops_refcnt[id], 1, __ATOMIC_ACQ_REL);
+        if (out_slot) *out_slot = (int)id;
+        if (out_gen) *out_gen = __atomic_load_n(&g_ops_gen[id], __ATOMIC_ACQUIRE);
+    }
+    pthread_mutex_unlock(&g_reg_lock);
+    return ops;
+}
+
 const codec_ops_t *codec_registry_find_inc(codec_id_t id, int *out_slot)
 {
-    const codec_ops_t *ops;
-    if (id <= CODEC_NONE || id >= CODEC__MAX) return NULL;
-    if (__atomic_load_n(&g_ops_unloading[id], __ATOMIC_ACQUIRE)) return NULL;
-    ops = __atomic_load_n(&g_ops[id], __ATOMIC_ACQUIRE);
-    if (!ops) return NULL;
-    __atomic_fetch_add(&g_ops_refcnt[id], 1, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&g_ops_unloading[id], __ATOMIC_ACQUIRE)) {
-        __atomic_fetch_sub(&g_ops_refcnt[id], 1, __ATOMIC_ACQ_REL);
-        return NULL;
-    }
-    if (out_slot) *out_slot = (int)id;
-    return ops;
+    return codec_acquire(id, out_slot, NULL);
 }
 
 void codec_registry_dec(int slot)
@@ -583,28 +600,34 @@ int codec_registry_unload_wait(codec_id_t id, int timeout_ms)
 {
     int spins = 0;
     int deadline = timeout_ms > 0 ? timeout_ms : 5000;
-    const codec_ops_t *victim;
     if (id <= CODEC_NONE || id >= CODEC__MAX) return NSBC_INVAL;
-    victim = __atomic_load_n(&g_ops[id], __ATOMIC_ACQUIRE);
+
+    /* 先在 g_reg_lock 内原子摘除指针并置 unloading=1，新查找/新引用立即拿不到它 */
+    pthread_mutex_lock(&g_reg_lock);
+    pthread_rwlock_wrlock(&g_cb_lock);
+    if (g_ops[id] != NULL)
+        __atomic_sub_fetch(&g_count, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&g_ops_unloading[id], 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ops[id], NULL, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_ops_gen[id], 1, __ATOMIC_ACQ_REL);
+    pthread_rwlock_unlock(&g_cb_lock);
+    pthread_mutex_unlock(&g_reg_lock);
+
+    /* wrlock 屏障：确保 media_codec.c 内已没有在执行的该模块回调；
+     * 之后 transcode 路径的代次/unloading 校验也会拒绝再调进旧 .so。 */
+    pthread_rwlock_wrlock(&g_cb_lock);
+    pthread_rwlock_unlock(&g_cb_lock);
+
     while (__atomic_load_n(&g_ops_refcnt[id], __ATOMIC_ACQUIRE) > 0) {
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000 * 1000 };
         nanosleep(&ts, NULL);
         if (++spins >= deadline) {
-            llog(LOG_ERR, "codec", "unload timeout id=%d refcnt=%d",
+            llog(LOG_ERR, "codec", "unload timeout id=%d refcnt=%d (slot cleared)",
                  id, __atomic_load_n(&g_ops_refcnt[id], __ATOMIC_ACQUIRE));
-            __atomic_store_n(&g_ops_unloading[id], 0, __ATOMIC_RELEASE);
+            /* 保持卸载态（g_ops 已为 NULL，不恢复 unloading=0），允许新模块注册复用 */
             return NSBC_BUSY;
         }
     }
-    pthread_mutex_lock(&g_reg_lock);
-    /* 等待期间可能已有新模块覆盖注册同一 slot，只清理我们等待的那个指针对 */
-    if (g_ops[id] != NULL && (victim == NULL || g_ops[id] == victim)) {
-        __atomic_store_n(&g_ops[id], NULL, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&g_count, __ATOMIC_RELAXED) > 0)
-            __atomic_sub_fetch(&g_count, 1, __ATOMIC_RELAXED);
-    }
-    pthread_mutex_unlock(&g_reg_lock);
     return NSBC_OK;
 }
 
@@ -628,6 +651,11 @@ struct transcode_sess {
     codec_id_t      dst;
     const codec_ops_t *dops;
     const codec_ops_t *eops;
+    int             dslot;         /* find_inc 配对槽位（codec_registry_dec 用）*/
+    int             eslot;
+    unsigned        dgen;          /* 打开时的注册代次，防模块重载后误调旧指针 */
+    unsigned        egen;
+    unsigned        err_log_cnt;   /* 原子限频计数（前 5 + 每 1000）*/
     codec_sess_t   *dec;
     codec_sess_t   *enc;
     int             src_rate;      /* 源 PCM 采样率 */
@@ -646,6 +674,41 @@ struct transcode_sess {
     int16_t        *rs_pcm;    /* 重采样输出（仅在速率不同时分配）*/
     size_t          rs_cap;    /* 每声道样本容量 */
 };
+
+/* 调用方须已持 g_cb_lock（rd 或 wr） */
+static int xcode_ops_current_locked(codec_id_t id, const codec_ops_t *ops,
+                                    unsigned gen)
+{
+    if (id <= CODEC_NONE || id >= CODEC__MAX || ops == NULL) return 0;
+    if (__atomic_load_n(&g_ops_unloading[id], __ATOMIC_ACQUIRE) != 0) return 0;
+    if (__atomic_load_n(&g_ops_gen[id], __ATOMIC_ACQUIRE) != gen) return 0;
+    return __atomic_load_n(&g_ops[id], __ATOMIC_ACQUIRE) == ops;
+}
+
+/* 统一回收转码会话：模块仍在线才回调其 fini，随后配对 dec 引用并释放缓冲。
+ * 用于 transcode_close 与 transcode_open_ex 全部失败回滚路径。 */
+static void transcode_free_resources(transcode_sess_t *t)
+{
+    if (t == NULL) return;
+    pthread_rwlock_rdlock(&g_cb_lock);
+    if (t->enc && t->eops && t->eops->fini &&
+        xcode_ops_current_locked(t->dst, t->eops, t->egen))
+        t->eops->fini(t->enc);
+    if (t->dec && t->dops && t->dops->fini &&
+        xcode_ops_current_locked(t->src, t->dops, t->dgen))
+        t->dops->fini(t->dec);
+    t->enc = NULL;
+    t->dec = NULL;
+    pthread_rwlock_unlock(&g_cb_lock);
+
+    if (t->rs) resampler_close(t->rs);
+    free(t->rs_pcm);
+    free(t->ch_pcm);
+    free(t->pcm);
+    if (t->dslot > CODEC_NONE) codec_registry_dec(t->dslot);
+    if (t->eslot > CODEC_NONE) codec_registry_dec(t->eslot);
+    free(t);
+}
 
 codec_id_t transcode_src_codec_id(const transcode_sess_t *t)
 {
@@ -703,6 +766,8 @@ int transcode_open_ex(codec_id_t src, codec_id_t dst,
     const codec_ops_t *dops;
     const codec_ops_t *eops;
     transcode_sess_t *t;
+    int dslot = 0, eslot = 0;
+    unsigned dgen = 0, egen = 0;
     int rc;
 
     if (out == NULL || src <= CODEC_NONE || dst <= CODEC_NONE)
@@ -713,21 +778,36 @@ int transcode_open_ex(codec_id_t src, codec_id_t dst,
     if (src_rate <= 0) src_rate = 8000;
     if (dst_rate <= 0) dst_rate = 8000;
 
-    dops = codec_registry_find(src);
-    eops = codec_registry_find(dst);
-    if (dops == NULL || eops == NULL)
+    /* 整个会话生命周期持引用，卸载方 unload_wait 能看到真实 refcnt */
+    dops = codec_acquire(src, &dslot, &dgen);
+    if (dops == NULL)
         return NSBC_NOTSUP;
-    if (dops->kind == CODEC_KIND_VIDEO || eops->kind == CODEC_KIND_VIDEO)
+    eops = codec_acquire(dst, &eslot, &egen);
+    if (eops == NULL) {
+        codec_registry_dec(dslot);
+        return NSBC_NOTSUP;
+    }
+    if (dops->kind == CODEC_KIND_VIDEO || eops->kind == CODEC_KIND_VIDEO ||
+        dops->decode == NULL || eops->encode == NULL) {
+        codec_registry_dec(dslot);
+        codec_registry_dec(eslot);
         return NSBC_NOTSUP;   /* 视频走 video_xcode，不进音频引擎 */
-    if (!codec_can_decode(src) || !codec_can_encode(dst))
-        return NSBC_NOTSUP;
+    }
 
     t = (transcode_sess_t *)calloc(1, sizeof(*t));
-    if (t == NULL) return NSBC_NOMEM;
+    if (t == NULL) {
+        codec_registry_dec(dslot);
+        codec_registry_dec(eslot);
+        return NSBC_NOMEM;
+    }
     t->src = src;
     t->dst = dst;
     t->dops = dops;
     t->eops = eops;
+    t->dslot = dslot;
+    t->eslot = eslot;
+    t->dgen = dgen;
+    t->egen = egen;
     t->src_rate = src_rate;
     t->dst_rate = dst_rate;
     t->src_rtp_rate = codec_rtp_clock_rate(dops);
@@ -751,11 +831,11 @@ int transcode_open_ex(codec_id_t src, codec_id_t dst,
 
     /* PCM 中间缓冲按每声道 XCODE_PCM_CAP 分配，最多 2 声道 */
     t->pcm = (int16_t *)calloc(XCODE_PCM_CAP * 2, sizeof(int16_t));
-    if (t->pcm == NULL) { free(t); return NSBC_NOMEM; }
+    if (t->pcm == NULL) { rc = NSBC_NOMEM; goto fail; }
 
     if (t->src_ch != t->dst_ch) {
         t->ch_pcm = (int16_t *)calloc(XCODE_PCM_CAP * 2, sizeof(int16_t));
-        if (t->ch_pcm == NULL) { free(t->pcm); free(t); return NSBC_NOMEM; }
+        if (t->ch_pcm == NULL) { rc = NSBC_NOMEM; goto fail; }
     }
 
     if (src_rate != dst_rate) {
@@ -766,31 +846,35 @@ int transcode_open_ex(codec_id_t src, codec_id_t dst,
         t->rs_cap = cap;
         t->rs_pcm = (int16_t *)calloc(cap * (size_t)t->dst_ch,
                                       sizeof(int16_t));
-        if (t->rs_pcm == NULL) {
-            free(t->ch_pcm); free(t->pcm); free(t); return NSBC_NOMEM;
-        }
+        if (t->rs_pcm == NULL) { rc = NSBC_NOMEM; goto fail; }
         cfg.in_rate = src_rate;
         cfg.out_rate = dst_rate;
         cfg.channels = t->dst_ch;
         cfg.quality = 1;
         rc = resampler_open(&cfg, &t->rs);
-        if (rc != NSBC_OK) {
-            free(t->rs_pcm); free(t->ch_pcm); free(t->pcm); free(t);
-            return rc;
-        }
-    }
-
-    /* fmtp 透传：协商结果进入编解码器（AMR octet-align / Opus bitrate 等）*/
-    if (dops->init) {
-        rc = dops->init(t->src_fmtp[0] ? t->src_fmtp : NULL, &t->dec);
         if (rc != NSBC_OK) goto fail;
     }
-    if (eops->encoder_init)
-        rc = eops->encoder_init(t->dst_fmtp[0] ? t->dst_fmtp : NULL, &t->enc);
-    else if (eops->init)
-        rc = eops->init(t->dst_fmtp[0] ? t->dst_fmtp : NULL, &t->enc);
-    else
+
+    /* fmtp 透传：协商结果进入编解码器（持 g_cb_lock rdlock 保证 init 期间模块不 dlclose）*/
+    pthread_rwlock_rdlock(&g_cb_lock);
+    if (!xcode_ops_current_locked(src, dops, t->dgen) ||
+        !xcode_ops_current_locked(dst, eops, t->egen)) {
+        pthread_rwlock_unlock(&g_cb_lock);
         rc = NSBC_NOTSUP;
+        goto fail;
+    }
+    rc = NSBC_OK;
+    if (dops->init)
+        rc = dops->init(t->src_fmtp[0] ? t->src_fmtp : NULL, &t->dec);
+    if (rc == NSBC_OK) {
+        if (eops->encoder_init)
+            rc = eops->encoder_init(t->dst_fmtp[0] ? t->dst_fmtp : NULL, &t->enc);
+        else if (eops->init)
+            rc = eops->init(t->dst_fmtp[0] ? t->dst_fmtp : NULL, &t->enc);
+        else
+            rc = NSBC_NOTSUP;
+    }
+    pthread_rwlock_unlock(&g_cb_lock);
     if (rc != NSBC_OK) goto fail;
 
     t->opened = 1;
@@ -798,28 +882,13 @@ int transcode_open_ex(codec_id_t src, codec_id_t dst,
     return NSBC_OK;
 
 fail:
-    if (t->dec && dops->fini) dops->fini(t->dec);
-    if (t->enc && eops->fini) eops->fini(t->enc);
-    if (t->rs) resampler_close(t->rs);
-    free(t->rs_pcm);
-    free(t->ch_pcm);
-    free(t->pcm);
-    free(t);
+    transcode_free_resources(t);
     return rc;
 }
 
 void transcode_close(transcode_sess_t *t)
 {
-    if (t == NULL) return;
-    if (t->enc && t->eops && t->eops->fini)
-        t->eops->fini(t->enc);
-    if (t->dec && t->dops && t->dops->fini)
-        t->dops->fini(t->dec);
-    if (t->rs) resampler_close(t->rs);
-    free(t->rs_pcm);
-    free(t->ch_pcm);
-    free(t->pcm);
-    free(t);
+    transcode_free_resources(t);
 }
 
 /* 声道变换：1↔2（下行平均混音、上行复制）*/
@@ -861,6 +930,7 @@ static int xcode_decode_one(transcode_sess_t *t,
     memset(&frm, 0, sizeof(frm));
     frm.pcm = dst;
     frm.samples = 0;
+    frm.cap_samples = cap;
     frm.rate = t->src_rate;
     frm.channels = t->src_ch;
     rc = t->dops->decode(t->dec, in, in_len, &frm);
@@ -881,7 +951,8 @@ int transcode_process(transcode_sess_t *t, const uint8_t *in, size_t in_len,
     const int16_t *pcm_in;
     size_t pcm_samples;
     size_t flen;
-    int rc;
+    int rc = NSBC_OK;
+    int dfail = 0, nf = 0, oversize = 0;
 
     if (t == NULL || in == NULL || out == NULL || out_len == NULL)
         return NSBC_INVAL;
@@ -889,13 +960,21 @@ int transcode_process(transcode_sess_t *t, const uint8_t *in, size_t in_len,
     if (!t->opened) return NSBC_NOTSUP;
     if (in_len == 0) return NSBC_OK;
 
+    /* 整段持 g_cb_lock rdlock：代次校验与 .so 回调调用原子绑定，杜绝卸载后跳入 */
+    pthread_rwlock_rdlock(&g_cb_lock);
+    if (!xcode_ops_current_locked(t->src, t->dops, t->dgen) ||
+        !xcode_ops_current_locked(t->dst, t->eops, t->egen)) {
+        rc = NSBC_NOTSUP;
+        goto out_unlock;
+    }
+
     /* --- 1. decode：RTP 载荷 → PCM --- */
     if (t->dops->rtp_unpack) {
         codec_frame_t frames[16];
-        int nf = 0, i;
+        int i;
         rc = t->dops->rtp_unpack(t->dec, in, in_len, frames,
                                  (int)(sizeof(frames) / sizeof(frames[0])), &nf);
-        if (rc != NSBC_OK) return rc;
+        if (rc != NSBC_OK) goto out_unlock;
         for (i = 0; i < nf; ++i) {
             size_t got = 0;
             if (total >= XCODE_PCM_CAP) break;
@@ -903,21 +982,26 @@ int transcode_process(transcode_sess_t *t, const uint8_t *in, size_t in_len,
                                   t->pcm + total * (size_t)t->src_ch,
                                   XCODE_PCM_CAP - total, &got);
             if (rc != NSBC_OK) {
-                llog(LOG_WARN, "codec", "decode frame %d/%d rc=%d dropped",
-                     i, nf, rc);
+                /* X-05：帧失败先计数，解锁后按会话限频合并输出 */
+                ++dfail;
+                rc = NSBC_OK;
                 continue;
             }
             total += got;
         }
     } else {
         if (in_len > XCODE_MAX_PAYLOAD) {
-            llog(LOG_WARN, "codec", "transcode payload too large (%zu)", in_len);
-            return NSBC_INVAL;
+            oversize = 1;
+            rc = NSBC_INVAL;
+            goto out_unlock;
         }
         rc = xcode_decode_one(t, in, in_len, t->pcm, XCODE_PCM_CAP, &total);
-        if (rc != NSBC_OK) return rc;
+        if (rc != NSBC_OK) goto out_unlock;
     }
-    if (total == 0) return NSBC_OK;
+    if (total == 0) {
+        rc = NSBC_OK;
+        goto out_unlock;
+    }
 
     /* --- 2. 声道变换（1↔2）--- */
     pcm_in = t->pcm;
@@ -940,18 +1024,39 @@ int transcode_process(transcode_sess_t *t, const uint8_t *in, size_t in_len,
         rc = resampler_process(t->rs, pcm_in, in_total,
                                t->rs_pcm, t->rs_cap * (size_t)t->dst_ch,
                                &out_total);
-        if (rc != NSBC_OK) return rc;
-        if (out_total == 0) return NSBC_OK;
+        if (rc != NSBC_OK) goto out_unlock;
+        if (out_total == 0) {
+            rc = NSBC_OK;
+            goto out_unlock;
+        }
         frm.pcm = t->rs_pcm;
         frm.samples = out_total / (size_t)t->dst_ch;
         frm.rate = t->dst_rate;
     }
 
     /* --- 4. encode：PCM → RTP 载荷 --- */
-    if (!t->eops->encode) return NSBC_NOTSUP;
+    if (!t->eops->encode) {
+        rc = NSBC_NOTSUP;
+        goto out_unlock;
+    }
     flen = 0;
     rc = t->eops->encode(t->enc, &frm, out, cap, &flen);
     if (rc == NSBC_OK) *out_len = flen;
+
+out_unlock:
+    pthread_rwlock_unlock(&g_cb_lock);
+    if (dfail > 0) {
+        unsigned prev = __atomic_fetch_add(&t->err_log_cnt, 1u, __ATOMIC_RELAXED);
+        if (prev < 5 || (prev + 1) % 1000 == 0)
+            llog(LOG_WARN, "codec",
+                 "decode dropped %d/%d frames (err_seq=%u)", dfail, nf, prev + 1);
+    }
+    if (oversize) {
+        unsigned prev = __atomic_fetch_add(&t->err_log_cnt, 1u, __ATOMIC_RELAXED);
+        if (prev < 5 || (prev + 1) % 1000 == 0)
+            llog(LOG_WARN, "codec",
+                 "transcode payload too large (%zu, err_seq=%u)", in_len, prev + 1);
+    }
     return rc;
 }
 
@@ -967,13 +1072,25 @@ int transcode_plc(transcode_sess_t *t, uint8_t *out, size_t cap,
     *out_len = 0;
     if (!t->opened || t->dops == NULL || t->dops->plc == NULL)
         return NSBC_NOTSUP;
+
+    pthread_rwlock_rdlock(&g_cb_lock);
+    if (!xcode_ops_current_locked(t->src, t->dops, t->dgen) ||
+        !xcode_ops_current_locked(t->dst, t->eops, t->egen)) {
+        pthread_rwlock_unlock(&g_cb_lock);
+        return NSBC_NOTSUP;
+    }
     memset(&frm, 0, sizeof(frm));
     frm.pcm = t->pcm;
+    frm.samples = 0;
+    frm.cap_samples = XCODE_PCM_CAP;
     frm.rate = t->src_rate;
     frm.channels = t->src_ch;
     rc = t->dops->plc(t->dec, &frm);
-    if (rc != NSBC_OK) return rc;
-    if (frm.samples == 0) return NSBC_OK;
+    if (rc != NSBC_OK || frm.samples == 0 || frm.samples > XCODE_PCM_CAP) {
+        pthread_rwlock_unlock(&g_cb_lock);
+        if (rc == NSBC_OK && frm.samples > XCODE_PCM_CAP) rc = NSBC_INVAL;
+        return rc;
+    }
 
     if (t->src_ch != t->dst_ch && t->ch_pcm != NULL) {
         xcode_ch_convert(t->pcm, frm.samples, t->src_ch, t->dst_ch, t->ch_pcm);
@@ -986,14 +1103,20 @@ int transcode_plc(transcode_sess_t *t, uint8_t *out, size_t cap,
                                frm.samples * (size_t)t->dst_ch,
                                t->rs_pcm, t->rs_cap * (size_t)t->dst_ch,
                                &out_total);
-        if (rc != NSBC_OK) return rc;
-        if (out_total == 0) return NSBC_OK;
+        if (rc != NSBC_OK || out_total == 0) {
+            pthread_rwlock_unlock(&g_cb_lock);
+            return rc;
+        }
         frm.pcm = t->rs_pcm;
         frm.samples = out_total / (size_t)t->dst_ch;
         frm.rate = t->dst_rate;
     }
-    if (!t->eops->encode) return NSBC_NOTSUP;
+    if (!t->eops->encode) {
+        pthread_rwlock_unlock(&g_cb_lock);
+        return NSBC_NOTSUP;
+    }
     rc = t->eops->encode(t->enc, &frm, out, cap, &flen);
+    pthread_rwlock_unlock(&g_cb_lock);
     if (rc == NSBC_OK) *out_len = flen;
     return rc;
 }
@@ -1005,12 +1128,19 @@ int codec_fmtp_negotiate(codec_id_t id, const char *offer, const char *answer,
                          char *dst, size_t cap)
 {
     const codec_ops_t *ops;
+    int has_cb = 0, rc = NSBC_OK;
     if (dst == NULL || cap == 0) return NSBC_INVAL;
     dst[0] = '\0';
-    ops = codec_registry_find(id);
+    pthread_rwlock_rdlock(&g_cb_lock);
+    ops = ops_load(id);
+    if (ops != NULL) {
+        has_cb = (ops->fmtp_negotiate != NULL);
+        if (has_cb)
+            rc = ops->fmtp_negotiate(offer, answer, dst, cap);
+    }
+    pthread_rwlock_unlock(&g_cb_lock);
     if (ops == NULL) return NSBC_NOTSUP;
-    if (ops->fmtp_negotiate)
-        return ops->fmtp_negotiate(offer, answer, dst, cap);
+    if (has_cb) return rc;
     if ((offer == NULL || !offer[0]) && (answer == NULL || !answer[0]))
         return NSBC_OK;
     /* 无专用协商器：无 fmtp 视为可接受 */
@@ -1106,6 +1236,7 @@ int codec_conformance_selftest(char *out, size_t cap)
 
             memset(&outp, 0, sizeof(outp));
             outp.pcm = pcm_out; outp.rate = 8000; outp.channels = 1;
+            outp.cap_samples = sizeof(pcm_out) / sizeof(pcm_out[0]);
             rc = dec_ops->decode(dec, law, law_len, &outp);
             ST_CHECK(rc == NSBC_OK && outp.samples > 0,
                      "PCMU decode rc=%d samples=%zu\n", rc, outp.samples);
@@ -1116,8 +1247,10 @@ int codec_conformance_selftest(char *out, size_t cap)
                 ST_CHECK(energy > 0, "PCMU roundtrip energy=0\n");
             }
             /* 0 长度 / 截断载荷：不得崩溃，返回非 OK 即可 */
+            outp.samples = 0;
             rc = dec_ops->decode(dec, law, 0, &outp);
             ST_CHECK(rc != NSBC_OK, "zero-length decode returned OK\n");
+            outp.samples = 0;
             rc = dec_ops->decode(dec, law, 1, &outp);
             (void)rc;   /* 某些实现允许单字节，仅要求不崩溃 */
         }

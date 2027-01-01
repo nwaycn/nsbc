@@ -37,6 +37,7 @@ typedef struct {
     unsigned topics;      /* 1<<obs_topic_t */
     char ring[OBS_SUB_RING][OBS_FRAME_MAX];
     int  len[OBS_SUB_RING];
+    int  off;             /* 当前 head 帧已发送字节偏移（部分写续发，防整帧重发错位） */
     int  head;
     int  tail;
     uint64_t dropped;
@@ -46,6 +47,7 @@ struct obs_sub_hub {
     obs_send_fn send;
     obs_sub_t subs[OBS_SUBSCRIBER_MAX];
     uint64_t total_dropped;
+    int closing;            /* 原子访问：1=已停机注销，拒绝新发布/推送 */
     pthread_mutex_t lock;   /* 保护 subs[] 与 total_dropped */
 };
 
@@ -93,7 +95,13 @@ int obs_sub_attach(obs_sub_hub_t *h, void *conn)
     int i;
     if (h == NULL || conn == NULL)
         return NSBC_INVAL;
+    if (__atomic_load_n(&h->closing, __ATOMIC_ACQUIRE))
+        return NSBC_SHUTDOWN;
     pthread_mutex_lock(&h->lock);
+    if (__atomic_load_n(&h->closing, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&h->lock);
+        return NSBC_SHUTDOWN;
+    }
     if (by_conn_locked(h, conn) != NULL) {
         pthread_mutex_unlock(&h->lock);
         return NSBC_EXISTS;
@@ -159,6 +167,7 @@ static int ring_push_locked(obs_sub_t *s, const char *frame, int n)
     if (s->len[s->tail] != 0) {
         /* 尾槽未消费 = 环满，丢最旧 */
         s->len[s->head] = 0;
+        s->off = 0;
         s->head = (s->head + 1) % OBS_SUB_RING;
         ++s->dropped;
     }
@@ -169,17 +178,32 @@ static int ring_push_locked(obs_sub_t *s, const char *frame, int n)
     return n + 1;
 }
 
-/* 在锁内 try flush 一个订阅者：非阻塞 send；EAGAIN/失效 break */
+/* 在锁内 try flush 一个订阅者：非阻塞 send；部分写按 off 续发，EAGAIN 留环下轮再试，
+ * 硬错误（<0）内联摘除该订阅（已持 h->lock，不可重入 obs_sub_detach）。 */
 static size_t flush_one_locked(obs_sub_hub_t *h, obs_sub_t *s)
 {
     size_t bytes = 0;
-    while (s->len[s->head] != 0) {
+    while (s->conn != NULL && s->len[s->head] != 0) {
         int n = s->len[s->head] - 1; /* 去掉 '\0' */
-        if (h->send(s->conn, s->ring[s->head], (size_t)n) != 0)
-            break; /* EAGAIN / 连接失效：break，等下次 publish 再试 */
-        bytes += (size_t)n;
-        s->len[s->head] = 0;
-        s->head = (s->head + 1) % OBS_SUB_RING;
+        if (s->off < 0 || s->off >= n)
+            s->off = 0;
+        ssize_t w = h->send(s->conn, s->ring[s->head] + s->off,
+                            (size_t)(n - s->off));
+        if (w < 0) {
+            memset(s, 0, sizeof(*s)); /* conn 置 NULL 即摘除，偏移一并清零 */
+            break;
+        }
+        if (w == 0)
+            break; /* EAGAIN：保留剩余字节与偏移，等 EPOLLOUT 或下次 publish 续发 */
+        if (w > n - s->off)
+            w = n - s->off;
+        s->off += (int)w;
+        bytes += (size_t)w;
+        if (s->off >= n) {
+            s->off = 0;
+            s->len[s->head] = 0;
+            s->head = (s->head + 1) % OBS_SUB_RING;
+        }
     }
     h->total_dropped += s->dropped;
     s->dropped = 0;
@@ -204,6 +228,8 @@ int obs_sub_publish(obs_sub_hub_t *h, obs_topic_t t, const char *fmt, ...)
     int hits = 0;
     if (h == NULL || fmt == NULL || t < 0 || t >= OBS_TOPIC_MAX)
         return NSBC_INVAL;
+    if (__atomic_load_n(&h->closing, __ATOMIC_ACQUIRE))
+        return 0;
 
     /* 统一给每帧加 [TOPIC] 前缀，让订阅者精确分类帧来源 */
     const char *tname = obs_topic_name(t);
@@ -221,6 +247,10 @@ int obs_sub_publish(obs_sub_hub_t *h, obs_topic_t t, const char *fmt, ...)
     frame[total] = '\0';
 
     pthread_mutex_lock(&h->lock);
+    if (__atomic_load_n(&h->closing, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&h->lock);
+        return 0;
+    }
     for (int i = 0; i < OBS_SUBSCRIBER_MAX; ++i) {
         obs_sub_t *s = &h->subs[i];
         if (s->conn != NULL && (s->topics & (1u << (unsigned)t)) != 0) {
@@ -325,34 +355,56 @@ const char *obs_topic_name(obs_topic_t t)
  * ctl_conn_t 结构体）。
  * ====================================================================== */
 
-static obs_sub_hub_t *g_sub_hub = NULL;
+static obs_sub_hub_t *g_sub_hub = NULL;       /* 原子发布指针 */
+static obs_sub_hub_t *g_sub_hub_keep = NULL;  /* 已分配 hub 保留地址（防停机 UAF，重 init 复用） */
 
 int obs_sub_global_init(obs_send_fn send_fn)
 {
-    if (g_sub_hub != NULL)
+    if (__atomic_load_n(&g_sub_hub, __ATOMIC_ACQUIRE) != NULL)
         return NSBC_OK; /* 已经初始化过 */
-    g_sub_hub = obs_sub_create(send_fn);
-    if (g_sub_hub == NULL)
-        return NSBC_NOMEM;
+    obs_sub_hub_t *h = g_sub_hub_keep;
+    if (h != NULL) {
+        /* 复用上次停机保留的 hub（锁未 destroy，内存未 free） */
+        pthread_mutex_lock(&h->lock);
+        memset(h->subs, 0, sizeof(h->subs));
+        h->send = send_fn;
+        __atomic_store_n(&h->closing, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&h->lock);
+    } else {
+        h = obs_sub_create(send_fn);
+        if (h == NULL)
+            return NSBC_NOMEM;
+        g_sub_hub_keep = h;
+    }
+    __atomic_store_n(&g_sub_hub, h, __ATOMIC_RELEASE);
     return NSBC_OK;
 }
 
 void obs_sub_global_destroy(void)
 {
-    obs_sub_destroy(g_sub_hub);
-    g_sub_hub = NULL;
+    /* 先原子摘除全局指针阻断新发布者，再置 closing 并清空订阅。
+     * 不 destroy mutex、不 free(h)：并发发布者可能刚原子读到旧 h 指针并即将加锁，
+     * hub 内存与锁永久有效 + closing 检查可彻底避免 UAF/锁已销毁 UB（停机仅一次，进程退出自然回收）。 */
+    obs_sub_hub_t *h = __atomic_exchange_n(&g_sub_hub, NULL, __ATOMIC_ACQ_REL);
+    if (h == NULL)
+        return;
+    __atomic_store_n(&h->closing, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&h->lock);
+    memset(h->subs, 0, sizeof(h->subs));
+    pthread_mutex_unlock(&h->lock);
 }
 
 obs_sub_hub_t *obs_sub_global(void)
 {
-    return g_sub_hub;
+    return __atomic_load_n(&g_sub_hub, __ATOMIC_ACQUIRE);
 }
 
 /* ---- 便捷函数：业务模块直接调，无需感知 hub ---- */
 
 int obs_sub_publish_events(const char *fmt, ...)
 {
-    if (g_sub_hub == NULL || fmt == NULL) return 0;
+    obs_sub_hub_t *h = __atomic_load_n(&g_sub_hub, __ATOMIC_ACQUIRE);
+    if (h == NULL || fmt == NULL) return 0;
     char frame[OBS_FRAME_MAX];
     va_list ap;
     va_start(ap, fmt);
@@ -360,12 +412,13 @@ int obs_sub_publish_events(const char *fmt, ...)
     va_end(ap);
     if (n < 0) return 0;
     if (n >= OBS_FRAME_MAX - 1) n = OBS_FRAME_MAX - 2;
-    return obs_sub_publish(g_sub_hub, OBS_TOPIC_EVENTS, "%s\n", frame);
+    return obs_sub_publish(h, OBS_TOPIC_EVENTS, "%s\n", frame);
 }
 
 int obs_sub_publish_cdr(const char *fmt, ...)
 {
-    if (g_sub_hub == NULL || fmt == NULL) return 0;
+    obs_sub_hub_t *h = __atomic_load_n(&g_sub_hub, __ATOMIC_ACQUIRE);
+    if (h == NULL || fmt == NULL) return 0;
     char frame[OBS_FRAME_MAX];
     va_list ap;
     va_start(ap, fmt);
@@ -373,12 +426,13 @@ int obs_sub_publish_cdr(const char *fmt, ...)
     va_end(ap);
     if (n < 0) return 0;
     if (n >= OBS_FRAME_MAX - 1) n = OBS_FRAME_MAX - 2;
-    return obs_sub_publish(g_sub_hub, OBS_TOPIC_CDR, "%s\n", frame);
+    return obs_sub_publish(h, OBS_TOPIC_CDR, "%s\n", frame);
 }
 
 int obs_sub_publish_log(const char *fmt, ...)
 {
-    if (g_sub_hub == NULL || fmt == NULL) return 0;
+    obs_sub_hub_t *h = __atomic_load_n(&g_sub_hub, __ATOMIC_ACQUIRE);
+    if (h == NULL || fmt == NULL) return 0;
     char frame[OBS_FRAME_MAX];
     va_list ap;
     va_start(ap, fmt);
@@ -386,12 +440,13 @@ int obs_sub_publish_log(const char *fmt, ...)
     va_end(ap);
     if (n < 0) return 0;
     if (n >= OBS_FRAME_MAX - 1) n = OBS_FRAME_MAX - 2;
-    return obs_sub_publish(g_sub_hub, OBS_TOPIC_LOG, "%s\n", frame);
+    return obs_sub_publish(h, OBS_TOPIC_LOG, "%s\n", frame);
 }
 
 int obs_sub_publish_metrics(const char *fmt, ...)
 {
-    if (g_sub_hub == NULL || fmt == NULL) return 0;
+    obs_sub_hub_t *h = __atomic_load_n(&g_sub_hub, __ATOMIC_ACQUIRE);
+    if (h == NULL || fmt == NULL) return 0;
     char frame[OBS_FRAME_MAX];
     va_list ap;
     va_start(ap, fmt);
@@ -399,12 +454,13 @@ int obs_sub_publish_metrics(const char *fmt, ...)
     va_end(ap);
     if (n < 0) return 0;
     if (n >= OBS_FRAME_MAX - 1) n = OBS_FRAME_MAX - 2;
-    return obs_sub_publish(g_sub_hub, OBS_TOPIC_METRICS, "%s\n", frame);
+    return obs_sub_publish(h, OBS_TOPIC_METRICS, "%s\n", frame);
 }
 
 int obs_sub_publish_trace(const char *fmt, ...)
 {
-    if (g_sub_hub == NULL || fmt == NULL) return 0;
+    obs_sub_hub_t *h = __atomic_load_n(&g_sub_hub, __ATOMIC_ACQUIRE);
+    if (h == NULL || fmt == NULL) return 0;
     char frame[OBS_FRAME_MAX];
     va_list ap;
     va_start(ap, fmt);
@@ -412,7 +468,7 @@ int obs_sub_publish_trace(const char *fmt, ...)
     va_end(ap);
     if (n < 0) return 0;
     if (n >= OBS_FRAME_MAX - 1) n = OBS_FRAME_MAX - 2;
-    return obs_sub_publish(g_sub_hub, OBS_TOPIC_TRACE, "%s\n", frame);
+    return obs_sub_publish(h, OBS_TOPIC_TRACE, "%s\n", frame);
 }
 
 /*

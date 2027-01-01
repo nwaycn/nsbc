@@ -167,10 +167,13 @@ sip_dialog_t *dlg_uas_new(dlg_mgr_t *m, const sip_msg_t *req)
         return NULL;
     /* ★ P0: callid 长度检查 — 与 dlg_uac_new 保持一致，
      *   超长 Call-ID 会静默截断后 find_obj 里 memcmp 不会误匹配但行为不一致 */
-    if (cid->value.len >= DLG_CALLID_MAX || from->u.addr.tag.len >= DLG_TAG_MAX)
+    if (cid->value.len >= DLG_CALLID_MAX)
         return NULL;
+    /* 必须先 parse_addr 再读 union 内的 tag 字段，避免读到未初始化成员 */
     if (sip_hdr_parse_addr(from) != NSBC_OK ||
         sip_hdr_parse_cseq(cseq) != NSBC_OK)
+        return NULL;
+    if (from->u.addr.tag.len >= DLG_TAG_MAX)
         return NULL;
 
     dlg_obj_t *o = obj_new(m);
@@ -367,19 +370,24 @@ int dlg_uac_on_response(dlg_mgr_t *m, const sip_msg_t *resp)
      * （含 ;lr / transport 等参数，通常形如 "<sip:p-cscf;lr>"），
      * 不走 sip_hdr_parse_route 的 host-only 提取。b2bua route_block
      * 会通过首字符 '<' 智能判断是否需要补尖括号。 */
+    const char *rr_p[DLG_ROUTE_MAX];
+    size_t rr_len[DLG_ROUTE_MAX];
     int n = 0;
     for (sip_hdr_t *rr = sip_hdr_get(resp, SIP_H_RECORD_ROUTE);
          rr && n < DLG_ROUTE_MAX; rr = sip_hdr_next(resp, rr)) {
         if (rr->value.p && rr->value.len > 0) {
-            snprintf(d->routes[DLG_ROUTE_MAX - 1 - n], DLG_URI_MAX,
-                     "%.*s", (int)rr->value.len, rr->value.p);
+            rr_p[n] = rr->value.p;
+            rr_len[n] = rr->value.len;
             ++n;
         }
     }
-    /* 压缩到 d->routes[0..n-1] — 把尾部 n 个向前挪 n 格 */
+    /* UAC route set = Record-Route 逆序（RFC 3261 §12.1.1）写入 routes[0..n-1]，
+     * 先清零避免压缩残留旧路由，保证 NUL 终止且不越界 */
+    memset(d->routes, 0, sizeof(d->routes));
     for (int i = 0; i < n; ++i) {
-        if (DLG_ROUTE_MAX - 1 - n != i)
-            memcpy(d->routes[i], d->routes[DLG_ROUTE_MAX - 1 - n + i], DLG_URI_MAX);
+        int idx = n - 1 - i;
+        snprintf(d->routes[i], sizeof(d->routes[i]), "%.*s",
+                 (int)rr_len[idx], rr_p[idx]);
     }
     d->nroutes = n;
     if (resp->status >= 200 && resp->status < 300)

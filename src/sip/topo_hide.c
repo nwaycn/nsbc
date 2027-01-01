@@ -8,14 +8,13 @@
  *   hdrs[SIP_MAX_HDRS] — sip_hdr_t inline 数组（sip_msg_t 内联，不是指针）
  *   by_type[SIP_H__COUNT] — 指向 hdrs[] 中"第一个该类型头"的指针
  *   next_same — 头的"下一个同类型头"的 hdrs[] 绝对数组索引（-1 表末尾）
- *   nhdrs — 有效头总数（= 非 UNKNOWN 头数）
+ *   nhdrs — 有效头总数（重建后 hdrs[0..nhdrs-1] 紧凑存放全部活头）
  *
  * 剥离算法：
- *   1. 沿 by_type[ht] + next_same 链收集所有待剥离头的数组下标
+ *   1. 沿 by_type[ht] + next_same 链或扫描 hdrs[] 收集所有待剥离头的数组下标
  *   2. hdrs[i].type 置 SIP_H_UNKNOWN（同时零 name/value/parsed）
- *   3. 重建 by_type[]：从 hdrs[0] 扫到 hdrs[nhdrs-1]，by_type[t] = 第一个 type==t 且非 UNKNOWN 的 hdrs[i] 指针
- *   4. 重建 next_same[]：对每个非 UNKNOWN 头，next_same = 下一个同类型非 UNKNOWN 头的下标（-1 表末尾）
- *   5. 重建 nhdrs = 非 UNKNOWN 头计数
+ *   3. 原地压实：非 UNKNOWN 活头按原顺序移到 hdrs[0..k-1]，尾部旧槽清零置 UNKNOWN
+ *   4. 在紧凑数组上重建 by_type[]、next_same[]（绝对下标）并设 nhdrs = k
  *
  * 这样下游 sip_hdr_get/sip_hdr_next/handle_new_invite 等看到的就是剥干净后的
  * hdrs[] — 完全不需要重建 msg->buf（b2b 不依赖 buf 做后续判断）。
@@ -225,14 +224,10 @@ int topo_strip_header(sip_msg_t *msg, sip_hdr_type_t ht)
 }
 
 /* ---- 公共：重建 by_type[] / next_same[] / nhdrs（O(N)） ----
- * 两趟扫 hdrs[]：
- *   第一遍：by_type[t] 挂链头 + 记录 tail[t] 指针 + 清 next_same = -1 + 数 nhdrs
- *   第二遍：再扫一遍，对每个非 UNKNOWN 头 h，如果它不是同类型链的 tail → 它的 next_same
- *   必须指向 "同类型且在它之后、下标最近" 的那个头。但更简单：在第二遍里对 tail[t]
- *   之后的第一个同类型头，把 tail[t]->next_same 改成那个头的下标。
- *
- * 更简洁的单趟做法：每看到一个同类型头，直接挂到 tail[t]->next_same，然后更新 tail[t]。
- * 这样一个 hdrs[] 单趟就完事 — O(N)，空间 O(SIP_H__COUNT) ≈ O(1)。*/
+ * 先原地压实：把非 UNKNOWN 活头按原顺序紧排到 hdrs[0..k-1] 并清空尾部旧槽，
+ * 恢复解析器“hdrs[0..nhdrs-1] 全为有效头”的紧凑不变量（剥头只打 UNKNOWN 洞时，
+ * 若把 nhdrs 直接写成计数会让尾部活头落在 nhdrs 之外，下轮扫描被截断丢失）。
+ * 再在紧凑数组上单趟用 tail[t] 挂链重建 by_type 与 next_same（hdrs[] 绝对下标）。*/
 static void topo_rebuild_hdr_index(sip_msg_t *msg)
 {
     sip_hdr_t *tail[SIP_H__COUNT];   /* 每种类型链的末尾指针 */
@@ -243,21 +238,32 @@ static void topo_rebuild_hdr_index(sip_msg_t *msg)
         tail[i] = NULL;
     }
 
-    /* 单趟扫 hdrs[] —— O(N) */
-    for (int i = 0; i < msg->nhdrs; ++i) {
+    /* 原地压实活头（sip_hdr_t 内指针均指向 msg->buf 或静态区，结构体拷贝安全） */
+    int old_nhdrs = msg->nhdrs;
+    for (int i = 0; i < old_nhdrs; ++i) {
+        if (msg->hdrs[i].type == SIP_H_UNKNOWN) continue;
+        if (i != nhdrs)
+            msg->hdrs[nhdrs] = msg->hdrs[i];
+        ++nhdrs;
+    }
+    for (int i = nhdrs; i < old_nhdrs; ++i) {
+        memset(&msg->hdrs[i], 0, sizeof(msg->hdrs[i]));
+        msg->hdrs[i].type = SIP_H_UNKNOWN;
+        msg->hdrs[i].next_same = -1;
+    }
+
+    /* 紧凑数组单趟挂链：tail[t] 的下一个同类型头的下标即 next_same */
+    for (int i = 0; i < nhdrs; ++i) {
         sip_hdr_t *cur = &msg->hdrs[i];
-        if (cur->type == SIP_H_UNKNOWN) continue;
-        nhdrs++;
-        cur->next_same = -1;
         sip_hdr_type_t t = cur->type;
+        if (t <= SIP_H_UNKNOWN || t >= SIP_H__COUNT) continue;
+        cur->next_same = -1;
         if (msg->by_type[t] == NULL) {
-            /* 第一个该类型头 — by_type 链头 */
             msg->by_type[t] = cur;
         } else {
-            /* 该类型已有头 — 挂到 tail[t]->next_same */
             tail[t]->next_same = i;
         }
-        tail[t] = cur;   /* 更新链尾 */
+        tail[t] = cur;
     }
     msg->nhdrs = nhdrs;
 }
@@ -304,8 +310,9 @@ static int topo_via_refine_keep_first(sip_msg_t *msg)
         h = next_h;
     }
 
-    /* 重建 by_type / next_same / nhdrs */
-    topo_rebuild_hdr_index(msg);
+    /* 仅在确实剥掉下游 Via 时重建 by_type / next_same / nhdrs */
+    if (n_strip > 0)
+        topo_rebuild_hdr_index(msg);
     llog(LOG_DEBUG, "topo", "via refine: keep first, stripped downstream=%d", n_strip);
     return n_strip;
 }
@@ -523,12 +530,13 @@ int topo_ingress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
     if (!any_mutation(p)) return NSBC_OK;
 
     /* ---- 指纹剥离（无论可信与否都执行）----
-     * strip_fingerprints 开启时，批量剥 Server/User-Agent/Organization + Via 指纹 + RR 指纹；
-     * 关闭时走精细化分支：Server/UA/Organization 总是剥（防产品/版本泄露）。*/
+     * strip_fingerprints 开启时剥 Server/User-Agent/Organization/Record-Route 指纹；
+     * Via 不在此整类剥除（会连响应路由必需的 Via[0] 一起删掉），统一走下方
+     * topo_via_refine_keep_first 保留首跳精细化处理。*/
     if (p->strip_fingerprints) {
         static sip_hdr_type_t fingerprint_types[] = {
             SIP_H_SERVER, SIP_H_USER_AGENT, SIP_H_ORGANIZATION,
-            SIP_H_VIA, SIP_H_RECORD_ROUTE
+            SIP_H_RECORD_ROUTE
         };
         if (!trusted)
             topo_strip_headers(msg, fingerprint_types,
@@ -545,7 +553,7 @@ int topo_ingress(sip_msg_t *msg, const topo_pol_t *p, int trusted)
 
     /* ---- 路由/拓扑泄露（仅不可信来流剥）---- */
     if (!trusted) {
-        if (!p->strip_fingerprints && p->strip_via_branch)
+        if (p->strip_via_branch)
             topo_via_refine_keep_first(msg);   /* Via 精细化：保留首跳 + 清 NAT 参数 */
 
         if (!p->strip_fingerprints && p->strip_record_route)

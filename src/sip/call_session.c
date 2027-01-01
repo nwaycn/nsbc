@@ -41,6 +41,7 @@ struct call_session {
     call_mgr_t *mgr;
     call_session_t *hnext;
     int in_table;
+    uint32_t refs;   /* 表引用 1 + 本地持有引用；归零后才交 RCU 宽限回收 */
 };
 
 struct call_mgr {
@@ -270,6 +271,13 @@ void call_worker_read_unlock(call_worker_t *w)
 
 /* ---------------- hash table ---------------- */
 
+static void session_ref(call_session_t *cs)
+{
+    __atomic_fetch_add(&cs->refs, 1u, __ATOMIC_SEQ_CST);
+}
+
+static void session_unref(call_session_t *cs);
+
 static call_session_t *table_find(call_mgr_t *m, const char *id, size_t len,
                                   uint32_t b)
 {
@@ -282,17 +290,34 @@ static call_session_t *table_find(call_mgr_t *m, const char *id, size_t len,
     return cs;
 }
 
+/* 在桶锁内查找并同时持本地引用：此时表仍持引用，cs 不可能已回收 */
+static call_session_t *table_find_ref(call_mgr_t *m, const char *id, size_t len,
+                                      uint32_t b)
+{
+    call_session_t *cs;
+    pthread_mutex_lock(&m->buckets[b].mu);
+    for (cs = m->buckets[b].head; cs; cs = cs->hnext)
+        if (callid_eq(cs, id, len)) {
+            session_ref(cs);
+            break;
+        }
+    pthread_mutex_unlock(&m->buckets[b].mu);
+    return cs;
+}
+
 static void table_insert(call_mgr_t *m, call_session_t *cs, uint32_t b)
 {
     pthread_mutex_lock(&m->buckets[b].mu);
+    __atomic_fetch_add(&cs->refs, 1u, __ATOMIC_SEQ_CST);   /* 表引用 */
     cs->hnext = m->buckets[b].head;
     m->buckets[b].head = cs;
     cs->in_table = 1;
     pthread_mutex_unlock(&m->buckets[b].mu);
 }
 
-static void table_unlink(call_mgr_t *m, call_session_t *cs, uint32_t b)
+static int table_unlink(call_mgr_t *m, call_session_t *cs, uint32_t b)
 {
+    int found = 0;
     pthread_mutex_lock(&m->buckets[b].mu);
     call_session_t **pp = &m->buckets[b].head;
     while (*pp && *pp != cs)
@@ -300,8 +325,10 @@ static void table_unlink(call_mgr_t *m, call_session_t *cs, uint32_t b)
     if (*pp) {
         *pp = cs->hnext;
         cs->in_table = 0;
+        found = 1;
     }
     pthread_mutex_unlock(&m->buckets[b].mu);
+    return found;
 }
 
 call_session_t *call_mgr_find(call_mgr_t *m, const char *callid, size_t len)
@@ -337,6 +364,7 @@ static call_session_t *session_new(call_worker_t *w, const char *id,
     sip_upd_guard_init(&cs->upd);
     cs->created_ms = nsbc_now_ms();
     cs->mgr = mg;
+    cs->refs = 1;   /* 创建方本地引用（table_insert 再加表引用） */
 
     table_insert(mg, cs, hash_callid(id, idlen));
 
@@ -355,6 +383,18 @@ static void retire_recycle(void *p)
     mem_obj_release(p);
 }
 
+static void session_unref(call_session_t *cs)
+{
+    if (!cs)
+        return;
+    call_mgr_t *m = cs->mgr;
+    uint32_t r = __atomic_fetch_sub(&cs->refs, 1u, __ATOMIC_SEQ_CST);
+    if (r == 1) {
+        /* 最后一个引用释放后才进入 RCU 宽限回收；宽限期内的读侧同样安全 */
+        mem_rcu_retire(m->rcu, cs, retire_recycle);
+    }
+}
+
 static void session_end(call_session_t *cs, int failed)
 {
     call_mgr_t *m = cs->mgr;
@@ -364,16 +404,16 @@ static void session_end(call_session_t *cs, int failed)
         return; /* 幂等：重复终止 */
 
     cs->ended_ms = nsbc_now_ms();
-    if (cs->in_table)
-        table_unlink(m, cs, hash_callid(cs->call_id, strlen(cs->call_id)));
+    int unlinked = table_unlink(m, cs, hash_callid(cs->call_id, strlen(cs->call_id)));
 
     __atomic_fetch_sub((&m->active), (1), __ATOMIC_SEQ_CST);
     __atomic_fetch_add((&m->ended), (1), __ATOMIC_SEQ_CST);
     if (failed)
         __atomic_fetch_add((&m->failed), (1), __ATOMIC_SEQ_CST);
 
-    /* 先摘链，再经宽限期回收：读侧在此期间仍可安全持有指针 */
-    mem_rcu_retire(m->rcu, cs, retire_recycle);
+    /* 先摘链并释放表引用：若仍有本地/dispatch 引用，对象保持存活直到其释放 */
+    if (unlinked)
+        session_unref(cs);
 }
 
 /* ---------------- apply SDP ---------------- */
@@ -474,6 +514,7 @@ int call_worker_dispatch(call_worker_t *w, const void *wire, size_t len,
         out->ev = CALL_EV_BADMSG;
         return NSBC_OK;
     }
+    call_session_t *cs = NULL;   /* 提前声明并初始化：上方 goto done 也安全 */
 
     /* 1) 收包缓冲：packet 域 slab，引用计数（拷贝只发生在收包边界一次） */
     pktbuf_t *pb = pktbuf_get(w);
@@ -505,8 +546,7 @@ int call_worker_dispatch(call_worker_t *w, const void *wire, size_t len,
     }
     const char *id = idh->value.p;
     size_t idlen = idh->value.len;
-    call_session_t *cs = table_find(w->mgr, id, idlen, hash_callid(id, idlen));
-    out->session = cs;
+    cs = table_find_ref(w->mgr, id, idlen, hash_callid(id, idlen));
 
     call_event_t ev = CALL_EV_NONE;
     int held = 0, changed = 0;
@@ -684,11 +724,15 @@ int call_worker_dispatch(call_worker_t *w, const void *wire, size_t len,
     }
 
     out->ev = ev;
-    if (cs)
-        out->state = __atomic_load_n((&cs->state), __ATOMIC_SEQ_CST);
-    out->session = cs;
 
 done:
+    if (cs) {
+        /* 本地引用保证读取 state 期间 cs 存活；已终止会话释放本地引用即可能进入
+         * 宽限回收，因此 out->session 仅在会话未终止时返回非空指针。 */
+        out->state = __atomic_load_n((&cs->state), __ATOMIC_SEQ_CST);
+        out->session = (out->state == CALL_STATE_TERMINATED) ? NULL : cs;
+        session_unref(cs);
+    }
     mem_mag_free(w->mag, m);
     pktbuf_unref(pb);
     return NSBC_OK;

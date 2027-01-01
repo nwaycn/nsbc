@@ -37,9 +37,11 @@ static nsbc_rc_t parse_hostport(sip_uri_t *u, const char *p, const char *end)
             u->port.len = (size_t)(end - c);
         }
     }
-    if (u->port.len) {
+    if (u->port.p != NULL) {
         long pv;
-        if (!sip_parse_ulong(u->port.p, u->port.len, &pv))
+        /* ':' 已给出端口：必须非空纯数字且 1..65535，拒绝 :70000 / :99999999 / 空端口 */
+        if (u->port.len == 0 || u->port.len > 5 ||
+            !sip_parse_ulong(u->port.p, u->port.len, &pv) || pv < 1 || pv > 65535)
             return NSBC_ERR;
     }
     return NSBC_OK;

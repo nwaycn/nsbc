@@ -33,6 +33,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -251,16 +252,23 @@ static int cidr_parse_one(const char *cidr, uint32_t *net_out, uint32_t *mask_ou
         if (nlen >= sizeof(net_str)) return 0;
         memcpy(net_str, cidr, nlen);
         net_str[nlen] = '\0';
-        prefix = atoi(slash + 1);
-        if (prefix < 0 || prefix > 32) return 0;
+        /* 严格校验前缀：拒绝空串/首尾空白/正负号/非纯数字后缀（如 "/24x"、"/abc"），
+         * 防止非法条目被 atoi 静默解析成 0 放大成 0.0.0.0/0 */
+        const char *ps = slash + 1;
+        if (!isdigit((unsigned char)*ps)) return 0;
+        char *end = NULL;
+        long pv = strtol(ps, &end, 10);
+        if (end == ps || *end != '\0' || pv < 0 || pv > 32) return 0;
+        prefix = (int)pv;
     } else {
-        snprintf(net_str, sizeof(net_str), "%s", cidr);
+        int sn = snprintf(net_str, sizeof(net_str), "%s", cidr);
+        if (sn < 0 || (size_t)sn >= sizeof(net_str)) return 0;
     }
 
     struct in_addr net_addr;
     if (inet_pton(AF_INET, net_str, &net_addr) != 1) return 0;
-    *net_out  = ntohl(net_addr.s_addr);
     *mask_out = (prefix == 0) ? 0u : (0xFFFFFFFFu << (32 - prefix));
+    *net_out  = ntohl(net_addr.s_addr) & *mask_out;  /* 归一化网络位，清除主机位 */
     return 1;
 }
 
@@ -306,6 +314,8 @@ static int acl_compile(const char *list, profile_cidr_t *rules)
                 } else {
                     overflow = 1;
                 }
+            } else {
+                llog(LOG_WARN, "sip-profile", "忽略非法 ACL CIDR 条目: %s", tok);
             }
         }
         tok = strtok_r(NULL, ",", &saveptr);

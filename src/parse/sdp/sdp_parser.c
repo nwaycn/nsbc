@@ -84,14 +84,16 @@ static nsbc_rc_t parse_mline(sdp_media_t *m, const char *p,
     while (sl < qe && *sl != '/')
         ++sl;
     long port;
-    if (!sip_parse_ulong(q, (size_t)(sl - q), &port))
-        return NSBC_ERR;
+    if (!sdp_parse_ulong_max(q, (size_t)(sl - q), 65535, &port))
+        return NSBC_ERR; /* 端口必须 0..65535（0 为合法拒绝/hold），拒绝负数/超 16bit */
     m->port = (int)port;
     m->rejected = (m->port == 0);
     if (sl < qe) {
         long pc;
-        if (!sip_parse_ulong(sl + 1, (size_t)(qe - sl - 1), &pc) || pc == 0)
+        if (!sdp_parse_ulong_max(sl + 1, (size_t)(qe - sl - 1), 65535, &pc) || pc == 0)
             return NSBC_ERR;
+        if (port + pc - 1 > 65535)
+            return NSBC_ERR; /* 端口区间末端不得超 65535 */
         m->port_count = (int)pc;
     }
 
@@ -103,8 +105,9 @@ static nsbc_rc_t parse_mline(sdp_media_t *m, const char *p,
             return NSBC_ERR;
         m->fmt[np].raw = f[i];
         long v;
+        /* RFC 3551 PT 为 7bit（0..127）；非数字或超范围 fmt（如 webrtc-datachannel）置 -1 跳过 */
         m->fmt[np].pt =
-            sip_parse_ulong(f[i].p, f[i].len, &v) ? (int)v : -1;
+            sdp_parse_ulong_max(f[i].p, f[i].len, 127, &v) ? (int)v : -1;
         ++np;
     }
     m->nfmt = np;
@@ -137,7 +140,7 @@ static nsbc_rc_t parse_bw(const char *p, const char *end, sdp_bw_t *b)
         if (!sip_is_tokchar((unsigned char)b->type.p[i]))
             return NSBC_ERR;
     long v;
-    if (!sip_parse_ulong(colon + 1, (size_t)(end - colon - 1), &v))
+    if (!sdp_parse_ulong_max(colon + 1, (size_t)(end - colon - 1), 100000000000L, &v))
         return NSBC_ERR;
     b->val = v;
     return NSBC_OK;
@@ -245,8 +248,8 @@ nsbc_rc_t sdp_parse(sdp_t *s, const char *buf, size_t len)
                 if (split_fields(tf, 2, vp, ve) != 2)
                     return NSBC_ERR;
                 long t0, t1;
-                if (!sip_parse_ulong(tf[0].p, tf[0].len, &t0) ||
-                    !sip_parse_ulong(tf[1].p, tf[1].len, &t1))
+                if (!sdp_parse_ulong_max(tf[0].p, tf[0].len, 99999999999L, &t0) ||
+                    !sdp_parse_ulong_max(tf[1].p, tf[1].len, 99999999999L, &t1))
                     return NSBC_ERR;
             }
             saw_t = 1;

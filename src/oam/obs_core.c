@@ -31,9 +31,54 @@ static struct {
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
+/* 实时旁听钩子表（独立于 g_ev.lock；锁内同步回调，保证 unregister 返回即无在飞回调。
+ * 回调约定：只准做非阻塞内存/入队操作，不得回调 obs_event_hook_*，不得做 socket I/O。 */
+#define OBS_EVENT_HOOK_MAX 4
+static struct {
+    obs_event_hook_fn fn;
+    void *ud;
+} g_ev_hooks[OBS_EVENT_HOOK_MAX];
+static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void ev_lock_init(void)
 {
     pthread_mutex_init(&g_ev.lock, NULL);
+}
+
+int obs_event_hook_register(obs_event_hook_fn fn, void *ud)
+{
+    if (!fn) return NSBC_INVAL;
+    pthread_mutex_lock(&g_hook_lock);
+    for (int i = 0; i < OBS_EVENT_HOOK_MAX; ++i) {
+        if (g_ev_hooks[i].fn == fn && g_ev_hooks[i].ud == ud) {
+            pthread_mutex_unlock(&g_hook_lock);
+            return NSBC_OK; /* 幂等 */
+        }
+    }
+    int rc = NSBC_NOSPC;
+    for (int i = 0; i < OBS_EVENT_HOOK_MAX; ++i) {
+        if (!g_ev_hooks[i].fn) {
+            g_ev_hooks[i].fn = fn;
+            g_ev_hooks[i].ud = ud;
+            rc = NSBC_OK;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_hook_lock);
+    return rc;
+}
+
+void obs_event_hook_unregister(obs_event_hook_fn fn, void *ud)
+{
+    if (!fn) return;
+    pthread_mutex_lock(&g_hook_lock);
+    for (int i = 0; i < OBS_EVENT_HOOK_MAX; ++i) {
+        if (g_ev_hooks[i].fn == fn && g_ev_hooks[i].ud == ud) {
+            g_ev_hooks[i].fn = NULL;
+            g_ev_hooks[i].ud = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_hook_lock);
 }
 
 /* 事件级别名（与 llog level_chars[] 对齐） */
@@ -79,6 +124,15 @@ void obs_event(int level, const char *domain_action, const char *fmt, ...)
     /* B. 订阅推送（推送式）——obs_sub_publish_events 内部带锁，
      * O(N) memcpy 遍历 + send，非阻塞，EAGAIN 则丢进订阅者帧环 */
     obs_sub_publish_events("%s", full);
+
+    /* C. 实时旁听钩子（ESL 等）：传 domain_action（事件名）与格式化 body（key=value 或文本），
+     * 锁序 g_hook_lock → 回调内私有短锁，不碰 g_ev.lock，不做阻塞 I/O，绝不反压呼叫线程。 */
+    pthread_mutex_lock(&g_hook_lock);
+    for (int i = 0; i < OBS_EVENT_HOOK_MAX; ++i) {
+        if (g_ev_hooks[i].fn)
+            g_ev_hooks[i].fn(domain_action, body, strlen(body), g_ev_hooks[i].ud);
+    }
+    pthread_mutex_unlock(&g_hook_lock);
 }
 
 int obs_events_tail(char *buf, size_t cap, int max)

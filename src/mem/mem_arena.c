@@ -164,21 +164,21 @@ void *mem_arena_alloc(mem_arena_t *a, size_t n)
 
     size_t need = align_up(n, MEM_ALIGN);
 
-    /* first-fit 空闲块 */
+    /* first-fit 空闲块：先校验地址边界与 magic，再读 psize/free_next，防野指针先解引用崩 */
     mem_blk_t *b = a->fl_head;
-    while (b && b->psize < need) {
-        /* Always-on sanity check：free list 被并发写坏 → magic 变 0 或乱码，
-         * 不等到 segfault 才 crash。 */
-        if (b->magic != MEM_HDR_MAGIC ||
-            (uint8_t *)b < a->base ||
-            (uint8_t *)b >= a->base + a->bytes) {
+    while (b) {
+        if ((uintptr_t)b < (uintptr_t)a->base ||
+            (uintptr_t)b > (uintptr_t)a->base + a->bytes - MEM_HDR_SIZE ||
+            b->magic != MEM_HDR_MAGIC || b->psize > a->bytes) {
+            b = NULL; /* free list 损坏，按失败处理 */
             break;
         }
+        if (b->psize >= need)
+            break;
         b = b->free_next;
     }
 
-    if (!b || b->magic != MEM_HDR_MAGIC ||
-        (uint8_t *)b < a->base || (uint8_t *)b >= a->base + a->bytes) {
+    if (!b) {
         a->st.nfail++;
         pthread_mutex_unlock(&a->lock);
         return NULL; /* 耗尽或链表损坏 */
@@ -231,13 +231,54 @@ void mem_arena_free(mem_arena_t *a, void *p)
 
     pthread_mutex_lock(&a->lock);
 
-    mem_blk_t *b = (mem_blk_t *)((uint8_t *)p - MEM_HDR_SIZE);
-    if (b->magic != MEM_HDR_MAGIC || (uint8_t *)b < a->base ||
-        (uint8_t *)b >= a->base + a->bytes) {
+    int g = a->cfg.debug ? MEM_GUARD_BYTES : 0;
+    uintptr_t base_u = (uintptr_t)a->base;
+    uintptr_t end_u = base_u + a->bytes;
+    uintptr_t p_u = (uintptr_t)p;
+
+    /* 先查 p 是否落在合法 payload 范围且 16B 对齐，再计算/解引用块头，杜绝野指针 SEGV */
+    if (p_u < base_u + MEM_HDR_SIZE || p_u >= end_u ||
+        (p_u & (MEM_ALIGN - 1)) != 0) {
         a->st.nbadfree++;
         pthread_mutex_unlock(&a->lock);
         return;
     }
+
+    mem_blk_t *b = (mem_blk_t *)((uint8_t *)p - MEM_HDR_SIZE);
+    if (b->magic != MEM_HDR_MAGIC || b->psize > a->bytes) {
+        a->st.nbadfree++;
+        pthread_mutex_unlock(&a->lock);
+        return;
+    }
+
+    /* 物理链一致性：块尾（含 guard）位置必须恰好等于记录的 n_phys 或 arena 末尾，
+     * 且与前后块双向指针互指，防止把已合并块内部偏移的伪块推入空闲链。 */
+    uintptr_t bend_u = (uintptr_t)b + MEM_HDR_SIZE + b->psize + (size_t)g;
+    if (bend_u > end_u ||
+        b->n_phys != (bend_u == end_u ? NULL : (mem_blk_t *)bend_u)) {
+        a->st.nbadfree++;
+        pthread_mutex_unlock(&a->lock);
+        return;
+    }
+    if (b->p_phys) {
+        uintptr_t pp_u = (uintptr_t)b->p_phys;
+        if (pp_u < base_u || pp_u + MEM_HDR_SIZE > (uintptr_t)b ||
+            b->p_phys->magic != MEM_HDR_MAGIC || b->p_phys->n_phys != b) {
+            a->st.nbadfree++;
+            pthread_mutex_unlock(&a->lock);
+            return;
+        }
+    }
+    if (b->n_phys) {
+        /* 校验块头整体落在 arena 映射内后再解引用，防跨页边界读到未映射页 */
+        if (bend_u + MEM_HDR_SIZE > end_u ||
+            b->n_phys->magic != MEM_HDR_MAGIC || b->n_phys->p_phys != b) {
+            a->st.nbadfree++;
+            pthread_mutex_unlock(&a->lock);
+            return;
+        }
+    }
+
     if (!b->used) { /* 双重释放 */
         a->st.nbadfree++;
         pthread_mutex_unlock(&a->lock);
@@ -250,16 +291,17 @@ void mem_arena_free(mem_arena_t *a, void *p)
     }
 
     b->used = 0;
-    a->st.used_bytes -= b->psize;
+    if (a->st.used_bytes >= b->psize)
+        a->st.used_bytes -= b->psize;
+    else
+        a->st.used_bytes = 0;
     a->st.nfree++;
 
-    int g = a->cfg.debug ? MEM_GUARD_BYTES : 0;
-
-    /* 向后合并（物理后继空闲） */
+    /* 向后合并（物理后继空闲）；n 地址即 bend_u 已验证在界内 */
     mem_blk_t *n = b->n_phys;
-    if (n && !n->used &&
-        n->magic == MEM_HDR_MAGIC &&
-        (uint8_t *)n >= a->base && (uint8_t *)n < a->base + a->bytes) {
+    if (n && !n->used && n->magic == MEM_HDR_MAGIC &&
+        n->psize <= a->bytes &&
+        bend_u + MEM_HDR_SIZE + n->psize + (size_t)g <= end_u) {
         fl_unlink(a, n);
         b->psize += MEM_HDR_SIZE + (size_t)g + n->psize;
         b->n_phys = n->n_phys;
@@ -267,11 +309,10 @@ void mem_arena_free(mem_arena_t *a, void *p)
             n->n_phys->p_phys = b;
     }
 
-    /* 向前合并（物理前驱空闲） */
+    /* 向前合并（物理前驱空闲）；pr 范围与双向链已验证 */
     mem_blk_t *pr = b->p_phys;
-    if (pr && !pr->used &&
-        pr->magic == MEM_HDR_MAGIC &&
-        (uint8_t *)pr >= a->base && (uint8_t *)pr < a->base + a->bytes) {
+    if (pr && !pr->used && pr->magic == MEM_HDR_MAGIC &&
+        pr->psize <= a->bytes) {
         fl_unlink(a, pr);
         pr->psize += MEM_HDR_SIZE + (size_t)g + b->psize;
         pr->n_phys = b->n_phys;

@@ -6,8 +6,9 @@
  *   - 定时器到期 → dp_sleep 回调 → 重入 dp_execute_app_chain 从 resume_idx 继续。
  *   - 可打断：uuid_break / hangup 时调 dp_sleep_cancel(call_key) → tw_del。
  *
- * 线程安全：timer_wheel 回调在 reactor 线程里触发；所有操作在同一 reactor 线程，
- * 不需要额外锁。
+ * 线程安全：timer_wheel 回调在全局 ticker 线程触发，add/cancel 可来自信令 reactor
+ * 与 OAM 命令线程；内部以 g_sleep_lock + state 引用计数保护链表与在途回调，
+ * 并持有 b2b_call_ref + 检查 dead 防止呼叫挂断后 UAF。
  */
 
 #ifndef NSBC_DP_SLEEP_H

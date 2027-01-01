@@ -15,6 +15,16 @@
  * 已有 cmd_registry 复用，新增哈希查找优化。
  *
  * 分层：oam（3）。
+ *
+ * 2026-12-31 启用版补充（FreeSWITCH 线协议 + 独立 I/O 线程）：
+ *   - 线协议兼容标准 FreeSWITCH ESL SDK：连接即发 `Content-Type: auth/request\n\n`；
+ *     `api` 返回 `Content-Type: api/response` + `Content-Length` 帧；`bgapi` 立即返回
+ *     `+OK Job-UUID: ...` 并异步向本连接推送 `BACKGROUND_JOB` 事件。
+ *   - 线程模型：专用 ESL reactor I/O 线程独占所有连接与 socket 读写，命令在 4 线程
+ *     worker 池内通过 oam_exec_line 执行，跨线程事件走有界 MPSC 队列 + eventfd。
+ *   - 事件订阅：`event plain` / `event json` 支持任意事件名（大小写不敏感）与 `ALL`，
+ *     不再受旧 8 类位图限制；推荐订阅 `CALL_INCOMING CALL_ANSWERED CALL_END SESSION_CREATE SESSION_ANSWER SESSION_END CDR` 或 `ALL`。
+ *   - `esl_start` 的 `reactor`/`reg` 参数保留兼容不再使用（内部自建 reactor，命令经 oam_exec_line）。
  */
 
 #include "nsbc_common.h"
@@ -29,13 +39,13 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    /* UDS 路径；空则禁用。默认 /run/nsbc/esl.sock */
+    /* UDS 路径；空/"off"/"none" 则禁用。默认 /var/run/nsbc/esl.sock（0600，本机 root/euid 免认证） */
     const char *uds_path;
-    /* TCP 监听地址；空则禁用。默认 0.0.0.0:8021 */
+    /* TCP 监听地址；空/"off"/"none" 或 password 为空则禁用。默认 127.0.0.1:8021 */
     const char *tcp_addr;
-    /* 最大并发连接数 */
+    /* 最大并发连接数（<=0 取默认 64） */
     int max_clients;
-    /* L1 认证口令（可为空 = 无认证） */
+    /* L1 认证口令（TCP 必填：为空时 TCP 不启动；UDS 0600 本机 root/euid 免认证） */
     const char *password;
 } esl_cfg_t;
 

@@ -56,11 +56,11 @@ int endpoint_registry_unload_wait(const char *name, int timeout_ms);
 int endpoint_registry_count(void);
 
 /* 按槽位号查（OAM show endpoints 遍历）：
- * out_unloading / out_refcnt 可选传 NULL；零锁，运行期只读安全 */
+ * out_unloading / out_refcnt 可选传 NULL；仅供 OAM 只读观测，不可据此直接调 ops */
 const endpoint_ops_t *endpoint_registry_find_by_slot(int slot, int *out_unloading, int *out_refcnt);
 
 /* Phase 5 XL: 遍历所有 endpoint，第一个 accept(m, &ctx) 返回 NSBC_OK 的就返回。
- * 自动 atomic refcnt++，调用方用完必须 endpoint_registry_dec(*out_slot)。
+ * 在调 accept 前已持槽位 refcnt，命中返回后调用方用完必须 endpoint_registry_dec(*out_slot)。
  * accept 返回 NSBC_PERM_DENIED 也视为"已处理"（安全拦截 endpoint 可以用）。
  * 全部遍历完没有 endpoint 接管 → 返回 NULL。
  *

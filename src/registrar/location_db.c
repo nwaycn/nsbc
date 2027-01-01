@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "location_db.h"
+#include "sip_transport.h"
 #include "log.h"
 
 #include <pthread.h>
@@ -172,7 +173,9 @@ loc_rc_t loc_upsert(loc_db_t *db, const loc_binding_t *b, uint64_t now_ms)
             /* instance 为空时的软判定（WS 重连最常见场景）：
              * UA 不带 +sip.instance 时，WS 断线重连会生成新 contact + 新 callid
              * → 以上三个条件全 miss。同 IP + 同 transport 基本锁定同一终端。 */
-            (!b->instance[0] && p->b.received_ip[0] && b->received_ip[0] &&
+            (!b->instance[0] &&
+             (b->transport_proto == SIP_TR_WS || b->transport_proto == SIP_TR_WSS) &&
+             p->b.received_ip[0] && b->received_ip[0] &&
              !strcmp(p->b.received_ip, b->received_ip) &&
              p->b.transport_proto == b->transport_proto)) {
             match = p;
@@ -228,8 +231,21 @@ loc_rc_t loc_upsert(loc_db_t *db, const loc_binding_t *b, uint64_t now_ms)
     return LOC_OK;
 }
 
+/* 兼容旧版本把 ;expires 等参数一并存进 contact 的键：规范化 <URI> 键按 '>' 前缀匹配 */
+static int loc_contact_key_match(const char *stored, const char *key)
+{
+    if (!stored || !key) return 0;
+    if (strcmp(stored, key) == 0) return 1;
+    if (stored[0] != '<' || key[0] != '<') return 0;
+    const char *gt = strchr(stored, '>');
+    if (!gt) return 0;
+    size_t slen = (size_t)(gt - stored) + 1;
+    return strncmp(stored, key, slen) == 0 && key[slen] == '\0';
+}
+
 int loc_remove(loc_db_t *db, const char *aor, const char *contact)
 {
+    if (!db || !aor) return 0;
     uint32_t hash = hash_aor(aor);
     uint32_t h = hash & (LOC_SHARDS - 1);
     loc_shard_t *s = &db->sh[h];
@@ -245,7 +261,7 @@ int loc_remove(loc_db_t *db, const char *aor, const char *contact)
     loc_node_t **pp = &entry->bindings;
     while (*pp) {
         loc_node_t *p = *pp;
-        if (all || !strcmp(p->b.contact, contact)) {
+        if (all || loc_contact_key_match(p->b.contact, contact)) {
             *pp = p->next;
             mem_obj_release(p);
             ++removed;
@@ -266,8 +282,23 @@ void loc_db_clear_all(loc_db_t *db)
     for (int si = 0; si < LOC_SHARDS; si++) {
         loc_shard_t *sh = &db->sh[si];
         pthread_mutex_lock(&sh->lock);
-        for (int bi = 0; bi < LOC_AOR_BUCKETS; bi++)
+        for (int bi = 0; bi < LOC_AOR_BUCKETS; bi++) {
+            loc_aor_t *aor = sh->aors[bi];
             sh->aors[bi] = NULL;
+            while (aor) {
+                loc_aor_t *anext = aor->next;
+                loc_node_t *p = aor->bindings;
+                aor->bindings = NULL;
+                aor->n = 0;
+                while (p) {
+                    loc_node_t *pnext = p->next;
+                    mem_obj_release(p);
+                    p = pnext;
+                }
+                free(aor);
+                aor = anext;
+            }
+        }
         sh->n = 0;
         pthread_mutex_unlock(&sh->lock);
     }
@@ -276,14 +307,15 @@ void loc_db_clear_all(loc_db_t *db)
 int loc_query(loc_db_t *db, const char *aor, loc_binding_t *out, int max,
               uint64_t now_ms)
 {
+    if (!db || !out || max <= 0) return 0;
     uint32_t hash = hash_aor(aor);
     uint32_t h = hash & (LOC_SHARDS - 1);
     loc_shard_t *s = &db->sh[h];
     int n = 0;
     pthread_mutex_lock(&s->lock);
     loc_aor_t *entry = aor_find(*aor_bucket(s, hash), aor);
-    for (loc_node_t *p = entry ? entry->bindings : NULL; p && n < max;
-         p = p->next) {
+    /* 扫描全部有效绑定选出 q 最大的前 max 条（而非只取链表前 max 条再排序） */
+    for (loc_node_t *p = entry ? entry->bindings : NULL; p; p = p->next) {
         if (p->b.expire_ms <= now_ms) {
             /* 目标 AoR 找到但已过期——单次诊断 log */
             static int diag_exp_seen = 0;
@@ -295,7 +327,14 @@ int loc_query(loc_db_t *db, const char *aor, loc_binding_t *out, int max,
             }
             continue;
         }
-        out[n++] = p->b;
+        if (n < max) {
+            out[n++] = p->b;
+        } else {
+            int min_i = 0;
+            for (int k = 1; k < max; ++k)
+                if (out[k].q < out[min_i].q) min_i = k;
+            if (p->b.q > out[min_i].q) out[min_i] = p->b;
+        }
     }
     pthread_mutex_unlock(&s->lock);
     /* q 降序（插入排序，max 很小） */
@@ -314,18 +353,22 @@ int loc_query(loc_db_t *db, const char *aor, loc_binding_t *out, int max,
 int loc_sweep(loc_db_t *db, uint64_t now_ms, loc_expunge_cb cb, void *ud)
 {
     int removed = 0;
+    /* 每次调用仍完整扫描全部 shard × bucket（不跳桶、不跨 tick 续扫，过期延迟零增加）；
+     * 但改为每处理一个 bucket 就释放一次分片锁，并在锁外 flush 该桶的 pending 回调/释放。
+     * 游标只用整数桶号 b，绝不跨解锁保存 loc_aor_t*（防并发 loc_remove/loc_upsert
+     * 释放空 AoR 导致 UAF 或漏扫同桶后续 AoR）。 */
     for (int i = 0; i < LOC_SHARDS; ++i) {
         loc_shard_t *s = &db->sh[i];
-        loc_node_t *pending = NULL;   /* 已摘链、待锁外回调/释放 */
-        pthread_mutex_lock(&s->lock);
         for (int b = 0; b < LOC_AOR_BUCKETS; ++b) {
+            loc_node_t *pending = NULL;   /* 已摘链、待锁外回调/释放 */
+            pthread_mutex_lock(&s->lock);
             loc_aor_t **ap = &s->aors[b];
             while (*ap) {
                 loc_aor_t *aor = *ap;
                 loc_node_t **pp = &aor->bindings;
                 while (*pp) {
                     loc_node_t *p = *pp;
-                    if (p->b.expire_ms && p->b.expire_ms <= now_ms) {
+                    if (p->b.expire_ms <= now_ms) {
                         *pp = p->next;
                         /* ★ P1：不在分片锁内回调上层（可能触发 Rust DELETE/IO，
                          * 长时间持锁阻塞同分片注册）。先挂到 pending，锁外处理。 */
@@ -345,13 +388,13 @@ int loc_sweep(loc_db_t *db, uint64_t now_ms, loc_expunge_cb cb, void *ud)
                     ap = &aor->next;
                 }
             }
-        }
-        pthread_mutex_unlock(&s->lock);
-        while (pending) {
-            loc_node_t *q = pending;
-            pending = q->next;
-            if (cb) cb(&q->b, ud);
-            mem_obj_release(q);
+            pthread_mutex_unlock(&s->lock);
+            while (pending) {
+                loc_node_t *q = pending;
+                pending = q->next;
+                if (cb) cb(&q->b, ud);
+                mem_obj_release(q);
+            }
         }
     }
     return removed;
@@ -379,8 +422,7 @@ int loc_db_foreach(loc_db_t *db, uint64_t now_ms,
         for (int b = 0; b < LOC_AOR_BUCKETS; ++b) {
             for (loc_aor_t *aor = db->sh[i].aors[b]; aor; aor = aor->next) {
                 for (loc_node_t *p = aor->bindings; p; p = p->next) {
-                    int expired = (p->b.expire_ms > 0 &&
-                                   p->b.expire_ms <= now_ms);
+                    int expired = (p->b.expire_ms <= now_ms);
                     if (!expired) {
                         int rc = cb(&p->b, ud);
                         ++shown;

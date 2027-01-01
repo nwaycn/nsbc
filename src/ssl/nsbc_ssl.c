@@ -133,8 +133,9 @@ int nsbc_ssl_gen_self_signed(char *cert_pem, size_t cert_sz,
                              char *fp_sha256, size_t fp_sz)
 {
 #ifdef NSBC_WITH_OPENSSL
+    /* SHA-256 冒号分隔 hex 实际写 32*3=96 字节（含 NUL），入口必须按 96 校验防溢出 */
     if (!cert_pem || !key_pem || !fp_sha256 ||
-        cert_sz < 64 || key_sz < 64 || fp_sz < 32)
+        cert_sz < 64 || key_sz < 64 || fp_sz < 96)
         return NSBC_INVAL;
 
     /* 每个 OpenSSL 操作前清空 error queue，失败后立即 dump */
@@ -197,23 +198,44 @@ int nsbc_ssl_gen_self_signed(char *cert_pem, size_t cert_sz,
     }
 #pragma GCC diagnostic pop
 
-    /* PEM 编码：用 BIO_mem + BIO_get_mem_data（OpenSSL 3.0 安全，避免 BUF_MEM 内部字段差异） */
+    /* PEM 编码：用 BIO_mem + BIO_get_mem_data（OpenSSL 3.0 安全，避免 BUF_MEM 内部字段差异）
+     * 编码失败（cert_len<=0 或 cert_data 为 NULL）必须显式报错返回，严禁对 NULL memcpy */
     BIO *cb = BIO_new(BIO_s_mem());
-    PEM_write_bio_X509(cb, x);
+    if (!cb || PEM_write_bio_X509(cb, x) != 1) {
+        if (cb) BIO_free(cb);
+        X509_free(x); EVP_PKEY_free(key);
+        llog(LOG_ERR, "ssl", "gen_self_signed: PEM write cert FAIL");
+        return NSBC_ERR;
+    }
     const unsigned char *cert_data = NULL;
     long cert_len = BIO_get_mem_data(cb, (char **)&cert_data);
-    size_t cl = (cert_len > 0 && (size_t)cert_len < cert_sz - 1) ? (size_t)cert_len : cert_sz - 1;
-    memcpy(cert_pem, cert_data, cl);
-    cert_pem[cl] = '\0';
+    if (cert_len <= 0 || !cert_data || (size_t)cert_len >= cert_sz) {
+        BIO_free(cb);
+        X509_free(x); EVP_PKEY_free(key);
+        llog(LOG_ERR, "ssl", "gen_self_signed: cert PEM len invalid");
+        return NSBC_ERR;
+    }
+    memcpy(cert_pem, cert_data, (size_t)cert_len);
+    cert_pem[cert_len] = '\0';
     BIO_free(cb);
 
     BIO *kb = BIO_new(BIO_s_mem());
-    PEM_write_bio_PrivateKey(kb, key, NULL, NULL, 0, NULL, NULL);
+    if (!kb || PEM_write_bio_PrivateKey(kb, key, NULL, NULL, 0, NULL, NULL) != 1) {
+        if (kb) BIO_free(kb);
+        X509_free(x); EVP_PKEY_free(key);
+        llog(LOG_ERR, "ssl", "gen_self_signed: PEM write key FAIL");
+        return NSBC_ERR;
+    }
     const unsigned char *key_data = NULL;
     long key_len = BIO_get_mem_data(kb, (char **)&key_data);
-    size_t kl = (key_len > 0 && (size_t)key_len < key_sz - 1) ? (size_t)key_len : key_sz - 1;
-    memcpy(key_pem, key_data, kl);
-    key_pem[kl] = '\0';
+    if (key_len <= 0 || !key_data || (size_t)key_len >= key_sz) {
+        BIO_free(kb);
+        X509_free(x); EVP_PKEY_free(key);
+        llog(LOG_ERR, "ssl", "gen_self_signed: key PEM len invalid");
+        return NSBC_ERR;
+    }
+    memcpy(key_pem, key_data, (size_t)key_len);
+    key_pem[key_len] = '\0';
     BIO_free(kb);
 
     /* SHA-256 指纹（hex + 冒号） */

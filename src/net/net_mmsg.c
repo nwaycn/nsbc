@@ -75,17 +75,49 @@ int net_rx_recv(int fd, net_rx_t *rx, net_dgram_t dg[NET_BATCH])
         rx->mm[i].msg_hdr.msg_iov->iov_base = dg[i].buf;
         rx->mm[i].msg_hdr.msg_iov->iov_len = dg[i].cap;
     }
-    int n = recvmmsg(fd, rx->mm, NET_BATCH, 0, NULL);
+    int n = recvmmsg(fd, rx->mm, NET_BATCH, MSG_TRUNC, NULL);
     if (n < 0)
         return -1;
+    int out = 0;
     for (int i = 0; i < n; ++i) {
-        dg[i].len = (size_t)rx->mm[i].msg_len;
+        size_t iov_len = rx->iov[i].iov_len;
+        int msg_len = rx->mm[i].msg_len;
+        int mflags = rx->mm[i].msg_hdr.msg_flags;
+        /* P1-4：超长数据报被截断后绝不能把半截包喂给 SIP 解析，直接丢弃并限频告警 */
+        if ((mflags & MSG_TRUNC) || msg_len < 0 || (size_t)msg_len > iov_len) {
+            static uint64_t trunc_drops = 0;
+            uint64_t drops = __atomic_add_fetch(&trunc_drops, 1, __ATOMIC_RELAXED);
+            if (drops == 1 || drops % 100 == 0) {
+                llog(LOG_WARN, "net",
+                     "recvmmsg MSG_TRUNC drop fd=%d msg_len=%d iov_len=%zu drops=%llu",
+                     fd, msg_len, iov_len, (unsigned long long)drops);
+            }
+            continue;
+        }
+        if (mflags & MSG_CTRUNC) {
+            static uint64_t ctrunc_n = 0;
+            if (__atomic_add_fetch(&ctrunc_n, 1, __ATOMIC_RELAXED) % 100 == 1)
+                llog(LOG_WARN, "net",
+                     "recvmmsg MSG_CTRUNC fd=%d msg_len=%d (cmsg partial)",
+                     fd, msg_len);
+        }
+        /* 先按原槽 i 填好字段，再压紧到 out（out <= i）。
+         * dg 是调用方跨批次复用的 per_reactor_dg（buf 指针数组固定归它所有），
+         * 必须用交换而非赋值覆盖，否则被丢弃槽的原 buf 指针会丢失、有效 buf 会重复出现，
+         * 下一批 net_rx_prepare 会把两个包写进同一块 buffer。交换保证 dg 内 buf 集合恒为置换。 */
+        dg[i].len = (size_t)msg_len;
         dg[i].peer.len = rx->mm[i].msg_hdr.msg_namelen;
         parse_pktinfo(&rx->mm[i].msg_hdr, &dg[i].local);
         /* local 端口对 port 表无意义（就是本 socket），置 0 由查表填 */
         nsbc_sa_set_port(&dg[i].local, 0);
+        if (out != i) {
+            net_dgram_t tmp = dg[out];
+            dg[out] = dg[i];
+            dg[i] = tmp;
+        }
+        ++out;
     }
-    return n;
+    return out;
 }
 
 int net_tx_batch(int fd, const net_tx_dgram_t *dg, int n)

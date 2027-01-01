@@ -78,10 +78,12 @@ nsbc_rc_t sip_hdr_parse_via(sip_hdr_t *h)
             v->port.len = (size_t)(semi - cp - 1);
         }
     }
-    if (v->port.len) {
-        for (size_t i = 0; i < v->port.len; ++i)
-            if (!sip_is_digit(v->port.p[i]))
-                return NSBC_ERR;
+    if (v->port.p != NULL) {
+        /* ':' 已给出端口：非空纯数字且范围 1..65535 */
+        long pv;
+        if (v->port.len == 0 || v->port.len > 5 ||
+            !sip_parse_ulong(v->port.p, v->port.len, &pv) || pv < 1 || pv > 65535)
+            return NSBC_ERR;
     }
 
     sip_param_t prm[SIP_HDR_MAX_PRM];

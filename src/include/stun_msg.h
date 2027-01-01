@@ -28,11 +28,12 @@ extern "C" {
 #define STUN_M_SEND                0x00a
 #define STUN_M_DATA                0x00b
 
-/* 类 */
+/* 类（stun_class() 返回值 = C0 | (C1<<1)：0=request 1=indication 2=success 3=error）
+ * 注意不是报文线上 type 字段里的位移值（线上 C0 在 bit4、C1 在 bit8）。 */
 #define STUN_C_REQUEST     0x00
 #define STUN_C_INDICATION  0x01
-#define STUN_C_SUCCESS     0x10
-#define STUN_C_ERROR       0x11
+#define STUN_C_SUCCESS     0x02
+#define STUN_C_ERROR       0x03
 
 /* 属性类型（常用子集） */
 typedef enum {
@@ -58,7 +59,7 @@ typedef enum {
 } stun_attr_type_t;
 
 typedef struct {
-    uint16_t type;        /* method<<2 | class */
+    uint16_t type;        /* 线上原始 16bit Type（RFC 5389 §6 分散位编码，用 stun_method/stun_class 解析） */
     uint16_t msg_len;     /* 头后字节数（不含 20B 头） */
     uint32_t cookie;
     uint8_t  tid[STUN_TID_LEN];

@@ -27,7 +27,7 @@ _Static_assert(MB_SRTP_MATERIAL_MAX == SRTP_KEY_MAX,
 
 #define BR_SHARDS 64
 #define SSRC_MAP_N 16
-#define RELAY_BUF 2048
+#define RELAY_BUF 4096  /* 容纳 DTLS Certificate 与大视频包，接收配 MSG_TRUNC 判定截断丢弃 */
 #define MB_REC_HOOK_MAX 4
 
 /* AI 注入预锁存缓冲（BUG-A：AI 首句丢失）
@@ -55,6 +55,7 @@ typedef struct vid_hook_ud {
     codec_id_t    cid;    /* tap 实例：源编码（写 BUG_VIDEO_AU 用） */
 } vid_hook_ud_t;
 
+struct mb_retire_node;  /* 前置声明到文件作用域，确保与 media_bridge.c 定义同一 tag 类型 */
 typedef struct cnode {
     struct cnode *next;
     void *call; /* 不透明呼叫键（b2b_call_t*），仅比较/哈希，禁止解引用 */
@@ -212,6 +213,8 @@ typedef struct cnode {
     sdp_dir_t dir[2];
     /* ★ P1-14 RCU: 媒体线程无锁读取 cnode 数组字段时的 seqlock 版本号 */
     uint64_t version;
+    /* 就地替换的 vid_reasm / dtmf_rx 退役延迟释放链（仅 shard 锁内增，cnode 销毁时统一释放） */
+    struct mb_retire_node *retire_list;
 } cnode_t;
 
 typedef struct {
@@ -395,7 +398,34 @@ struct rtp_relay {
     uint64_t  inj_q_first_ms;               /* 首帧入队时刻（0=队列空） */
     int       inj_q_giveup;                 /* 超时放弃缓冲（之后走盲发） */
     pthread_mutex_t inj_lock;
+    /* #1/#2/#4 生命周期引用计数（__atomic_* 访问）：初始 1 为生命周期引用，
+     * 仅当 reactor slot 摘除（或从未 arm）后才释放；临时引用由外部发送路径持有。
+     * refs 归零时经 mb__relay_free_final 真正释放资源与结构体。 */
+    int refs;
+    int in_cb;          /* relay_cb 在途计数（owner 线程增减） */
+    int stopping;       /* rtp_relay_stop 幂等入口 guard（CAS 0→1） */
+    int stop_pending;   /* 重入 stop：生命周期引用延后到 relay_cb 退出再 drop */
+    cnode_t *retire_node; /* bridge_release_call 交由 relay 收尾的 cnode（已摘 shard 链） */
+    /* #2 出向 SRTP protect 串行化（send_ctx 被媒体线程与注入线程共享；临界区内不 I/O） */
+    pthread_mutex_t srtp_tx_lock[2];
+    uint32_t diag_srtp_prot_fail[2];
+    uint32_t diag_xcode_fail[2];
+    uint32_t diag_sendto_fail[2];
 };
+
+void mb__relay_free_final(struct rtp_relay *r);
+
+static inline void mb__relay_ref(struct rtp_relay *r)
+{
+    if (r) __atomic_add_fetch(&r->refs, 1, __ATOMIC_RELAXED);
+}
+
+static inline void mb__relay_unref(struct rtp_relay *r)
+{
+    if (!r) return;
+    if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0)
+        mb__relay_free_final(r);
+}
 
 typedef struct {
     int        ok;

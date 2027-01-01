@@ -79,6 +79,9 @@ typedef struct ban_ent {
     struct ban_ent *next;
 } ban_ent_t;
 
+/* 手动封禁/改期后同步无锁 fast 表（调用方须持 g_ban_lock） */
+void sec__ban_entry_sync_fast_locked(const ban_ent_t *e);
+
 #define BAN_HASH_BUCKETS 256
 #define BAN_MAX_ENTRIES  4096
 #define BAN_TRUST_AFTER_OK_MS 300000u

@@ -32,6 +32,7 @@
 #ifdef NSBC_WITH_OPENSSL
 #include <openssl/crypto.h> /* CRYPTO_memcmp 常量时间 MAC 比较 */
 #include <openssl/hmac.h>   /* STUN MESSAGE-INTEGRITY HMAC-SHA1 */
+#include <openssl/sha.h>    /* SHA_CTX 栈上增量 HMAC-SHA1（免堆分配/免整包拷贝） */
 #endif
 
 /* STUN/RFC5389 常量 */
@@ -550,6 +551,67 @@ int dtls_server_feed(dtls_server_t *d, const uint8_t *buf, size_t len)
     return NSBC_OK;
 }
 
+#ifdef NSBC_WITH_OPENSSL
+/* RFC 5389 MESSAGE-INTEGRITY 零拷贝增量 HMAC-SHA1：
+ * inner 依次为 SHA1_Update(ipad) → SHA1_Update(修正后的 4B 头) → SHA1_Update(pkt[4..mi_off])，
+ * outer 为 SHA1_Update(opad) → SHA1_Update(inner_digest)；
+ * 输入字节序列与"拷贝 pkt[0..mi_off] 并改 [2..3] 长度"完全一致，
+ * 但全程只用栈上 SHA_CTX，不 malloc/free、不 memcpy 大缓冲。
+ * SHA1_Init/Update/Final 在 OpenSSL 3.0 标记 deprecated 但全版本提供；
+ * 局部屏蔽 deprecated 声明告警以兼容 -Werror。 */
+static void dtls_stun_mi_hmac_sha1(const char *key, const uint8_t *pkt,
+                                   size_t mi_off, uint16_t mi_len,
+                                   uint8_t out[20])
+{
+    unsigned char kblock[64];
+    unsigned char ipad[64], opad[64];
+    unsigned char digest[20];
+    size_t klen = key ? strlen(key) : 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    if (klen > sizeof(kblock)) {
+        SHA_CTX kc;
+        SHA1_Init(&kc);
+        SHA1_Update(&kc, key, klen);
+        SHA1_Final(kblock, &kc);
+        klen = 20;
+    } else if (klen > 0) {
+        memcpy(kblock, key, klen);
+    }
+    if (klen < sizeof(kblock))
+        memset(kblock + klen, 0, sizeof(kblock) - klen);
+    for (size_t i = 0; i < sizeof(kblock); ++i) {
+        ipad[i] = (unsigned char)(kblock[i] ^ 0x36);
+        opad[i] = (unsigned char)(kblock[i] ^ 0x5c);
+    }
+
+    uint8_t hdr4[4];
+    hdr4[0] = pkt[0];
+    hdr4[1] = pkt[1];
+    hdr4[2] = (uint8_t)(mi_len >> 8);
+    hdr4[3] = (uint8_t)(mi_len & 0xffu);
+
+    SHA_CTX ctx;
+    SHA1_Init(&ctx);
+    SHA1_Update(&ctx, ipad, sizeof(ipad));
+    SHA1_Update(&ctx, hdr4, sizeof(hdr4));
+    if (mi_off > 4)
+        SHA1_Update(&ctx, pkt + 4, mi_off - 4);
+    SHA1_Final(digest, &ctx);
+
+    SHA1_Init(&ctx);
+    SHA1_Update(&ctx, opad, sizeof(opad));
+    SHA1_Update(&ctx, digest, sizeof(digest));
+    SHA1_Final(out, &ctx);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+}
+#endif
+
 int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
                          const nsbc_sa_t *src)
 {
@@ -622,7 +684,7 @@ int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
     if (!req_ufrag || !d->cfg.ice_ufrag[0] || strcmp(req_ufrag, d->cfg.ice_ufrag) != 0)
         return NSBC_OK;   /* 不是给我们的 STUN，直接丢弃 */
     if (!has_mi) {
-        static unsigned stun_bad = 0;
+        static __thread unsigned stun_bad = 0;
         if (stun_bad++ % 100 == 0)
             llog(LOG_WARN, "dtls", "STUN RX: missing MESSAGE-INTEGRITY — dropped");
         return NSBC_OK;
@@ -634,32 +696,16 @@ int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
      * 否则所有携带 FINGERPRINT 的标准 WebRTC 客户端（Chrome/Firefox/Safari）将 100% 校验失败。 */
 #ifdef NSBC_WITH_OPENSSL
     if (d->cfg.ice_pwd[0]) {
-        static unsigned stun_mi_fail = 0;
-        if (mi_off < 20 || (mi_off - 20) + 24 > 0xffffu) {
+        static __thread unsigned stun_mi_fail = 0;
+        if (mi_off < 20 || mi_off > pkt_len || (mi_off - 20) + 24 > 0xffffu) {
             if (stun_mi_fail++ % 100 == 0)
                 llog(LOG_WARN, "dtls", "STUN RX: invalid MI offset (%zu) — dropped", mi_off);
             return NSBC_OK;
         }
-        uint8_t stack_buf[1500];
-        uint8_t *hmac_buf = (mi_off <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(mi_off);
-        if (!hmac_buf)
-            return NSBC_OK;
-        memcpy(hmac_buf, pkt, mi_off);
-        uint16_t mi_len = (uint16_t)((mi_off - 20) + 24);
-        hmac_buf[2] = (uint8_t)(mi_len >> 8);
-        hmac_buf[3] = (uint8_t)(mi_len & 0xffu);
-
+        /* 零拷贝增量 HMAC：即使未认证攻击者把 MI 属性推到 60KB 偏移，也不在媒体 reactor 上 malloc */
         uint8_t expect[20] = {0};
-        unsigned int mac_len = 0;
-        int ok = (HMAC(EVP_sha1(), d->cfg.ice_pwd, (int)strlen(d->cfg.ice_pwd),
-                       hmac_buf, mi_off, expect, &mac_len) != NULL && mac_len == 20);
-        if (hmac_buf != stack_buf)
-            free(hmac_buf);
-        if (!ok) {
-            if (stun_mi_fail++ % 100 == 0)
-                llog(LOG_WARN, "dtls", "STUN RX: HMAC compute failed");
-            return NSBC_OK;
-        }
+        dtls_stun_mi_hmac_sha1(d->cfg.ice_pwd, pkt, mi_off,
+                               (uint16_t)((mi_off - 20) + 24), expect);
         if (CRYPTO_memcmp(expect, mi_hmac, 20) != 0) {
             if (stun_mi_fail++ % 100 == 0)
                 llog(LOG_WARN, "dtls", "STUN RX: MESSAGE-INTEGRITY mismatch — dropped");
@@ -672,7 +718,7 @@ int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
     if (has_fp) {
         uint32_t expect_crc = stun_crc32_poly(pkt, fp_off, NULL, 0);
         if (expect_crc != fp_in) {
-            static unsigned stun_fp_fail = 0;
+            static __thread unsigned stun_fp_fail = 0;
             if (stun_fp_fail++ % 100 == 0)
                 llog(LOG_WARN, "dtls", "STUN RX: FINGERPRINT CRC mismatch (expect=%08x got=%08x)",
                      expect_crc, fp_in);
@@ -680,7 +726,7 @@ int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
         }
     } else {
         /* 缺 FP 仅 WARN 放行——Chrome 老版本偶发不带 FP，但 MI 已校验过凭证 */
-        static unsigned stun_no_fp = 0;
+        static __thread unsigned stun_no_fp = 0;
         if (stun_no_fp++ % 1000 == 0)
             llog(LOG_WARN, "dtls", "STUN RX: no FINGERPRINT attr (MI OK, FP not enforced)");
     }
@@ -712,7 +758,7 @@ int dtls_ice_handle_stun(dtls_server_t *d, const uint8_t *pkt, size_t pkt_len,
      * （一小时 ≈ 1333 条 INFO）。改成：实际内容打 DEBUG，
      * 每 60 次（≈ 3min）打一条 INFO 摘要，方便诊断同时不吵。 */
     {
-        static unsigned stun_rx_total = 0;
+        static __thread unsigned stun_rx_total = 0;
         if (stun_rx_total++ % 60 == 0) {
             llog(LOG_INFO, "dtls",
                  "STUN RX/OK fd=%d ufrag=%s keepalive#%u (stun_resp sendto=%zd)",

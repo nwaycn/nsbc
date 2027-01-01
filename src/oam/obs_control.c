@@ -47,10 +47,13 @@
 #include "cfg_sync.h"     /* P0: cfg_sync_after_reload — plain reload 后拉 DB 同步 */
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -70,16 +73,45 @@
  *    config.* / uuid_dump / exec_cmd / security.ban.* / originate / status 等）。
  *  - 256KB 对这些命令绰绰有余；32MB 堆太重回退。 */
 #define CTL_BUF_MAX (256 * 1024)
+#define CTL_INIT_BUF_CAP 8192          /* P2-1：接收缓冲初始容量（按需翻倍至 CTL_BUF_MAX） */
+#define CTL_MAX_CLIENTS 32             /* P2-1：控制连接并发数上限 */
+#define CTL_OAM_WORKERS 4              /* P0-1：慢命令固定 worker 线程数 */
+#define CTL_OAM_QCAP 128               /* P0-1：全局慢命令队列上限 */
+#define CTL_PEND_MAX 32                /* P0-1：单连接排队命令上限 */
+#define CTL_SLOW_OUT_CAP (1024 * 1024) /* 慢命令 worker 结果捕获缓冲（1MB） */
 #define CTL_OUT_MAX (256 * 1024)
 /* uuid_dump：两 Leg × (offer+answer)，WebRTC/视频 SDP 单段可达 8KB，
  * 满载 2×2×8KB=32KB，16KB 会在视频通话上触发 ERR dump failed。 */
 #define CTL_DUMP_MAX (64 * 1024)
 
-typedef struct {
+typedef struct ctl_pend {
+    char *line;
+    struct ctl_pend *next;
+} ctl_pend_t;
+
+typedef struct ctl_conn {
     int fd;
-    char buf[CTL_BUF_MAX];
-    size_t n;
+    char *buf;                 /* P2-1：按需分配的接收缓冲（accept 时 malloc 8KB） */
+    size_t n;                  /* buf 中未消费字节数 */
+    size_t cap;                /* buf 当前容量（<= CTL_BUF_MAX） */
     unsigned sub_topics;   /* 订阅的 topic 位图（1<<obs_topic_t）；0=无订阅 */
+
+    /* oam_exec_line 捕获输出：capture=1 时 ctl_write 写 cap_buf 而不走 socket，
+     * no_prompt=1 时 dispatch 末尾不追加 nsbc> 提示符（捕获模式绝不入 obs_sub_hub） */
+    int capture;
+    char *cap_buf;
+    size_t cap_cap;
+    size_t cap_used;
+    int no_prompt;
+    int exec_rc;               /* oam_exec_line 返回的执行 rc */
+
+    /* 以下字段仅在 reactor owner（ctx->re 线程）访问（捕获态 TLS 连接除外） */
+    int slow_busy;             /* 本连接有 1 个慢命令正在 OAM worker 执行 */
+    ctl_pend_t *pend_head;     /* 慢命令期间到达的后续命令（严格 FIFO） */
+    ctl_pend_t *pend_tail;
+    int pend_count;
+    struct ctl_conn *next;     /* g_active_conns 链表指针 */
+    uint64_t conn_seq;         /* accept 时单调分配，配合 fd 防复用串响应 */
 } ctl_conn_t;
 
 static int g_lfd = -1;
@@ -88,31 +120,91 @@ static nsbc_ctx_t *g_ctx;
 static cmd_reg_t *g_cmd_reg;  /* CCMD 统一注册表 */
 static obs_sub_hub_t *g_sub_hub;  /* 订阅推送 hub（events/cdr/log/metrics） */
 
-/* obs_sub send 适配：conn = (ctl_conn_t*)，从 c->fd 非阻塞 send。
- * obs_sub flush_one_locked 约定：返回 0 = 全部发送成功，
- * 返回非 0 = break（暂时发不出 / 部分发送 / 连接失效）。
- * ★ EAGAIN 必须返回非 0（-1）让 flush break，帧留在环里等 EPOLLOUT 再试。
- *   同时 reactor_mod 加上 EPOLLOUT，避免卡在环里没触发 flush 的机会。 */
-static int obs_control_sub_send(void *conn, const void *data, size_t len)
+/* P0-1 慢命令 worker 池与完成唤醒（worker 绝不持有或访问真实 ctl_conn_t *c） */
+static int g_wake_fd = -1;                 /* eventfd，reactor_add 到 ctx->re 唤醒收结果 */
+static int g_ctl_clients;                  /* 控制连接计数（仅 reactor owner 线程访问） */
+static ctl_conn_t *g_active_conns;         /* 活跃控制连接链表（仅 reactor owner 增删） */
+static uint64_t g_conn_seq;                /* 连接序号单调源（仅 reactor 线程递增） */
+
+typedef struct ctl_done {
+    int fd;                      /* 完成结果回写时与 conn_seq 双重校验，不 close */
+    uint64_t conn_seq;
+    char *text;                  /* oam_exec_line 产出的纯文本（不含 nsbc> 提示符） */
+    char fallback[32];           /* text 内嵌应急缓冲：等于该数组地址时不可 free(text) */
+    struct ctl_done *next;
+} ctl_done_t;
+
+typedef struct ctl_ojob {
+    int fd;                      /* 整数标识用，worker 绝不 close 此 fd */
+    uint64_t conn_seq;
+    char *line;                  /* 命令行深拷贝（worker 负责 free） */
+    ctl_done_t *done_pre;        /* 投递时预分配的完成节点，保证 worker 不再因 OOM 丢完成通知 */
+    struct ctl_ojob *next;
+} ctl_ojob_t;
+
+static pthread_mutex_t g_owq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_owq_cv   = PTHREAD_COND_INITIALIZER;
+static ctl_ojob_t     *g_owq_head = NULL;
+static ctl_ojob_t     *g_owq_tail = NULL;
+static int             g_owq_len  = 0;
+static int             g_owq_stop = 0;
+static pthread_t       g_ow_threads[CTL_OAM_WORKERS];
+static int             g_ow_started[CTL_OAM_WORKERS];
+static int             g_ow_pool_up;
+
+static pthread_mutex_t g_done_lock = PTHREAD_MUTEX_INITIALIZER;
+static ctl_done_t     *g_done_head = NULL;
+
+/* OAM 配置/模块变更管理互斥锁（递归锁，防嵌套 reload / config 操作同线程自死锁）。
+ * 仅在慢命令 worker / data_cmd worker 等非 reactor 上下文持有。 */
+static pthread_mutex_t g_admin_mtx;
+static pthread_once_t  g_admin_once = PTHREAD_ONCE_INIT;
+
+static void init_admin_mtx(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_admin_mtx, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+void obs_control_admin_lock(void)
+{
+    pthread_once(&g_admin_once, init_admin_mtx);
+    pthread_mutex_lock(&g_admin_mtx);
+}
+
+void obs_control_admin_unlock(void)
+{
+    pthread_mutex_unlock(&g_admin_mtx);
+}
+
+/* obs_sub send 适配：conn = (ctl_conn_t*)，从 c->fd 非阻塞 send（MSG_DONTWAIT）。
+ * 返回实际写入字节数（>=0，0=EAGAIN/EINTR 未写入，帧与偏移留在环里等下次续发）；
+ * 返回 <0 表示连接硬错误，由 hub 自动摘除订阅者。部分写绝不重发已写前缀。 */
+static ssize_t obs_control_sub_send(void *conn, const void *data, size_t len)
 {
     ctl_conn_t *c = (ctl_conn_t *)conn;
     if (c == NULL || c->fd < 0) return -1;
     ssize_t w = send(c->fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (w < 0) {
-        /* EAGAIN/EWOULDBLOCK: kernel buffer 满了 → 帧留在环里 → 加 EPOLLOUT */
+        if (errno == EINTR)
+            return 0;
+        /* EAGAIN/EWOULDBLOCK: kernel buffer 满了 → 剩余字节留环 → 加 EPOLLOUT */
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             if (g_ctx && g_ctx->re)
                 reactor_mod(g_ctx->re, c->fd, EPOLLIN | EPOLLOUT);
+            return 0;
         }
-        return -1;
+        return -1; /* EPIPE / ECONNRESET 等硬错误 */
     }
     if ((size_t)w < len) {
-        /* 部分发送：kernel buffer 即将满 → 也加 EPOLLOUT 保险 */
+        /* 部分写：已写 w 字节由 hub 推进偏移，剩余挂 EPOLLOUT 后续写 */
         if (g_ctx && g_ctx->re)
             reactor_mod(g_ctx->re, c->fd, EPOLLIN | EPOLLOUT);
-        return -1;
     }
-    return 0;  /* 全部发送成功 */
+    return w;
 }
 
 /* 命令回复写入（RESPONSE，非订阅推送）：
@@ -125,6 +217,17 @@ static int obs_control_sub_send(void *conn, const void *data, size_t len)
  * - 其他错误：打 WARN 日志方便排查 */
 static void ctl_write(ctl_conn_t *c, const char *p, size_t n)
 {
+    /* 捕获模式：追加到调用方固定缓冲（clamp 到 cap_cap - 1），不走 socket */
+    if (c && c->capture) {
+        if (c->cap_buf && c->cap_cap > 0 && p && n > 0 &&
+            c->cap_used < c->cap_cap - 1) {
+            size_t avail = c->cap_cap - 1 - c->cap_used;
+            size_t cp = (n < avail) ? n : avail;
+            memcpy(c->cap_buf + c->cap_used, p, cp);
+            c->cap_used += cp;
+        }
+        return;
+    }
     if (!c || c->fd < 0) return;
     while (n) {
         ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -194,6 +297,13 @@ static void ctl_printf(ctl_conn_t *c, const char *fmt, ...)
     va_start(ap, fmt);
     (void)ctl_vprintf(c, fmt, ap);
     va_end(ap);
+}
+
+/* 命令提示符统一输出点：no_prompt（oam_exec_line 捕获）时不输出 nsbc> */
+static void ctl_prompt(ctl_conn_t *c)
+{
+    if (c && !c->no_prompt)
+        ctl_printf(c, "nsbc> ");
 }
 
 /* cmd_ctx_t.io_printf 适配器（cmd_registry 要求 int 返回；ctl_printf 返回 void） */
@@ -732,7 +842,9 @@ static void cmd_reload(ctl_conn_t *c)
         return;
     }
     const char *bad = NULL;
+    obs_control_admin_lock();
     int rc = cfg_reload_file(g_ctx->cfg, g_ctx->config_file, &bad);
+    obs_control_admin_unlock();
     if (rc == NSBC_OK) {
         ctl_printf(c, "OK reload success %s\n", g_ctx->config_file);
         log_audit("oam", "control-reload", "result=ok file=%s",
@@ -858,8 +970,10 @@ static void cmd_config_propose(ctl_conn_t *c, char *arg, int apply)
     }
     const char *reason = NULL;
     int changed = 0;
+    if (apply) obs_control_admin_lock();
     int rc = cfg_runtime_propose(g_ctx->cfg, key, val, apply, &reason,
                                  &changed);
+    if (apply) obs_control_admin_unlock();
     if (rc == NSBC_OK) {
         if (apply)
             ctl_printf(c, changed ? "OK set %s\n" : "OK unchanged %s\n", key);
@@ -973,7 +1087,9 @@ static void cmd_config_rollback(ctl_conn_t *c, const char *arg)
         return;
     }
     char name[128];
+    obs_control_admin_lock();
     int rc = cfg_rollback(g_ctx->cfg, id, name, sizeof(name));
+    obs_control_admin_unlock();
     if (rc == NSBC_OK) {
         ctl_printf(c, "OK rollback %s\n", name);
         log_audit("oam", "control-config-rollback", "result=ok id=%s", name);
@@ -1095,7 +1211,8 @@ static void dispatch(ctl_conn_t *c, char *line)
             ctl_printf(c, "ERR cmd failed rc=%d\n", rc);
         }
         /* rc == NSBC_OK：命令函数内已 ctl_printf 输出结果 */
-        ctl_printf(c, "nsbc> ");
+        c->exec_rc = rc;
+        ctl_prompt(c);
         return;
     }
 
@@ -1802,6 +1919,12 @@ static void dispatch(ctl_conn_t *c, char *line)
         cmd_show_cdr(c);
     } else if (strcmp(line, "hangup") == 0) {
         cmd_hangup(c, arg);
+    } else if (c->capture && (strcmp(line, "sub") == 0 ||
+                              strcmp(line, "unsub") == 0 ||
+                              strcmp(line, "sub.stat") == 0)) {
+        /* 捕获模式（oam_exec_line / 慢命令 worker）禁止注册订阅：
+         * 防 TLS 临时 ctl_conn_t 指针留在 obs_sub_hub 引发异步推送 UAF / 串客户端 */
+        ctl_printf(c, "ERR sub not supported via exec_line (use ESL event subscribe)\n");
     } else if (strcmp(line, "sub") == 0) {
         /* sub <topics> — 订阅实时推送
          * topics 逗号分隔：events / cdr / log / metrics */
@@ -1880,14 +2003,15 @@ static void dispatch(ctl_conn_t *c, char *line)
                        (unsigned long long)obs_sub_drop_count(g_sub_hub));
     } else {
         ctl_printf(c, "ERR unknown command: %s (try 'help')\n", line);
+        c->exec_rc = NSBC_NOENT;
         /* 未知命令可能是探测/暴力尝试 → fail2ban 可抓 */
         llog(LOG_WARN, "oam",
              "key=fail2ban reason=uds_unknown_cmd cmd=%s", line);
         log_audit("oam", "control-unknown-cmd", "cmd=%s", line);
     }
-    ctl_printf(c, "nsbc> ");
+    ctl_prompt(c);
     /* dispatch 末尾 flush 订阅残留帧（obs_sub_publish 里 EAGAIN 未发完的） */
-    if (g_sub_hub && c->sub_topics)
+    if (g_sub_hub && !c->capture && c->sub_topics)
         obs_sub_flush(g_sub_hub, c);
 }
 
@@ -1896,6 +2020,402 @@ static void ctl_detach_sub(ctl_conn_t *c)
 {
     if (g_sub_hub && c)
         obs_sub_detach(g_sub_hub, c);
+}
+
+/* ============================================================================
+ * 契约 2：oam_exec_line — 供 ESL worker 线程同步执行一条 OAM 命令并捕获纯文本结果
+ * （ESL 侧用 extern 声明；不在 reactor 线程调用）
+ * ==========================================================================*/
+static __thread ctl_conn_t *tls_exec_conn = NULL;  /* 每线程懒分配复用，绝不 free */
+
+int oam_exec_line(const char *line, char *out, size_t out_cap)
+{
+    if (!line || !out || out_cap == 0)
+        return NSBC_INVAL;
+    out[0] = '\0';
+
+    /* siptrace 开关在 call_commands.c 内通过 cmd_ctx_t.io_ud（=c）调 obs_sub_add，
+     * 捕获态 TLS 连接若被挂入 obs_sub_hub，后续异步推送会写到 TLS 缓冲或串到其它客户端，
+     * 故 oam_exec_line 统一禁用 siptrace 切换（抓包请走 control.sock）。 */
+    if (strcasestr(line, "siptrace")) {
+        const char *msg = "ERR siptrace toggle via exec_line disabled; use control.sock\n";
+        size_t ml = strlen(msg);
+        size_t cp = (ml < out_cap - 1) ? ml : (out_cap - 1);
+        if (cp > 0)
+            memcpy(out, msg, cp);
+        out[cp] = '\0';
+        return NSBC_INVAL;
+    }
+
+    if (!tls_exec_conn)
+        tls_exec_conn = (ctl_conn_t *)calloc(1, sizeof(*tls_exec_conn));
+    if (!tls_exec_conn) {
+        const char *msg = "ERR oom\n";
+        size_t ml = strlen(msg);
+        size_t cp = (ml < out_cap - 1) ? ml : (out_cap - 1);
+        if (cp > 0)
+            memcpy(out, msg, cp);
+        out[cp] = '\0';
+        return NSBC_NOMEM;
+    }
+
+    char *copy = strdup(line);   /* dispatch 就地切词，拷副本以免修改调用方字符串 */
+    if (!copy) {
+        const char *msg = "ERR oom\n";
+        size_t ml = strlen(msg);
+        size_t cp = (ml < out_cap - 1) ? ml : (out_cap - 1);
+        if (cp > 0)
+            memcpy(out, msg, cp);
+        out[cp] = '\0';
+        return NSBC_NOMEM;
+    }
+
+    ctl_conn_t *c = tls_exec_conn;
+    /* TLS 捕获连接从不挂 epoll / obs_sub_hub，内部无锁与需释放的堆指针，可安全清零复用 */
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    c->n = 0;
+    c->sub_topics = 0;
+    c->capture = 1;
+    c->no_prompt = 1;
+    c->cap_buf = out;
+    c->cap_cap = out_cap;
+    c->cap_used = 0;
+    c->exec_rc = NSBC_OK;
+
+    dispatch(c, copy);
+    free(copy);
+
+    size_t used = c->cap_used;
+    if (used >= out_cap)
+        used = out_cap - 1;
+    out[used] = '\0';
+    c->cap_buf = NULL;   /* 不残留指向上次调用方缓冲的指针 */
+    c->cap_cap = 0;
+    c->cap_used = 0;
+    return c->exec_rc;
+}
+
+/* 提取命令首 token（用于慢命令分类，不修改原串） */
+static void extract_cmd_name(const char *line, char *out, size_t cap)
+{
+    if (!out || cap == 0)
+        return;
+    out[0] = '\0';
+    if (!line)
+        return;
+    while (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n')
+        ++line;
+    size_t n = 0;
+    while (line[n] && line[n] != ' ' && line[n] != '\t' &&
+           line[n] != '\r' && line[n] != '\n' && n + 1 < cap) {
+        out[n] = line[n];
+        ++n;
+    }
+    out[n] = '\0';
+}
+
+/* P0-1：慢命令元数据识别（originate/.reload/mod.load/uuid_wait_for_answer 等移出 reactor） */
+static int is_slow_cmd(const char *cmd_name, const char *full_line)
+{
+    (void)full_line;   /* 预留按整行特征判定接口，核心按命令名精准分类 */
+    if (!cmd_name || !*cmd_name)
+        return 0;
+    size_t n = strlen(cmd_name);
+    if (n >= 7 && strcmp(cmd_name + n - 7, ".reload") == 0)
+        return 1;
+    if (strcmp(cmd_name, "originate") == 0 ||
+        strcmp(cmd_name, "reload") == 0 ||
+        strcmp(cmd_name, "config.reload") == 0 ||
+        strcmp(cmd_name, "config.rollback") == 0 ||
+        strcmp(cmd_name, "config.set") == 0 ||
+        strcmp(cmd_name, "mod.load") == 0 ||
+        strcmp(cmd_name, "mod.unload") == 0 ||
+        strcmp(cmd_name, "mod.reload") == 0 ||
+        strcmp(cmd_name, "uuid_wait_for_answer") == 0 ||
+        strcmp(cmd_name, "security.geoip.load") == 0 ||
+        strcmp(cmd_name, "security.geoip.load_deny") == 0 ||
+        strcmp(cmd_name, "security.geoip.load_allow") == 0 ||
+        strcmp(cmd_name, "codec_load") == 0)
+        return 1;
+    return 0;
+}
+
+/* 慢命令执行期间，把本连接后续命令压入 pend 队列（仅 reactor 线程调用，上限 32 防 OOM） */
+static void ctl_pend_push(ctl_conn_t *c, const char *line_str)
+{
+    if (!c)
+        return;
+    if (c->pend_count >= CTL_PEND_MAX) {
+        ctl_printf(c, "ERR control command queue full\r\nnsbc> ");
+        return;
+    }
+    ctl_pend_t *pn = (ctl_pend_t *)malloc(sizeof(*pn));
+    if (!pn) {
+        ctl_printf(c, "ERR oom\r\nnsbc> ");
+        return;
+    }
+    pn->line = strdup(line_str ? line_str : "");
+    if (!pn->line) {
+        free(pn);
+        ctl_printf(c, "ERR oom\r\nnsbc> ");
+        return;
+    }
+    pn->next = NULL;
+    if (c->pend_tail)
+        c->pend_tail->next = pn;
+    else
+        c->pend_head = pn;
+    c->pend_tail = pn;
+    c->pend_count++;
+}
+
+static void ctl_free_pend(ctl_conn_t *c)
+{
+    if (!c)
+        return;
+    ctl_pend_t *p = c->pend_head;
+    while (p) {
+        ctl_pend_t *nx = p->next;
+        free(p->line);
+        free(p);
+        p = nx;
+    }
+    c->pend_head = NULL;
+    c->pend_tail = NULL;
+    c->pend_count = 0;
+}
+
+/* 统一释放控制连接（仅 reactor owner 线程调用，每次连接关闭只调用一次）。
+ * fd 必须是 epoll 给的真实 fd（quit / 写失败把 c->fd 置 -1 后仍靠参数 fd 关闭 socket）；
+ * 顺序：先 reactor_del 再 close，从 g_active_conns 摘除，释放 c->buf 与 pend，free(c)。 */
+static void ctl_close_conn(int fd, ctl_conn_t *c)
+{
+    if (!c)
+        return;
+    if (g_ctx && g_ctx->re && fd >= 0)
+        reactor_del(g_ctx->re, fd);
+    ctl_detach_sub(c);
+    for (ctl_conn_t **pp = &g_active_conns; *pp; pp = &(*pp)->next) {
+        if (*pp == c) {
+            *pp = c->next;
+            break;
+        }
+    }
+    if (fd >= 0)
+        close(fd);
+    c->fd = -1;
+    free(c->buf);   /* P2-1：buf 堆分配随连接释放 */
+    c->buf = NULL;
+    ctl_free_pend(c);
+    if (g_ctl_clients > 0)
+        --g_ctl_clients;
+    free(c);
+}
+
+/* 投递慢命令任务到全局 OAM worker 队列（仅 reactor 线程调用）。
+ * 返回 0 表示成功并接管 line_copy 所有权；返回 -1 表示未入队（调用方负责 line_copy）。 */
+static int oam_enqueue_slow_job(int fd, uint64_t seq, char *line_copy)
+{
+    if (!line_copy)
+        return -1;
+    ctl_ojob_t *j = (ctl_ojob_t *)calloc(1, sizeof(*j));
+    if (!j)
+        return -1;
+    /* 投递时预分配完成节点：确保每个 slow_busy=1 的任务必定产生一次完成通知 */
+    j->done_pre = (ctl_done_t *)calloc(1, sizeof(*j->done_pre));
+    if (!j->done_pre) {
+        free(j);
+        return -1;
+    }
+    j->fd = fd;
+    j->conn_seq = seq;
+    j->line = line_copy;
+
+    pthread_mutex_lock(&g_owq_lock);
+    if (g_owq_stop || !g_ow_pool_up || g_owq_len >= CTL_OAM_QCAP) {
+        pthread_mutex_unlock(&g_owq_lock);
+        free(j->done_pre);
+        free(j);
+        return -1;
+    }
+    if (g_owq_tail)
+        g_owq_tail->next = j;
+    else
+        g_owq_head = j;
+    g_owq_tail = j;
+    g_owq_len++;
+    pthread_cond_signal(&g_owq_cv);
+    pthread_mutex_unlock(&g_owq_lock);
+    return 0;
+}
+
+/* 将一条慢命令交给 worker 执行：无论成败都接管 pline（失败释放并回 ERR server busy）。
+ * 成功返回 0 且置 c->slow_busy = 1；失败返回 -1 且 c->slow_busy 保持 0。仅 reactor 线程调用。 */
+static int ctl_submit_slow_for_conn(ctl_conn_t *c, char *pline)
+{
+    if (!pline) {
+        ctl_printf(c, "ERR oom\nnsbc> ");
+        return -1;
+    }
+    if (oam_enqueue_slow_job(c->fd, c->conn_seq, pline) != 0) {
+        free(pline);
+        ctl_printf(c, "ERR server busy\nnsbc> ");
+        return -1;
+    }
+    c->slow_busy = 1;
+    return 0;
+}
+
+/* P0-1 慢命令 worker 主循环：只拿 line 副本 + fd/conn_seq 整数，绝不解引用真实 c 指针。
+ * 结果通过 oam_exec_line 在本 worker 线程 TLS 捕获连接里生成纯文本（不带 prompt），
+ * 挂入完成链表后写 eventfd 唤醒 reactor 回写。 */
+static void *oam_worker_main(void *arg)
+{
+    (void)arg;
+    char *out_heap = (char *)malloc(CTL_SLOW_OUT_CAP);
+    char fallback_out[256];
+    char *out = out_heap ? out_heap : fallback_out;
+    size_t out_cap = out_heap ? (size_t)CTL_SLOW_OUT_CAP : sizeof(fallback_out);
+
+    for (;;) {
+        pthread_mutex_lock(&g_owq_lock);
+        while (g_owq_head == NULL && !g_owq_stop)
+            pthread_cond_wait(&g_owq_cv, &g_owq_lock);
+        if (g_owq_stop) {
+            pthread_mutex_unlock(&g_owq_lock);
+            break;
+        }
+        ctl_ojob_t *j = g_owq_head;
+        g_owq_head = j->next;
+        if (!g_owq_head)
+            g_owq_tail = NULL;
+        g_owq_len--;
+        pthread_mutex_unlock(&g_owq_lock);
+
+        /* 在 worker 本线程同步执行慢命令（不依赖 reactor 处理 g_wake_fd 才能完成） */
+        (void)oam_exec_line(j->line, out, out_cap);
+
+        /* R#13：使用投递时预分配的完成节点，任何情况下都必须挂入 g_done_head 并唤醒 eventfd，
+         * 否则连接 c->slow_busy 永远为 1。strdup 失败时改用节点内嵌 fallback 串。 */
+        ctl_done_t *done = j->done_pre;
+        j->done_pre = NULL;
+        done->fd = j->fd;
+        done->conn_seq = j->conn_seq;
+        done->text = strdup(out);
+        if (!done->text) {
+            snprintf(done->fallback, sizeof(done->fallback), "ERR out of memory\n");
+            done->text = done->fallback;
+        }
+        pthread_mutex_lock(&g_done_lock);
+        done->next = g_done_head;
+        g_done_head = done;
+        pthread_mutex_unlock(&g_done_lock);
+
+        /* EFD_NONBLOCK：eventfd 计数满时 write 返回 EAGAIN 忽略即可 */
+        int wfd = g_wake_fd;
+        if (wfd >= 0) {
+            uint64_t one = 1;
+            ssize_t wr = write(wfd, &one, sizeof(one));
+            (void)wr;
+        }
+        free(j->line);
+        free(j);
+    }
+
+    free(out_heap);
+    return NULL;
+}
+
+/* eventfd 完成唤醒回调（reactor owner 线程）：收集完成结果并按 conn_seq 找回原连接回写 */
+static void on_wake_event(int fd, uint32_t ev, void *arg)
+{
+    (void)ev;
+    (void)arg;
+    uint64_t v;
+    for (;;) {
+        ssize_t r = read(fd, &v, sizeof(v));
+        if (r == (ssize_t)sizeof(v))
+            continue;
+        if (r < 0 && errno == EINTR)
+            continue;
+        break;  /* EAGAIN = 已读空 */
+    }
+
+    pthread_mutex_lock(&g_done_lock);
+    ctl_done_t *list = g_done_head;
+    g_done_head = NULL;
+    pthread_mutex_unlock(&g_done_lock);
+
+    for (ctl_done_t *d = list; d; ) {
+        ctl_done_t *next_d = d->next;  /* 先保存 next，后续 free(d) 后不再解引用 */
+        int rfd = d->fd;
+        uint64_t seq = d->conn_seq;
+        char *text = d->text;
+        if (text == d->fallback)
+            text = NULL;           /* 内嵌应急缓冲随 d 释放，下面改用静态错误字面量输出 */
+        free(d);                       /* d 用完即释放，下面只访问已取出的局部变量 */
+
+        /* 在 reactor-only 活跃连接链表中按 fd + conn_seq 双重校验查找连接（防 fd 复用串消息） */
+        ctl_conn_t *c = NULL;
+        for (ctl_conn_t *it = g_active_conns; it; it = it->next) {
+            if (it->fd == rfd && it->conn_seq == seq) {
+                c = it;
+                break;
+            }
+        }
+        if (!c) {
+            /* 客户端已断开（c 已被 reactor 释放），直接释放结果文本即可 */
+            free(text);
+            d = next_d;
+            continue;
+        }
+
+        /* 回写纯文本结果并补 nsbc> 提示符 */
+        if (c->fd >= 0) {
+            const char *out_txt = text ? text : "ERR out of memory\n";
+            size_t tl = strlen(out_txt);
+            if (tl > 0)
+                ctl_write(c, out_txt, tl);
+            ctl_prompt(c);
+        }
+        free(text);
+
+        if (c->fd < 0) {  /* 写失败（peer closed）已置 c->fd=-1：立即关闭释放并不再访问 c */
+            ctl_close_conn(rfd, c);
+            d = next_d;
+            continue;
+        }
+
+        /* 串行消费本连接 pend 队列中的后续命令，保持严格 FIFO */
+        c->slow_busy = 0;
+        while (c->pend_head && !c->slow_busy) {
+            ctl_pend_t *pn = c->pend_head;
+            c->pend_head = pn->next;
+            if (!c->pend_head)
+                c->pend_tail = NULL;
+            c->pend_count--;
+
+            char *pline = pn->line;
+            free(pn);
+
+            char cname[64];
+            extract_cmd_name(pline, cname, sizeof(cname));
+            if (is_slow_cmd(cname, pline)) {
+                /* ctl_submit_slow_for_conn 无论成败都接管并释放 pline；
+                 * 入队成功 slow_busy=1 循环退出，入队失败继续尝试后续排队命令 */
+                (void)ctl_submit_slow_for_conn(c, pline);
+            } else {
+                dispatch(c, pline);
+                free(pline);
+                if (c->fd < 0) {  /* 排队快命令里执行了 quit 或写失败：立即关闭并 break */
+                    ctl_close_conn(rfd, c);
+                    break;
+                }
+            }
+        }
+        d = next_d;
+    }
 }
 
 /* ★ obs 连接 trace 开关：默认关闭（NSBC_OBS_TRACE=1 打开）。
@@ -1929,14 +2449,10 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
     }
     if (ev & (EPOLLHUP | EPOLLERR)) {
         OBS_TRC("[obs] HUP path fd=%d c=%p\n", fd, (void*)c);
-        ctl_detach_sub(c);
         OBS_TRC("[obs] HUP calling reactor_del(%p, %d)\n", (void*)g_ctx->re, fd);
-        int rc = reactor_del(g_ctx->re, fd);
-        OBS_TRC("[obs] HUP reactor_del returned rc=%d\n", rc);
-        close(fd);
-        OBS_TRC("[obs] HUP free(c=%p)\n", (void*)c);
-        free(c);
-        OBS_TRC("[obs] HUP return\n");
+        /* 统一释放：reactor_del + detach sub + 摘 g_active_conns + close(fd) + free(buf/pool/c) */
+        ctl_close_conn(fd, c);
+        OBS_TRC("[obs] HUP close done\n");
         return;
     }
 
@@ -1956,18 +2472,39 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
     }
 
     for (;;) {
-        ssize_t n = recv(fd, c->buf + c->n, sizeof(c->buf) - c->n, 0);
+        /* P2-1：接收缓冲按需翻倍增长（8KB → 256KB 上限），保持满且无 '\n' 时原超长丢弃语义。
+         * 注意内层已消费所有含 '\n' 的完整行，走到外层 c->n == c->cap 时剩余必为半行。 */
+        if (c->n == c->cap) {
+            if (c->cap < CTL_BUF_MAX) {
+                size_t new_cap = c->cap * 2;
+                if (new_cap > CTL_BUF_MAX) new_cap = CTL_BUF_MAX;
+                char *tmp = (char *)realloc(c->buf, new_cap);
+                if (!tmp) {
+                    /* realloc 失败：原 c->buf 仍有效，回 ERR 后统一关闭释放 */
+                    ctl_printf(c, "ERR oom\r\nnsbc> ");
+                    llog(LOG_WARN, "oam",
+                         "ctl fd=%d realloc (%zu -> %zu) failed — close conn",
+                         fd, c->cap, new_cap);
+                    ctl_close_conn(fd, c);
+                    return;
+                }
+                c->buf = tmp;
+                c->cap = new_cap;
+            } else {
+                ctl_printf(c, "ERR oversized command frame (max %zu bytes)\n",
+                           (size_t)c->cap);
+                c->n = 0;
+                llog(LOG_WARN, "oam",
+                     "ctl fd=%d recv buf full (%zu) no \\n — command discarded",
+                     fd, (size_t)c->cap);
+            }
+        }
+        ssize_t n = recv(fd, c->buf + c->n, c->cap - c->n, 0);
         if (n <= 0) {
             if (n == 0) {
                 OBS_TRC("[obs] EOF path fd=%d c=%p\n", fd, (void*)c);
                 llog(LOG_NOTICE, "oam", "control client fd=%d closed (EOF)", fd);
-                ctl_detach_sub(c);
-                OBS_TRC("[obs] EOF calling reactor_del(%p, %d)\n", (void*)g_ctx->re, fd);
-                int rc = reactor_del(g_ctx->re, fd);
-                OBS_TRC("[obs] EOF reactor_del returned rc=%d\n", rc);
-                close(fd);
-                OBS_TRC("[obs] EOF free(c=%p)\n", (void*)c);
-                free(c);
+                ctl_close_conn(fd, c);
             } else {
                 OBS_TRC("[obs] recv EAGAIN n=%zd fd=%d\n", n, fd);
             }
@@ -1975,35 +2512,38 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
             return;
         }
         c->n += (size_t)n;
-        /* 逐行分发 */
+        /* 逐行分发（c->buf 消费长度与快慢路径一致：慢命令拷贝副本入队后原位 memmove） */
         for (;;) {
             char *lf = memchr(c->buf, '\n', c->n);
             if (!lf) {
-                if (c->n == sizeof(c->buf)) {
-                    ctl_printf(c, "ERR oversized command frame (max %zu bytes)\n",
-                               sizeof(c->buf));
-                    c->n = 0;
-                    llog(LOG_WARN, "oam",
-                         "ctl fd=%d recv buf full (%zu) no \\n — command discarded",
-                         fd, sizeof(c->buf));
-                }
                 OBS_TRC("[obs] break (no \\n)\n");
                 break;
             }
             size_t llen = (size_t)(lf - c->buf) + 1;
             *lf = '\0';
-            OBS_TRC("[obs] dispatch cmd=%s fd=%d c=%p\n", c->buf, fd, (void*)c);
-            dispatch(c, c->buf);
-            OBS_TRC("[obs] dispatch returned c->fd=%d (epoll fd=%d)\n", c->fd, fd);
-            if (c->fd < 0) { /* quit：就地释放 */
+            /* P0-1：本连接已有慢命令在 worker 执行时，后续命令（无论快慢）统一入本连接
+             * pend 队列，保证同一客户端的命令执行与回复严格 FIFO。 */
+            if (c->slow_busy) {
+                ctl_pend_push(c, c->buf);
+                memmove(c->buf, c->buf + llen, c->n - llen);
+                c->n -= llen;
+                continue;
+            }
+            char cname[64];
+            extract_cmd_name(c->buf, cname, sizeof(cname));
+            if (is_slow_cmd(cname, c->buf)) {
+                /* 慢命令投递 OAM worker 池异步执行，reactor 立即返回继续非阻塞收发；
+                 * 入队后慢命令用字符串副本，此处原位 memmove 消费 c->buf 即可。 */
+                (void)ctl_submit_slow_for_conn(c, strdup(c->buf));
+            } else {
+                /* 快命令保持原有 reactor 内联执行行为不变 */
+                OBS_TRC("[obs] dispatch cmd=%s fd=%d c=%p\n", c->buf, fd, (void*)c);
+                dispatch(c, c->buf);
+                OBS_TRC("[obs] dispatch returned c->fd=%d (epoll fd=%d)\n", c->fd, fd);
+            }
+            if (c->fd < 0) { /* quit / 写失败：就地释放（统一用参数真 fd） */
                 OBS_TRC("[obs] QUIT path fd=%d c=%p\n", fd, (void*)c);
-                ctl_detach_sub(c);
-                OBS_TRC("[obs] QUIT calling reactor_del(%p, %d)\n", (void*)g_ctx->re, fd);
-                int rc = reactor_del(g_ctx->re, fd);
-                OBS_TRC("[obs] QUIT reactor_del returned rc=%d\n", rc);
-                close(fd);
-                OBS_TRC("[obs] QUIT free(c=%p)\n", (void*)c);
-                free(c);
+                ctl_close_conn(fd, c);
                 OBS_TRC("[obs] QUIT return\n");
                 return;
             }
@@ -2038,7 +2578,9 @@ static int cmd_mod_load(cmd_ctx_t *c, int argc, char **argv, void *ud)
         c->io_printf(c->io_ud, "ERR modmgr not initialized\n");
         return NSBC_ERR;
     }
+    obs_control_admin_lock();
     int rc = modmgr_load_by_name(mm, argv[1], g_ctx);
+    obs_control_admin_unlock();
     if (rc == NSBC_OK) {
         c->io_printf(c->io_ud, "OK mod.load '%s' success\n", argv[1]);
         log_audit("oam", "control-mod-load",
@@ -2066,7 +2608,9 @@ static int cmd_mod_unload(cmd_ctx_t *c, int argc, char **argv, void *ud)
         c->io_printf(c->io_ud, "ERR modmgr not initialized\n");
         return NSBC_ERR;
     }
+    obs_control_admin_lock();
     int rc = modmgr_unload(mm, argv[1], g_ctx);
+    obs_control_admin_unlock();
     if (rc == NSBC_OK) {
         c->io_printf(c->io_ud, "OK mod.unload '%s' success\n", argv[1]);
         log_audit("oam", "control-mod-unload",
@@ -2094,7 +2638,9 @@ static int cmd_mod_reload(cmd_ctx_t *c, int argc, char **argv, void *ud)
         c->io_printf(c->io_ud, "ERR modmgr not initialized\n");
         return NSBC_ERR;
     }
+    obs_control_admin_lock();
     int rc = modmgr_reload(mm, argv[1], g_ctx);
+    obs_control_admin_unlock();
     if (rc == NSBC_OK) {
         c->io_printf(c->io_ud, "OK mod.reload '%s' success\n", argv[1]);
         log_audit("oam", "control-mod-reload",
@@ -2137,27 +2683,158 @@ static void on_accept_event(int fd, uint32_t ev, void *arg)
         int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0)
             return;
+        /* P2-1：控制连接并发上限 32（只在 reactor owner 线程访问 g_ctl_clients） */
+        if (g_ctl_clients >= CTL_MAX_CLIENTS) {
+            static const char msg[] = "ERR too many control connections\n";
+            ssize_t sw = send(cfd, msg, sizeof(msg) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+            (void)sw;
+            close(cfd);
+            llog(LOG_WARN, "oam",
+                 "control clients limit %d reached, reject fd=%d",
+                 CTL_MAX_CLIENTS, cfd);
+            continue;
+        }
         ctl_conn_t *c = calloc(1, sizeof(*c));
         if (!c) {
             close(cfd);
             return;
         }
+        /* P2-1：接收缓冲初始 8KB，malloc 失败干净回滚（尚未计入连接数） */
+        c->buf = (char *)malloc(CTL_INIT_BUF_CAP);
+        if (!c->buf) {
+            free(c);
+            close(cfd);
+            return;
+        }
         c->fd = cfd;
+        c->cap = CTL_INIT_BUF_CAP;
+        c->n = 0;
         /* ★ 只用 EPOLLIN——UDS 连接永久可写，EPOLLOUT 会让 reactor 空转。
          * 需要监听可写时由 obs_control_sub_send 的 EAGAIN/partial 路径
          * reactor_mod 动态加上，flush 到环空后由 EPOLLOUT 回调再减掉。 */
         if (reactor_add(g_ctx->re, cfd, EPOLLIN, on_conn_event, c) !=
             NSBC_OK) {
             close(cfd);
+            free(c->buf);
             free(c);
             return;
         }
+        /* 接入 g_active_conns 并分配单调 conn_seq（计数与 ctl_close_conn 严格配对） */
+        c->conn_seq = ++g_conn_seq;
+        if (c->conn_seq == 0)
+            c->conn_seq = ++g_conn_seq;  /* 防 uint64 回绕到 0 */
+        c->next = g_active_conns;
+        g_active_conns = c;
+        ++g_ctl_clients;
         /* 注册到订阅 hub（attach 不占 topic 位图；sub 命令才加 topic） */
         if (g_sub_hub)
             obs_sub_attach(g_sub_hub, c);
         log_audit("oam", "control-connect", "control client connected");
         ctl_printf(c, "NSBC %s control interface (try 'help')\nnsbc> ",
                    NSBC_VERSION);
+    }
+}
+
+/* 启动 P0-1 慢命令 worker 池 + eventfd 完成唤醒（在 obs_control_start 内与 listener 同上下文调用） */
+static int oam_slow_pool_start(nsbc_ctx_t *ctx)
+{
+    pthread_mutex_lock(&g_owq_lock);
+    g_owq_stop = 0;
+    g_owq_head = NULL;
+    g_owq_tail = NULL;
+    g_owq_len = 0;
+    pthread_mutex_unlock(&g_owq_lock);
+
+    g_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (g_wake_fd < 0) {
+        llog(LOG_WARN, "oam", "control slow pool eventfd failed errno=%d", errno);
+        return NSBC_ERR;
+    }
+    if (reactor_add(ctx->re, g_wake_fd, EPOLLIN, on_wake_event, NULL) != NSBC_OK) {
+        llog(LOG_WARN, "oam", "control slow pool reactor_add wake_fd failed");
+        close(g_wake_fd);
+        g_wake_fd = -1;
+        return NSBC_ERR;
+    }
+
+    g_ow_pool_up = 0;
+    for (int i = 0; i < CTL_OAM_WORKERS; ++i) {
+        g_ow_started[i] = 0;
+        int rc = pthread_create(&g_ow_threads[i], NULL, oam_worker_main, NULL);
+        if (rc != 0) {
+            llog(LOG_WARN, "oam",
+                 "control slow pool pthread_create[%d] failed rc=%d", i, rc);
+            /* 停止并 join 已创建的 worker 线程后回滚 eventfd */
+            pthread_mutex_lock(&g_owq_lock);
+            g_owq_stop = 1;
+            pthread_cond_broadcast(&g_owq_cv);
+            pthread_mutex_unlock(&g_owq_lock);
+            for (int j = 0; j < i; ++j) {
+                if (g_ow_started[j]) {
+                    pthread_join(g_ow_threads[j], NULL);
+                    g_ow_started[j] = 0;
+                }
+            }
+            reactor_del(ctx->re, g_wake_fd);
+            close(g_wake_fd);
+            g_wake_fd = -1;
+            return NSBC_ERR;
+        }
+        g_ow_started[i] = 1;
+    }
+    g_ow_pool_up = 1;
+    return NSBC_OK;
+}
+
+/* 停止慢命令 worker 池：先置 stop 唤醒并 join 所有 worker，再清理残留队列/完成节点，
+ * 最后才 reactor_del 并 close g_wake_fd（防 worker 退出前写已 close 的 eventfd）。 */
+static void oam_slow_pool_stop(nsbc_ctx_t *ctx)
+{
+    g_ow_pool_up = 0;
+    pthread_mutex_lock(&g_owq_lock);
+    g_owq_stop = 1;
+    pthread_cond_broadcast(&g_owq_cv);
+    pthread_mutex_unlock(&g_owq_lock);
+
+    for (int i = 0; i < CTL_OAM_WORKERS; ++i) {
+        if (g_ow_started[i]) {
+            pthread_join(g_ow_threads[i], NULL);
+            g_ow_started[i] = 0;
+        }
+    }
+
+    /* worker 已全部退出，可安全释放未执行队列节点与未完成结果节点 */
+    pthread_mutex_lock(&g_owq_lock);
+    ctl_ojob_t *j = g_owq_head;
+    while (j) {
+        ctl_ojob_t *jn = j->next;
+        free(j->done_pre);
+        free(j->line);
+        free(j);
+        j = jn;
+    }
+    g_owq_head = NULL;
+    g_owq_tail = NULL;
+    g_owq_len = 0;
+    pthread_mutex_unlock(&g_owq_lock);
+
+    pthread_mutex_lock(&g_done_lock);
+    ctl_done_t *d = g_done_head;
+    while (d) {
+        ctl_done_t *dn = d->next;
+        if (d->text != d->fallback)
+            free(d->text);
+        free(d);
+        d = dn;
+    }
+    g_done_head = NULL;
+    pthread_mutex_unlock(&g_done_lock);
+
+    if (g_wake_fd >= 0) {
+        if (ctx && ctx->re)
+            reactor_del(ctx->re, g_wake_fd);
+        close(g_wake_fd);
+        g_wake_fd = -1;
     }
 }
 
@@ -2179,7 +2856,14 @@ int obs_control_start(nsbc_ctx_t *ctx)
     un.sun_family = AF_UNIX;
     snprintf(un.sun_path, sizeof(un.sun_path), "%s", path);
     unlink(path); /* 上一进程残留（启动单实例由 systemd 保证） */
-    mkdir_p(path); /* 确保 /var/run/nsbc/ 等父目录存在 */
+    /* mkdir_p 为真正 mkdir -p：传 socket 文件的父目录而非文件路径 */
+    char dir_path[108];
+    snprintf(dir_path, sizeof(dir_path), "%s", path);
+    char *dir_slash = strrchr(dir_path, '/');
+    if (dir_slash && dir_slash != dir_path) {
+        *dir_slash = '\0';
+        mkdir_p(dir_path);
+    }
     if (bind(fd, (struct sockaddr *)&un, sizeof(un)) != 0) {
         llog(LOG_WARN, "oam", "control bind %s failed errno=%d (%s)",
              path, errno, strerror(errno));
@@ -2211,6 +2895,25 @@ int obs_control_start(nsbc_ctx_t *ctx)
     if (obs_sub_global_init(obs_control_sub_send) == NSBC_OK)
         g_sub_hub = obs_sub_global();
 
+    /* P0-1：启动慢命令固定 worker 池与 eventfd 唤醒（在 ctx->re 上注册 g_wake_fd） */
+    if (oam_slow_pool_start(ctx) != NSBC_OK) {
+        llog(LOG_WARN, "oam", "control slow worker pool start failed — rollback listener");
+        if (g_lfd >= 0) {
+            reactor_del(ctx->re, g_lfd);
+            close(g_lfd);
+            g_lfd = -1;
+        }
+        if (g_path[0]) {
+            unlink(g_path);
+            g_path[0] = '\0';
+        }
+        if (g_sub_hub) {
+            obs_sub_global_destroy();
+            g_sub_hub = NULL;
+        }
+        return NSBC_ERR;
+    }
+
     llog(LOG_NOTICE, "oam", "control socket on %s (registered %d commands)",
          path, cmd_count(g_cmd_reg));
     return NSBC_OK;
@@ -2219,11 +2922,6 @@ int obs_control_start(nsbc_ctx_t *ctx)
 void obs_control_stop(nsbc_ctx_t *ctx)
 {
     (void)ctx;
-    if (g_sub_hub) {
-        /* 所有订阅者随 control 停止一起注销 */
-        obs_sub_global_destroy();
-        g_sub_hub = NULL;
-    }
     if (g_lfd >= 0) {
         reactor_del(g_ctx->re, g_lfd);
         close(g_lfd);
@@ -2232,6 +2930,23 @@ void obs_control_stop(nsbc_ctx_t *ctx)
     if (g_path[0]) {
         unlink(g_path);
         g_path[0] = '\0';
+    }
+
+    /* 先关闭所有活跃控制连接（仅 reactor owner 线程调用，每连接只关一次）：
+     * reactor_del、摘除 sub、摘除 g_active_conns、close、free(c->buf)、free(pend)、free(c) */
+    while (g_active_conns) {
+        ctl_conn_t *c = g_active_conns;
+        ctl_close_conn(c->fd, c);
+    }
+    g_ctl_clients = 0;
+
+    /* 停 worker 池并 join 完毕后才 close g_wake_fd，防止 worker 退出前写已关闭 fd */
+    oam_slow_pool_stop(ctx);
+
+    if (g_sub_hub) {
+        /* 所有订阅者随 control 停止一起注销 */
+        obs_sub_global_destroy();
+        g_sub_hub = NULL;
     }
     if (g_cmd_reg) {
         cmd_reg_destroy(g_cmd_reg);

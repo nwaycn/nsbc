@@ -65,17 +65,42 @@ void repl_set_accept_any_seq(ha_repl_t *r, int v)
     r->accept_any_seq = v;
 }
 
+void repl_set_active(ha_repl_t *r, int active)
+{
+    if (r == NULL) return;
+    int na = active ? 1 : 0;
+    pthread_mutex_lock(&r->lock);
+    int changed = (__atomic_load_n(&r->active, __ATOMIC_RELAXED) != na);
+    __atomic_store_n(&r->active, na, __ATOMIC_RELEASE);
+    if (changed) {
+        r->accept_any_seq = 0;
+        if (na) {
+            /* STANDBY→ACTIVE：序号空间接续本端已应用的复制水位，
+             * 防止新主从 1 开始发导致对端按 seq <= applied_seq 幂等吞掉全部新数据 */
+            if (r->pub_seq < r->applied_seq)
+                r->pub_seq = r->applied_seq;
+            r->ack_seq = r->pub_seq;
+            r->ring_used = 0;
+        }
+    }
+    pthread_mutex_unlock(&r->lock);
+}
+
 int64_t repl_publish(ha_repl_t *r, repl_type_t type, uint16_t ver,
                      const void *payload, uint16_t len)
 {
     repl_rec_t *rec;
-    if (r == NULL || !r->active || type < 0 || type >= REPL_TYPE_MAX)
+    if (r == NULL || type < 0 || type >= REPL_TYPE_MAX)
         return NSBC_INVAL;
     if (len > REPL_PAYLOAD_MAX || (len > 0 && payload == NULL))
         return NSBC_INVAL;
     /* 多生产者互斥：seq 分配、slot 写入、发送入队必须在同一临界区，
      * 否则两个线程会拿到不同 seq 却写到同一 slot */
     pthread_mutex_lock(&r->lock);
+    if (!__atomic_load_n(&r->active, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&r->lock);
+        return NSBC_INVAL; /* STANDBY 不发布 */
+    }
     if (r->ring_used >= REPL_RING_CAP) {
         pthread_mutex_unlock(&r->lock);
         return NSBC_NOSPC; /* 备端落后：转全量/告警（见头注释） */
@@ -108,26 +133,32 @@ int64_t repl_publish(ha_repl_t *r, repl_type_t type, uint16_t ver,
 int repl_ingest(ha_repl_t *r, const repl_rec_t *rec)
 {
     uint64_t expect;
-    if (r == NULL || rec == NULL || r->active)
-        return NSBC_INVAL; /* 主端不 ingest（防环回） */
+    uint64_t applied;
+    if (r == NULL || rec == NULL ||
+        __atomic_load_n(&r->active, __ATOMIC_ACQUIRE))
+        return NSBC_INVAL; /* 主端不 ingest（防环回/防双 ACTIVE 写冲突） */
     if (rec->type < 0 || rec->type >= REPL_TYPE_MAX ||
         rec->len > REPL_PAYLOAD_MAX)
         return NSBC_PROTO;
-    if (rec->seq <= r->applied_seq)
+    applied = __atomic_load_n(&r->applied_seq, __ATOMIC_ACQUIRE);
+    if (rec->seq <= applied)
         return NSBC_OK; /* 重复/重传已应用：幂等丢弃 */
-    expect = r->applied_seq + 1;
+    expect = applied + 1;
     if (rec->seq > expect && !r->accept_any_seq) {
-        ++r->gaps;
+        __sync_add_and_fetch(&r->gaps, 1);
         if (r->ops.on_gap != NULL)
             (void)r->ops.on_gap(r->ops.ud, expect, rec->seq);
         return NSBC_AGAIN; /* 等重传：调用方保留报文（粗骨架不缓存） */
     }
+    /* 应用前复查角色：若在 apply 前刚切为 ACTIVE 则拒绝 */
+    if (__atomic_load_n(&r->active, __ATOMIC_ACQUIRE))
+        return NSBC_INVAL;
     if (r->ops.apply != NULL) {
         int rc = r->ops.apply(r->ops.ud, rec);
         if (rc != NSBC_OK)
             return rc;
     }
-    r->applied_seq = rec->seq;
+    __atomic_store_n(&r->applied_seq, rec->seq, __ATOMIC_RELEASE);
     return NSBC_OK;
 }
 
@@ -160,28 +191,28 @@ void repl_resync_done(ha_repl_t *r, uint64_t snapshot_seq)
 {
     if (r == NULL)
         return;
-    r->applied_seq = snapshot_seq;
-    r->gaps = 0;
+    __atomic_store_n(&r->applied_seq, snapshot_seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->gaps, 0, __ATOMIC_RELEASE);
 }
 
 uint64_t repl_published_seq(ha_repl_t *r)
 {
-    return r == NULL ? 0 : r->pub_seq;
+    return r == NULL ? 0 : __atomic_load_n(&r->pub_seq, __ATOMIC_RELAXED);
 }
 
 uint64_t repl_applied_seq(ha_repl_t *r)
 {
-    return r == NULL ? 0 : r->applied_seq;
+    return r == NULL ? 0 : __atomic_load_n(&r->applied_seq, __ATOMIC_RELAXED);
 }
 
 uint64_t repl_ack_seq(ha_repl_t *r)
 {
-    return r == NULL ? 0 : r->ack_seq;
+    return r == NULL ? 0 : __atomic_load_n(&r->ack_seq, __ATOMIC_RELAXED);
 }
 
 uint64_t repl_gap_count(ha_repl_t *r)
 {
-    return r == NULL ? 0 : r->gaps;
+    return r == NULL ? 0 : __atomic_load_n(&r->gaps, __ATOMIC_RELAXED);
 }
 
 const repl_rec_t *repl_at(ha_repl_t *r, uint64_t seq)

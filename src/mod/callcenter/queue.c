@@ -40,7 +40,29 @@ typedef struct {
     uint64_t    m_last_end_ms[CQ_MEMB_MAX];
     uint32_t    m_answered[CQ_MEMB_MAX];
     uint32_t    rr_cursor;
+    uint64_t    m_last_rej_ms[CQ_MEMB_MAX]; /* 成员最近拒接/派发失败时刻（冷却防轰炸） */
 } cq_slot_t;
+
+/* 拒接/未接回队冷却窗口：冷却期内不再选中刚拒接的分机，避免 1s 级 INVITE/486 轰炸 */
+#define CQ_REJECT_COOLDOWN_MS 20000ULL
+
+/* ticker 回调异步执行环：disp_cb/ovf_cb 内部走 reactor_call 等 SIP 反应堆，
+ * 绝不能在全局 time wheel(ticker) 上同步执行；这里只投递到后台工作线程。 */
+#define CQ_WJOB_CAP 8192u
+
+typedef enum {
+    CQ_WJOB_DISP = 1,
+    CQ_WJOB_OVF  = 2
+} cq_wjob_type_t;
+
+typedef struct {
+    int   type;
+    void *call_key;
+    char  callid[CQ_CALLID_MAX];
+    char  tenant[CQ_TENANT_MAX];
+    char  name[CQ_NAME_MAX];
+    char  ext[AGENT_EXT_MAX];
+} cq_wjob_t;
 
 /* ------------------------------------------------------------------
  * 哈希工具（开放寻址，字符串键 = tenant + ':' + ext）
@@ -127,7 +149,18 @@ struct cc_mgr {
     /* 3.3：max_wait 超时回调（组合根回 480 / 溢出路由） */
     cq_overflow_cb ovf_cb;
     void          *ovf_ud;
+    /* 后台派发/溢出回调工作线程（非阻塞投递，保证 ticker 零阻塞） */
+    cq_wjob_t      *wjobs;
+    unsigned        wq_head;
+    unsigned        wq_tail;
+    int             wq_run;
+    int             wq_started;
+    pthread_mutex_t wq_mu;
+    pthread_cond_t  wq_cv;
+    pthread_t       wq_thr;
 };
+
+static void *cq_wjob_worker(void *arg);
 
 int cq_create(agent_pool_t *pool, cc_mgr_t **out)
 {
@@ -138,17 +171,43 @@ int cq_create(agent_pool_t *pool, cc_mgr_t **out)
         return NSBC_NOMEM;
     (*out)->pool = pool;
     pthread_mutex_init(&(*out)->cq_lock, NULL);  /* P1 */
+    pthread_mutex_init(&(*out)->wq_mu, NULL);
+    pthread_cond_init(&(*out)->wq_cv, NULL);
     for (int i = 0; i < CQ_CALL_SHARDS; ++i)
         pthread_rwlock_init(&(*out)->call_tab[i].lk, NULL);
     for (int i = 0; i < CQ_EXT_SHARDS; ++i)
         pthread_rwlock_init(&(*out)->ext_tab[i].lk, NULL);
+
+    (*out)->wjobs = (cq_wjob_t *)calloc(CQ_WJOB_CAP, sizeof(cq_wjob_t));
+    if ((*out)->wjobs != NULL) {
+        (*out)->wq_run = 1;
+        if (pthread_create(&(*out)->wq_thr, NULL, cq_wjob_worker, *out) == 0)
+            (*out)->wq_started = 1;
+        else
+            (*out)->wq_run = 0;
+    }
+    if (!(*out)->wq_started)
+        llog(LOG_WARN, "cc", "queue cb worker unavailable, tick falls back to inline cb");
     return NSBC_OK;
 }
 
 void cq_destroy(cc_mgr_t *m)
 {
+    int started;
     if (m == NULL)
         return;
+    pthread_mutex_lock(&m->wq_mu);
+    m->wq_run = 0;
+    started = m->wq_started;
+    pthread_cond_signal(&m->wq_cv);
+    pthread_mutex_unlock(&m->wq_mu);
+    if (started)
+        pthread_join(m->wq_thr, NULL);
+    free(m->wjobs);
+    m->wjobs = NULL;
+    pthread_cond_destroy(&m->wq_cv);
+    pthread_mutex_destroy(&m->wq_mu);
+
     for (int i = 0; i < CQ_CALL_SHARDS; ++i)
         pthread_rwlock_destroy(&m->call_tab[i].lk);
     for (int i = 0; i < CQ_EXT_SHARDS; ++i)
@@ -553,7 +612,7 @@ static cq_ext_ent_t *ext_get_locked(cq_ext_shard_t *sh, const char *tenant,
     return NULL;
 }
 
-/* 分机忙线 +1 / -1（内部，调用方不得持 ext 锁） */
+/* 分机忙线 +1 / -1（内部，调用方不得持 ext 锁；可由持 cs->lk 路径按 cs→ext 锁序调用） */
 static void ext_busy_add(cc_mgr_t *m, const char *tenant, const char *ext, int delta)
 {
     cq_ext_shard_t *sh;
@@ -564,8 +623,19 @@ static void ext_busy_add(cc_mgr_t *m, const char *tenant, const char *ext, int d
     pthread_rwlock_wrlock(&sh->lk);
     e = ext_get_locked(sh, tenant, ext, delta > 0, NULL);
     if (e != NULL) {
-        e->busy += delta;
-        if (e->busy < 0) e->busy = 0;
+        if (delta > 0) {
+            __atomic_add_fetch(&e->busy, delta, __ATOMIC_SEQ_CST);
+        } else if (delta < 0) {
+            /* CAS 防减成负数（下溢归零保护） */
+            int cur = __atomic_load_n(&e->busy, __ATOMIC_SEQ_CST);
+            int dec = -delta;
+            while (cur > 0) {
+                int next = (cur > dec) ? (cur - dec) : 0;
+                if (__atomic_compare_exchange_n(&e->busy, &cur, next, 1,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                    break;
+            }
+        }
         e->since_ms = nsbc_now_ms();
     }
     pthread_rwlock_unlock(&sh->lk);
@@ -618,15 +688,15 @@ static int call_upsert(cc_mgr_t *m, void *call_key, const char *tenant,
             snprintf(e->name, sizeof(e->name), "%s", name);
         need_inc = 1;
     }
-    pthread_rwlock_unlock(&cs->lk);
-
-    /* 锁已释放，再动 ext 分片：避免持 call 锁跨分片等待 */
+    /* 全局锁序为 cs->lk → ext lk（见 queue.h）：在同一临界区内完成 call/ext 两侧占用转移，
+     * 消除“先放 call 锁再改 busy”窗口内被 cq_ext_release_call 抢先删项导致的 busy 漏减/残留。 */
     if (need_inc) {
         if (old_ext[0] != '\0')
             ext_busy_add(m, old_tn, old_ext, -1);
         if (do_inc)
             ext_busy_add(m, tn, ext, +1);
     }
+    pthread_rwlock_unlock(&cs->lk);
     return NSBC_OK;
 }
 
@@ -646,7 +716,7 @@ static int ext_try_claim(cc_mgr_t *m, const char *tenant, const char *ext)
         pthread_rwlock_unlock(&sh->lk);
         return 0;
     }
-    e->busy = 1;
+    __atomic_store_n(&e->busy, 1, __ATOMIC_SEQ_CST);
     e->since_ms = nsbc_now_ms();
     pthread_rwlock_unlock(&sh->lk);
     return 1;
@@ -704,11 +774,11 @@ void cq_ext_release_call(cc_mgr_t *m, void *call_key)
         snprintf(ext[k], sizeof(ext[k]), "%s", e->ext[k]);
     }
     call_remove_locked(cs, e);
-    pthread_rwlock_unlock(&cs->lk);
     for (k = 0; k < 2; ++k) {
         if (ext[k][0] != '\0')
             ext_busy_add(m, tn[k], ext[k], -1);
     }
+    pthread_rwlock_unlock(&cs->lk);
 }
 
 int cq_ext_pause(cc_mgr_t *m, const char *tenant, const char *ext, int reason)
@@ -765,7 +835,7 @@ int cq_ext_is_free(cc_mgr_t *m, const char *tenant, const char *ext)
     sh = ext_shard_of(m, tenant, ext);
     pthread_rwlock_rdlock(&sh->lk);
     e = ext_get_locked(sh, tenant, ext, 0, NULL);
-    free_ = (e == NULL) || (e->busy == 0 && !e->paused);
+    free_ = (e == NULL) || (__atomic_load_n(&e->busy, __ATOMIC_SEQ_CST) == 0 && !e->paused);
     pthread_rwlock_unlock(&sh->lk);
     return free_;
 }
@@ -784,7 +854,7 @@ int cq_ext_get(cc_mgr_t *m, const char *tenant, const char *ext,
         pthread_rwlock_unlock(&sh->lk);
         return NSBC_NOENT;
     }
-    out->busy = e->busy;
+    out->busy = __atomic_load_n(&e->busy, __ATOMIC_SEQ_CST);
     out->paused = e->paused;
     out->pause_reason = e->pause_reason;
     out->since_ms = e->since_ms;
@@ -813,7 +883,8 @@ int cq_ext_list_json(cc_mgr_t *m, const char *tenant, char *out, size_t cap)
             n = snprintf(out + pos, cap - pos,
                          "%s{\"tenant\":\"%s\",\"ext\":\"%s\",\"busy\":%d,"
                          "\"paused\":%d,\"reason\":%d,\"since_ms\":%llu}",
-                         first ? "" : ",", e->tenant, e->ext, e->busy,
+                         first ? "" : ",", e->tenant, e->ext,
+                         __atomic_load_n(&e->busy, __ATOMIC_SEQ_CST),
                          e->paused, e->pause_reason,
                          (unsigned long long)e->since_ms);
             if (n < 0 || (size_t)n >= cap - pos) {
@@ -855,8 +926,10 @@ int cq_pick_member(cc_mgr_t *m, const char *tenant, const char *name,
     cq_slot_t *s;
     char exts[CQ_MEMB_MAX][AGENT_EXT_MAX];
     uint64_t last_end[CQ_MEMB_MAX];
+    uint64_t last_rej[CQ_MEMB_MAX];
     uint32_t answered[CQ_MEMB_MAX];
     char qtenant[CQ_TENANT_MAX];
+    char req_skill[AGENT_SKILL_LEN];
     cq_strategy_t strat = CQ_STRATEGY_RING_ALL;
     int nm = 0, i, n = 0, k, start = 0;
     int cand[CQ_MEMB_MAX];
@@ -876,25 +949,39 @@ int cq_pick_member(cc_mgr_t *m, const char *tenant, const char *name,
     if (nm > CQ_MEMB_MAX) nm = CQ_MEMB_MAX;
     strat = s->q.strategy;
     snprintf(qtenant, sizeof(qtenant), "%s", s->q.tenant);
+    snprintf(req_skill, sizeof(req_skill), "%s", s->q.require_skill);
     for (i = 0; i < nm; ++i) {
         snprintf(exts[i], sizeof(exts[i]), "%s", s->q.members[i]);
         last_end[i] = s->m_last_end_ms[i];
         answered[i] = s->m_answered[i];
+        last_rej[i] = s->m_last_rej_ms[i];
     }
     pthread_mutex_unlock(&m->cq_lock);
 
-    /* 阶段 2：过滤（注册/在线回调 + 忙线/置忙）——无队列锁 */
+    /* 阶段 2：过滤（拒接冷却 + 注册/在线回调 + 忙线/置忙 + 技能）——无队列锁。
+     * 冷却期内已拒接成员不进入候选，确保 RING_ALL/RR 轮转到其它空闲座席而不轰炸拒接者。 */
+    uint64_t now_ms = nsbc_now_ms();
     for (i = 0; i < nm; ++i) {
+        if (last_rej[i] != 0 && now_ms - last_rej[i] < CQ_REJECT_COOLDOWN_MS)
+            continue;
         if (avail != NULL && !avail(exts[i], ud))
             continue;
         if (!cq_ext_is_free(m, qtenant, exts[i]))
             continue;
+        if (req_skill[0] != '\0' && m->pool != NULL) {
+            agent_t a;
+            if (agent_lookup(m->pool, qtenant, exts[i], &a) == NSBC_OK &&
+                !agent_has_skill(&a, req_skill))
+                continue;
+        }
         cand[n++] = i;
     }
     if (n == 0)
         return -1;
 
-    /* 阶段 3：按策略排序候选项（小数组插入排序，不跨外部调用） */
+    /* 阶段 3：按策略排序候选项（小数组插入排序，不跨外部调用）
+     * RING_ALL 在当前单 B 腿派发模型下退化为轮转选空闲座席（配合阶段 2 拒接冷却），
+     * 不再恒选下标 0 造成单座席 1 秒级反复振铃。 */
     if (strat == CQ_STRATEGY_LEAST_RECENT ||
         strat == CQ_STRATEGY_FEWEST_CALLS) {
         for (i = 1; i < n; ++i) {
@@ -908,7 +995,8 @@ int cq_pick_member(cc_mgr_t *m, const char *tenant, const char *name,
             }
             cand[j + 1] = key;
         }
-    } else if (strat == CQ_STRATEGY_ROUND_ROBIN) {
+    } else if (strat == CQ_STRATEGY_ROUND_ROBIN ||
+               strat == CQ_STRATEGY_RING_ALL) {
         pthread_mutex_lock(&m->cq_lock);
         s = slot_find(m, tenant, name);
         start = s ? (int)(s->rr_cursor % (uint32_t)n) : 0;
@@ -930,10 +1018,11 @@ int cq_pick_member(cc_mgr_t *m, const char *tenant, const char *name,
                 }
             }
         }
-        if (strat == CQ_STRATEGY_ROUND_ROBIN) {
+        if (strat == CQ_STRATEGY_ROUND_ROBIN ||
+            strat == CQ_STRATEGY_RING_ALL) {
             pthread_mutex_lock(&m->cq_lock);
             s = slot_find(m, tenant, name);
-            if (s) s->rr_cursor = (uint32_t)((start + k + 1) % n);
+            if (s) s->rr_cursor = (uint32_t)((start + k + 1) % (uint32_t)nm);
             pthread_mutex_unlock(&m->cq_lock);
         }
         snprintf(out_ext, outsz, "%s", exts[idx]);
@@ -976,13 +1065,12 @@ void cq_settle_call(cc_mgr_t *m, void *call_key, uint64_t now_ms,
     }
     snprintf(qn, sizeof(qn), "%s", e->name);
     call_remove_locked(cs, e);
-    pthread_rwlock_unlock(&cs->lk);
-
-    /* 分机忙线释放：A/B 两腿各减一次；再落队列统计 */
+    /* 分机忙线释放（cs→ext 锁序内完成）；再落队列统计 */
     for (k = 0; k < 2; ++k) {
         if (ext[k][0] != '\0')
             ext_busy_add(m, tn[k], ext[k], -1);
     }
+    pthread_rwlock_unlock(&cs->lk);
 
     if (qn[0] == '\0')
         return;                      /* 直呼/外呼：只做忙线释放 */
@@ -991,9 +1079,9 @@ void cq_settle_call(cc_mgr_t *m, void *call_key, uint64_t now_ms,
     s = slot_find(m, tn[0], qn);
     if (s != NULL) {
         mi = member_index(&s->q, ext[0]);
-        if (mi >= 0 && answered_ms > 0) {
-            ++s->m_answered[mi];
+        if (mi >= 0) {
             s->m_last_end_ms[mi] = now_ms;
+            if (answered_ms > 0) ++s->m_answered[mi];
         }
     }
     pthread_mutex_unlock(&m->cq_lock);
@@ -1116,8 +1204,10 @@ int cq_tick_overflow(cc_mgr_t *m, const char *tenant, const char *name,
 void cq_set_dispatch_cb(cc_mgr_t *m, cq_dispatch_cb cb, void *ud)
 {
     if (m == NULL) return;
+    pthread_mutex_lock(&m->cq_lock);
     m->disp_cb = cb;
     m->disp_ud = ud;
+    pthread_mutex_unlock(&m->cq_lock);
 }
 
 void cq_set_member_avail_cb(cc_mgr_t *m, cq_member_avail_fn fn, void *ud)
@@ -1130,8 +1220,10 @@ void cq_set_member_avail_cb(cc_mgr_t *m, cq_member_avail_fn fn, void *ud)
 void cq_set_overflow_cb(cc_mgr_t *m, cq_overflow_cb cb, void *ud)
 {
     if (m == NULL) return;
+    pthread_mutex_lock(&m->cq_lock);
     m->ovf_cb = cb;
     m->ovf_ud = ud;
+    pthread_mutex_unlock(&m->cq_lock);
 }
 
 /* 3.3：取队首待派发 waiter 的 call_key（不改变状态）。
@@ -1206,9 +1298,9 @@ static void call_release_slot(cc_mgr_t *m, void *call_key, int slot)
     e->ext[slot][0] = '\0';
     if (e->tenant[1 - slot][0] == '\0' && e->ext[1 - slot][0] == '\0')
         call_remove_locked(cs, e);
-    pthread_rwlock_unlock(&cs->lk);
     if (ext[0] != '\0')
         ext_busy_add(m, tn, ext, -1);
+    pthread_rwlock_unlock(&cs->lk);
 }
 
 /* 3.3：派发后 B 腿未接通（486/408/无响应）→ 该 waiter 回到待派发，
@@ -1223,6 +1315,12 @@ void cq_requeue(cc_mgr_t *m, void *call_key)
     for (si = 0; si < m->n; ++si) {
         cq_waiter_t *w = find_waiter(&m->slots[si], call_key);
         if (w != NULL && w->dispatch_ms != 0) {
+            uint64_t now_ms = nsbc_now_ms();
+            int mi = w->agent_ext[0] ? member_index(&m->slots[si].q, w->agent_ext) : -1;
+            if (mi >= 0) {
+                m->slots[si].m_last_rej_ms[mi] = now_ms;
+                m->slots[si].m_last_end_ms[mi] = now_ms;
+            }
             w->dispatch_ms = 0;
             w->agent_ext[0] = '\0';
             hit = 1;
@@ -1255,6 +1353,11 @@ static int requeue_stale(cc_mgr_t *m, uint64_t now_ms)
             if (agent_lookup(m->pool, s->q.tenant, w->agent_ext, &a) == NSBC_OK &&
                 (a.state == AGENT_RESERVED || a.state == AGENT_ONCALL))
                 continue;  /* 仍在服务中 */
+            int mi = member_index(&s->q, w->agent_ext);
+            if (mi >= 0) {
+                s->m_last_rej_ms[mi] = now_ms;
+                s->m_last_end_ms[mi] = now_ms;
+            }
             w->dispatch_ms = 0;
             w->agent_ext[0] = '\0';
             ++moved;
@@ -1262,6 +1365,61 @@ static int requeue_stale(cc_mgr_t *m, uint64_t now_ms)
     }
     pthread_mutex_unlock(&m->cq_lock);
     return moved;
+}
+
+/* 非阻塞投递回调任务到后台 worker（不持队列锁、不等 reactor_call） */
+static int cq_wjob_push(cc_mgr_t *m, const cq_wjob_t *job)
+{
+    if (!m->wq_started || !m->wjobs) return 0;
+    pthread_mutex_lock(&m->wq_mu);
+    unsigned next = (m->wq_tail + 1u) % CQ_WJOB_CAP;
+    if (!m->wq_run || next == m->wq_head) {
+        pthread_mutex_unlock(&m->wq_mu);
+        return 0;
+    }
+    m->wjobs[m->wq_tail] = *job;
+    m->wq_tail = next;
+    pthread_cond_signal(&m->wq_cv);
+    pthread_mutex_unlock(&m->wq_mu);
+    return 1;
+}
+
+static void *cq_wjob_worker(void *arg)
+{
+    cc_mgr_t *m = (cc_mgr_t *)arg;
+    for (;;) {
+        cq_wjob_t job;
+        cq_dispatch_cb dcb = NULL;
+        cq_overflow_cb ocb = NULL;
+        void *dud = NULL, *oud = NULL;
+
+        pthread_mutex_lock(&m->wq_mu);
+        while (m->wq_head == m->wq_tail && m->wq_run)
+            pthread_cond_wait(&m->wq_cv, &m->wq_mu);
+        if (!m->wq_run || m->wq_head == m->wq_tail) {
+            pthread_mutex_unlock(&m->wq_mu);
+            break;
+        }
+        job = m->wjobs[m->wq_head];
+        m->wq_head = (m->wq_head + 1u) % CQ_WJOB_CAP;
+        pthread_mutex_unlock(&m->wq_mu);
+
+        pthread_mutex_lock(&m->cq_lock);
+        dcb = m->disp_cb; dud = m->disp_ud;
+        ocb = m->ovf_cb;  oud = m->ovf_ud;
+        pthread_mutex_unlock(&m->cq_lock);
+
+        if (job.type == CQ_WJOB_DISP && dcb) {
+            int rc = dcb(job.call_key, job.callid, job.tenant, job.name, job.ext, dud);
+            if (rc != NSBC_OK) {
+                /* 回调若未自行退回队列，这里幂等退回（已 dispatch_ms=0 时 cq_requeue 为空操作） */
+                cq_requeue(m, job.call_key);
+            }
+        } else if (job.type == CQ_WJOB_OVF && ocb) {
+            ocb(job.call_key, job.callid, job.tenant, job.name, oud);
+        }
+    }
+    return NULL;
 }
 
 int cq_tick(cc_mgr_t *m, uint64_t now_ms)
@@ -1299,10 +1457,25 @@ int cq_tick(cc_mgr_t *m, uint64_t now_ms)
                                    ovf, CQ_WAIT_MAX);
         if (novf > 0) {
             acts += novf;
-            if (m->ovf_cb != NULL) {
-                for (int k = 0; k < novf; ++k)
-                    m->ovf_cb(ovf[k].call_key, ovf[k].callid,
-                              tenants[i], names[i], m->ovf_ud);
+            for (int k = 0; k < novf; ++k) {
+                cq_overflow_cb ocb;
+                void *oud;
+                pthread_mutex_lock(&m->cq_lock);
+                ocb = m->ovf_cb; oud = m->ovf_ud;
+                pthread_mutex_unlock(&m->cq_lock);
+                if (!ocb) continue;
+                if (m->wq_started) {
+                    cq_wjob_t job;
+                    memset(&job, 0, sizeof(job));
+                    job.type = CQ_WJOB_OVF;
+                    job.call_key = ovf[k].call_key;
+                    snprintf(job.callid, sizeof(job.callid), "%s", ovf[k].callid);
+                    snprintf(job.tenant, sizeof(job.tenant), "%s", tenants[i]);
+                    snprintf(job.name, sizeof(job.name), "%s", names[i]);
+                    if (cq_wjob_push(m, &job)) continue;
+                    /* 极端满队列兜底：保证已移出队列的呼叫不会悬空无人处理 */
+                }
+                ocb(ovf[k].call_key, ovf[k].callid, tenants[i], names[i], oud);
             }
             llog(LOG_INFO, "cc", "cq_tick: queue '%s/%s' overflow %d",
                  tenants[i], names[i], novf);
@@ -1330,6 +1503,25 @@ int cq_tick(cc_mgr_t *m, uint64_t now_ms)
                 cq_ext_release_call(m, ckey);
                 continue;
             }
+            if (m->wq_started) {
+                cq_wjob_t job;
+                memset(&job, 0, sizeof(job));
+                job.type = CQ_WJOB_DISP;
+                job.call_key = ckey;
+                snprintf(job.callid, sizeof(job.callid), "%s", cid);
+                snprintf(job.tenant, sizeof(job.tenant), "%s", tenants[i]);
+                snprintf(job.name, sizeof(job.name), "%s", names[i]);
+                snprintf(job.ext, sizeof(job.ext), "%s", ext);
+                if (!cq_wjob_push(m, &job)) {
+                    /* 投递失败：回滚派发标记与忙线占位，座席可被后续呼叫正常使用 */
+                    cq_requeue(m, ckey);
+                    cq_ext_release_call(m, ckey);
+                    break;
+                }
+                ++acts;
+                continue;
+            }
+            /* worker 未启动（降级兜底）：走原同步路径 */
             if (m->disp_cb(ckey, cid, tenants[i], names[i], ext,
                            m->disp_ud) != NSBC_OK) {
                 /* 派发失败：该 waiter 已由回调退回等待，本 tick 不再空转重试 */
@@ -1389,8 +1581,9 @@ static int queue_mod_init(struct nsbc_ctx *ctx)
 static void queue_mod_fini(struct nsbc_ctx *ctx)
 {
     if (ctx && ctx->cq_mgr) {
-        cq_destroy((cc_mgr_t *)ctx->cq_mgr);
-        ctx->cq_mgr = NULL;
+        cc_mgr_t *m = (cc_mgr_t *)ctx->cq_mgr;
+        __atomic_store_n(&ctx->cq_mgr, NULL, __ATOMIC_RELEASE);
+        cq_destroy(m);
         llog(LOG_INFO, "queue", "cc_mgr destroyed");
     }
 }

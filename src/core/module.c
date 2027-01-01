@@ -3,6 +3,7 @@
 #endif
 #include "module.h"
 #include "log.h"
+#include <pthread.h>
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -44,6 +45,8 @@ struct nsbc_modmgr {
     /* 本次 init 的 DFS 临时状态 */
     unsigned char *color; /* 0 白 1 灰 2 黑 */
     ment_t **order;
+    pthread_mutex_t lock;    /* 保护 v/n/cap/color 表项读写；绝不持此锁跨 init/fini/stop 回调 */
+    pthread_mutex_t op_lock; /* 递归锁：串行化 load/unload/reload 整个生命周期 */
 };
 
 /* Phase 5 CLI：全局 modmgr 指针（OAM show modules 等命令访问）
@@ -55,9 +58,17 @@ nsbc_modmgr_t *modmgr_get_global(void)   { return g_modmgr_global; }
 
 int modmgr_create(nsbc_modmgr_t **out)
 {
+    if (!out) return NSBC_INVAL;
     nsbc_modmgr_t *m = calloc(1, sizeof(*m));
     if (!m)
         return NSBC_NOMEM;
+    pthread_mutex_init(&m->lock, NULL);
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&m->op_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+
     m->cap = 32;
     m->v = calloc(m->cap, sizeof(ment_t));
     m->color = calloc(m->cap, 1);
@@ -66,6 +77,8 @@ int modmgr_create(nsbc_modmgr_t **out)
         free(m->v);
         free(m->color);
         free(m->order);
+        pthread_mutex_destroy(&m->op_lock);
+        pthread_mutex_destroy(&m->lock);
         free(m);
         return NSBC_NOMEM;
     }
@@ -84,39 +97,51 @@ void modmgr_destroy(nsbc_modmgr_t *m)
     free(m->v);
     free(m->color);
     free(m->order);
+    pthread_mutex_destroy(&m->op_lock);
+    pthread_mutex_destroy(&m->lock);
     free(m);
 }
 
+/* 内部不加锁查找：调用方须持 m->lock 或处于单线程启动期 */
 static int find_idx(nsbc_modmgr_t *m, const char *name)
 {
     for (unsigned i = 0; i < m->n; ++i)
-        if (strcmp(m->v[i].d->name, name) == 0)
+        if (m->v[i].d && strcmp(m->v[i].d->name, name) == 0)
             return (int)i;
     return -1;
-
 }
 
 int modmgr_register(nsbc_modmgr_t *m, const nsbc_module_t *mod)
 {
-    if (!mod || !mod->name || mod->abi != NSBC_MOD_ABI) {
+    if (!m || !mod || !mod->name || mod->abi != NSBC_MOD_ABI) {
         llog(LOG_ERR, "mod", "bad descriptor (abi=%u)", mod ? mod->abi : 0);
         return NSBC_INVAL;
     }
+    pthread_mutex_lock(&m->lock);
     if (find_idx(m, mod->name) >= 0) {
+        pthread_mutex_unlock(&m->lock);
         llog(LOG_ERR, "mod", "duplicate module: %s", mod->name);
         return NSBC_EXISTS;
     }
     if (m->n == m->cap) {
-        unsigned cap = m->cap * 2;
-        ment_t *nv = realloc(m->v, cap * sizeof(ment_t));
-        unsigned char *nc = realloc(m->color, cap);
-        ment_t **no = realloc(m->order, cap * sizeof(ment_t *));
+        unsigned cap = m->cap ? m->cap * 2 : 32;
+        /* 不用连续 realloc：多路 realloc 部分成功后 free 会连带释放原指针
+         * 造成 double free。改为先分配新块，全部成功后再释放旧块替换。 */
+        ment_t *nv = calloc(cap, sizeof(ment_t));
+        unsigned char *nc = calloc(cap, 1);
+        ment_t **no = calloc(cap, sizeof(ment_t *));
         if (!nv || !nc || !no) {
             free(nv);
             free(nc);
             free(no);
+            pthread_mutex_unlock(&m->lock);
             return NSBC_NOMEM;
         }
+        memcpy(nv, m->v, m->n * sizeof(ment_t));
+        memcpy(nc, m->color, m->n);
+        free(m->v);
+        free(m->color);
+        free(m->order);
         m->v = nv;
         m->color = nc;
         m->order = no;
@@ -124,7 +149,9 @@ int modmgr_register(nsbc_modmgr_t *m, const nsbc_module_t *mod)
     }
     m->v[m->n].d = mod;
     m->v[m->n].st = MOD_ST_REG;
+    m->v[m->n].handle = NULL;
     ++m->n;
+    pthread_mutex_unlock(&m->lock);
     return NSBC_OK;
 }
 
@@ -150,19 +177,25 @@ int modmgr_register_builtin(nsbc_modmgr_t *m,
 int modmgr_disable(nsbc_modmgr_t *m, const char *name)
 {
     if (!m || !name) return NSBC_INVAL;
+    pthread_mutex_lock(&m->lock);
     int idx = find_idx(m, name);
     if (idx < 0) {
+        pthread_mutex_unlock(&m->lock);
         llog(LOG_WARN, "mod", "disable skip: unknown module '%s'", name);
         return NSBC_NOENT; /* 模块未注册（编译时没编）——忽略，不算错 */
     }
     ment_t *e = &m->v[idx];
-    if (e->st == MOD_ST_DISABLED)
+    if (e->st == MOD_ST_DISABLED) {
+        pthread_mutex_unlock(&m->lock);
         return NSBC_OK; /* 幂等 */
+    }
     if (e->d->flags & MOD_F_REQUIRED) {
+        pthread_mutex_unlock(&m->lock);
         llog(LOG_ERR, "mod", "cannot disable REQUIRED module '%s'", name);
         return NSBC_PERM_DENIED;
     }
     e->st = MOD_ST_DISABLED;
+    pthread_mutex_unlock(&m->lock);
     llog(LOG_INFO, "mod", "module '%s' disabled by config", name);
     return NSBC_OK;
 }
@@ -170,15 +203,20 @@ int modmgr_disable(nsbc_modmgr_t *m, const char *name)
 const char *modmgr_state_of(nsbc_modmgr_t *m, const char *name)
 {
     if (!m || !name) return "invalid";
+    const char *ret = "registered";
+    pthread_mutex_lock(&m->lock);
     int idx = find_idx(m, name);
-    if (idx < 0) return "missing";
-    ment_t *e = &m->v[idx];
-    if (e->st == MOD_ST_DISABLED) {
-        return (e->d->flags & MOD_F_REQUIRED) ? "required-disabled" : "disabled";
+    if (idx < 0) {
+        pthread_mutex_unlock(&m->lock);
+        return "missing";
     }
-    if (e->st == MOD_ST_INITED || e->st == MOD_ST_STARTED)
-        return "enabled";
-    return "registered";
+    ment_t *e = &m->v[idx];
+    if (e->st == MOD_ST_DISABLED)
+        ret = (e->d->flags & MOD_F_REQUIRED) ? "required-disabled" : "disabled";
+    else if (e->st == MOD_ST_INITED || e->st == MOD_ST_STARTED)
+        ret = "enabled";
+    pthread_mutex_unlock(&m->lock);
+    return ret;
 }
 
 /* REQ-ARCH-010：动态模块加载。
@@ -190,6 +228,7 @@ const char *modmgr_state_of(nsbc_modmgr_t *m, const char *name)
 int modmgr_load(nsbc_modmgr_t *m, const char *so_path)
 {
     if (!m || !so_path || !*so_path) return NSBC_INVAL;
+    pthread_mutex_lock(&m->op_lock);
 
     /* 从 basename 提取模块名：build/mod/mod_billing.so → billing */
     const char *base = strrchr(so_path, '/');
@@ -197,20 +236,27 @@ int modmgr_load(nsbc_modmgr_t *m, const char *so_path)
     const char *p = base;
     if (strncmp(p, "mod_", 4) == 0) p += 4;  /* 去掉 configure 加的前缀 */
     char modname[NSBC_MOD_NAMELEN];
-    snprintf(modname, sizeof(modname), "%s", p);
-    char *ext = strrchr(modname, '.');
-    if (ext) *ext = '\0';
+    size_t pn = strlen(p);
+    size_t dot = pn;
+    for (size_t i = 0; i < pn; ++i) {
+        if (p[i] == '.') { dot = i; break; }
+    }
+    if (dot >= sizeof(modname)) dot = sizeof(modname) - 1;
+    memcpy(modname, p, dot);
+    modname[dot] = '\0';
     if (!modname[0]) {
         llog(LOG_ERR, "mod", "dlopen %s: unable to extract module name", so_path);
+        pthread_mutex_unlock(&m->op_lock);
         return NSBC_INVAL;
     }
 
     char sym[128];
-    snprintf(sym, sizeof(sym), "nsbcm_%s", modname);
+    snprintf(sym, sizeof(sym), "nsbcm_%.*s", (int)sizeof(sym) - 7, modname);
 
     void *h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         llog(LOG_ERR, "mod", "dlopen %s: %s", so_path, dlerror());
+        pthread_mutex_unlock(&m->op_lock);
         return NSBC_ERR;
     }
 
@@ -219,6 +265,7 @@ int modmgr_load(nsbc_modmgr_t *m, const char *so_path)
         llog(LOG_ERR, "mod", "dlopen %s: no symbol '%s' (%s)",
              so_path, sym, dlerror());
         dlclose(h);
+        pthread_mutex_unlock(&m->op_lock);
         return NSBC_NOENT;
     }
 
@@ -226,6 +273,7 @@ int modmgr_load(nsbc_modmgr_t *m, const char *so_path)
         llog(LOG_ERR, "mod", "dlopen %s: ABI mismatch (got %u, want %u)",
              so_path, d->abi, NSBC_MOD_ABI);
         dlclose(h);
+        pthread_mutex_unlock(&m->op_lock);
         return NSBC_PROTO;
     }
 
@@ -234,6 +282,7 @@ int modmgr_load(nsbc_modmgr_t *m, const char *so_path)
     if (d->flags & MOD_F_CALL_PATH) {
         llog(LOG_ERR, "mod", "dlopen refuse CALL_PATH module: %s", d->name);
         dlclose(h);
+        pthread_mutex_unlock(&m->op_lock);
         return NSBC_PERM_DENIED;
     }
 
@@ -242,13 +291,21 @@ int modmgr_load(nsbc_modmgr_t *m, const char *so_path)
         llog(LOG_ERR, "mod", "dlopen %s: register rc=%d (dup name %s?)",
              so_path, rc, d->name);
         dlclose(h);
+        pthread_mutex_unlock(&m->op_lock);
         return rc;
     }
-    /* 注册成功：保存 dlopen 句柄（modmgr_destroy 时 dlclose） */
-    m->v[m->n - 1].handle = h;
+    /* 注册成功：在表锁内按名字定位刚注册的槽位并挂 handle，
+     * 修复旧代码锁外直接写 m->v[m->n - 1].handle 的并发错位。 */
+    pthread_mutex_lock(&m->lock);
+    int idx = find_idx(m, d->name);
+    if (idx >= 0)
+        m->v[idx].handle = h;
+    pthread_mutex_unlock(&m->lock);
+
     llog(LOG_INFO, "mod", "dlopen %s → %s (level %d, %s)",
          so_path, d->name, d->level,
          (d->flags & MOD_F_REQUIRED) ? "REQUIRED" : "optional");
+    pthread_mutex_unlock(&m->op_lock);
     return NSBC_OK;
 }
 
@@ -438,25 +495,39 @@ void modmgr_fini_all(nsbc_modmgr_t *m, struct nsbc_ctx *app)
 
 const nsbc_module_t *modmgr_find(nsbc_modmgr_t *m, const char *name)
 {
+    if (!m || !name) return NULL;
+    pthread_mutex_lock(&m->lock);
     int i = find_idx(m, name);
-    return i < 0 ? NULL : m->v[i].d;
+    const nsbc_module_t *d = i < 0 ? NULL : m->v[i].d;
+    pthread_mutex_unlock(&m->lock);
+    return d;
 }
 
 unsigned modmgr_count(nsbc_modmgr_t *m)
 {
-    return m->n;
+    if (!m) return 0;
+    pthread_mutex_lock(&m->lock);
+    unsigned n = m->n;
+    pthread_mutex_unlock(&m->lock);
+    return n;
 }
 
 const nsbc_module_t *modmgr_get_nth(nsbc_modmgr_t *m, unsigned idx)
 {
-    if (!m || idx >= m->n) return NULL;
-    return m->v[idx].d;
+    if (!m) return NULL;
+    pthread_mutex_lock(&m->lock);
+    const nsbc_module_t *d = idx < m->n ? m->v[idx].d : NULL;
+    pthread_mutex_unlock(&m->lock);
+    return d;
 }
 
 mod_state_t modmgr_get_state_at(nsbc_modmgr_t *m, unsigned idx)
 {
-    if (!m || idx >= m->n) return MOD_ST_REG;
-    return m->v[idx].st;
+    if (!m) return MOD_ST_REG;
+    pthread_mutex_lock(&m->lock);
+    mod_state_t st = idx < m->n ? m->v[idx].st : MOD_ST_REG;
+    pthread_mutex_unlock(&m->lock);
+    return st;
 }
 
 /* Phase 1 MOD1: 动态模块安全卸载
@@ -476,58 +547,104 @@ int modmgr_unload(nsbc_modmgr_t *m, const char *name, struct nsbc_ctx *app)
 {
     if (!m || !name || !name[0]) return NSBC_INVAL;
 
-    int idx = find_idx(m, name);
+    char name_buf[NSBC_MOD_NAMELEN];
+    snprintf(name_buf, sizeof(name_buf), "%.*s",
+             (int)sizeof(name_buf) - 1, name);
+
+    pthread_mutex_lock(&m->op_lock);
+    pthread_mutex_lock(&m->lock);
+    int idx = find_idx(m, name_buf);
     if (idx < 0) {
-        llog(LOG_WARN, "mod", "unload: '%s' not found", name);
+        pthread_mutex_unlock(&m->lock);
+        pthread_mutex_unlock(&m->op_lock);
+        llog(LOG_WARN, "mod", "unload: '%s' not found", name_buf);
         return NSBC_NOENT;
     }
-    ment_t *e = &m->v[idx];
-    const nsbc_module_t *d = e->d;
-
-    llog(LOG_INFO, "mod", "unload '%s' handle=%p st=%d category=%s",
-         name, e->handle, e->st, mod_category_name(d->category));
+    const nsbc_module_t *d = m->v[idx].d;
+    void *handle = m->v[idx].handle;
+    mod_state_t st = m->v[idx].st;
+    unsigned flags = d->flags;
+    mod_category_t cat = d->category;
+    pthread_mutex_unlock(&m->lock);
 
     /* CALL_PATH 模块禁止卸载 —— 呼叫面模块卸载不安全（可能在呼叫热路径）*/
-    if (d->flags & MOD_F_CALL_PATH) {
-        llog(LOG_ERR, "mod", "unload refuse CALL_PATH module: %s", name);
+    if (flags & MOD_F_CALL_PATH) {
+        pthread_mutex_unlock(&m->op_lock);
+        llog(LOG_ERR, "mod", "unload refuse CALL_PATH module: %s", name_buf);
         return NSBC_PERM_DENIED;
     }
 
     /* REQUIRED 模块禁止卸载 —— 核心模块，卸载后进程可能功能不完整 */
-    if (d->flags & MOD_F_REQUIRED) {
-        llog(LOG_ERR, "mod", "unload refuse REQUIRED module: %s", name);
+    if (flags & MOD_F_REQUIRED) {
+        pthread_mutex_unlock(&m->op_lock);
+        llog(LOG_ERR, "mod", "unload refuse REQUIRED module: %s", name_buf);
         return NSBC_PERM_DENIED;
     }
 
-    /* 1. stop（如果已 STARTED）*/
-    if (e->st == MOD_ST_STARTED && d->stop) {
-        llog(LOG_INFO, "mod", "unload '%s' → stop", name);
+    /* 静态内建模块（无 dlopen handle）代码在主程序中，拒绝按动态模块卸载，
+     * 避免对其跑完 stop/fini 后又无法重新挂载而留下半残状态。 */
+    if (!handle) {
+        pthread_mutex_unlock(&m->op_lock);
+        llog(LOG_ERR, "mod", "unload refuse static builtin module: %s", name_buf);
+        return NSBC_PERM_DENIED;
+    }
+
+    llog(LOG_INFO, "mod", "unload '%s' handle=%p st=%d category=%s",
+         name_buf, handle, st, mod_category_name(cat));
+
+    /* 1. stop（如果已 STARTED）—— 不持 m->lock 跨回调，防回调查模块表自死锁 */
+    if (st == MOD_ST_STARTED && d->stop) {
+        llog(LOG_INFO, "mod", "unload '%s' → stop", name_buf);
         d->stop(app);
-        e->st = MOD_ST_INITED;
+        st = MOD_ST_INITED;
     }
 
     /* 2. fini（如果已 INITED）—— 模块自己 unregister 所有 Registry ops */
-    if (e->st == MOD_ST_INITED && d->fini) {
-        llog(LOG_INFO, "mod", "unload '%s' → fini", name);
+    if (st == MOD_ST_INITED && d->fini) {
+        llog(LOG_INFO, "mod", "unload '%s' → fini", name_buf);
         d->fini(app);
-        /* 注意：fini 应该返回 NSBC_OK。即使返回失败我们也继续 dlclose——
-         * fini 失败通常意味着内部状态异常，继续阻塞更危险。 */
     }
 
-    /* 3. dlclose（动态模块）*/
-    if (e->handle) {
-        /* fail-safe：dlclose 前先让模块的 ops 条目进入 unloading 状态（模块 fini
-         * 里应该已经调了 unregister→unload_wait，但作为双保险这里不做额外动作——
-         * dlclose 的 UB 风险远小于 refcnt>0 时 dlclose）。*/
-        llog(LOG_INFO, "mod", "unload '%s' → dlclose(%p)", name, e->handle);
-        dlclose(e->handle);
-        e->handle = NULL;
+    /* 3. 先从 m->v 压实摘除该槽位（此后任何持 m->lock 的查询都不会再碰到 d），
+     * 解锁后再 dlclose —— 旧实现保留 e->d 指向已 unmap 的 .so，后续 find_idx
+     * strcmp(m->v[i].d->name) 立即 UAF，且同名重新注册因重复名必失败。 */
+    pthread_mutex_lock(&m->lock);
+    idx = -1;
+    for (unsigned i = 0; i < m->n; ++i) {
+        if (m->v[i].d == d) {
+            idx = (int)i;
+            break;
+        }
+    }
+    if (idx >= 0) {
+        for (unsigned i = (unsigned)idx; i + 1 < m->n; ++i) {
+            m->v[i] = m->v[i + 1];
+            m->color[i] = m->color[i + 1];
+        }
+        --m->n;
+        memset(&m->v[m->n], 0, sizeof(ment_t));
+        m->color[m->n] = 0;
+    }
+    pthread_mutex_unlock(&m->lock);
+
+    /* 4. dlclose（动态模块）；编解码提供模块按 Fail-Safe 驻留句柄不 dlclose：
+     * 外部仍有大量直接 codec_registry_find 裸 ops 跨帧/跨会话缓存调用（不经 find_inc），
+     * 即便模块 fini 注销了槽位、unload_wait 归零也无法感知这些裸指针持有者。
+     * 保留 dlopen 引用使 .so 代码段持续映射（重载同路径 dlopen 复用同一句柄、无重复
+     * 数据段分裂），宁可驻留代码页也绝不跳入已卸载代码。 */
+    if (handle) {
+        if (cat == MOD_CAT_CODEC) {
+            llog(LOG_WARN, "mod",
+                 "codec module '%s': keep dlopen handle %p resident (skip dlclose)",
+                 name_buf, handle);
+        } else {
+            llog(LOG_INFO, "mod", "unload '%s' → dlclose(%p)", name_buf, handle);
+            dlclose(handle);
+        }
     }
 
-    /* 4. 标记状态（保留 d 指针，因为 modmgr_find 等可能还在读它）*/
-    e->st = MOD_ST_REG;
-
-    llog(LOG_INFO, "mod", "unload '%s' done (safe)", name);
+    llog(LOG_INFO, "mod", "unload '%s' done (safe)", name_buf);
+    pthread_mutex_unlock(&m->op_lock);
     return NSBC_OK;
 }
 
@@ -545,12 +662,15 @@ static int find_so_for_name(const char *name, char *out, size_t out_sz)
 
     const char *candidates[8];
     int ncand = 0;
-    char exe_dir[512] = {0};
+    char exe_dir[1024] = {0};
 
     if (exe_len > 0) {
         const char *slash = strrchr(exe, '/');
         if (slash) {
             size_t dlen = (size_t)(slash - exe);
+            /* exe 可达 1023B，钳制写入长度防 exe_dir 栈溢出 */
+            if (dlen >= sizeof(exe_dir))
+                dlen = sizeof(exe_dir) - 1;
             memcpy(exe_dir, exe, dlen);
             exe_dir[dlen] = '\0';
             /* 1. exe_dir/mod/mod_<name>.so */
@@ -578,63 +698,85 @@ int modmgr_load_by_name(nsbc_modmgr_t *m, const char *name, struct nsbc_ctx *app
 {
     if (!m || !name || !name[0]) return NSBC_INVAL;
 
-    /* 1. 如果同名模块已存在（上次没卸载干净），先 unload */
-    if (modmgr_find(m, name)) {
-        llog(LOG_INFO, "mod", "load '%s': already loaded → unload first", name);
-        int urc = modmgr_unload(m, name, app);
+    char name_buf[NSBC_MOD_NAMELEN];
+    snprintf(name_buf, sizeof(name_buf), "%.*s",
+             (int)sizeof(name_buf) - 1, name);
+
+    pthread_mutex_lock(&m->op_lock);
+
+    /* 1. 如果同名模块已存在（上次没卸载干净或正在运行），先 unload */
+    if (modmgr_find(m, name_buf)) {
+        llog(LOG_INFO, "mod", "load '%s': already loaded → unload first", name_buf);
+        int urc = modmgr_unload(m, name_buf, app);
         if (urc != NSBC_OK) {
-            llog(LOG_ERR, "mod", "load '%s': unload failed rc=%d", name, urc);
+            llog(LOG_ERR, "mod", "load '%s': unload failed rc=%d", name_buf, urc);
+            pthread_mutex_unlock(&m->op_lock);
             return urc;
         }
     }
 
     /* 2. 找 .so 路径 */
     char so_path[1024];
-    int frc = find_so_for_name(name, so_path, sizeof(so_path));
+    int frc = find_so_for_name(name_buf, so_path, sizeof(so_path));
     if (frc != NSBC_OK) {
-        llog(LOG_ERR, "mod", "load '%s': .so not found (tried exe_dir/mod, ./mod, build/mod, /etc/nsbc/mod)", name);
+        llog(LOG_ERR, "mod", "load '%s': .so not found (tried exe_dir/mod, ./mod, build/mod, /etc/nsbc/mod)", name_buf);
+        pthread_mutex_unlock(&m->op_lock);
         return NSBC_NOENT;
     }
 
     /* 3. dlopen + register */
     int lrc = modmgr_load(m, so_path);
     if (lrc != NSBC_OK) {
-        llog(LOG_ERR, "mod", "load '%s': modmgr_load rc=%d", name, lrc);
+        llog(LOG_ERR, "mod", "load '%s': modmgr_load rc=%d", name_buf, lrc);
+        pthread_mutex_unlock(&m->op_lock);
         return lrc;
     }
 
     /* 4. init — 按模块自己的 level 拓扑初始化 */
-    const nsbc_module_t *d = modmgr_find(m, name);
+    const nsbc_module_t *d = modmgr_find(m, name_buf);
     if (!d) {
-        llog(LOG_ERR, "mod", "load '%s': register OK but find returned NULL (bug)", name);
+        llog(LOG_ERR, "mod", "load '%s': register OK but find returned NULL (bug)", name_buf);
+        pthread_mutex_unlock(&m->op_lock);
         return NSBC_ERR;
     }
     if (d->init) {
-        llog(LOG_INFO, "mod", "load '%s': init (level %d)", name, d->level);
+        llog(LOG_INFO, "mod", "load '%s': init (level %d)", name_buf, d->level);
         int irc = d->init(app);
         if (irc != NSBC_OK) {
-            llog(LOG_ERR, "mod", "load '%s': init rc=%d → rollback", name, irc);
-            modmgr_unload(m, name, app);
+            llog(LOG_ERR, "mod", "load '%s': init rc=%d → rollback", name_buf, irc);
+            /* init 可能已部分注册 hook/命令后失败：先置 INITED 使 modmgr_unload 调用一次 fini 清理，
+             * 避免跳过 fini 直接 dlclose 留下指向已卸载代码的悬垂回调 */
+            pthread_mutex_lock(&m->lock);
+            int ridx = find_idx(m, name_buf);
+            if (ridx >= 0) m->v[ridx].st = MOD_ST_INITED;
+            pthread_mutex_unlock(&m->lock);
+            modmgr_unload(m, name_buf, app);
+            pthread_mutex_unlock(&m->op_lock);
             return irc;
         }
         /* 更新状态为 INITED（modmgr_load 默认是 REG）*/
-        int idx = find_idx(m, name);
+        pthread_mutex_lock(&m->lock);
+        int idx = find_idx(m, name_buf);
         if (idx >= 0) m->v[idx].st = MOD_ST_INITED;
+        pthread_mutex_unlock(&m->lock);
     }
 
     /* 5. start */
     if (d->start) {
-        llog(LOG_INFO, "mod", "load '%s': start", name);
+        llog(LOG_INFO, "mod", "load '%s': start", name_buf);
         int src = d->start(app);
         if (src != NSBC_OK) {
-            llog(LOG_WARN, "mod", "load '%s': start rc=%d (module marked INITED, not STARTED)", name, src);
+            llog(LOG_WARN, "mod", "load '%s': start rc=%d (module marked INITED, not STARTED)", name_buf, src);
         } else {
-            int idx = find_idx(m, name);
+            pthread_mutex_lock(&m->lock);
+            int idx = find_idx(m, name_buf);
             if (idx >= 0) m->v[idx].st = MOD_ST_STARTED;
+            pthread_mutex_unlock(&m->lock);
         }
     }
 
-    llog(LOG_INFO, "mod", "load '%s': OK (dlopen %s)", name, so_path);
+    llog(LOG_INFO, "mod", "load '%s': OK (dlopen %s)", name_buf, so_path);
+    pthread_mutex_unlock(&m->op_lock);
     return NSBC_OK;
 }
 

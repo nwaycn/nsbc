@@ -160,7 +160,9 @@ int  ivr_on_transfer_fail(ivr_sess_t *s, ivr_action_t *out_act);
 /* 当前缓冲按键串（调试/HTTP 查询参数） */
 const char *ivr_digits(const ivr_sess_t *s);
 
-/* Profile 注册表（sync 推送填充 + 执行时查找） */
+/* Profile 注册表（sync 推送填充 + 执行时查找）。
+ * 返回值指向本线程私有快照（同线程连续 4 次查找内有效），长期持有请自行拷贝；
+ * ivr_session_start / ivr_session_start_pending 内部已做会话私有深拷贝。 */
 const ivr_profile_t *ivr_profile_find(const char *name, const char *tenant);
 
 /* ---- IVR 模块内部通用 JSON 解析工具（公开供单元测试 + 其他模块复用） ----

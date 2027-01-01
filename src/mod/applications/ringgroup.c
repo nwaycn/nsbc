@@ -31,6 +31,8 @@ void rg_destroy(rg_mgr_t *r)
 static int rg_idx(const rg_mgr_t *r, const char *tenant, const char *name)
 {
     int i;
+    if (r == NULL || tenant == NULL || name == NULL)
+        return -1;
     for (i = 0; i < r->n; ++i) {
         if (strcmp(r->groups[i].tenant, tenant) == 0 &&
             strcmp(r->groups[i].name, name) == 0)
@@ -62,7 +64,15 @@ int rg_remove(rg_mgr_t *r, const char *tenant, const char *name)
     int i = rg_idx(r, tenant, name);
     if (i < 0)
         return NSBC_NOENT;
-    r->groups[i] = r->groups[--r->n];
+    int last = r->n - 1;
+    if (i != last) {
+        r->groups[i] = r->groups[last];
+        memcpy(r->last_answer_ts[i], r->last_answer_ts[last],
+               sizeof(r->last_answer_ts[i]));
+    }
+    /* 平行二维数组 last_answer_ts 随 swap 同步搬迁并清零尾部槽位 */
+    memset(r->last_answer_ts[last], 0, sizeof(r->last_answer_ts[last]));
+    r->n = last;
     return NSBC_OK;
 }
 
@@ -95,9 +105,11 @@ int rg_ring_targets(rg_mgr_t *r, const char *tenant, const char *name,
         break;
     case RG_STRATEGY_RANDOM: {
         int idx[RG_MEMBER_MAX];
-        for (i = 0; i < n; ++i)
+        /* 全组成员入洗再取前 n 个，保证排名靠后成员也有机会被选中 */
+        for (i = 0; i < g->nmembers; ++i)
             idx[i] = i;
-        for (i = n - 1; i > 0; --i) {
+        for (i = g->nmembers - 1; i > 0; --i) {
+            rnd = rnd * 1664525u + 1013904223u; /* 每轮更新 rnd，消除固定模偏置 */
             int j = (int)(rnd % (uint32_t)(i + 1));
             int tmp = idx[i];
             idx[i] = idx[j];

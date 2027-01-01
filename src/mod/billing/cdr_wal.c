@@ -88,6 +88,7 @@ typedef struct {
 struct cdr_wal {
     char      db_path[512];
     FILE     *fp;                /* 文本 WAL 后端 — #ifdef NSBC_WITH_SQLITE 时可能为 NULL */
+    int       destroying;        /* destroy 已开始：阻止并发读接口再进入临界区 */
     pthread_mutex_t lock;
     wal_batch_t batch;           /* 文本 WAL 后端 batch 攒刷 */
 
@@ -98,10 +99,12 @@ struct cdr_wal {
 #endif
 };
 
-/* Phase 6: 全局 WAL 指针（OAM show cdr_wal 命令访问）*/
+static int wal_batch_flush_locked(cdr_wal_t *w);
+
+/* Phase 6: 全局 WAL 指针（OAM show cdr_wal 命令访问）—— 原子读写，fini 先置 NULL 再销毁 */
 static cdr_wal_t *g_wal_global = NULL;
-void         cdr_wal_set_global(cdr_wal_t *w) { g_wal_global = w; }
-cdr_wal_t   *cdr_wal_get_global(void)          { return g_wal_global; }
+void         cdr_wal_set_global(cdr_wal_t *w) { __atomic_store_n(&g_wal_global, w, __ATOMIC_RELEASE); }
+cdr_wal_t   *cdr_wal_get_global(void)          { return __atomic_load_n(&g_wal_global, __ATOMIC_ACQUIRE); }
 
 /* ------------------------------------------------------------------ */
 
@@ -142,8 +145,8 @@ static int wal_ensure_header(FILE *fp)
     fflush(fp);
 
     rewind(fp);
-    /* 跳过 12 字节文件头，到数据区末尾 */
-    fseek(fp, 12, SEEK_END);
+    /* 追加到真实文件末尾（12 字节头之后的数据末尾） */
+    fseek(fp, 0, SEEK_END);
     return NSBC_OK;
 }
 
@@ -244,6 +247,7 @@ void cdr_wal_destroy(cdr_wal_t *w)
     if (!w) return;
 
     pthread_mutex_lock(&w->lock);
+    w->destroying = 1;
 
 #ifdef NSBC_WITH_SQLITE
     if (w->db) {
@@ -252,25 +256,36 @@ void cdr_wal_destroy(cdr_wal_t *w)
         char *chkpt_err = NULL;
         sqlite3_exec(w->db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, &chkpt_err);
         if (chkpt_err) sqlite3_free(chkpt_err);
-        pthread_mutex_unlock(&w->lock);   /* sqlite3_close 内部也可能用 FULLMUTEX */
         sqlite3_close(w->db);
         w->db = NULL;
-        pthread_mutex_destroy(&w->lock);
-        free(w);
+        /* 句柄空壳保留不 free：obs_control show cdr_wal 在 get_global 与 uncommitted_count
+         * 之间无锁持有旧 w，保留空壳（destroying=1 + 有效 mutex）避免 UAF；仅 ~700B。 */
+        pthread_mutex_unlock(&w->lock);
         return;
     }
 #endif
 
-    /* 文本 WAL 后端：析构前 flush batch 里残留数据 */
+    /* 文本 WAL 后端：析构前真正把 batch 残留写入文件并落盘（原来只 free 不写 → 静默丢批次） */
     if (w->batch.count > 0 && w->fp) {
-        for (int i = 0; i < w->batch.count; i++) free(w->batch.lines[i]);
-        fflush(w->fp);
+        (void)wal_batch_flush_locked(w);
+    }
+    /* 释放所有残留内存与文件句柄（幂等），保留空壳 struct + lock 防无锁读者 UAF */
+    for (int i = 0; i < WAL_BATCH_MAX; i++) {
+        if (w->batch.lines[i]) {
+            free(w->batch.lines[i]);
+            w->batch.lines[i] = NULL;
+        }
+    }
+    w->batch.count = 0;
+    w->batch.dirty = 0;
+    FILE *fp = w->fp;
+    w->fp = NULL;
+    if (fp) {
+        fflush(fp);
+        fsync(fileno(fp));
+        fclose(fp);
     }
     pthread_mutex_unlock(&w->lock);
-
-    if (w->fp) fclose(w->fp);
-    pthread_mutex_destroy(&w->lock);
-    free(w);
 }
 
 /* ------------------------------------------------------------------ */
@@ -315,50 +330,44 @@ static int pack_record(const char *payload, char *buf, size_t buflen)
     return (int)need;
 }
 
-/* batch flush — 锁内调用 */
+/* batch flush — 锁内调用；只有完整写入 + fsync 成功才清空内存批，失败保留待重试 */
 static int wal_batch_flush_locked(cdr_wal_t *w)
 {
     if (!w || !w->fp || w->batch.count == 0) return NSBC_OK;
+    if (w->batch.count > WAL_BATCH_MAX) return NSBC_ERR;
 
     /* 拼一个大 buffer 批量写，比多次 fwrite 快 */
     size_t total = 0;
-    for (int i = 0; i < w->batch.count; i++) total += w->batch.lens[i];
+    for (int i = 0; i < w->batch.count; i++) {
+        if (!w->batch.lines[i] || w->batch.lens[i] == 0) return NSBC_ERR;
+        total += w->batch.lens[i];
+    }
 
     char *bigbuf = (char *)malloc(total);
-    if (!bigbuf) {
-        /* malloc 失败 → 逐条写 */
-        for (int i = 0; i < w->batch.count; i++) {
-            if (w->batch.lines[i]) {
-                fwrite(w->batch.lines[i], 1, w->batch.lens[i], w->fp);
-                free(w->batch.lines[i]); w->batch.lines[i] = NULL;
-            }
-        }
-        w->batch.count = 0;
-        w->batch.dirty = 0;
-        fflush(w->fp);
-        fsync(fileno(w->fp));
-        return NSBC_OK;
-    }
+    if (!bigbuf) return NSBC_NOMEM;   /* 内存不足不清批，下次重试 */
 
     size_t offset = 0;
     for (int i = 0; i < w->batch.count; i++) {
         size_t n = w->batch.lens[i];
         memcpy(bigbuf + offset, w->batch.lines[i], n);
         offset += n;
-        free(w->batch.lines[i]); w->batch.lines[i] = NULL;
     }
 
+    clearerr(w->fp);
+    fseek(w->fp, 0, SEEK_END);
     size_t wr = fwrite(bigbuf, 1, offset, w->fp);
     free(bigbuf);
 
-    if (wr != offset) {
-        w->batch.count = 0;
-        w->batch.dirty = 0;
+    if (wr != offset || fflush(w->fp) != 0 || fsync(fileno(w->fp)) != 0) {
+        clearerr(w->fp);
+        /* 保留内存批（部分已写盘的重写可能产生重复，由下游唯一键幂等去重，绝不丢单） */
         return NSBC_ERR;
     }
 
-    fflush(w->fp);
-    fsync(fileno(w->fp));
+    for (int i = 0; i < w->batch.count; i++) {
+        free(w->batch.lines[i]);
+        w->batch.lines[i] = NULL;
+    }
     w->batch.count = 0;
     w->batch.dirty = 0;
     w->batch.last_flush_time = time(NULL);
@@ -374,6 +383,10 @@ int cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev)
     if (!json) return NSBC_ERR;
 
     pthread_mutex_lock(&w->lock);
+    if (w->destroying) {
+        pthread_mutex_unlock(&w->lock);
+        return NSBC_ERR;
+    }
 
 #ifdef NSBC_WITH_SQLITE
     if (w->db && w->insert_stmt) {
@@ -416,9 +429,12 @@ int cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev)
     }
     free(json);
 
-    /* 放进 batch */
+    /* 放进 batch：满批先落盘，若落盘失败必须返回错误，严禁越界写 lines[64] */
     if (w->batch.count >= WAL_BATCH_MAX) {
-        wal_batch_flush_locked(w);
+        if (wal_batch_flush_locked(w) != NSBC_OK) {
+            pthread_mutex_unlock(&w->lock);
+            return NSBC_ERR;
+        }
     }
     /* 二进制记录含 NUL 字节，必须按长度保存，不能 strdup */
     w->batch.lines[w->batch.count] = (char *)malloc((size_t)pn);
@@ -435,8 +451,12 @@ int cdr_wal_append(cdr_wal_t *w, const cdr_event_t *ev)
      * cdr_wal_flush()，把 n 条话单合并成一次 fsync —— 原来这里无条件 flush，
      * 等于把 WAL_BATCH_MAX 批处理完全关掉：每个 CDR 一次 fflush+fsync
      * （机械盘 5~10ms/条），高话务下 flush worker 直接被打满、ring 溢出丢话单。*/
-    if (w->batch.count >= WAL_BATCH_MAX)
-        wal_batch_flush_locked(w);
+    if (w->batch.count >= WAL_BATCH_MAX) {
+        if (wal_batch_flush_locked(w) != NSBC_OK) {
+            pthread_mutex_unlock(&w->lock);
+            return NSBC_ERR;
+        }
+    }
 
     pthread_mutex_unlock(&w->lock);
     return NSBC_OK;
@@ -449,6 +469,10 @@ int cdr_wal_flush(cdr_wal_t *w)
     int rc;
     if (!w) return NSBC_INVAL;
     pthread_mutex_lock(&w->lock);
+    if (w->destroying) {
+        pthread_mutex_unlock(&w->lock);
+        return NSBC_ERR;
+    }
     rc = wal_batch_flush_locked(w);
     pthread_mutex_unlock(&w->lock);
     return rc;
@@ -474,6 +498,10 @@ int cdr_wal_replay_ex(cdr_wal_t *w, cdr_wal_replay_cb cb, void *ud, int max_even
 #ifdef NSBC_WITH_SQLITE
     if (w->db) {
         pthread_mutex_lock(&w->lock);
+        if (w->destroying) {
+            pthread_mutex_unlock(&w->lock);
+            return 0;
+        }
 
         /* 取未提交事件：有上限时只处理最新 max_events 条（崩溃窗口内最可能
          * 未投递的就是尾部），否则按 id 升序全量处理。
@@ -539,9 +567,16 @@ int cdr_wal_replay_ex(cdr_wal_t *w, cdr_wal_replay_cb cb, void *ud, int max_even
     if (!w->fp) return 0;
 
     pthread_mutex_lock(&w->lock);
+    if (w->destroying) {
+        pthread_mutex_unlock(&w->lock);
+        return 0;
+    }
 
-    /* 先 flush batch 里残留的 */
-    wal_batch_flush_locked(w);
+    /* 先 flush batch 里残留的；失败则不继续 replay/truncate，避免混淆数据 */
+    if (wal_batch_flush_locked(w) != NSBC_OK) {
+        pthread_mutex_unlock(&w->lock);
+        return 0;
+    }
 
     /* 回到文件头，跳过 12 字节文件头 */
     rewind(w->fp);
@@ -636,6 +671,10 @@ void cdr_wal_clear(cdr_wal_t *w)
 {
     if (!w) return;
     pthread_mutex_lock(&w->lock);
+    if (w->destroying) {
+        pthread_mutex_unlock(&w->lock);
+        return;
+    }
 #ifdef NSBC_WITH_SQLITE
     if (w->db) {
         sqlite3_exec(w->db, "DELETE FROM cdr_events;", NULL, NULL, NULL);
@@ -645,8 +684,18 @@ void cdr_wal_clear(cdr_wal_t *w)
     }
 #endif
     if (w->fp) {
+        fflush(w->fp);
+        for (int i = 0; i < WAL_BATCH_MAX; i++) {
+            if (w->batch.lines[i]) {
+                free(w->batch.lines[i]);
+                w->batch.lines[i] = NULL;
+            }
+        }
+        w->batch.count = 0;
+        w->batch.dirty = 0;
         ftruncate(fileno(w->fp), 0);
         wal_ensure_header(w->fp);
+        fflush(w->fp);
     }
     pthread_mutex_unlock(&w->lock);
 }
@@ -657,10 +706,14 @@ int cdr_wal_uncommitted_count(cdr_wal_t *w)
 {
     if (!w) return 0;
 
+    pthread_mutex_lock(&w->lock);
+    if (w->destroying) {
+        pthread_mutex_unlock(&w->lock);
+        return 0;
+    }
 #ifdef NSBC_WITH_SQLITE
     if (w->db) {
         /* Phase E-04: SQLite WAL — committed=0 就是未补写事件数 */
-        pthread_mutex_lock(&w->lock);
         sqlite3_stmt *sel = NULL;
         if (sqlite3_prepare_v2(w->db,
             "SELECT COUNT(*) FROM cdr_events WHERE committed=0;", -1, &sel, NULL) != SQLITE_OK) {
@@ -676,9 +729,10 @@ int cdr_wal_uncommitted_count(cdr_wal_t *w)
 #endif
 
     /* 文本 WAL fallback — 统计文件头后记录数 */
-    if (!w->fp) return 0;
-
-    pthread_mutex_lock(&w->lock);
+    if (!w->fp) {
+        pthread_mutex_unlock(&w->lock);
+        return 0;
+    }
 
     rewind(w->fp);
     /* 跳过文件头 12 字节 */

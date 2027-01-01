@@ -143,7 +143,9 @@ static int build_binding_success(
     uint8_t maddr[8];
     maddr[0] = 0;
     maddr[1] = 0x01;                      /* family IPv4 */
-    w16(maddr + 2, cli->sin_port);         /* 网络序已由 recvfrom 填充 */
+    /* cli->sin_port 是网络序，必须先转主机序再交给按大端写出的 w16（原写法在小端机上交换了端口字节） */
+    uint16_t port_h = ntohs(cli->sin_port);
+    w16(maddr + 2, port_h);
     memcpy(maddr + 4, &cli->sin_addr, 4);
     p = attr_put(p, STUN_A_MAPPED_ADDR, maddr, sizeof(maddr));
 
@@ -153,13 +155,10 @@ static int build_binding_success(
     uint8_t xor_addr[8];
     xor_addr[0] = 0;
     xor_addr[1] = 0x01;
-    uint16_t xport = (cli->sin_port ^ (uint16_t)(STUN_COOKIE >> 16));
+    uint16_t xport = port_h ^ (uint16_t)(STUN_COOKIE >> 16);
     w16(xor_addr + 2, xport);
-    const uint8_t *ip = (const uint8_t *)&cli->sin_addr;
-    uint32_t mc_val = STUN_COOKIE;
-    const uint8_t *mc = (const uint8_t *)&mc_val;
-    for (int i = 0; i < 4; i++)
-        xor_addr[4 + i] = ip[i] ^ mc[i];
+    /* 主机序 IPv4 ^ 0x2112A442 后经 w32 按大端写出，消除 cookie 内存字节序假设 */
+    w32(xor_addr + 4, ntohl(cli->sin_addr.s_addr) ^ STUN_COOKIE);
     p = attr_put(p, STUN_A_XOR_MAPPED_ADDR, xor_addr, sizeof(xor_addr));
 
     /* ---- SOFTWARE ---- */
@@ -215,17 +214,35 @@ static stun_rate_t g_rate_bucket[STUN_RATE_BUCKET_SZ];
 static int stun_rate_check(uint32_t ip_be)
 {
     time_t now = time(NULL);
-    /* 先找已有 */
+    /* 先找已有 IP；未命中时依次复用：空槽 → 过期槽(≥2s 未活跃) → 最久未刷新窗口槽。
+     * 原实现 ip_be 一旦写入永不清零，256 个源 IP 后永久拒绝一切新客户端（公网 DoS）。 */
     int slot = -1;
+    int free_slot = -1;
+    int stale_slot = -1;
+    int oldest_slot = 0;
     for (int i = 0; i < STUN_RATE_BUCKET_SZ; ++i) {
-        if (g_rate_bucket[i].ip_be == ip_be) { slot = i; break; }
+        if (g_rate_bucket[i].ip_be != 0 && g_rate_bucket[i].ip_be == ip_be) {
+            slot = i;
+            break;
+        }
         if (g_rate_bucket[i].ip_be == 0) {
-            if (slot < 0) slot = i;  /* 空槽备选 */
+            if (free_slot < 0) free_slot = i;
+        } else {
+            if (now - g_rate_bucket[i].window_start >= 2 * STUN_RATE_WINDOW_SEC &&
+                stale_slot < 0)
+                stale_slot = i;
+            if (g_rate_bucket[i].window_start <
+                g_rate_bucket[oldest_slot].window_start)
+                oldest_slot = i;
         }
     }
     if (slot < 0) {
-        /* 桶满：拒绝（策略保守，STUN 请求应来自少量 ICE 客户端）*/
-        return 0;
+        if (free_slot >= 0) slot = free_slot;
+        else if (stale_slot >= 0) slot = stale_slot;
+        else slot = oldest_slot;
+        g_rate_bucket[slot].ip_be = ip_be;
+        g_rate_bucket[slot].window_start = 0;
+        g_rate_bucket[slot].count = 0;
     }
     stun_rate_t *r = &g_rate_bucket[slot];
     if (r->window_start == 0 || now - r->window_start >= STUN_RATE_WINDOW_SEC) {
@@ -237,7 +254,7 @@ static int stun_rate_check(uint32_t ip_be)
     r->count++;
     if (r->count > STUN_RATE_MAX_PER_IP) {
         static _Thread_local int rate_warned = 0;
-        if (!rate_warned++)
+        if (rate_warned++ % 1000 == 0)
             llog(LOG_WARN, "stun",
                  "rate_limited: 0x%08x exceeded %d req/s (drop)",
                  ip_be, STUN_RATE_MAX_PER_IP);
@@ -290,9 +307,18 @@ static void *stun_server_thread(void *ud)
         }
         if (n < STUN_HDR_LEN) continue;
 
+        /* 进入限速桶前先过滤非 Binding Request / 错 magic cookie / 长度不自洽的随机包，
+         * 避免攻击者用 20 字节垃圾包填满限速桶（stun_parse 亦校验 cookie，此处前置减负） */
+        if (rcv[0] != 0x00 || rcv[1] != 0x01) continue;   /* type=0x0001 Binding Request */
+        if (rcv[4] != 0x21 || rcv[5] != 0x12 || rcv[6] != 0xa4 || rcv[7] != 0x42) continue;
+        uint16_t hdr_body_len = (uint16_t)((rcv[2] << 8) | rcv[3]);
+        if ((hdr_body_len & 3u) != 0 ||
+            (size_t)hdr_body_len + STUN_HDR_LEN > (size_t)n)
+            continue;
+
         /* P0 加固：per-source IP 限速 */
         uint32_t sip = (uint32_t)cli.sin_addr.s_addr;
-        if (!stun_rate_check(sip))
+        if (sip == 0 || !stun_rate_check(sip))
             continue;
 
         /* 用 stun_msg.h 解析 */

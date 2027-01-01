@@ -55,46 +55,142 @@ static unsigned hash_user(const char *s, size_t n)
     return h;
 }
 
-/* shard 内插入/更新一条完整分机记录（user+realm 双键相同则整条覆盖） */
-static int ep_ext_insert(ep_store_t *e, const ep_ext_t *ne)
+/* === 退休隔离链表（copy-on-replace + 延迟释放） ===
+ * ep_lookup 返回内部只读指针且调用方在锁外解引用；ep_ext_t 字段全部内联无堆指针，
+ * 因此旧节点只要不被原地改写且 ≥60s 内不 free，旧读者读到的就始终是完整一致的旧版本。 */
+#define EP_RETIRE_GRACE_MS 60000ULL
+
+typedef struct ep_retired {
+    ep_ext_t *node;
+    uint64_t  retire_ms;
+    struct ep_retired *next;
+} ep_retired_t;
+
+static ep_retired_t     *g_retire_head = NULL;
+static pthread_mutex_t   g_retire_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* 把链上的 ep_ext_t 节点（各节点 next 视为链指针）挂入退休表，并顺手清理已到期条目。
+ * 若包装节点 malloc 失败，宁可暂留内存（O(n) 极小泄漏）也绝不立即 free 旧节点造成 UAF。 */
+static void ep_retire_nodes(ep_ext_t *head)
 {
-    unsigned si = hash_user(ne->user, strlen(ne->user)) & (EP_SHARDS - 1);
-    ep_shard_t *s = &e->sh[si];
-    pthread_mutex_lock(&s->lock);
-    for (ep_ext_t *x = s->head; x; x = x->next) {
-        if (strcmp(x->user, ne->user) == 0 &&
-            strcmp(x->realm, ne->realm) == 0) {
-            memcpy(x->ha1, ne->ha1, EP_HA1_LEN + 1);
-            x->ha1_expire_ms = ne->ha1_expire_ms;
-            x->neg = ne->neg;
-            x->neg_until_ms = ne->neg_until_ms;
-            memcpy(x->clip, ne->clip, sizeof(x->clip));
-            x->clir = ne->clir;
-            x->max_contacts = ne->max_contacts;
-            /* 外部分机字段（每次 reload 全量覆盖） */
-            memcpy(x->ext_type, ne->ext_type, sizeof(x->ext_type));
-            memcpy(x->external_number, ne->external_number, sizeof(x->external_number));
-            memcpy(x->trunk_name, ne->trunk_name, sizeof(x->trunk_name));
-            memcpy(x->display_number, ne->display_number, sizeof(x->display_number));
-            pthread_mutex_unlock(&s->lock);
-            return NSBC_OK;
+    if (!head) return;
+
+    uint64_t now = nsbc_now_ms();
+    ep_retired_t *new_batch = NULL;
+    for (ep_ext_t *x = head; x; ) {
+        ep_ext_t *next = x->next;
+        x->next = NULL;   /* 断开旧链，绝不随退休释放误伤在表新节点 */
+        ep_retired_t *rn = (ep_retired_t *)malloc(sizeof(*rn));
+        if (rn) {
+            rn->node = x;
+            rn->retire_ms = now;
+            rn->next = new_batch;
+            new_batch = rn;
+        } else {
+            /* OOM：把 x 放到一个永不被释放的单节点包装链之外不安全，尝试 malloc 一次再失败则泄漏保护 */
+            llog(LOG_ERR, "ep", "retire wrapper OOM — keep node %s in memory (no free)", x->user);
+        }
+        x = next;
+    }
+
+    ep_retired_t *to_free = NULL;
+    pthread_mutex_lock(&g_retire_mu);
+    if (new_batch) {
+        ep_retired_t *tail = new_batch;
+        while (tail->next) tail = tail->next;
+        tail->next = g_retire_head;
+        g_retire_head = new_batch;
+    }
+    ep_retired_t **pp = &g_retire_head;
+    while (*pp) {
+        ep_retired_t *rn = *pp;
+        if (now - rn->retire_ms >= EP_RETIRE_GRACE_MS) {
+            *pp = rn->next;
+            rn->next = to_free;
+            to_free = rn;
+        } else {
+            pp = &rn->next;
         }
     }
-    if (s->count >= EP_BUCKET_CAP) {
-        pthread_mutex_unlock(&s->lock);
-        return NSBC_NOSPC;
+    pthread_mutex_unlock(&g_retire_mu);
+
+    while (to_free) {
+        ep_retired_t *n = to_free->next;
+        free(to_free->node);
+        free(to_free);
+        to_free = n;
     }
-    ep_ext_t *x = calloc(1, sizeof(*x));
-    if (!x) {
-        pthread_mutex_unlock(&s->lock);
-        return NSBC_NOMEM;
+}
+
+static void ep_retire_sweep_expired(void)
+{
+    uint64_t now = nsbc_now_ms();
+    ep_retired_t *to_free = NULL;
+
+    pthread_mutex_lock(&g_retire_mu);
+    ep_retired_t **pp = &g_retire_head;
+    while (*pp) {
+        ep_retired_t *rn = *pp;
+        if (now - rn->retire_ms >= EP_RETIRE_GRACE_MS) {
+            *pp = rn->next;
+            rn->next = to_free;
+            to_free = rn;
+        } else {
+            pp = &rn->next;
+        }
     }
-    *x = *ne;
-    x->used = 1;
-    x->next = s->head;
-    s->head = x;
-    ++s->count;
+    pthread_mutex_unlock(&g_retire_mu);
+
+    while (to_free) {
+        ep_retired_t *n = to_free->next;
+        free(to_free->node);
+        free(to_free);
+        to_free = n;
+    }
+}
+
+/* shard 内插入/更新一条完整分机记录（user+realm 双键相同则 COW 替换整条链节点） */
+static int ep_ext_insert(ep_store_t *e, const ep_ext_t *ne)
+{
+    /* 先分配新节点：分配失败直接返回错误，旧表/旧节点完全不动 */
+    ep_ext_t *nx = (ep_ext_t *)calloc(1, sizeof(*nx));
+    if (!nx) return NSBC_NOMEM;
+    *nx = *ne;
+    nx->used = 1;
+    nx->next = NULL;
+
+    unsigned si = hash_user(ne->user, strlen(ne->user)) & (EP_SHARDS - 1);
+    ep_shard_t *s = &e->sh[si];
+    ep_ext_t *replaced = NULL;
+
+    pthread_mutex_lock(&s->lock);
+    ep_ext_t *prev = NULL;
+    for (ep_ext_t *x = s->head; x; prev = x, x = x->next) {
+        if (strcmp(x->user, ne->user) == 0 &&
+            strcmp(x->realm, ne->realm) == 0) {
+            /* 原子替换链指针；count 不变；旧节点 x 不释放，交退休表延迟回收 */
+            nx->next = x->next;
+            if (prev) prev->next = nx;
+            else      s->head = nx;
+            x->next = NULL;
+            replaced = x;
+            break;
+        }
+    }
+    if (!replaced) {
+        if (s->count >= EP_BUCKET_CAP) {
+            pthread_mutex_unlock(&s->lock);
+            free(nx);
+            return NSBC_NOSPC;
+        }
+        nx->next = s->head;
+        s->head = nx;
+        ++s->count;
+    }
     pthread_mutex_unlock(&s->lock);
+
+    if (replaced) ep_retire_nodes(replaced);
+    else          ep_retire_sweep_expired();
     return NSBC_OK;
 }
 
@@ -135,6 +231,7 @@ int ep_extension_add(ep_store_t *e, const char *user, const char *ha1hex)
     snprintf(ne.user, sizeof(ne.user), "%s", user);
     memcpy(ne.ha1, ha1hex, EP_HA1_LEN);
     ne.ha1[EP_HA1_LEN] = '\0';
+    snprintf(ne.realm, sizeof(ne.realm), "nsbc.local"); /* 预加载归入默认域，不作空 realm 通配 */
     return ep_ext_insert(e, &ne);
 }
 
@@ -165,15 +262,30 @@ static __thread char tls_ha1[EP_HA1_LEN + 1];
 
 /* 默认值（cfg 未配置时用这些） */
 #define EP_DEF_UDS_TIMEOUT_MS    50   /* L2 查询超时（阻塞 reactor 的容忍上限） */
-#define EP_DEF_NEG_TTL_MS     10000   /* not_found/disabled 负缓存 TTL */
-#define EP_DEF_NEG_TTL_ERR_MS  2000   /* db_error/uds 失败负缓存 TTL */
+#define EP_DEF_NEG_TTL_MS     10000   /* not_found/disabled 负缓存 TTL（仅业务确认不存在才写） */
 #define EP_DEF_HA1_POS_TTL_MS 3600000  /* 正缓存 TTL = 1h（密码改了最多 1h 内生效；
                                           * 太短（旧 300s=5min）导致每 5min 必走一次 UDS 查询） */
 
 /* 运行时值 — ep_init 从 cfg 读取后覆盖默认值 */
 static int g_ep_uds_timeout_ms = EP_DEF_UDS_TIMEOUT_MS;
 static int g_ep_neg_ttl_ms     = EP_DEF_NEG_TTL_MS;
-static int g_ep_neg_ttl_err_ms = EP_DEF_NEG_TTL_ERR_MS;
+/* L2 故障日志限频（每 5s 最多一条，避免每请求 WARN 刷爆日志） */
+static uint64_t g_ep_err_log_ms = 0;
+
+static void ep_log_l2_throttled(const char *u, const char *rlm, const char *why, int rc)
+{
+    uint64_t now = nsbc_now_ms();
+    uint64_t last = __atomic_load_n(&g_ep_err_log_ms, __ATOMIC_RELAXED);
+    if (now - last >= 5000ULL &&
+        __atomic_compare_exchange_n(&g_ep_err_log_ms, &last, now, 1,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        llog(LOG_WARN, "ep", "ha1 L2 transient failure (%s) user=%s realm=%s rc=%d — pos cache kept",
+             why, u, rlm, rc);
+    } else {
+        llog(LOG_DEBUG, "ep", "ha1 L2 transient failure (%s) user=%s realm=%s rc=%d",
+             why, u, rlm, rc);
+    }
+}
 static int g_ep_ha1_pos_ttl_ms = EP_DEF_HA1_POS_TTL_MS;
 
 /* ★ REG-FIX: 认证后端（Web DB / UDS）健康标志。
@@ -214,7 +326,7 @@ static void ep_json_escape(const char *in, size_t in_len,
     out[o] = '\0';
 }
 
-/* L3：写负缓存条目（user+realm 查询确认不存在/查询失败） */
+/* L3：写负缓存条目（仅在 user+realm 被后端明确确认 not_found/disabled 时调用，覆盖同双键正缓存） */
 static void ep_neg_cache_put(ep_store_t *e, const char *u, const char *rlm,
                              int64_t ttl_ms)
 {
@@ -251,37 +363,36 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
 
     int64_t now = ep_now_ms();
 
-    /* L1：内存表（user+realm 双键，精确匹配）。
-     * Phase 2 多租户：先精确匹配 realm；miss 后用空 realm 兜底
-     * （兼容旧数据——旧条目 realm 可能是空串）。 */
+    /* L1：内存表（user+realm 双键精确匹配，绝不跨 realm 兜底/遮挡）。
+     * 每 (user,realm) 在表中仅一项（ep_ext_insert 双键替换）：
+     *   - 未过期 neg → 负缓存命中直接返回 NULL；过期 neg → L2 重查；
+     *   - 正缓存未过 TTL → 命中返回 ha1；过期 → L2 重查。 */
     unsigned si = hash_user(u, ulen) & (EP_SHARDS - 1);
     ep_shard_t *s = &e->sh[si];
     pthread_mutex_lock(&s->lock);
     const char *found_ha1 = NULL;
+    int neg_hit = 0;
     for (ep_ext_t *x = s->head; x; x = x->next) {
-        if (strcmp(x->user, u) != 0)
-            continue;
-        if (x->neg && now < x->neg_until_ms) {
-            /* 精确 realm 的负缓存仍成立 */
+        if (strcmp(x->user, u) != 0 || strcmp(x->realm, rlm) != 0)
+            continue;   /* 不同 realm 继续遍历后续节点，绝不提前 break */
+        if (x->neg) {
+            if (now < x->neg_until_ms) neg_hit = 1;
             break;
         }
-        if (x->neg)
-            continue; /* 负缓存过期 → 让 L2 去查 */
-        /* 精确匹配优先；miss 再用空 realm 兜底（旧数据兼容） */
-        if (strcmp(x->realm, rlm) == 0 || strcmp(x->realm, "") == 0) {
-            /* 正缓存 TTL 检查：CSV 预加载 ha1_expire_ms=0 永不过期；
-             * L2 回填的条目不超过 TTL 才有效，过期视为 miss 触发重查
-             * （密码改了最多 TTL 内生效） */
-            if (x->ha1_expire_ms > 0 && now > x->ha1_expire_ms)
-                continue;
-            memcpy(tls_ha1, x->ha1, EP_HA1_LEN + 1);
-            found_ha1 = tls_ha1;
-            break;
-        }
+        if (x->ha1_expire_ms > 0 && now > x->ha1_expire_ms)
+            break;      /* 正缓存过期 → L2 重查 */
+        memcpy(tls_ha1, x->ha1, EP_HA1_LEN + 1);
+        found_ha1 = tls_ha1;
+        break;
     }
     pthread_mutex_unlock(&s->lock);
     if (found_ha1) return found_ha1;
-    llog(LOG_INFO, "ep", "ha1 lookup L1 MISS user=%s realm=%s → L2 UDS query", u, rlm);
+    if (neg_hit) {
+        /* 明确业务负缓存命中：不查 UDS，也不报后端故障 */
+        __atomic_store_n(&g_ep_backend_down, 0, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    llog(LOG_DEBUG, "ep", "ha1 lookup L1 MISS user=%s realm=%s → L2 UDS query", u, rlm);
 
     /* L2：UDS 实时查询 Web DB（锁外阻塞，最长 g_ep_uds_timeout_ms） */
     char u_esc[128];
@@ -295,14 +406,10 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
     char rsp[512];
     int rc = uds_request(req, g_ep_uds_timeout_ms, rsp, sizeof(rsp));
     if (rc != NSBC_OK) {
-        /* 未连接/超时/槽满：短负缓存，避免注册风暴打穿 UDS */
-        llog(LOG_WARN, "ep",
-             "ha1 lookup L2 UDS FAILED user=%s realm=%s rc=%d "
-             "(timeout或未连接，见 web 侧 UDS cmd 通道)",
-             u, rlm, rc);
-        /* ★ REG-FIX: 后端不可用 —— 让 registrar 回 503 而不是误判用户不存在 */
+        /* 传输层瞬时错误（未连接/超时/ECONNRESET/EAGAIN 等）：
+         * 绝不写负缓存、绝不清空已有正向缓存的 ha1/trunk_name/授权字段。 */
+        ep_log_l2_throttled(u, rlm, "uds", rc);
         __atomic_store_n(&g_ep_backend_down, 1, __ATOMIC_RELEASE);
-        ep_neg_cache_put(e, u, rlm, g_ep_neg_ttl_err_ms);
         return NULL;
     }
     /* 安全：严禁在日志打印含 HA1 的完整响应原文 */
@@ -311,10 +418,9 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
 
     cJSON *r = cJSON_Parse(rsp);
     if (!r) {
-        llog(LOG_WARN, "ep", "ha1 lookup L2 parse failed user=%s realm=%s", u, rlm);
-        /* ★ REG-FIX: 响应不可解析也是后端故障，不是用户不存在 */
+        /* 响应不可解析同属后端瞬时异常：不污染负缓存，保留正缓存 */
+        ep_log_l2_throttled(u, rlm, "parse", 0);
         __atomic_store_n(&g_ep_backend_down, 1, __ATOMIC_RELEASE);
-        ep_neg_cache_put(e, u, rlm, g_ep_neg_ttl_err_ms);
         return NULL;
     }
     cJSON *okj = cJSON_GetObjectItem(r, "ok");
@@ -345,19 +451,23 @@ static const char *ep_ha1_lookup(const char *realm, size_t rlen,
         __atomic_store_n(&g_ep_backend_down, 0, __ATOMIC_RELEASE);
         return tls_ha1;
     }
-    /* 负结果：not_found/disabled 长负缓存；其余（db_error 等）短负缓存 */
+    /* 负结果：仅 not_found/disabled 是明确业务结论（写负缓存并失效旧正缓存）；
+     * db_error 等后端内部错误不碰缓存，保持 down 让 registrar 回 503。 */
     cJSON *rsn = cJSON_GetObjectItem(r, "reason");
     int long_neg = rsn && cJSON_IsString(rsn) &&
                    (strcmp(rsn->valuestring, "not_found") == 0 ||
                     strcmp(rsn->valuestring, "disabled") == 0);
+    char reason_str[32];
+    snprintf(reason_str, sizeof(reason_str), "%s",
+             (rsn && cJSON_IsString(rsn) && rsn->valuestring) ? rsn->valuestring : "unknown");
     cJSON_Delete(r);
-    /* ★ REG-FIX: 后端能正常回答（not_found/disabled 是业务结论）→ 清故障标志。
-     * 只有 db_error 这类才是后端故障，保持 down 让 registrar 回 503。 */
-    if (long_neg)
+    if (long_neg) {
         __atomic_store_n(&g_ep_backend_down, 0, __ATOMIC_RELEASE);
-    else
+        ep_neg_cache_put(e, u, rlm, g_ep_neg_ttl_ms);
+    } else {
         __atomic_store_n(&g_ep_backend_down, 1, __ATOMIC_RELEASE);
-    ep_neg_cache_put(e, u, rlm, long_neg ? g_ep_neg_ttl_ms : g_ep_neg_ttl_err_ms);
+        ep_log_l2_throttled(u, rlm, reason_str, rc);
+    }
     return NULL;
 }
 
@@ -606,7 +716,7 @@ int ext_table_reload_json(const char *json, char *out_err, size_t err_sz)
             for (int si = 0; si < EP_SHARDS; ++si) {
                 ep_ext_t *old = tmp->sh[si].head;
                 while (old) {
-                    ep_ext_t *next = old->next;  /* 先取 next，destroy 会 free */
+                    ep_ext_t *next = old->next;  /* 先取 next（旧节点随后进退休表，不立即 free） */
                     /* 去新表（g_ep）查 user+realm 是否仍存在 */
                     int sh = hash_user(old->user, strlen(old->user)) & (EP_SHARDS - 1);
                     int found = 0;
@@ -641,8 +751,16 @@ int ext_table_reload_json(const char *json, char *out_err, size_t err_sz)
         }
     }
 
-    /* [3] tmp 现持有全部旧链：锁外销毁（交接完成后无并发读者） */
-    ep_store_destroy(tmp);
+    /* [3] tmp 现持有全部旧链：挂入退休表延迟 ≥60s 释放（锁外读者仍持有旧指针，绝不立即 free） */
+    for (int i = 0; i < EP_SHARDS; ++i) {
+        pthread_mutex_lock(&tmp->sh[i].lock);
+        ep_ext_t *old_head = tmp->sh[i].head;
+        tmp->sh[i].head = NULL;
+        pthread_mutex_unlock(&tmp->sh[i].lock);
+        ep_retire_nodes(old_head);
+        pthread_mutex_destroy(&tmp->sh[i].lock);
+    }
+    free(tmp);
 
     llog(LOG_NOTICE, "ep", "reload: %d extensions active (from %d pushed)",
          loaded, n);
@@ -664,7 +782,13 @@ static void ep_fini(struct nsbc_ctx *ctx)
         ctx->ha1_cb = NULL;
         ctx->ha1_ud = NULL;
     }
-    ep_store_destroy(e);
+    for (int i = 0; i < EP_SHARDS; ++i) {
+        ep_ext_t *old_head = e->sh[i].head;
+        e->sh[i].head = NULL;
+        ep_retire_nodes(old_head);
+        pthread_mutex_destroy(&e->sh[i].lock);
+    }
+    free(e);
     g_ep = NULL;
 }
 

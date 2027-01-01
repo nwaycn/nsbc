@@ -23,8 +23,8 @@
 #include "net_sock.h"
 
 #include <arpa/inet.h>
-#include <endian.h>   /* htobe64 */
 #include <errno.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -110,8 +110,8 @@ static inline int ring_pop_batch(hep_ring_t *r, hep_frame_t *out, int max) {
         memcpy(out[i].frame, slot->frame, slot->frame_len);
         out[i].frame_len = slot->frame_len;
         out[i].timestamp_ns = slot->timestamp_ns;
-        /* slot 归位 */
-        __atomic_store_n(&slot->seq, h + 1, __ATOMIC_RELEASE);
+        /* slot 归位：释放给下一轮生产位置 t_next = h + S */
+        __atomic_store_n(&slot->seq, h + (r->mask + 1), __ATOMIC_RELEASE);
         ++h;
         ++n;
     }
@@ -123,17 +123,17 @@ static inline int ring_pop_batch(hep_ring_t *r, hep_frame_t *out, int max) {
  *
  * HEP3 帧格式：
  *   magic "HEP3" (4B, not null-terminated)
- *   total_len   (2B, htons) = 所有 chunks 的总长度（不含 magic+total_len 本身）
+ *   total_len   (2B, htons) = 整包长度（含 6B HEP3 头）
  *   chunks[]    — 每个 chunk:
  *     vendor_id    (2B, htons=0x0000 IANA default)
  *     type_id      (2B, htons, 见 hep_sink.h HEP3_CHUNK_*)
- *     chunk_len    (2B, htons, = data_len，不含 chunk 自己的 6B 头)
- *     data         (chunk_len B)
+ *     chunk_len    (2B, htons, = 6 + data_len，含 chunk 自己的 6B 头)
+ *     data         (data_len B)
  *
- * IPv4 RTP 帧 = 11 个 chunks，header overhead ≈ 104B + payload
+ * IPv4 帧 = 12 个 chunks（含内联 PAYLOAD），header overhead ≈ 100B + payload
  */
 
-/* 辅助：序列化一个 chunk，返回写入的字节数（6 + data_len） */
+/* 辅助：序列化一个 chunk，返回写入的字节数（6 + data_len）；length 字段含 6B 头 */
 static inline size_t chunk_write(uint8_t *buf,
                                  uint16_t vendor_id,
                                  uint16_t type_id,
@@ -142,7 +142,7 @@ static inline size_t chunk_write(uint8_t *buf,
 {
     uint16_t v_be = htons(vendor_id);
     uint16_t t_be = htons(type_id);
-    uint16_t l_be = htons(data_len);
+    uint16_t l_be = htons((uint16_t)(data_len + 6u));
     memcpy(buf, &v_be, 2);
     memcpy(buf + 2, &t_be, 2);
     memcpy(buf + 4, &l_be, 2);
@@ -167,68 +167,72 @@ static inline size_t hep3_encode_chunks(
     const uint8_t *payload, size_t payload_len,
     int include_payload_chunk)
 {
-    /* Step 1: 预计算 total_chunks_len，同时做边界检查 */
+    /* 当前入参地址结构仅支持 IPv4（4B 网络序地址） */
+    if (ip_version != HEP3_IPV4) return 0;
+    if (include_payload_chunk && payload_len > 65507u) return 0;
+
+    /* Step 1: 预计算 total_chunks_len（每个 chunk 含自身 6B 头），同时做边界检查 */
     size_t total_chunks_len = 0;
     total_chunks_len += 6 + 1;                            /* IP_VERSION */
-    total_chunks_len += 6 + (ip_version == HEP3_IPV4 ? 4 : 16); /* SRC_IP */
-    total_chunks_len += 6 + (ip_version == HEP3_IPV4 ? 4 : 16); /* DST_IP */
+    total_chunks_len += 6 + 4;                            /* SRC_IP */
+    total_chunks_len += 6 + 4;                            /* DST_IP */
     total_chunks_len += 6 + 2;                            /* SRC_PORT */
     total_chunks_len += 6 + 2;                            /* DST_PORT */
-    total_chunks_len += 6 + 1;                            /* PROTOCOL */
+    total_chunks_len += 6 + 1;                            /* IP_PROTOCOL */
     total_chunks_len += 6 + 4;                            /* CAPTURE_ID */
-    total_chunks_len += 6 + 8;                            /* TIME_SEC */
+    total_chunks_len += 6 + 4;                            /* TIME_SEC (4B) */
     total_chunks_len += 6 + 4;                            /* TIME_USEC */
-    total_chunks_len += 6 + 1;                            /* PAYLOAD_TYPE */
+    total_chunks_len += 6 + 1;                            /* PROTOCOL_TYPE */
     if (include_payload_chunk)
         total_chunks_len += 6 + payload_len;              /* PAYLOAD（内联） */
 
     /* 完整帧 = 6B 协议头（magic+total_len） + total_chunks_len */
     size_t frame_size = 6 + total_chunks_len;
-    if (frame_size > buf_size) return 0;                  /* 帧太大 → 让调用方丢弃 */
+    if (frame_size > buf_size || frame_size > 65535u) return 0;
 
-    /* Step 2: 写 magic + total_len */
+    /* Step 2: 写 magic + total_len（total_len 为含 6B 头的整包长度） */
     uint8_t *p = buf;
     memcpy(p, "HEP3", 4); p += 4;
-    uint16_t tl_be = htons((uint16_t)total_chunks_len);
+    uint16_t tl_be = htons((uint16_t)frame_size);
     memcpy(p, &tl_be, 2); p += 2;
 
     /* Step 3: 逐 chunk 写入 */
-    /* IP_VERSION */
+    /* IP_VERSION（family：1=IPv4 / 2=IPv6） */
     uint8_t ipv = ip_version;
     p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_IP_VERSION, &ipv, 1);
 
-    /* SRC_IP / DST_IP（IPv4 仅） */
-    uint32_t sip_be = htonl(src_ip);
+    /* SRC_IP / DST_IP（入参已是网络字节序，直接拷贝，禁止二次 htonl） */
+    uint32_t sip_be = src_ip;
     p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_SRC_IP, &sip_be, 4);
-    uint32_t dip_be = htonl(dst_ip);
+    uint32_t dip_be = dst_ip;
     p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_DST_IP, &dip_be, 4);
 
-    /* SRC_PORT / DST_PORT */
+    /* SRC_PORT / DST_PORT（入参为主机字节序） */
     uint16_t sp_be = htons(src_port);
     p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_SRC_PORT, &sp_be, 2);
     uint16_t dp_be = htons(dst_port);
     p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_DST_PORT, &dp_be, 2);
 
-    /* PROTOCOL */
+    /* IP_PROTOCOL（17=UDP / 6=TCP） */
     uint8_t proto = protocol;
-    p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_PROTOCOL, &proto, 1);
+    p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_IP_PROTOCOL, &proto, 1);
 
     /* CAPTURE_ID */
     uint32_t cid_be = htonl(capture_id);
     p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_CAPTURE_ID, &cid_be, 4);
 
-    /* TIME_SEC + TIME_USEC（拆 ns → sec + usec） */
+    /* TIME_SEC（4B 秒）+ TIME_USEC（4B 微秒） */
     uint64_t sec_ns = 1000000000ULL;
-    uint64_t sec = ts_ns / sec_ns;
+    uint32_t sec = (uint32_t)(ts_ns / sec_ns);
     uint32_t usec = (uint32_t)((ts_ns % sec_ns) / 1000ULL);
-    uint64_t sec_be = htobe64(sec);
-    p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_TIME_SEC, &sec_be, 8);
+    uint32_t sec_be = htonl(sec);
+    p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_TIME_SEC, &sec_be, 4);
     uint32_t usec_be = htonl(usec);
     p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_TIME_USEC, &usec_be, 4);
 
-    /* PAYLOAD_TYPE */
+    /* PROTOCOL_TYPE（proto type：SIP=1） */
     uint8_t pt = payload_type;
-    p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_PAYLOAD_TYPE, &pt, 1);
+    p += chunk_write(p, HEP3_VENDOR_IANA, HEP3_CHUNK_PROTOCOL_TYPE, &pt, 1);
 
     /* PAYLOAD（如果内联。当前实现是 header + 独立 payload 的 2-iov sendmmsg，
      * 所以这里不内联 payload chunk——payload 作为 UDP 包的第二段） */
@@ -250,8 +254,10 @@ static hep_cfg_t   g_cfg;
 static hep_ring_t  g_rings[HEP_MAX_RINGS];
 static int         g_nrings;
 static int         g_stop = 0;
+static struct sockaddr_in g_server_addr;   /* init 阶段预解析的目的地址（worker 直接用） */
+static uint64_t    g_ts_offset_ns;         /* CLOCK_REALTIME - CLOCK_MONOTONIC 偏移 */
 
-/* worker 线程：从 ring 取帧 → sendmmsg */
+/* worker 线程：从 ring 取帧 → sendto */
 static pthread_t   g_workers[HEP_MAX_WORKERS];
 static int         g_nworkers;
 
@@ -265,7 +271,8 @@ static volatile uint64_t g_frames_dropped_send;
 /* frame 是栈上临时对象，必须立即 memcpy 到 slot */
 void hep_sink_on_frame(media_bug_frame_t *frame, void *ud) {
     (void)ud;
-    if (g_stop) return;
+    if (__atomic_load_n(&g_stop, __ATOMIC_RELAXED)) return;
+    if (!frame || (!frame->data && frame->data_len > 0)) return;
 
     uint32_t pt;
     switch (frame->type) {
@@ -275,17 +282,21 @@ void hep_sink_on_frame(media_bug_frame_t *frame, void *ud) {
         default: return;
     }
 
-    /* 选 ring：按 frame->call_key 哈希（b2b_call_t* 指针值） */
+    int nr = __atomic_load_n(&g_nrings, __ATOMIC_RELAXED);
+    if (nr <= 0) return;
+
+    /* 选 ring：按 frame->call_key 哈希（g_nrings 非 2 的幂时也不能漏桶） */
     uintptr_t h = (uintptr_t)frame->call_key;
-    uint32_t ri = (uint32_t)(h & (g_nrings - 1));
+    uint32_t ri = (uint32_t)(h % (uintptr_t)nr);
 
     /* 构造 hep_frame_t（栈上），然后 ring_push */
     hep_frame_t f;
-    uint16_t sp = (uint16_t)frame->src_port;
-    uint16_t dp = (uint16_t)frame->dst_port;
+    uint16_t sp = ntohs(frame->src_port);  /* frame 端口按头文件约定为网络字节序 */
+    uint16_t dp = ntohs(frame->dst_port);
+    uint64_t ts_real = frame->timestamp_ns +
+        __atomic_load_n(&g_ts_offset_ns, __ATOMIC_RELAXED);
 
-    /* 真实 HEP3 chunks 协议编码：完整帧（magic+total_len+10 chunks+内联 PAYLOAD）
-     * 编码前先预计算 total_chunks_len，超过 buf_size 返回 0 → 丢帧（不截断） */
+    /* 完整 HEP3 帧（magic + chunks + 内联 PAYLOAD）；超限返回 0 → 计数丢弃 */
     f.frame_len = hep3_encode_chunks(
         f.frame, HEP3_MAX_FRAME_LEN,
         g_cfg.capture_id,
@@ -293,17 +304,16 @@ void hep_sink_on_frame(media_bug_frame_t *frame, void *ud) {
         frame->src_ip, sp,
         frame->dst_ip, dp,
         HEP3_UDP,
-        frame->timestamp_ns,
+        ts_real,
         (uint8_t)pt,
         frame->data, frame->data_len,
         1);
 
     if (f.frame_len == 0) {
-        /* 帧太大（通常 payload_len 超过 MTU 限制）→ 丢弃 */
         __atomic_fetch_add(&g_frames_dropped_ring, 1, __ATOMIC_RELAXED);
         return;
     }
-    f.timestamp_ns = frame->timestamp_ns;
+    f.timestamp_ns = ts_real;
 
     if (ring_push(&g_rings[ri], &f) != 0) {
         __atomic_fetch_add(&g_frames_dropped_ring, 1, __ATOMIC_RELAXED);
@@ -325,11 +335,7 @@ static void *hep_worker(void *arg) {
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    inet_pton(AF_INET, g_cfg.server_host, &dst.sin_addr);
-    dst.sin_port = htons(g_cfg.server_port);
+    struct sockaddr_in dst = g_server_addr;  /* 已在 hep_sink_create 预解析 */
 
     /* 堆分配 batch（64 × HEP3_MAX_FRAME_LEN × 字节）——避免栈溢出 */
     hep_frame_t *batch = (hep_frame_t *)calloc(64, sizeof(hep_frame_t));
@@ -365,20 +371,60 @@ static void *hep_worker(void *arg) {
 
 /* ===== 生命周期 ===== */
 
+/* init/控制路径预解析 server_host（支持 IPv4 点分或域名），失败返回 -1 */
+static int hep_resolve_server(struct sockaddr_in *out, const char *host, uint16_t port) {
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &out->sin_addr) == 1) return 0;
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo *ai = NULL;
+    int rc = getaddrinfo(host, NULL, &hints, &ai);
+    if (rc != 0 || !ai) {
+        log_err("hep", "resolve server_host=%s failed rc=%d", host, rc);
+        if (ai) freeaddrinfo(ai);
+        return -1;
+    }
+    memcpy(out, ai->ai_addr, sizeof(*out));
+    out->sin_port = htons(port);
+    freeaddrinfo(ai);
+    return 0;
+}
+
 int hep_sink_create(const hep_cfg_t *cfg) {
     if (!cfg || cfg->server_host[0] == '\0' || cfg->capture_id == 0) return -1;
+    if (g_nrings != 0 || g_nworkers != 0) return -1;  /* 防重复创建 */
     g_cfg = *cfg;
 
-    /* 决定 ring 数 = min(socket_pool, HEP_MAX_RINGS, 物理核) */
-    g_nrings = cfg->socket_pool > 0 ? cfg->socket_pool : 8;
+    /* 在启动 worker / 注册消费者前解析目的地址，禁止静默发往 0.0.0.0 */
+    if (hep_resolve_server(&g_server_addr, g_cfg.server_host, g_cfg.server_port) != 0) {
+        log_err("hep", "server_host=%s resolve failed, hep disabled", g_cfg.server_host);
+        return -1;
+    }
+
+    /* media_bug 时间戳来自 CLOCK_MONOTONIC，换算为 Unix 时间供 HEP TIME_SEC 使用 */
+    struct timespec tr, tm;
+    if (clock_gettime(CLOCK_REALTIME, &tr) == 0 && clock_gettime(CLOCK_MONOTONIC, &tm) == 0) {
+        int64_t rt = (int64_t)tr.tv_sec * 1000000000LL + tr.tv_nsec;
+        int64_t mt = (int64_t)tm.tv_sec * 1000000000LL + tm.tv_nsec;
+        __atomic_store_n(&g_ts_offset_ns, (uint64_t)(rt - mt), __ATOMIC_RELAXED);
+    }
+
+    /* 决定 ring 数 = min(socket_pool, HEP_MAX_RINGS) */
+    g_nrings = cfg->socket_pool > 0 ? cfg->socket_pool : 4;
     if (g_nrings > HEP_MAX_RINGS) g_nrings = HEP_MAX_RINGS;
     if (g_nrings < 1) g_nrings = 1;
 
-    int ring_size = cfg->ring_size > 0 ? cfg->ring_size : HEP_MAX_RING_SIZE;
-    /* ring_size 必须 2 的幂 */
-    int rs = 1;
-    while (rs < ring_size) rs <<= 1;
-    ring_size = rs;
+    /* ring_size 钳制在 [1, HEP_MAX_RING_SIZE] 后用无符号向上取 2 的幂，防左移溢出 */
+    uint32_t want = (cfg->ring_size > 0) ? (uint32_t)cfg->ring_size : HEP_MAX_RING_SIZE;
+    if (want > HEP_MAX_RING_SIZE) want = HEP_MAX_RING_SIZE;
+    uint32_t rs = 1;
+    while (rs < want) rs <<= 1;
+    int ring_size = (int)rs;
 
     for (int i = 0; i < g_nrings; ++i) {
         if (ring_init(&g_rings[i], ring_size) != 0) {
@@ -390,7 +436,8 @@ int hep_sink_create(const hep_cfg_t *cfg) {
 
     /* 注册为 media_bug 全局消费者 */
     static media_bug_consumer_t consumer;
-    strncpy(consumer.name, "hep_sink", sizeof(consumer.name) - 1);
+    memset(&consumer, 0, sizeof(consumer));
+    snprintf(consumer.name, sizeof(consumer.name), "%s", "hep_sink");
     consumer.type_mask = BUG_RAW_RTP | BUG_RTCP_MIRROR | BUG_SIPCAPTURE_TAP;
     consumer.cb = hep_sink_on_frame;
     consumer.ud = NULL;
@@ -400,12 +447,22 @@ int hep_sink_create(const hep_cfg_t *cfg) {
         return -1;
     }
 
-    /* 启动 worker 线程 */
-    g_stop = 0;
+    /* 启动 worker 线程（只记录成功创建的线程数） */
+    __atomic_store_n(&g_stop, 0, __ATOMIC_RELEASE);
+    g_nworkers = 0;
     for (int i = 0; i < g_nrings; ++i) {
-        pthread_create(&g_workers[i], NULL, hep_worker, (void *)(intptr_t)i);
+        if (pthread_create(&g_workers[g_nworkers], NULL, hep_worker,
+                           (void *)(intptr_t)i) != 0) {
+            log_err("hep", "worker thread create failed at %d", i);
+            break;
+        }
+        g_nworkers++;
     }
-    g_nworkers = g_nrings;
+    if (g_nworkers == 0) {
+        log_err("hep", "no worker threads started");
+        hep_sink_destroy();
+        return -1;
+    }
     log_info("hep", "sink started → %s:%u capture_id=%u workers=%d",
              cfg->server_host, cfg->server_port, cfg->capture_id, g_nworkers);
     return 0;
@@ -426,10 +483,10 @@ void hep_sink_destroy(void) {
         pthread_join(g_workers[i], NULL);
     }
     g_nworkers = 0;
-    for (int i = 0; i < g_nrings; ++i) {
-        ring_free(&g_rings[i]);
+    for (int i = 0; i < HEP_MAX_RINGS; ++i) {
+        ring_free(&g_rings[i]);  /* ring_free 对 NULL slots 安全 */
     }
-    g_nrings = 0;
+    __atomic_store_n(&g_nrings, 0, __ATOMIC_RELAXED);
     log_info("hep", "sink stopped");
 }
 
@@ -469,8 +526,7 @@ int hep_cmd_status(char *out, size_t outsz) {
 }
 
 int hep_cmd_flush(char *out, size_t outsz) {
-    /* P0：worker 已经在正常消费，flush 等同于等一小段时间 */
-    usleep(10000);
+    /* OAM 快命令内联在 reactor 执行：不在此 sleep，直接返回当前 backlog */
     return snprintf(out, outsz, "hep backlog=%lu (flushed)\n",
                     (unsigned long)hep_backlog_depth());
 }
@@ -509,6 +565,7 @@ static int hep_init(struct nsbc_ctx *ctx) {
             cfg.capture_id = (uint32_t)lv;
         }
         if (cfg_get_int(ctx->cfg, "hep.ring_size", &lv, NULL) == 0 && lv > 0) {
+            if (lv > HEP_MAX_RING_SIZE) lv = HEP_MAX_RING_SIZE;
             cfg.ring_size = (int)lv;
         }
         if (cfg_get_int(ctx->cfg, "hep.socket_pool", &lv, NULL) == 0 && lv > 0 && lv <= 8) {

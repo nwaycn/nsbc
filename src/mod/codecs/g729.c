@@ -10,7 +10,7 @@
  * codec_sess_t 内部包含：
  *   - bcg729EncoderChannelContextStruct *enc_ctx（bcg729 编码器上下文）
  *   - bcg729DecoderChannelContextStruct *dec_ctx（bcg729 解码器上下文）
- *   - int16_t pcm_buf[800]（编码侧跨包帧缓冲，最多缓存 10 帧样本=100ms）
+ *   - int16_t pcm_buf[16800]（编码侧跨包帧缓冲，容量覆盖单包最大 PCM 不丢尾）
  *   - int pcm_fill（已缓存样本数）
  *   - uint8_t dec_state（BFI/SID 跟踪状态，解码侧用）
  */
@@ -18,6 +18,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 /* ============================================================================
  * HAVE_BCG729 守卫
@@ -36,7 +37,7 @@
 #define G729_FRAME_SAMPLES  80   /* 10ms @ 8kHz */
 #define G729_FRAME_BYTES    10   /* 标准 G.729 码流帧大小 */
 #define G729_SID_BYTES      2    /* Annex B SID 舒适噪声帧 */
-#define G729_PCM_BUF_FRAMES 10   /* 跨包缓冲：最多 10 帧 = 100ms */
+#define G729_PCM_BUF_FRAMES 210  /* 跨包缓冲：210 帧 = 16800 样本（> 单包最大 PCM 8192 样本）*/
 
 /* decode 写入 out->pcm 的安全上限 — 与 transcode_sess.pcm_buf[1500] 对齐，
  * 一次 RTP 包最多 15 帧 G.729 = 1200 样本，1500 足够 */
@@ -167,9 +168,10 @@ static int g729_decode(codec_sess_t *s, const uint8_t *in, size_t in_len,
             frame_out               /* 输出 80 样本 PCM */
         );
 
-        /* 写入 out->pcm（确保不越界 — TRANSCODE_PCM_MAX 和调用方缓冲对齐） */
-        size_t cap = TRANSCODE_PCM_MAX - (size_t)out->samples;
-        size_t copy = G729_FRAME_SAMPLES < cap ? G729_FRAME_SAMPLES : cap;
+        /* 写入 out->pcm（尊重调用方 cap_samples，未提供时回退 TRANSCODE_PCM_MAX） */
+        size_t max_cap = out->cap_samples ? out->cap_samples : TRANSCODE_PCM_MAX;
+        size_t cap = max_cap > (size_t)out->samples ? max_cap - (size_t)out->samples : 0;
+        size_t copy = (size_t)G729_FRAME_SAMPLES < cap ? (size_t)G729_FRAME_SAMPLES : cap;
         if (copy == 0) break;
         memcpy(out->pcm + out->samples, frame_out, copy * sizeof(int16_t));
         out->samples += (int)copy;
@@ -190,24 +192,25 @@ static int g729_encode(codec_sess_t *s, const media_frame_t *in,
 {
     if (s == NULL || in == NULL || in->pcm == NULL || out == NULL || out_len == NULL)
         return NSBC_INVAL;
+    *out_len = 0;
 
-    size_t written = 0;
-    int samples = in->samples;
-    const int16_t *pcm = in->pcm;
+    size_t in_samples = in->samples;
+    if (in_samples > (size_t)INT_MAX) return NSBC_INVAL;
 
-    /* 先把新 PCM 样本追加到 sess 的帧缓冲 */
-    int space_in_buf = (int)(sizeof(s->pcm_buf) / sizeof(s->pcm_buf[0])) - s->pcm_fill;
-    if (samples > space_in_buf)
-        samples = space_in_buf;
-    if (samples > 0) {
-        memcpy(s->pcm_buf + s->pcm_fill, pcm, samples * sizeof(int16_t));
-        s->pcm_fill += samples;
-        /* VAD=0 不需要保留 VAD/DTX 状态残留——直接 advance 指针 */
+    /* 先把本次全部 PCM 样本追加到 sess 帧缓冲；容量不足时明确返回错误，
+     * 绝不截断丢弃尾部样本后返回 NSBC_OK（保证 RTP 时间戳连续）。 */
+    const size_t buf_cap = sizeof(s->pcm_buf) / sizeof(s->pcm_buf[0]);
+    if (in_samples > buf_cap - (size_t)s->pcm_fill)
+        return NSBC_NOSPC;
+    if (in_samples > 0) {
+        memcpy(s->pcm_buf + s->pcm_fill, in->pcm, in_samples * sizeof(int16_t));
+        s->pcm_fill += (int)in_samples;
     }
 
-    /* 只要缓冲里有 >= 80 样本，就编码出一帧 */
+    /* 只要缓冲里有 >= 80 样本且 out 放得下完整一帧，就编码出一帧 */
+    size_t written = 0;
     while (s->pcm_fill >= G729_FRAME_SAMPLES && written + G729_FRAME_BYTES <= cap) {
-        uint8_t frame[10];
+        uint8_t frame[G729_FRAME_BYTES];
         uint8_t bitStreamLength = 0;
         bcg729Encoder(
             (bcg729EncoderChannelContextStruct *)s->enc_ctx,
@@ -215,20 +218,20 @@ static int g729_encode(codec_sess_t *s, const media_frame_t *in,
             frame,                    /* 输出码流（VAD=0 时永远写 10B） */
             &bitStreamLength          /* 实际输出长度（预期=10） */
         );
-        /* VAD=0 时 bitStreamLength 必为 10；万一 VAD 开了或别的情况，安全起见 */
-        size_t frame_len = bitStreamLength > 0 ? bitStreamLength : G729_FRAME_BYTES;
-        if (frame_len > cap - written) frame_len = cap - written;
-        if (frame_len > 0) {
-            memcpy(out + written, frame, frame_len);
-            written += frame_len;
-        }
-        /* 左移剩余样本 */
+        size_t frame_len = (bitStreamLength > 0) ? (size_t)bitStreamLength
+                                                 : (size_t)G729_FRAME_BYTES;
+        if (frame_len > G729_FRAME_BYTES) frame_len = G729_FRAME_BYTES;
+        if (frame_len == 0 || frame_len > cap - written) break; /* 不写半帧、不消费样本 */
+        memcpy(out + written, frame, frame_len);
+        written += frame_len;
+        /* 完整一帧写出后才消费这 80 个样本 */
         s->pcm_fill -= G729_FRAME_SAMPLES;
         if (s->pcm_fill > 0)
             memmove(s->pcm_buf, s->pcm_buf + G729_FRAME_SAMPLES,
-                    s->pcm_fill * sizeof(int16_t));
+                    (size_t)s->pcm_fill * sizeof(int16_t));
     }
 
+    /* 未编码完的样本保留在 pcm_buf 供下一包继续编码，零静默丢失 */
     *out_len = written;
     return NSBC_OK;
 }

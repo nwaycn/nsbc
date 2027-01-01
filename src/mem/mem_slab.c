@@ -142,11 +142,18 @@ static mem_obj_hdr_t *obj_hdr(void *obj)
 
 static void slab_log_exhausted(mem_slab_t *s)
 {
-    /* 诊断输出移到锁外，避免 fprintf(stderr) 的系统调用/全局锁拖住热路径 */
-    fprintf(stderr, "[slab POP_FAIL] slab=%p name='%s' capacity=%d nfree=%d nalloc=%lu nrelease=%lu nfail=%lu\n",
-            (void *)s, s->name, s->capacity, s->nfree,
-            (unsigned long)s->nalloc, (unsigned long)s->nrelease,
-            (unsigned long)s->nfail);
+    /* 锁外节流告警：每 slab 首次失败立即报，此后每 256 次报一次，防耗尽洪峰刷爆日志/stderr。
+     * 走异步 llog 而非阻塞 fprintf(stderr)，避免 stderr 接管道写满卡死 SIP 收包线程。 */
+    uint64_t nf = __atomic_load_n(&s->nfail, __ATOMIC_RELAXED);
+    if (nf != 1 && (nf % 256) != 0)
+        return;
+    int nfree = __atomic_load_n(&s->nfree, __ATOMIC_RELAXED);
+    uint64_t na = __atomic_load_n(&s->nalloc, __ATOMIC_RELAXED);
+    uint64_t nr = __atomic_load_n(&s->nrelease, __ATOMIC_RELAXED);
+    llog(LOG_ERR, "slab",
+         "POP_FAIL name='%s' capacity=%d nfree=%d nalloc=%lu nrelease=%lu nfail=%lu (throttled 1/256)",
+         s->name, s->capacity, nfree, (unsigned long)na, (unsigned long)nr,
+         (unsigned long)nf);
 }
 
 static void *pop_one(mem_slab_t *s)

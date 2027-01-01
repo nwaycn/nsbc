@@ -46,6 +46,10 @@ void conf_engine_video_in(void *call_key, int side,
                           const uint8_t *rtp, size_t len);
 
 /* 房间录音开关（控制面调用，媒体线程执行）。path 为空时自动生成。 */
+/* 停机清理：停 ticker（pthread_join）、摘 rec_feed hook、回收会议腿/MCU/录音。
+ * 只能在停机/模块 stop 的普通线程调用（禁止在 reactor/ticker 回调中调用）。 */
+void conf_engine_shutdown(void);
+
 int  conf_engine_record(const char *tenant, const char *room, int on,
                         const char *path);
 

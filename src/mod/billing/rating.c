@@ -10,6 +10,7 @@
 #include <ctype.h>   /* isdigit */
 #include <string.h>  /* memset, strcmp, strlen, snprintf */
 #include <time.h>    /* time, localtime_r */
+#include <stdlib.h>  /* calloc / malloc / free */
 /* 账户：同时承载 accounts 表 + billing_transactions 关联。
  * 新增字段向后兼容（旧 accounts.reload JSON 不含这些字段，jint 默认 0 / jstr 默认 ""）。*/
 typedef struct {
@@ -48,7 +49,8 @@ typedef struct {
     uint64_t id;
     size_t   ai;                  /* acct index into b->accts[] */
     int64_t  amount;              /* reserved amount in uc */
-    char     call_id[40];         /* SIP Call-ID — bind to a single call so settle by call_id is precise */
+    char     call_id[CDR_CALLID_MAX]; /* SIP Call-ID — bind to a single call so settle by call_id is precise */
+    uint64_t kill_sent_ms;        /* 最近一次下发 OVERDRAWN 强杀的单调时间（0=未下发） */
 
     /* === Phase 2 L4: 实时扣费 tick 所需 ===
      * answer_ms: ANSWER 时刻（CLOCK_MONOTONIC ms）— tick 算实时 billsec
@@ -66,7 +68,9 @@ typedef struct {
      * read this snapshot, never re-match the rate table mid-call. */
     uint8_t      has_rate;
     uint64_t     start_ms;       /* CDR START epoch ms - part of settle idempotency key */
-    rate_entry_t rate;
+    rate_entry_t rate;           /* tiers[0] 主快照（兼容旧读取） */
+    rate_entry_t tiers[8];       /* ANSWER 锁存的完整阶梯费率 */
+    int          n_tiers;
 
     /* === 索引（性能）===
      * next_free  : 空闲槽链表下一项（-1 = 链尾）
@@ -138,6 +142,7 @@ struct billing {
      * bill_destroy 时 free。生命周期和 billing_t 对齐，tick 零 malloc。
      * Pass 1 累加 → Pass 2 批量应用 → 下次 tick 前 memset 清零。*/
     int64_t *per_acct_delta;
+    int      kill_rr_cursor; /* OVERDRAWN 收集轮转游标（跨 tick 公平覆盖 >256 并发） */
 
     /* Phase 2.1: billing_pre_auth 结果缓存
      * 128 桶，每桶 1 条，TTL 30s。reactor 单线程无锁。
@@ -145,7 +150,7 @@ struct billing {
      * 反复查 account_balance + rate_lookup_stair + acct_find。*/
 #define PREAUTH_CACHE_MAX 128
     struct {
-        char     key[128];
+        char     key[192];
         int      result;
         uint64_t expires_ms;
     } preauth_cache[PREAUTH_CACHE_MAX];
@@ -219,53 +224,63 @@ void bill_set_enabled(billing_t *b, int enabled)
              old, b->enabled);
 }
 
-int rate_upsert(billing_t *b, const rate_entry_t *r)
+/* 已持写锁版本：唯一键 (prefix, rate_plan_id, direction, trunk_id, tier_min_sec, time_from, time_to)
+ * 避免多阶梯 / 分中继 / 多时段条目互相覆盖。 */
+static int rate_upsert_locked(billing_t *b, const rate_entry_t *r)
 {
     int i;
-    int rc;
-    if (b == NULL || r == NULL || r->prefix[0] == '\0' ||
-        r->unit_price_uc < 0 || r->price_per_min_uc < 0 || r->bill_inc_s <= 0)
-        return NSBC_INVAL;
-    pthread_rwlock_wrlock(&b->lock);
     for (i = 0; i < b->n_rates; ++i) {
-        /* uniqueness key is (prefix, rate_plan_id, direction) — 同前缀可分别配呼入/呼出价 */
         if (strcmp(b->rates[i].prefix, r->prefix) == 0 &&
             b->rates[i].rate_plan_id == r->rate_plan_id &&
-            b->rates[i].direction == r->direction) {
+            b->rates[i].direction == r->direction &&
+            b->rates[i].trunk_id == r->trunk_id &&
+            b->rates[i].tier_min_sec == r->tier_min_sec &&
+            strcmp(b->rates[i].time_from, r->time_from) == 0 &&
+            strcmp(b->rates[i].time_to, r->time_to) == 0) {
             b->rates[i] = *r;
-            pthread_rwlock_unlock(&b->lock);
             return NSBC_OK;
         }
     }
-    if (b->n_rates >= RATE_PLAN_MAX) {
-        pthread_rwlock_unlock(&b->lock);
+    if (b->n_rates >= RATE_PLAN_MAX)
         return NSBC_NOSPC;
-    }
     b->rates[b->n_rates++] = *r;
+    return NSBC_OK;
+}
+
+int rate_upsert(billing_t *b, const rate_entry_t *r)
+{
+    int rc;
+    if (b == NULL || r == NULL || r->prefix[0] == '\0' ||
+        r->unit_price_uc < 0 || r->price_per_min_uc < 0 || r->bill_inc_s <= 0 ||
+        r->tier_min_sec < 0 ||
+        (r->tier_max_sec > 0 && r->tier_max_sec <= r->tier_min_sec))
+        return NSBC_INVAL;
+    pthread_rwlock_wrlock(&b->lock);
+    rc = rate_upsert_locked(b, r);
     pthread_rwlock_unlock(&b->lock);
-    rc = NSBC_OK;
     return rc;
 }
 
 int rate_delete(billing_t *b, const char *prefix, int64_t rate_plan_id)
 {
-    int i;
+    int i = 0, removed = 0;
     if (b == NULL || prefix == NULL)
         return NSBC_INVAL;
     pthread_rwlock_wrlock(&b->lock);
-    for (i = 0; i < b->n_rates; ++i) {
+    while (i < b->n_rates) {
         if (strcmp(b->rates[i].prefix, prefix) == 0 &&
             b->rates[i].rate_plan_id == rate_plan_id) {
             /* 鍓嶇Щ濉ˉ绌烘礊 */
             memmove(&b->rates[i], &b->rates[i + 1],
                     sizeof(rate_entry_t) * (size_t)(b->n_rates - i - 1));
             --b->n_rates;
-            pthread_rwlock_unlock(&b->lock);
-            return NSBC_OK;
+            removed = 1;
+        } else {
+            ++i;
         }
     }
     pthread_rwlock_unlock(&b->lock);
-    return NSBC_NOENT;
+    return removed ? NSBC_OK : NSBC_NOENT;
 }
 
 int rate_lookup(billing_t *b, const char *called, rate_entry_t *out)
@@ -333,6 +348,8 @@ int rate_quote(const rate_entry_t *r, uint32_t billsec, rate_quote_t *q)
         /* legacy fallback for historical rows (unit_price_uc = 0/NULL) only */
         q->charge_uc = r->price_per_min_uc * (int64_t)secs / 60;
     }
+    /* 接通费计入实收（billsec>0 时已写入 q->connect_fee_uc），结算与预占口径一致 */
+    q->charge_uc += q->connect_fee_uc;
     return NSBC_OK;
 }
 
@@ -526,6 +543,8 @@ int bill_reserve(billing_t *b, const char *key, int64_t amount_uc,
             strncpy(r->call_id, call_id, sizeof(r->call_id) - 1);
         else
             r->call_id[0] = '\0';
+        r->call_id[sizeof(r->call_id) - 1] = '\0';
+        r->kill_sent_ms = 0;
         /* Phase 2 L4: ANSWER 时刻（单调时钟 ms），tick 用它算实时 billsec */
         r->answer_ms = nsbc_now_ms();
         r->last_bill_sec = 0;
@@ -534,6 +553,7 @@ int bill_reserve(billing_t *b, const char *key, int64_t amount_uc,
         r->trunk_id = 0;       /* 0=不限兜底 */
         r->start_ms = 0;
         r->has_rate = 0;
+        r->n_tiers = 0;
         memset(&r->rate, 0, sizeof(r->rate));
         r->active_pos = b->resv_count;
         b->resv_active[b->resv_count++] = i;
@@ -597,6 +617,9 @@ int bill_resv_snapshot(billing_t *b, uint64_t resv_id, const char *called,
     }
     r->trunk_id = trunk_id;
     r->start_ms = start_ms;
+    int nt = n_tiers > 8 ? 8 : n_tiers;
+    memcpy(r->tiers, tiers, (size_t)nt * sizeof(rate_entry_t));
+    r->n_tiers = nt;
     r->rate = tiers[0];
     r->has_rate = 1;
     pthread_rwlock_unlock(&b->lock);
@@ -617,7 +640,10 @@ int bill_resv_quote(billing_t *b, const char *key, const char *call_id,
         pthread_rwlock_unlock(&b->lock);
         return NSBC_NOENT;
     }
-    rate_quote(&r->rate, billsec, &q);
+    if (r->n_tiers > 0)
+        (void)rate_quote_stair(r->tiers, r->n_tiers, billsec, &q);
+    else
+        (void)rate_quote(&r->rate, billsec, &q);
     pthread_rwlock_unlock(&b->lock);
     *quote_out = q;
     return NSBC_OK;
@@ -668,31 +694,39 @@ static resv_t *resv_find_call_id(billing_t *b, const char *key, const char *call
     if (a == NULL) return NULL;
     size_t ai = (size_t)(a - b->accts);
 
-    /* 优先：key 匹配 + call_id 精确匹配 + start_ms 匹配。
-     * start_ms 容差 2000ms：b2bua 每次 CDR 事件都用「当前 wall 时钟 - 单调时钟差」
-     * 重新换算 start_ms，ANSWER 与 END 之间会有毫秒级抖动，严格相等会导致
-     * 结算找不到预占槽（呼叫接通却不扣费）。Call-ID 本身全局唯一，
-     * 同一 Call-ID 的两个真实实例间隔远大于 2s，容差不会串单。 */
+    /* 第一遍：key + 完整 call_id + start_ms 精确匹配（非 0 时相等；任一为 0 视为未锁存通配）。
+     * 这样同 call_id 多实例（不同 start_ms）严格区分，Call-ID 复用不串单。 */
     if (call_id && call_id[0]) {
         for (int32_t k = 0; k < b->resv_count; ++k) {
             resv_t *r = &b->resv[b->resv_active[k]];
             if (r->ai == ai && r->call_id[0]
-                && strcmp(r->call_id, call_id) == 0) {
-                if (start_ms != 0 && r->start_ms != 0
-                    && (r->start_ms > start_ms + 2000
-                        || r->start_ms + 2000 < start_ms))
-                    continue;   /* same Call-ID, different call instance */
+                && strcmp(r->call_id, call_id) == 0
+                && (start_ms == 0 || r->start_ms == 0 || r->start_ms == start_ms))
                 return r;
+        }
+        /* 第二遍（仅真实 epoch 墙钟毫秒）：b2bua 每次按 now_wall-(now_mon-start_mon) 重算 start_ms，
+         * NTP 大步进或宿主机休眠唤醒会使其漂移数秒~数小时。此时按全局唯一的完整 call_id 匹配，
+         * 取 start_ms 最接近本呼叫的一条，避免整批通话因时钟跳变 settle 漏扣、预占悬挂。 */
+        if (start_ms >= 946684800000ULL) {
+            resv_t *best = NULL;
+            uint64_t best_diff = 0;
+            for (int32_t k = 0; k < b->resv_count; ++k) {
+                resv_t *r = &b->resv[b->resv_active[k]];
+                if (r->ai != ai || !r->call_id[0] || r->start_ms < 946684800000ULL
+                    || strcmp(r->call_id, call_id) != 0)
+                    continue;
+                uint64_t diff = r->start_ms > start_ms
+                              ? r->start_ms - start_ms : start_ms - r->start_ms;
+                if (!best || diff < best_diff) { best = r; best_diff = diff; }
             }
+            if (best) return best;
         }
     }
     /* 次选：该账户下找第一个没有 call_id 的 reservation（向后兼容） */
     for (int32_t k = 0; k < b->resv_count; ++k) {
         resv_t *r = &b->resv[b->resv_active[k]];
         if (r->ai == ai && r->call_id[0] == '\0') {
-            if (start_ms != 0 && r->start_ms != 0
-                && (r->start_ms > start_ms + 2000
-                    || r->start_ms + 2000 < start_ms))
+            if (start_ms != 0 && r->start_ms != 0 && r->start_ms != start_ms)
                 continue;
             return r;
         }
@@ -747,7 +781,10 @@ int bill_settle_ex(billing_t *b, const char *key, const char *call_id,
     /* 有快照按快照算；没快照（旧槽）按 0 计费，不重查费率表 */
     memset(&q, 0, sizeof(q));
     if (r->has_rate) {
-        rate_quote(&r->rate, billsec, &q);
+        if (r->n_tiers > 0)
+            (void)rate_quote_stair(r->tiers, r->n_tiers, billsec, &q);
+        else
+            (void)rate_quote(&r->rate, billsec, &q);
     } else {
         q.billsec_charged = billsec;
     }
@@ -1128,13 +1165,25 @@ static int json_walk_objects(const char *json,
     return n;
 }
 
-/* ---- upsert 单条 entry 的 walk 回调 ---- */
-static int walk_upsert_entry(const char *json, void *ud)
+/* ---- 收集单条 entry 的 walk 回调（锁外解析到临时数组） ---- */
+typedef struct {
+    rate_entry_t *arr;
+    int n;
+    int cap;
+} rate_collect_ctx_t;
+
+static int walk_collect_entry(const char *json, void *ud)
 {
-    billing_t *b = (billing_t *)ud;
+    rate_collect_ctx_t *c = (rate_collect_ctx_t *)ud;
     rate_entry_t r;
+    if (c->n >= c->cap) return NSBC_NOSPC;
     if (json_parse_entry(json, &r) != 0) return NSBC_ERR;
-    return rate_upsert(b, &r);
+    if (r.prefix[0] == '\0' || r.unit_price_uc < 0 || r.price_per_min_uc < 0 ||
+        r.bill_inc_s <= 0 || r.tier_min_sec < 0 ||
+        (r.tier_max_sec > 0 && r.tier_max_sec <= r.tier_min_sec))
+        return NSBC_INVAL;
+    c->arr[c->n++] = r;
+    return NSBC_OK;
 }
 
 /* 清空指定维度费率（reload 全量替换用）：
@@ -1166,10 +1215,36 @@ void rate_clear_plan(billing_t *b, int64_t plan_id)
 int rate_plan_entries_reload_json(billing_t *b, const char *json)
 {
     if (!b || !json) return NSBC_INVAL;
-    /* 全量替换：先清掉所有费率组条目，再按 JSON upsert（删除的条目不会残留） */
-    rate_clear_plan(b, -1);
-    /* json_walk_objects 是 3 参数：(json, cb, ud) — strlen(json) 不该传，jarray_at 自己切 */
-    return json_walk_objects(json, walk_upsert_entry, b);
+
+    /* 1) 锁外解析到临时数组：避免持写锁做字符串解析，也避免先清后插的半表窗口 */
+    rate_collect_ctx_t cc;
+    cc.arr = (rate_entry_t *)calloc(RATE_PLAN_MAX, sizeof(rate_entry_t));
+    cc.n = 0;
+    cc.cap = RATE_PLAN_MAX;
+    if (!cc.arr) return NSBC_NOMEM;
+    (void)json_walk_objects(json, walk_collect_entry, &cc);
+
+    /* 2) 单次写锁内原子替换全部费率组条目（保留全局 plan=0 条目、账户与预占），
+     *    其它 reactor 在 rdlock 下要么看到完整旧表、要么看到完整新表，绝不看到空表。 */
+    pthread_rwlock_wrlock(&b->lock);
+    int i = 0;
+    while (i < b->n_rates) {
+        if (b->rates[i].rate_plan_id != 0) {
+            memmove(&b->rates[i], &b->rates[i + 1],
+                    sizeof(rate_entry_t) * (size_t)(b->n_rates - i - 1));
+            --b->n_rates;
+        } else {
+            ++i;
+        }
+    }
+    int applied = 0;
+    for (int k = 0; k < cc.n; ++k) {
+        if (rate_upsert_locked(b, &cc.arr[k]) == NSBC_OK) ++applied;
+    }
+    pthread_rwlock_unlock(&b->lock);
+
+    free(cc.arr);
+    return applied;
 }
 
 /* rate_plans.reload — C 侧暂时只做简单 upsert（plan_id / name 存入 name 字段）*/
@@ -1287,61 +1362,92 @@ int rate_lookup_stair(billing_t *b, const char *called, int64_t trunk_id,
     return NSBC_OK;
 }
 
-/* ---- 阶梯计费 ----
- *
- * 对每一条 tier 分段：
- *   第 i 条覆盖 [tiers[i].tier_min_sec, tiers[i].tier_max_sec)
- *   最后一条 tier_max_sec=0 表示覆盖到无穷大
- *
- * 段内按 price_per_min_uc * seconds / 60 计费，seconds 向上取整到 bill_inc_s。
- * 第一条特殊处理：billsec < min_bill_s 时强制按 min_bill_s 算。
- * 返回值 = 接通费(仅首次) + 分段费用之和。*/
-int64_t calc_stair_charge(rate_entry_t *tiers, int n_tiers, uint32_t billsec)
+/* ---- 阶梯计费（跨档绝对区间分段累计） ---- */
+
+/* 单段计费：raw_sec 为本档区间内的原始秒数（未取整），按该档 bill_inc_s 进位、
+ * 首段用 min_bill_s 兜底。返回本段费用（不含接通费）。 */
+static int64_t stair_seg_cost(const rate_entry_t *t, uint32_t raw_sec,
+                              int apply_min, uint32_t *charged_out,
+                              uint32_t *cycles_out)
 {
-    if (!tiers || n_tiers <= 0) return 0;
-    int64_t total = 0;
-    uint32_t remaining = billsec;
-    int64_t connect_fee = billsec > 0 ? tiers[0].connect_fee_uc : 0;
+    uint32_t inc = t->bill_inc_s > 0 ? (uint32_t)t->bill_inc_s : 1;
+    uint64_t c = raw_sec;
+    uint64_t cyc;
 
-    for (int i = 0; i < n_tiers && remaining > 0; ++i) {
-        rate_entry_t *t = &tiers[i];
-        uint32_t tier_start = (uint32_t)t->tier_min_sec;
-        uint32_t tier_end = t->tier_max_sec > 0 ? (uint32_t)t->tier_max_sec : 0xFFFFFFFFu;
-        uint32_t span = tier_end - tier_start;
+    if (raw_sec == 0) { *charged_out = 0; *cycles_out = 0; return 0; }
+    if (apply_min && c < (uint64_t)t->min_bill_s) c = (uint64_t)t->min_bill_s;
+    c = ((c + inc - 1) / inc) * inc;
+    cyc = c / inc;
+    *charged_out = c > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)c;
+    *cycles_out  = cyc > 0x7FFFFFFFULL ? 0x7FFFFFFFu : (uint32_t)cyc;
 
-        /* 单费率兼容：tier_min=0, tier_max=0 → 全覆盖 */
-        if (tier_start == 0 && t->tier_max_sec == 0) span = 0xFFFFFFFFu - tier_start;
+    if (t->unit_price_uc > 0)
+        return t->unit_price_uc * (int64_t)cyc;
+    if (t->price_per_min_uc > 0)
+        return t->price_per_min_uc * (int64_t)c / 60;
+    return 0;
+}
 
-        /* 本阶梯覆盖 seconds */
-        uint32_t this_tier = (remaining < span) ? remaining : span;
+int rate_quote_stair(const rate_entry_t *tiers, int n_tiers, uint32_t billsec,
+                     rate_quote_t *q)
+{
+    if (!tiers || n_tiers <= 0 || !q) return NSBC_INVAL;
+    memset(q, 0, sizeof(*q));
+    snprintf(q->prefix, sizeof(q->prefix), "%s", tiers[0].prefix);
+    q->rate_plan_id  = tiers[0].rate_plan_id;
+    q->unit_price_uc = tiers[0].unit_price_uc;
+    q->bill_inc_s    = tiers[0].bill_inc_s;
+    if (billsec == 0) return NSBC_OK;
 
-        /* 第一阶梯 min_bill 兜底 */
-        if (i == 0 && this_tier < (uint32_t)t->min_bill_s && billsec > 0)
-            this_tier = (uint32_t)t->min_bill_s;
+    int64_t total_cost = 0;
+    uint64_t total_secs = 0;
+    int total_cycles = 0;
+    int min_applied = 0;
 
-        /* 向上取整到 bill_inc_s */
-        if (t->bill_inc_s > 1 && this_tier % (uint32_t)t->bill_inc_s != 0)
-            this_tier = (this_tier / (uint32_t)t->bill_inc_s + 1) * (uint32_t)t->bill_inc_s;
+    for (int i = 0; i < n_tiers; ++i) {
+        const rate_entry_t *t = &tiers[i];
+        uint64_t lo = t->tier_min_sec > 0 ? (uint64_t)t->tier_min_sec : 0;
+        uint64_t hi = 0xFFFFFFFFFFFFFFFFULL;
 
-        /* 计费权威公式：cycles × unit_price_uc（全程无除法）。
-         * unit_price_uc == 0 的历史行才回退分钟价（唯一允许除法的路径）。 */
-        if (this_tier > 0) {
-            if (t->unit_price_uc > 0) {
-                int64_t cycles = t->bill_inc_s > 0
-                               ? (int64_t)(this_tier / (uint32_t)t->bill_inc_s) : 0;
-                total += t->unit_price_uc * cycles;
-            } else if (t->price_per_min_uc > 0) {
-                total += t->price_per_min_uc * (int64_t)this_tier / 60;
-            }
+        /* 按绝对区间 [tier_min_sec, tier_max_sec) ∩ [0, billsec) 取原始秒数，
+         * 不再用取整后的秒数扣减 remaining（防止首档进位吞噬后续档位时长）。
+         * 同起点多条目只计一次（跳过前项，保留后项），下一起点/终点裁剪重叠。 */
+        if (i + 1 < n_tiers) {
+            uint64_t nlo = tiers[i + 1].tier_min_sec > 0
+                         ? (uint64_t)tiers[i + 1].tier_min_sec : 0;
+            if (nlo <= lo) continue;
+            hi = nlo;
         }
+        if (t->tier_max_sec > 0 && (uint64_t)t->tier_max_sec > lo &&
+            (uint64_t)t->tier_max_sec < hi)
+            hi = (uint64_t)t->tier_max_sec;
 
-        /* 单费率兼容（全覆盖）：只算一次 */
-        if (tier_start == 0 && t->tier_max_sec == 0) break;
+        uint64_t seg_hi = (uint64_t)billsec < hi ? (uint64_t)billsec : hi;
+        uint32_t raw_sec = seg_hi > lo ? (uint32_t)(seg_hi - lo) : 0;
 
-        remaining = (this_tier >= remaining) ? 0 : (remaining - this_tier);
+        uint32_t charged = 0, cycles = 0;
+        int64_t cost = stair_seg_cost(t, raw_sec, !min_applied, &charged, &cycles);
+        if (charged > 0) {
+            total_cost += cost;
+            total_secs += charged;
+            total_cycles += (int)cycles;
+            min_applied = 1;
+        }
     }
 
-    return total + connect_fee;
+    q->connect_fee_uc = tiers[0].connect_fee_uc;   /* 接通费全程只加一次 */
+    q->charge_uc = total_cost + q->connect_fee_uc;
+    q->billsec_charged = total_secs > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)total_secs;
+    q->cycles = total_cycles;
+    return NSBC_OK;
+}
+
+/* 返回值 = 接通费(仅首次) + 各档分段费用之和（与 rate_quote_stair 完全一致） */
+int64_t calc_stair_charge(rate_entry_t *tiers, int n_tiers, uint32_t billsec)
+{
+    rate_quote_t q;
+    if (rate_quote_stair(tiers, n_tiers, billsec, &q) != NSBC_OK) return 0;
+    return q.charge_uc;
 }
 
 /* =========================================================================
@@ -1363,21 +1469,21 @@ int billing_pre_auth(billing_t *b, const char *account_key, int64_t plan_id,
     if (!account_key || !account_key[0]) return NSBC_NOENT;
     if (!called || !called[0]) return NSBC_NOENT;
 
-    /* 费率组以"计费账号"配置为准（accounts.rate_plan_id）；
-     * 账户没绑费率组才回落到调用方传入的 plan_id（旧数据兼容）。 */
-    {
+    /* 费率组优先级与 ANSWER 预占统一：规则/中继显式传入 plan_id 优先，
+     * 仅在未指定（<=0）时回落到 accounts.rate_plan_id。 */
+    if (plan_id <= 0) {
         int64_t acct_plan = bill_account_plan(b, account_key);
         if (acct_plan > 0) plan_id = acct_plan;
     }
 
     /* ---- pre-auth 结果缓存查（30s TTL，仅 OK 结论入库）---- */
     {
-        char cache_key[128];
+        char cache_key[192];
         /* 键必须带方向：同一前缀的呼入 / 呼出 是两条独立费率，
          * 不带方向会把"呼入有费率"的 OK 结论复用给呼出 → pre-auth 放行、
          * 到 ANSWER 才发现无费率再拆线（先接通再掐断）。*/
-        snprintf(cache_key, sizeof(cache_key), "%s|%s|%d|%lld",
-                 account_key, called, direction, (long long)plan_id);
+        snprintf(cache_key, sizeof(cache_key), "%zu:%s|%s|%d|%lld|%lld",
+                 strlen(account_key), account_key, called, direction, (long long)plan_id, (long long)trunk_id);
         uint64_t now = nsbc_now_ms();
         int hit = 0, hit_rc = NSBC_NOENT;
         /* 缓存读加锁：pre-auth 会被多个 reactor 线程并发调用，
@@ -1425,7 +1531,7 @@ int billing_pre_auth(billing_t *b, const char *account_key, int64_t plan_id,
     if (reserve_sec < 120) reserve_sec = 120;
     int64_t reserve = calc_stair_charge(tiers, n_tiers, reserve_sec);
     if (reserve < 0) reserve = 0;
-    reserve = reserve * 2 + tiers[0].connect_fee_uc;
+    reserve = reserve * 2;   /* calc_stair_charge 已含一次接通费，不再重复累加 */
     if (reserve < 0) reserve = 0;
 
     /* balance + credit_limit - reserved >= reserve */
@@ -1440,7 +1546,7 @@ int billing_pre_auth(billing_t *b, const char *account_key, int64_t plan_id,
     }
 
     if (bal + credit - resv >= reserve) {
-        llog(LOG_INFO, "billing", "pre-auth OK acct=%s callee=%s plan=%lld bal=%lld credit=%lld reserved=%lld need=%lld",
+        llog(LOG_DEBUG, "billing", "pre-auth OK acct=%s callee=%s plan=%lld bal=%lld credit=%lld reserved=%lld need=%lld",
              account_key, called, (long long)plan_id,
              (long long)bal, (long long)credit, (long long)resv, (long long)reserve);
         rc = NSBC_OK;
@@ -1453,9 +1559,9 @@ int billing_pre_auth(billing_t *b, const char *account_key, int64_t plan_id,
 
     /* 只缓存 NSBC_OK（FR-BILL-10：拒绝结论不缓存，充值后首呼立即放行） */
     if (rc == NSBC_OK) {
-        char cache_key[128];
-        snprintf(cache_key, sizeof(cache_key), "%s|%s|%d|%lld",
-                 account_key, called, direction, (long long)plan_id);
+        char cache_key[192];
+        snprintf(cache_key, sizeof(cache_key), "%zu:%s|%s|%d|%lld|%lld",
+                 strlen(account_key), account_key, called, direction, (long long)plan_id, (long long)trunk_id);
         int i;
         /* 缓存写加锁；已存在的同 key 条目（含刚过期的）原地覆盖，避免重复堆积 */
         pthread_rwlock_wrlock(&b->lock);
@@ -1587,6 +1693,7 @@ int trunk_map_reload_json(billing_t *b, const char *json)
 
 /* 单次 tick 最多 kill 的 call_id 数（防御性上限）*/
 #define BILL_KILL_LIST_MAX 256
+#define BILL_KILL_RETRY_MS 30000ULL  /* OVERDRAWN 强杀重试间隔（通话未拆除前持续补发） */
 
 /* L4v3 reserve 收缩安全窗口（秒）
  * 收缩 guard = connect_fee + 当前费率第一阶梯 × 本窗口。
@@ -1648,7 +1755,7 @@ static int tick_lookup_tiers_locked(billing_t *b, const char *called, size_t cle
  * kill_list_sz:  输出 kill 条目数
  * 返回值: NSBC_OK 正常；NSBC_INVAL b=NULL */
 int billing_tick_internal(billing_t *b,
-                          char kill_list_out[][40], int *kill_list_sz)
+                          char kill_list_out[][CDR_CALLID_MAX], int *kill_list_sz)
 {
     if (!b || !kill_list_out || !kill_list_sz) return NSBC_INVAL;
     *kill_list_sz = 0;
@@ -1711,8 +1818,13 @@ int billing_tick_internal(billing_t *b,
         rate_entry_t tiers[8];
         int n_tiers = 0;
         if (r->has_rate) {
-            tiers[0] = r->rate;
-            n_tiers = 1;
+            if (r->n_tiers > 0) {
+                memcpy(tiers, r->tiers, (size_t)r->n_tiers * sizeof(rate_entry_t));
+                n_tiers = r->n_tiers;
+            } else {
+                tiers[0] = r->rate;
+                n_tiers = 1;
+            }
         } else {
             if (!r->called_len) { ++conservative_skipped; continue; }
             n_tiers = tick_lookup_tiers_locked(b, r->called, r->called_len,
@@ -1818,8 +1930,15 @@ int billing_tick_internal(billing_t *b,
      *   cond = balance - reserved < -(credit_limit + low_threshold_uc)
      *   触发：cond && !overdrawn_gate → gate=1 + 收集同账户所有活跃 call_id
      *   复位：balance - reserved >= -(credit + low) * 0.8 && gate → gate=0
-     * 同账户同一 tick 内可能有多个 reservation → 收集一次即可（门闩阻止重复）*/
-    for (int32_t k = 0; k < b->acct_count; ++k) {
+     * 收集策略：不因 overdrawn_gate 或 256 容量上限而永久漏杀——
+     *   - 已下发强杀的预占记录 kill_sent_ms，冷却 BILL_KILL_RETRY_MS 内不重复收集；
+     *   - 名单满时剩余通话保持原状态，由下一 tick 优先收集未下发的（kill_sent_ms==0）；
+     *   - 账户遍历起点按 kill_rr_cursor 轮转，避免排前的大账户长期挤占小账户名额。 */
+    int n_acc = b->acct_count;
+    int start_k = (n_acc > 0 && b->kill_rr_cursor >= 0 && b->kill_rr_cursor < n_acc)
+                ? b->kill_rr_cursor : 0;
+    for (int idx = 0; idx < n_acc; ++idx) {
+        int32_t k = (int32_t)((start_k + idx) % n_acc);
         int32_t ai = b->acct_active[k];
         acct_t *a = &b->accts[ai];
 
@@ -1829,35 +1948,41 @@ int billing_tick_internal(billing_t *b,
         int64_t overdraft_limit = -(a->credit_limit);
 
         if (available < overdraft_limit) {
-            /* 触发 OVERDRAWN —— 但门闩已开则跳过（同一 tick 内每个账户只收集一次）*/
-            if (a->overdrawn_gate) continue;
+            int was_gated = a->overdrawn_gate;
             a->overdrawn_gate = 1;
+            int added = 0;
 
-            /* 收集此账户所有活跃 call_id（只遍历活跃预占槽）*/
-            for (int32_t rk = 0; rk < b->resv_count; ++rk) {
-                resv_t *r = &b->resv[b->resv_active[rk]];
-                if (r->ai != (size_t)ai) continue;
-                if (!r->call_id[0]) continue;
+            if (*kill_list_sz < BILL_KILL_LIST_MAX) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int32_t rk = 0; rk < b->resv_count; ++rk) {
+                        if (*kill_list_sz >= BILL_KILL_LIST_MAX) break;
+                        resv_t *r = &b->resv[b->resv_active[rk]];
+                        if (r->ai != (size_t)ai || !r->call_id[0]) continue;
+                        /* pass 0 只收从未下发过的；pass 1 收超过重试冷却期的 */
+                        if (pass == 0 && r->kill_sent_ms != 0) continue;
+                        if (pass == 1 && (r->kill_sent_ms == 0 ||
+                            now - r->kill_sent_ms < BILL_KILL_RETRY_MS)) continue;
 
-                /* 去重：同一个 call_id 可能跨多个账户？不，call_id 唯一。
-                 * 但同账户可能被多个 reservation 重复收集（罕见但安全）。*/
-                int dup = 0;
-                for (int dk = 0; dk < *kill_list_sz; ++dk) {
-                    if (strcmp(kill_list_out[dk], r->call_id) == 0) { dup = 1; break; }
+                        int dup = 0;
+                        for (int dk = 0; dk < *kill_list_sz; ++dk) {
+                            if (strcmp(kill_list_out[dk], r->call_id) == 0) { dup = 1; break; }
+                        }
+                        if (dup) continue;
+
+                        strncpy(kill_list_out[*kill_list_sz], r->call_id,
+                                CDR_CALLID_MAX - 1);
+                        kill_list_out[*kill_list_sz][CDR_CALLID_MAX - 1] = '\0';
+                        ++*kill_list_sz;
+                        r->kill_sent_ms = now;
+                        ++added;
+                    }
                 }
-                if (dup) continue;
-                if (*kill_list_sz >= BILL_KILL_LIST_MAX) break;
-
-                strncpy(kill_list_out[*kill_list_sz], r->call_id, 39);
-                kill_list_out[*kill_list_sz][39] = '\0';
-                ++*kill_list_sz;
             }
 
-            if (*kill_list_sz > 0) {
-                llog(LOG_WARN, "billing",
+            if (!was_gated || added > 0) {
+                llog(was_gated ? LOG_DEBUG : LOG_WARN, "billing",
                      "OVERDRAWN gate=ON acct=%s avail=%lld limit=%lld → kill %d calls",
-                     a->key, (long long)available, (long long)overdraft_limit,
-                     *kill_list_sz);
+                     a->key, (long long)available, (long long)overdraft_limit, added);
             }
         } else if (a->overdrawn_gate) {
             /* 余额恢复 —— 滞回：avail >= limit * 0.8 时复位门闩 */
@@ -1870,6 +1995,7 @@ int billing_tick_internal(billing_t *b,
             }
         }
     }
+    if (n_acc > 0) b->kill_rr_cursor = (start_k + 1) % n_acc;
 
     pthread_rwlock_unlock(&b->lock);
     return NSBC_OK;

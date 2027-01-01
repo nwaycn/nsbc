@@ -101,17 +101,39 @@ static int has_tag(const sip_hdr_t *h)
     const char *p = h->value.p;
     const char *end = p + h->value.len;
     const char *s = p;
-    for (const char *q = p; q < end; ++q)
-        if (*q == '>') {
-            s = q; /* 参数区从 '>' 之后开始 */
+    int in_q = 0;
+    for (const char *q = p; q < end; ++q) {
+        if (in_q && *q == '\\' && q + 1 < end) { ++q; continue; }
+        if (*q == '"') { in_q = !in_q; continue; }
+        if (!in_q && *q == '>') {
+            s = q + 1; /* 头域参数区从 '>' 之后开始（排除 URI 内部参数） */
             break;
         }
-    for (const char *q = s; q + 5 <= end; ++q) {
-        if (*q != ';')
+    }
+    /* 逐个 ';' 头域参数按参数名精确匹配 tag，跳过引号串内的假 ';tag=' */
+    const char *q = s;
+    in_q = 0;
+    while (q < end) {
+        if (in_q) {
+            if (*q == '\\' && q + 1 < end) { q += 2; continue; }
+            if (*q == '"') in_q = 0;
+            ++q;
             continue;
-        const char *v = q + 1;
-        if (sip_ci_eq(v, "tag=", 4) && v[4] != ';' && v[4] != ' ')
-            return 1; /* 非空值 */
+        }
+        if (*q == '"') { in_q = 1; ++q; continue; }
+        if (*q != ';') { ++q; continue; }
+
+        const char *v = sip_skip_lws_run(q + 1, end);
+        if (v + 3 <= end && sip_ci_eq(v, "tag", 3)) {
+            const char *eq = sip_skip_lws_run(v + 3, end);
+            if (eq < end && *eq == '=') {
+                const char *val = sip_skip_lws_run(eq + 1, end);
+                /* tag-param 的值为非空 token（排除 ;、空白、结尾与空串） */
+                if (val < end && sip_is_tokchar((unsigned char)*val))
+                    return 1;
+            }
+        }
+        ++q;
     }
     return 0;
 }

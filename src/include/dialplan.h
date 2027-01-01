@@ -207,7 +207,8 @@ int dp_rule_add(dp_table_t *t, dp_rule_t *rule);
 int dp_table_sort(dp_table_t *t);
 void dp_table_free(dp_table_t *t);
 
-/* 热加载：原子发布新表，旧表通过 old 返回，由调用方在宽限期后释放 */
+/* 热加载：原子发布新表；old != NULL 时旧表经 *old 交还调用方（调用方必须走退休延迟释放，
+ * 严禁立即 dp_table_free）；old == NULL 时由内部 60s 退休链负责延迟释放。 */
 int dp_ctx_publish(dp_ctx_t *ctx, dp_table_t *new_table, dp_table_t **old);
 
 /* 业务执行期接口（数据面，无锁读） */

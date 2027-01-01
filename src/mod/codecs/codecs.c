@@ -94,7 +94,22 @@ static int codecs_init(struct nsbc_ctx *ctx)
     return NSBC_OK;  /* 模块本身 OK，个别 codec 失败不影响模块加载 */
 }
 
-NSBC_MOD0_CAT(codecs, 1, MOD_L_FINAL, 0, MOD_CAT_CODEC, codecs_init, NULL);
+static void codecs_fini(struct nsbc_ctx *ctx)
+{
+    static const codec_id_t ids[] = {
+        CODEC_PCMU, CODEC_PCMA, CODEC_G729, CODEC_TELEPHONE_EVENT, CODEC_CN
+    };
+    (void)ctx;
+    /* dlclose 前注销本模块注册的全部槽位，避免注册表残留指向已卸载 .so 的 ops */
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        int rc = codec_registry_unregister(ids[i]);
+        if (rc != NSBC_OK)
+            llog(LOG_WARN, "codec", "unregister codec id=%d rc=%d",
+                 (int)ids[i], rc);
+    }
+}
+
+NSBC_MOD0_CAT(codecs, 1, MOD_L_FINAL, 0, MOD_CAT_CODEC, codecs_init, codecs_fini);
 
 /*
     Author:       李浩 (Li Hao)

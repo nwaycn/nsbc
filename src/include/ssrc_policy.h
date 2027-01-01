@@ -36,6 +36,7 @@ typedef struct {
     int used;
     int primary;
     int aux;            /* RTX/FEC/BUNDLE */
+    int admitted;       /* 由 ssrc_policy_admit 显式预登记：防槽位回收驱逐与静默挤占降级 */
     uint64_t last_ms;
     uint64_t pkts;
     char cname[SSRC_CNAME_MAX];

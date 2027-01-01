@@ -14,6 +14,7 @@ void nsbcd_signal_ack(void); /* reactor 可读后读出管道字节 */
 int nsbcd_signal_stop_pending(void);
 int nsbcd_signal_reload_pending(void);
 void nsbcd_signal_reload_clear(void);
+int nsbcd_signal_take_reload(void); /* 原子取走并清零 reload 标志（先排空管道后调用） */
 
 #endif /* NSBCD_SIGNAL_H */
 

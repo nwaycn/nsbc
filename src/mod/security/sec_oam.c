@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 
 /* 模块内共享全局与内部原语短名映射（仅限 src/mod/security/ 编译单元内） */
 #define g_cfg                     g_sec_cfg
@@ -62,6 +64,7 @@
 #define ban_clear_all             sec__ban_clear_all
 #define ip_in_allowlist           sec__ip_in_allowlist
 #define ip_in_deny_cidr           sec__ip_in_deny_cidr
+#define ban_entry_sync_fast_locked sec__ban_entry_sync_fast_locked
 
 /* ==================================================================
  * OAM 命令（CCMD 注册表）：Web 封禁管理（查看/搜索/解禁）
@@ -149,54 +152,89 @@ static int cmd_ban_list(cmd_ctx_t *c, int argc, char **argv, void *ud)
 static int cmd_ban_add(cmd_ctx_t *c, int argc, char **argv, void *ud)
 {
     (void)ud;
-    if (argc < 1 || !argv[0][0]) {
+    if (argc < 1 || !argv[0] || !argv[0][0]) {
         c->io_printf(c->io_ud, "ERR usage: security.ban.add <ip> [duration_s]\n");
         return NSBC_ERR;
     }
-    /* ip parse：复用 cmd_ban_unban 的粘合格式/分参数 + trim 模式 */
-    char ip[INET6_ADDRSTRLEN * 2];
+    /* 统一拆参：支持粘合格式 "security.ban.add 1.2.3.4 60"（含带时长单 token 提取）
+     * 与分参数 argv[0]=cmd, argv[1]=ip, argv[2]=dur 两种布局 */
     const char *cmd = "security.ban.add";
     size_t cmdlen = strlen(cmd);
-    if (strncmp(argv[0], cmd, cmdlen) == 0) {
-        snprintf(ip, sizeof(ip), "%s", argv[0] + cmdlen);
-    } else {
-        snprintf(ip, sizeof(ip), "%s", argv[0]);
+    const char *p0 = argv[0];
+    if (strncmp(p0, cmd, cmdlen) == 0 &&
+        (p0[cmdlen] == '\0' || p0[cmdlen] == ' ' || p0[cmdlen] == '\t'))
+        p0 += cmdlen;
+
+    char argbuf[512];
+    int n0 = snprintf(argbuf, sizeof(argbuf), "%s", p0);
+    if (n0 < 0 || (size_t)n0 >= sizeof(argbuf)) {
+        c->io_printf(c->io_ud, "ERR args too long\n");
+        return NSBC_ERR;
     }
-    char *p = ip;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    size_t ilen = strlen(p);
-    while (ilen > 0 && (p[ilen-1] == ' ' || p[ilen-1] == '\t' ||
-                        p[ilen-1] == '\r' || p[ilen-1] == '\n'))
-        p[--ilen] = '\0';
-    if (!p[0] && argc >= 2 && argv[1] && argv[1][0]) {
-        p = argv[1];
-        ilen = strlen(p);
-        while (ilen > 0 && (p[ilen-1] == ' ' || p[ilen-1] == '\t' ||
-                            p[ilen-1] == '\r' || p[ilen-1] == '\n'))
-            p[--ilen] = '\0';
+    size_t used = (size_t)n0;
+    char *tmpw = argbuf;
+    while (*tmpw == ' ' || *tmpw == '\t' || *tmpw == '\r' || *tmpw == '\n') tmpw++;
+    if (!*tmpw) {
+        used = 0;
+        argbuf[0] = '\0';
+        for (int i = 1; i < argc && i <= 2; ++i) {
+            if (!argv[i]) continue;
+            int m = snprintf(argbuf + used, sizeof(argbuf) - used, "%s%s",
+                             used ? " " : "", argv[i]);
+            if (m < 0 || (size_t)m >= sizeof(argbuf) - used) {
+                c->io_printf(c->io_ud, "ERR args too long\n");
+                return NSBC_ERR;
+            }
+            used += (size_t)m;
+        }
     }
-    if (!p[0]) {
-        c->io_printf(c->io_ud, "ERR ip empty after trim\n");
+
+    char *save = NULL;
+    char *ip_tok = strtok_r(argbuf, " \t\r\n", &save);
+    char *dur_tok = strtok_r(NULL, " \t\r\n", &save);
+    const char *dur_arg = dur_tok ? dur_tok : (argc >= 3 && argv[2] ? argv[2] : NULL);
+    if (!ip_tok) {
+        c->io_printf(c->io_ud, "ERR ip empty\n");
         return NSBC_ERR;
     }
 
-    /* duration_s：可选，从第二个参数取；否则 g_cfg.ban_duration_s；max_security 封顶 */
-    long duration_s = g_cfg.ban_duration_s;
-    if (argc >= 3 && argv[2] && argv[2][0]) {
-        const char *dp = argv[2];
-        while (*dp == ' ' || *dp == '\t') dp++;
-        duration_s = strtol(dp, NULL, 10);
-        if (duration_s <= 0)
-            duration_s = g_cfg.ban_duration_s;
+    /* 严格 IP 字面量校验并规范化（::ffff:v4 归一成 IPv4，与 ban_is_banned 查找键一致） */
+    char ip_norm[INET6_ADDRSTRLEN];
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, ip_tok, &a4) == 1) {
+        if (!inet_ntop(AF_INET, &a4, ip_norm, sizeof(ip_norm))) return NSBC_ERR;
+    } else if (inet_pton(AF_INET6, ip_tok, &a6) == 1) {
+        static const unsigned char v4map[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (memcmp(a6.s6_addr, v4map, 12) == 0) {
+            if (!inet_ntop(AF_INET, &a6.s6_addr[12], ip_norm, sizeof(ip_norm))) return NSBC_ERR;
+        } else {
+            if (!inet_ntop(AF_INET6, &a6, ip_norm, sizeof(ip_norm))) return NSBC_ERR;
+        }
+    } else {
+        c->io_printf(c->io_ud, "ERR invalid ip literal: %s\n", ip_tok);
+        return NSBC_ERR;
+    }
+    /* duration_s：可选，严格正整数（拒绝 "60abc"/负数/溢出）；缺省用 g_cfg.ban_duration_s，max 封顶 */
+    long duration_s = g_cfg.ban_duration_s > 0 ? g_cfg.ban_duration_s : 3600;
+    if (dur_arg) {
+        errno = 0;
+        char *endp = NULL;
+        long d = strtol(dur_arg, &endp, 10);
+        if (errno != 0 || endp == dur_arg || !endp || *endp != '\0' || d <= 0 || d > INT_MAX) {
+            c->io_printf(c->io_ud, "ERR invalid duration_s: %s\n", dur_arg);
+            return NSBC_ERR;
+        }
+        duration_s = d;
     }
     if (duration_s > g_cfg.ban_duration_max_s && g_cfg.ban_duration_max_s > 0)
         duration_s = g_cfg.ban_duration_max_s;
 
     pthread_mutex_lock(&g_ban_lock);
-    unsigned bucket = ban_hash(p);
+    unsigned bucket = ban_hash(ip_norm);
     ban_ent_t *e = NULL;
     for (ban_ent_t *cur = g_ban_tab[bucket]; cur; cur = cur->next) {
-        if (strcmp(cur->ip, p) == 0) { e = cur; break; }
+        if (strcmp(cur->ip, ip_norm) == 0) { e = cur; break; }
     }
     uint64_t now = nsbc_now_ms();
     if (!e) {
@@ -230,7 +268,7 @@ static int cmd_ban_add(cmd_ctx_t *c, int argc, char **argv, void *ud)
                 return NSBC_ERR;
             }
         }
-        strncpy(e->ip, p, sizeof(e->ip) - 1);
+        snprintf(e->ip, sizeof(e->ip), "%s", ip_norm);
         e->win_start = now;
         e->fails = g_cfg.authfail_threshold + 1; /* 人为超过 threshold：确保 ban_clear_counts 不会提前解除 */
         e->next = g_ban_tab[bucket];
@@ -244,16 +282,17 @@ static int cmd_ban_add(cmd_ctx_t *c, int argc, char **argv, void *ud)
         e->ban_until = target;
     e->ban_reason |= BAN_REASON_MANUAL;
     e->last_act = now;
+    ban_entry_sync_fast_locked(e);   /* 立即同步无锁快表，热路径判定马上生效 */
     uint64_t final_until = e->ban_until;
     int final_reason = e->ban_reason;
     pthread_mutex_unlock(&g_ban_lock);
 
     log_info("security", "ban.add ip=%s duration_s=%ld until_s=%llu reason=MANUAL(0x%x)",
-             p, duration_s,
+             ip_norm, duration_s,
              (unsigned long long)(final_until / 1000), final_reason);
     c->io_printf(c->io_ud,
                  "OK security.ban.add ip=%s duration_s=%ld until_s=%llu reason=MANUAL\n",
-                 p, duration_s, (unsigned long long) (target / 1000));
+                 ip_norm, duration_s, (unsigned long long)(final_until / 1000));
     return NSBC_OK;
 }
 

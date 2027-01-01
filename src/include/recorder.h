@@ -117,6 +117,14 @@ uint64_t rec_video_frames(const rec_sess_t *s);
 int  rec_video_writer_start(void);
 void rec_video_writer_stop(void);
 
+/* 停止该 callid 下未纳入 g_reg 的残余录音会话（如手动 uuid_record 直写 call->rec 的会话），
+ * 用于挂断兜底防漏停。first_path（可空）回填第一个成功停止的最终路径（完整路径）。
+ * 内部 rec_stop 对并发/重复停止幂等安全。 */
+int  rec_stop_extra_by_callid(rec_mgr_t *m, const char *callid,
+                              char *first_path, size_t path_cap);
+/* 停止指定 mgr 上所有仍在录的会话（模块 fini 销毁 mgr 前调用，保证 s->mgr 不悬垂） */
+void rec_stop_all_for_mgr(rec_mgr_t *m);
+
 /* 静音检测切段（VAD 长静是否停文件，策略由调用方决定） */
 int  rec_is_silence(const media_frame_t *frm, int threshold_dbov);
 

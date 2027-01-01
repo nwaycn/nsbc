@@ -209,21 +209,21 @@ static inline int nsbc_ssl_ctx_set_srtp_profiles(SSL_CTX *ctx, const char *profi
 
 /* ====================================================================
  *  8.5 SSL_get_peer_certificate vs SSL_get1_peer_certificate
- *     1.1.1+ : SSL_get1_peer_certificate — 返回引用计数副本，必须 X509_free
- *     1.0.x / 1.1.0 : SSL_get_peer_certificate — 返回 SSL 内部持有的证书
- *                    指针（不增加引用计数），free 会 double-free 或释放
- *                    SSL 内部对象导致后续崩溃。
+ *     所有 OpenSSL 版本（1.0.x/1.1.x/3.x）的 SSL_get_peer_certificate /
+ *     SSL_get1_peer_certificate 都向调用者移交一份 X509 引用（内部 X509_dup
+ *     或 up_ref），使用后都必须 X509_free —— 旧注释“不增加引用计数”有误。
  *     两个宏配合使用：
  *       X509 *peer = NSBC_SSL_PEER_CERT(ssl);
  *       ...
- *       NSBC_SSL_PEER_CERT_FREE(peer);  // 1.0.x 上是空操作
+ *       NSBC_SSL_PEER_CERT_FREE(peer);  // 所有版本均为 X509_free
  * ==================================================================== */
+#include <openssl/x509.h>
 #if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x10101000L
 #  define NSBC_SSL_PEER_CERT(ssl)       SSL_get1_peer_certificate((ssl))
 #  define NSBC_SSL_PEER_CERT_FREE(x)     X509_free((x))
 #else
 #  define NSBC_SSL_PEER_CERT(ssl)       SSL_get_peer_certificate((ssl))
-#  define NSBC_SSL_PEER_CERT_FREE(x)    ((void)(x))   /* legacy 不 free */
+#  define NSBC_SSL_PEER_CERT_FREE(x)     X509_free((x))
 #endif
 
 /* ====================================================================

@@ -30,6 +30,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <limits.h>
 #include <pthread.h>
 
 #ifdef HAVE_FFMPEG
@@ -49,6 +50,7 @@ static void av_log_to_llog(void *avcl, int level, const char *fmt, va_list vl)
     char buf[512];
     int n = vsnprintf(buf, sizeof(buf), fmt, vl);
     if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
     if (n == 0) return;
     int lv = (level <= AV_LOG_ERROR)   ? LOG_ERR  :
@@ -56,16 +58,25 @@ static void av_log_to_llog(void *avcl, int level, const char *fmt, va_list vl)
     llog(lv, "ffmpeg", "%s", buf);
 }
 
-static pthread_once_t g_av_log_once = PTHREAD_ONCE_INIT;
-static void av_log_bridge_init(void)
-{
-    av_log_set_level(AV_LOG_WARNING);
-    av_log_set_callback(av_log_to_llog);
-}
+/* av_log 回调是进程级设置：不用 pthread_once（模块 dlclose 重载后 once 状态失效），
+ * 每次开 session 幂等重挂，卸载时恢复默认回调。 */
+static pthread_mutex_t g_av_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static void av_log_bridge(void)
 {
-    (void)pthread_once(&g_av_log_once, av_log_bridge_init);
+    pthread_mutex_lock(&g_av_log_lock);
+    av_log_set_level(AV_LOG_WARNING);
+    av_log_set_callback(av_log_to_llog);
+    pthread_mutex_unlock(&g_av_log_lock);
 }
+
+void av_codec_restore_log_default(void)
+{
+    pthread_mutex_lock(&g_av_log_lock);
+    av_log_set_callback(av_log_default_callback);
+    pthread_mutex_unlock(&g_av_log_lock);
+}
+#else
+void av_codec_restore_log_default(void) {}
 #endif
 
 /* ============================================================================
@@ -85,6 +96,13 @@ struct codec_sess {
     AVFrame        *frame;
     SwrContext     *swr;      /* 重采样（如 G.722 16k → SBC 中间 8k），Phase 4 启用 */
     int             swr_out_rate; /* swr->out_sample_rate 在 FFmpeg 6.x 是不透明，自己缓存 */
+    int16_t        *swr_buf;  /* swr 输出暂存（open 预分配，热路径零 malloc）*/
+    size_t          swr_buf_cap;
+
+    /* 视频解码待交付 FIFO（EAGAIN 腾空队列时暂存，按 FIFO 顺序交付不丢参考帧）*/
+    AVFrame        *vq[16];
+    int             vq_head;
+    int             vq_count;
 
     /* 编码器路径 */
     AVCodecContext *enc_ctx;
@@ -98,6 +116,9 @@ struct codec_sess {
     int             vid_fps;
     struct SwsContext *sws_v;   /* 解码像素格式 → YUV420P */
 #endif
+
+    /* AMR unpack 合成「1字节帧头+speech」暂存（stub 与 FFmpeg 构建均需可见）*/
+    uint8_t         amr_frames[16][64];
 };
 
 /* ============================================================================
@@ -228,7 +249,18 @@ static int av_codec_open(struct codec_sess *sess, int is_decoder)
                 ctx->sample_fmt, ctx->sample_rate,
                 0, NULL);
             if (rc >= 0 && swr) {
-                swr_init(swr);
+                if (swr_init(swr) < 0) {
+                    swr_free(&swr);
+                    avcodec_free_context(&ctx);
+                    return NSBC_ERR;
+                }
+                sess->swr_buf_cap = 16384;
+                sess->swr_buf = (int16_t *)malloc(sess->swr_buf_cap * sizeof(int16_t));
+                if (!sess->swr_buf) {
+                    swr_free(&swr);
+                    avcodec_free_context(&ctx);
+                    return NSBC_NOMEM;
+                }
                 sess->swr = swr;
                 sess->swr_out_rate = target_rate;
                 llog(LOG_DEBUG, "av",
@@ -236,6 +268,8 @@ static int av_codec_open(struct codec_sess *sess, int is_decoder)
                      ctx->sample_fmt, target_fmt,
                      ctx->sample_rate, target_rate,
                      ctx->ch_layout.nb_channels, target_ch);
+            } else if (swr) {
+                swr_free(&swr);
             }
         }
     }
@@ -245,6 +279,9 @@ static int av_codec_open(struct codec_sess *sess, int is_decoder)
         sess->pkt     = av_packet_alloc();
         sess->frame   = av_frame_alloc();
         if (!sess->pkt || !sess->frame) {
+            free(sess->swr_buf);
+            sess->swr_buf = NULL;
+            if (sess->swr) swr_free(&sess->swr);
             av_packet_free(&sess->pkt);
             av_frame_free(&sess->frame);
             avcodec_free_context(&sess->dec_ctx);
@@ -273,8 +310,12 @@ static void av_codec_close(struct codec_sess *sess)
 {
     if (!sess) return;
 #ifdef HAVE_FFMPEG
+    free(sess->swr_buf);
+    sess->swr_buf = NULL;
     if (sess->swr) swr_free(&sess->swr);
     if (sess->sws_v) sws_freeContext(sess->sws_v);
+    for (int i = 0; i < 16; ++i)
+        av_frame_free(&sess->vq[i]);
 
     if (sess->is_decoder) {
         av_packet_free(&sess->pkt);
@@ -297,89 +338,130 @@ static int av_codec_decode(struct codec_sess *sess,
                            const uint8_t *in, size_t in_len,
                            media_frame_t *out)
 {
-    if (!sess || !in || !out || !out->pcm) return NSBC_INVAL;
+    if (out) out->samples = 0;
+    if (!sess || !in || !out || !out->pcm || in_len == 0 || in_len > (size_t)INT_MAX)
+        return NSBC_INVAL;
 #ifdef HAVE_FFMPEG
-    if (!sess->dec_ctx) return NSBC_INVAL;
+    if (!sess->dec_ctx || !sess->pkt || !sess->frame) return NSBC_INVAL;
 
+    /* 调用方显式容量（cap_samples，每声道）优先；未提供时按 4096 总 S16 上限保守处理 */
+    size_t cap_samples = out->cap_samples ? out->cap_samples : 4096;
+    if (cap_samples == 0) return NSBC_OK;
+
+    /* AMR 输入已由 amr_unpack_common 在会话 amr_frames 暂存中合成
+     * 「1字节 AMR 帧头(MSB=0) + speech」，其余编解码器直接用传入载荷。 */
     AVPacket *pkt = sess->pkt;
-    /* FFmpeg 6.x: av_init_packet deprecated, pkt is already zeroed by av_packet_alloc */
-    pkt->data   = (uint8_t *)in;
-    pkt->size   = (int)in_len;
+    pkt->data = (uint8_t *)in;
+    pkt->size = (int)in_len;
 
-    int rc = avcodec_send_packet(sess->dec_ctx, pkt);
-    if (rc == AVERROR(EAGAIN)) return NSBC_AGAIN;
-    if (rc < 0) return NSBC_ERR;
-
-    /* 清空 pkt，复用 */
-    pkt->data = NULL;
-    pkt->size = 0;
-
-    out->samples  = 0;
 #if LIBAVCODEC_VERSION_MAJOR >= 59
-    out->channels = sess->dec_ctx->ch_layout.nb_channels;
+    int dec_ch = sess->dec_ctx->ch_layout.nb_channels;
 #else
-    out->channels = sess->dec_ctx->channels;
+    int dec_ch = sess->dec_ctx->channels;
 #endif
-    out->rate     = sess->dec_ctx->sample_rate;
+    out->channels = sess->swr ? 1 : (dec_ch > 0 ? dec_ch : 1);
+    out->rate = sess->swr ? sess->swr_out_rate : sess->dec_ctx->sample_rate;
     if (sess->id == CODEC_OPUS) out->rate = 48000; /* Opus 强制 48k 输出 */
 
     AVFrame *frame = sess->frame;
-    while (1) {
-        rc = avcodec_receive_frame(sess->dec_ctx, frame);
-        if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
-        if (rc < 0) return NSBC_ERR;
+    size_t off_s16 = 0;             /* 已写入的 S16 元素总数（精确记账）*/
+    size_t elem_limit = out->cap_samples
+                      ? cap_samples * (size_t)out->channels : 4096;
+    int sent = 0;
 
-        /* 音频：planar → interleaved + 格式/sample_rate/channels 重采样
-         *
-         * 两条路径：
-         *   A. sess->swr != NULL — av_codec_open 里检测到 decoder 输出不匹配 S16+mono+8k
-         *      （G.722 16k planar S16, Opus 48k planar float, H.264 视频无 swr）
-         *      → swr_convert 真重采样到 interleaved S16 mono 8k（或 codec 默认 rate）
-         *   B. sess->swr == NULL — decoder 输出已经匹配（G.723.1 8k planar S16? 视 codec）
-         *      → 直接 memcpy interleaved S16 输出
-         *
-         * 视频（is_video）跳过 swr，直接拷贝 frame->data[0] 里的原始 YUV */
-        if (sess->swr) {
-            /* swr 路径：重采样到 interleaved S16 mono，每样本占 sizeof(int16_t) * 2 = 4B 预留 */
-            uint8_t swr_out[4096];  /* stack buffer，无需 malloc */
-            /* FFmpeg 6.x: swr_convert out 类型是 uint8_t * const *，不能直接传数组地址 */
-            uint8_t *swr_out_ptr = swr_out;
-            int converted = swr_convert(sess->swr,
-                &swr_out_ptr, sizeof(swr_out) / sizeof(int16_t),
+    /* 有界循环：EAGAIN 先 receive_frame 腾空输入队列再重送同一 pkt；多帧全量排空 */
+    for (int guard = 0; guard < 64; ++guard) {
+        if (!sent) {
+            int src = avcodec_send_packet(sess->dec_ctx, pkt);
+            if (src == 0) {
+                sent = 1;
+                continue;
+            }
+            if (src != AVERROR(EAGAIN)) {
+                av_frame_unref(frame);
+                pkt->data = NULL;
+                pkt->size = 0;
+                out->samples = 0;
+                return (src == AVERROR(ENOMEM) || src == AVERROR(EINVAL))
+                       ? NSBC_ERR : NSBC_AGAIN;
+            }
+            /* EAGAIN：落入下方 receive_frame 先腾出空间 */
+        }
+
+        int rc = avcodec_receive_frame(sess->dec_ctx, frame);
+        if (rc < 0) {
+            av_frame_unref(frame);
+            if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+                if (sent) break;    /* 本包已入队且队列已排空，返回已收集样本 */
+                continue;           /* guard 兜底防死循环 */
+            }
+            if (out->samples > 0 || sent) break; /* 保留已产出的有效部分 */
+            pkt->data = NULL;
+            pkt->size = 0;
+            out->samples = 0;
+            return NSBC_AGAIN;      /* 单帧码流损坏：AGAIN 交上层跳过，避免误报风暴 */
+        }
+
+        if (sess->swr && sess->swr_buf && sess->swr_buf_cap > 0) {
+            /* 路径 A：重采样到 interleaved S16 mono，循环排空 swr 内部 FIFO */
+            size_t rem_cap = cap_samples > out->samples ? cap_samples - out->samples : 0;
+            if (rem_cap > sess->swr_buf_cap) rem_cap = sess->swr_buf_cap;
+            uint8_t *swr_ptr = (uint8_t *)sess->swr_buf;
+            int converted = swr_convert(sess->swr, &swr_ptr, (int)rem_cap,
                 (const uint8_t **)frame->data, frame->nb_samples);
             if (converted > 0) {
-                int16_t *dst = (int16_t *)(out->pcm + out->samples);
-                memcpy(dst, swr_out, converted * sizeof(int16_t));
-                out->samples += converted;
-                /* SwrContext 在 FFmpeg 6.x/7.x 不透明，out_sample_rate 直接读不到
-                 * — sess->swr_out_rate 在 av_codec_open 里已缓存 */
-                out->rate = sess->swr_out_rate;
+                size_t n = (size_t)converted;
+                if (n > cap_samples - out->samples) n = cap_samples - out->samples;
+                memcpy(out->pcm + out->samples, sess->swr_buf, n * sizeof(int16_t));
+                out->samples += n;
             }
-        } else if (frame->format == AV_SAMPLE_FMT_S16) {
-            /* 非重采样路径：codec 输出已是 interleaved S16 + 匹配 sample_rate/channels */
+            /* 把 swr 内部为本帧多攒的输出继续抽出（swr_convert NULL 输入 = 排空）*/
+            for (int k = 0; k < 32 && out->samples < cap_samples; ++k) {
+                size_t room = cap_samples - out->samples;
+                if (room > sess->swr_buf_cap) room = sess->swr_buf_cap;
+                swr_ptr = (uint8_t *)sess->swr_buf;
+                int more = swr_convert(sess->swr, &swr_ptr, (int)room, NULL, 0);
+                if (more <= 0) break;
+                size_t n = (size_t)more;
+                if (n > cap_samples - out->samples) n = cap_samples - out->samples;
+                memcpy(out->pcm + out->samples, sess->swr_buf, n * sizeof(int16_t));
+                out->samples += n;
+            }
+            out->rate = sess->swr_out_rate;
+        } else if (frame->format == AV_SAMPLE_FMT_S16 && frame->data[0] &&
+                   frame->nb_samples > 0) {
+            /* 路径 B：已是 interleaved S16 —— 按实际拷贝的元素数记账，绝不越界写 */
 #if LIBAVCODEC_VERSION_MAJOR >= 59
-            int frame_ch = frame->ch_layout.nb_channels;
+            int fch = frame->ch_layout.nb_channels;
 #else
-            int frame_ch = frame->channels;
+            int fch = frame->channels;
 #endif
-            size_t frame_bytes = av_samples_get_buffer_size(
-                NULL, frame_ch, frame->nb_samples,
-                AV_SAMPLE_FMT_S16, 1);
-            if (frame_bytes > (out->samples * sizeof(int16_t) * 2)) {
-                size_t cap = 1500 * sizeof(int16_t) * 2; /* 与 transcode 缓冲对齐 */
-                if (frame_bytes > cap) frame_bytes = cap;
-                memcpy(out->pcm + out->samples, frame->data[0], frame_bytes);
-                out->samples += frame->nb_samples;
-            } else {
-                out->samples += frame->nb_samples; /* skip cap check */
+            if (fch <= 0) fch = out->channels > 0 ? out->channels : 1;
+            size_t copy_frames = (size_t)frame->nb_samples;
+            size_t room_frames = cap_samples > out->samples ? cap_samples - out->samples : 0;
+            if (copy_frames > room_frames) copy_frames = room_frames;
+            size_t room_s16 = elem_limit > off_s16 ? elem_limit - off_s16 : 0;
+            if (copy_frames > room_s16 / (size_t)fch)
+                copy_frames = room_s16 / (size_t)fch;
+            if (copy_frames > 0) {
+                size_t n_elems = copy_frames * (size_t)fch;
+                memcpy((uint8_t *)out->pcm + off_s16 * sizeof(int16_t),
+                       frame->data[0], n_elems * sizeof(int16_t));
+                off_s16 += n_elems;
+                out->samples += copy_frames;
             }
         } else {
-            /* 无 swr 但输出格式未知 — 警告跳过（Phase 7 日志）*/
-            llog(LOG_WARN, "av",
-                 "av_codec_decode: unknown sample format %d, skip frame", frame->format);
+            llog(LOG_DEBUG, "av",
+                 "av_codec_decode: unexpected sample format %d, skip frame",
+                 frame->format);
         }
         av_frame_unref(frame);
+        if (out->samples >= cap_samples) break;
     }
+
+    pkt->data = NULL;
+    pkt->size = 0;
+    if (out->samples > cap_samples) out->samples = cap_samples; /* 不变量保护 */
     return NSBC_OK;
 #else
     (void)in_len;
@@ -395,13 +477,17 @@ static int av_codec_encode(struct codec_sess *sess,
                            const media_frame_t *in,
                            uint8_t *out, size_t cap, size_t *out_len)
 {
+    if (out_len) *out_len = 0;
     if (!sess || !in || !in->pcm || !out || !out_len) return NSBC_INVAL;
 #ifdef HAVE_FFMPEG
-    if (!sess->enc_ctx) return NSBC_INVAL;
+    if (!sess->enc_ctx || !sess->enc_pkt || !sess->enc_frame) return NSBC_INVAL;
+    if (in->samples == 0) return NSBC_OK;
+    if (in->samples > 65536 || in->channels <= 0 || in->channels > 8)
+        return NSBC_INVAL;
 
     AVFrame *frame = sess->enc_frame;
-    memset(frame, 0, sizeof(*frame));
-    frame->nb_samples     = in->samples;
+    av_frame_unref(frame);   /* 先 unref 再复用，防残留引用泄漏 */
+    frame->nb_samples     = (int)in->samples;
     frame->sample_rate    = in->rate;
     frame->format         = sess->enc_ctx->sample_fmt;
 #if LIBAVCODEC_VERSION_MAJOR >= 59
@@ -411,32 +497,39 @@ static int av_codec_encode(struct codec_sess *sess,
     frame->channels       = sess->enc_ctx->channels;
 #endif
 
-    size_t samples_size = in->samples * in->channels * sizeof(int16_t);
+    size_t samples_size = in->samples * (size_t)in->channels * sizeof(int16_t);
     int rc = avcodec_fill_audio_frame(frame, in->channels,
                                       AV_SAMPLE_FMT_S16,
                                       (const uint8_t *)in->pcm, samples_size, 0);
-    if (rc < 0) return NSBC_ERR;
+    if (rc < 0) { av_frame_unref(frame); return NSBC_ERR; }
 
     rc = avcodec_send_frame(sess->enc_ctx, frame);
-    if (rc == AVERROR(EAGAIN)) { av_frame_unref(frame); return NSBC_AGAIN; }
-    if (rc < 0) { av_frame_unref(frame); return NSBC_ERR; }
     av_frame_unref(frame);
+    if (rc == AVERROR(EAGAIN)) return NSBC_AGAIN;
+    if (rc < 0) return NSBC_ERR;
 
     size_t written = 0;
+    int overflow = 0;
     AVPacket *pkt = sess->enc_pkt;
-    while (written < cap) {
+    /* 无条件排空到 EAGAIN：缓冲不足也不截断拷贝、不留残包在编码器队列里错序 */
+    for (;;) {
         rc = avcodec_receive_packet(sess->enc_ctx, pkt);
         if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
-        if (rc < 0) return NSBC_ERR;
+        if (rc < 0) { *out_len = 0; return NSBC_ERR; }
 
-        if (pkt->size > (int)(cap - written)) {
-            memcpy(out + written, pkt->data, cap - written);
-            written += cap - written;
-        } else {
-            memcpy(out + written, pkt->data, pkt->size);
-            written += pkt->size;
+        if (pkt->size > 0 && pkt->data != NULL) {
+            if ((size_t)pkt->size > cap - written) {
+                overflow = 1;   /* 发现溢出后只取包排空，不再往 out 写 */
+            } else if (!overflow) {
+                memcpy(out + written, pkt->data, (size_t)pkt->size);
+                written += (size_t)pkt->size;
+            }
         }
         av_packet_unref(pkt);
+    }
+    if (overflow) {
+        *out_len = 0;
+        return NSBC_NOSPC;
     }
     *out_len = written;
     return NSBC_OK;
@@ -517,6 +610,16 @@ static int av_vid_dec_open(struct codec_sess *sess, codec_id_t cid)
         av_frame_free(&sess->frame);
         avcodec_free_context(&sess->dec_ctx);
         return NSBC_NOMEM;
+    }
+    for (int i = 0; i < 16; ++i) {
+        sess->vq[i] = av_frame_alloc();
+        if (!sess->vq[i]) {
+            for (int j = 0; j <= i; ++j) av_frame_free(&sess->vq[j]);
+            av_packet_free(&sess->pkt);
+            av_frame_free(&sess->frame);
+            avcodec_free_context(&sess->dec_ctx);
+            return NSBC_NOMEM;
+        }
     }
     sess->is_decoder = 1;
     return NSBC_OK;
@@ -686,34 +789,9 @@ static void av_vid_frame_free(codec_sess_t *s, video_frame_t *f)
     memset(f, 0, sizeof(*f));
 }
 
-static int av_vid_decode(codec_sess_t *s, const uint8_t *au, size_t len,
-                         video_frame_t *out)
-{
-    if (!s || !au || len == 0 || !out) return NSBC_INVAL;
 #ifdef HAVE_FFMPEG
-    struct codec_sess *cs = (struct codec_sess *)s;
-    if (!cs->dec_ctx || !cs->pkt || !cs->frame) return NSBC_INVAL;
-
-    AVPacket *pkt = cs->pkt;
-    pkt->data = (uint8_t *)au;
-    pkt->size = (int)len;
-
-    int rc = avcodec_send_packet(cs->dec_ctx, pkt);
-    if (rc == AVERROR(EAGAIN)) {
-        /* 解码器输出队列未取空导致输入被拒：先取一帧腾出空间，再重送
-         * 当前 AU，避免整帧输入丢失（VP8/VP9 单包多帧、B 帧会触发）。 */
-        (void)avcodec_receive_frame(cs->dec_ctx, cs->frame);
-        rc = avcodec_send_packet(cs->dec_ctx, pkt);
-    }
-    pkt->data = NULL;
-    pkt->size = 0;
-    if (rc < 0 && rc != AVERROR(EAGAIN)) return NSBC_ERR;
-
-    rc = avcodec_receive_frame(cs->dec_ctx, cs->frame);
-    if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return NSBC_AGAIN;
-    if (rc < 0) return NSBC_ERR;
-
-    AVFrame *f = cs->frame;
+static void av_vid_fill_out(AVFrame *f, video_frame_t *out)
+{
     memset(out, 0, sizeof(*out));
     for (int i = 0; i < 4; ++i) {
         out->data[i]     = f->data[i];
@@ -730,7 +808,77 @@ static int av_vid_decode(codec_sess_t *s, const uint8_t *au, size_t len,
 #endif
     if (f->pict_type == AV_PICTURE_TYPE_I) out->keyframe = 1;
     out->priv = f;
-    return NSBC_OK;
+}
+#endif /* HAVE_FFMPEG */
+
+static int av_vid_decode(codec_sess_t *s, const uint8_t *au, size_t len,
+                         video_frame_t *out)
+{
+    if (!out) return NSBC_INVAL;
+    memset(out, 0, sizeof(*out));
+    if (!s || !au || len == 0 || len > (size_t)INT_MAX) return NSBC_INVAL;
+#ifdef HAVE_FFMPEG
+    struct codec_sess *cs = (struct codec_sess *)s;
+    if (!cs->dec_ctx || !cs->pkt || !cs->frame) return NSBC_INVAL;
+
+    AVPacket *pkt = cs->pkt;
+    pkt->data = (uint8_t *)au;
+    pkt->size = (int)len;
+
+    int sent = 0;
+    int last_send_rc = AVERROR(EAGAIN);
+    for (int guard = 0; guard < 64; ++guard) {
+        last_send_rc = avcodec_send_packet(cs->dec_ctx, pkt);
+        if (last_send_rc == 0) {
+            sent = 1;
+            break;
+        }
+        if (last_send_rc != AVERROR(EAGAIN)) break;
+        /* EAGAIN：把解码器已产出的帧按顺序暂存到会话 FIFO（绝不丢弃参考帧），
+         * 腾出输入空间后有界重送同一个 pkt（au 整帧不丢）。 */
+        if (cs->vq_count >= 16 || !cs->vq[cs->vq_head]) break;
+        int tail = (cs->vq_head + cs->vq_count) & 15;
+        AVFrame *dstf = cs->vq[tail];
+        if (!dstf) break;
+        av_frame_unref(dstf);
+        int rrc = avcodec_receive_frame(cs->dec_ctx, dstf);
+        if (rrc == 0) {
+            cs->vq_count++;
+            continue;
+        }
+        av_frame_unref(dstf);
+        if (rrc == AVERROR(EAGAIN) || rrc == AVERROR_EOF ||
+            rrc == AVERROR(ENOMEM)) break;
+        /* 内部个别坏帧：跳过继续重试 send（受 guard 限制不会死循环）*/
+    }
+    pkt->data = NULL;
+    pkt->size = 0;
+
+    if (cs->vq_count > 0) {
+        /* 优先按 FIFO 顺序交付最早未交付的帧，绝不覆盖未交付帧 */
+        AVFrame *srcf = cs->vq[cs->vq_head];
+        av_frame_unref(cs->frame);
+        av_frame_move_ref(cs->frame, srcf);
+        cs->vq_head = (cs->vq_head + 1) & 15;
+        cs->vq_count--;
+        av_vid_fill_out(cs->frame, out);
+        return NSBC_OK;
+    }
+
+    if (!sent) {
+        if (last_send_rc == AVERROR(ENOMEM) || last_send_rc == AVERROR(EINVAL))
+            return NSBC_ERR;
+        return NSBC_AGAIN;
+    }
+
+    int rc = avcodec_receive_frame(cs->dec_ctx, cs->frame);
+    if (rc == 0) {
+        av_vid_fill_out(cs->frame, out);
+        return NSBC_OK;
+    }
+    av_frame_unref(cs->frame);
+    if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return NSBC_AGAIN;
+    return rc == AVERROR(ENOMEM) ? NSBC_ERR : NSBC_AGAIN;
 #else
     (void)s;
     return NSBC_NOTSUP;
@@ -904,8 +1052,9 @@ AVCODEC_DECLARE_OPS(CODEC_MJPEG,    avcodec_mjpeg,    90000, 0, -1,   0,
  *
  * RTP 载荷布局： CMR(1) + ToC(1..N) + 各帧 speech 数据
  *   ToC: F(1) FT(4) Q(1) P(2)；F=1 表示后面还有一个 ToC 字节。
- * FFmpeg 的 AMR 解码器吃「去掉 ToC 的单帧」，编码器输出「不带 ToC 的单帧」，
- * 因此本文件负责 ToC 拆装 + CMR 填充，使 mod_av 可直接参与 AMR 转码。
+ * FFmpeg AMR 单帧 = 1 字节帧头(FT(4)|Q(1)|P(3)，MSB=0) + speech 数据；
+ * RTP ToC 清掉 F 位后与 AMR 帧头同位，因此 unpack 交出「ToC 字节 + speech」，
+ * decode 前清 F 位送 FFmpeg；encode 用编码器输出的帧头生成 ToC、剥出 speech。
  * ==========================================================================*/
 /* 每帧总字节数（含 1 字节 ToC）；FT=15 只有 ToC，无数据 */
 static const int k_amr_nb_frame_bytes[16] = {
@@ -934,18 +1083,19 @@ static int amr_sess_open(codec_id_t id, int is_dec, const char *fmtp,
     return NSBC_OK;
 }
 
-static int amr_unpack_common(const uint8_t *p, size_t len, int wb,
+static int amr_unpack_common(struct codec_sess *s,
+                             const uint8_t *p, size_t len, int wb,
                              codec_frame_t *frames, int max_frames, int *n)
 {
     const int *tab = wb ? k_amr_wb_frame_bytes : k_amr_nb_frame_bytes;
     uint8_t toc[16];
     int nf = 0, i;
 
-    if (p == NULL || frames == NULL || n == NULL) return NSBC_INVAL;
+    if (s == NULL || p == NULL || frames == NULL || n == NULL) return NSBC_INVAL;
     *n = 0;
     if (len < 2) return NSBC_OK;      /* 只有 CMR 或空载荷 */
 
-    i = 1;                            /* 跳过 CMR */
+    i = 1;                            /* 跳过 CMR：所有 ToC 在前，随后才是连续 speech 区 */
     while (i < (int)len && nf < 16) {
         toc[nf++] = p[i++];
         if (!(toc[nf - 1] & 0x80)) break;   /* F=0：ToC 列表结束 */
@@ -960,9 +1110,13 @@ static int amr_unpack_common(const uint8_t *p, size_t len, int wb,
                  k, speech, (int)len - i);
             break;
         }
-        if (*n >= max_frames) break;
-        frames[*n].data = p + i;
-        frames[*n].len = (size_t)speech;
+        if (*n >= max_frames || *n >= 16) break;
+        /* RFC 4867 所有 ToC 连续在前，需为 FFmpeg 合成「AMR 帧头 + 本帧 speech」连续帧 */
+        uint8_t *dst = s->amr_frames[*n];
+        dst[0] = (uint8_t)(toc[k] & 0x7F);   /* 清 F 位：F=0 的 ToC 与 AMR 帧头同位 */
+        memcpy(dst + 1, p + i, (size_t)speech);
+        frames[*n].data = dst;
+        frames[*n].len = (size_t)speech + 1;
         frames[*n].samples = wb ? 320 : 160;
         frames[*n].speech = 1;
         (*n)++;
@@ -974,15 +1128,13 @@ static int amr_unpack_common(const uint8_t *p, size_t len, int wb,
 static int amr_unpack_nb(codec_sess_t *s, const uint8_t *p, size_t len,
                          codec_frame_t *frames, int max_frames, int *n)
 {
-    (void)s;
-    return amr_unpack_common(p, len, 0, frames, max_frames, n);
+    return amr_unpack_common(s, p, len, 0, frames, max_frames, n);
 }
 
 static int amr_unpack_wb(codec_sess_t *s, const uint8_t *p, size_t len,
                          codec_frame_t *frames, int max_frames, int *n)
 {
-    (void)s;
-    return amr_unpack_common(p, len, 1, frames, max_frames, n);
+    return amr_unpack_common(s, p, len, 1, frames, max_frames, n);
 }
 
 /* 编码：FFmpeg 输出单帧 → 前面补 CMR + ToC */
@@ -1000,24 +1152,20 @@ static int amr_encode_common(codec_sess_t *s, const media_frame_t *in,
     rc = av_codec_encode(s, in, tmp, sizeof(tmp), &tlen);
     if (rc != NSBC_OK || tlen == 0) return rc;
 
-    for (int i = 0; i < 9; ++i) {
-        if ((size_t)sp[i] == tlen) { ft = i; break; }
+    /* FFmpeg AMR 编码输出：tmp[0] 为 1 字节帧头(FT|Q)，tmp[1..] 为 speech 数据 */
+    if (tlen < 2) return NSBC_ERR;
+    ft = (tmp[0] >> 3) & 0x0F;
+    if (ft < 0 || ft > 8 || (size_t)sp[ft] != tlen - 1) {
+        /* 帧长/模式与 RFC 4867 表不符：明确报错，绝不猜 mode 或截断码流 */
+        llog(LOG_DEBUG, "av", "AMR encode bad frame ft=%d tlen=%zu", ft, tlen);
+        return NSBC_ERR;
     }
-    if (ft < 0) {
-        /* 非标准长度：取最接近的 mode，保证对端可解析 */
-        size_t diff = (size_t)-1;
-        for (int i = 0; i < 9; ++i) {
-            int d = (int)tlen - sp[i];
-            size_t ad = (size_t)(d < 0 ? -d : d);
-            if (ad < diff) { diff = ad; ft = i; }
-        }
-        if (tlen > (size_t)sp[ft]) tlen = (size_t)sp[ft];
-    }
-    if (cap < tlen + 2) return NSBC_NOSPC;
+    /* RTP 载荷 = CMR(1) + ToC(1) + speech(tlen-1) = tlen + 1 字节 */
+    if (cap < tlen + 1) return NSBC_NOSPC;
     out[0] = 0xF0;                                  /* CMR: no mode request */
-    out[1] = (uint8_t)(((ft & 0x0F) << 3) | 0x04);  /* F=0 FT=mode Q=1 P=0 */
-    memcpy(out + 2, tmp, tlen);
-    *ol = tlen + 2;
+    out[1] = (uint8_t)(tmp[0] & 0xFC);              /* ToC: F=0 FT=Q 取自帧头 P=0 */
+    memcpy(out + 2, tmp + 1, tlen - 1);
+    *ol = tlen + 1;
     return NSBC_OK;
 }
 
@@ -1033,13 +1181,15 @@ static int amr_wb_encode(codec_sess_t *s, const media_frame_t *in,
     return amr_encode_common(s, in, out, cap, ol, 1);
 }
 
-/* fmtp 协商：始终 octet-align=1，保留远端 mode-set */
+/* fmtp 协商：仅支持 octet-align=1；远端要求 octet-align=0 时返回 NSBC_NOTSUP
+ * 明确拒绝（不再强写 1 造成双方线上字节格式认知不一致），mode-set 保留远端。 */
 static int amr_fmtp_negotiate(const char *local, const char *remote,
                               char *out, size_t cap)
 {
     char modeset[64] = "";
     (void)local;
     if (out == NULL || cap == 0) return NSBC_INVAL;
+    out[0] = '\0';
     if (remote != NULL) {
         const char *m = strstr(remote, "mode-set=");
         if (m != NULL) {
@@ -1052,8 +1202,15 @@ static int amr_fmtp_negotiate(const char *local, const char *remote,
             }
             modeset[n] = '\0';
         }
-        if (strstr(remote, "octet-align=0") != NULL)
-            llog(LOG_WARN, "av", "AMR remote wants octet-align=0, forcing 1");
+        if (strstr(remote, "octet-align=0") != NULL) {
+            static unsigned oa0_warn_cnt;
+            unsigned prev = __atomic_fetch_add(&oa0_warn_cnt, 1u, __ATOMIC_RELAXED);
+            if (prev < 5 || (prev + 1) % 1000 == 0)
+                llog(LOG_WARN, "av",
+                     "AMR octet-align=0 unsupported, reject (NOTSUP, seq=%u)",
+                     prev + 1);
+            return NSBC_NOTSUP;
+        }
     }
     if (modeset[0])
         snprintf(out, cap, "octet-align=1;mode-set=%s", modeset);

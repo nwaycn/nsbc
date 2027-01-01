@@ -99,6 +99,10 @@ struct ha_repl_trans {
      * NOSPC / gap 重传漏帧累积的缺口；0=关闭（默认） */
     uint32_t full_resync_interval_sec;
     uint64_t last_full_resync_ms;  /* 上次 FULL push 的 mono_ms（周期计算用） */
+
+    /* Hitless force_full_push 异步请求标志：由 OAM/CLI 线程置 1，transport 线程取走后执行。
+     * 保证 FULL push 也只在 transport 单写者线程里 send，绝不跨线程并发写 TCP 流 */
+    int      force_full_pending;   /* __atomic 读写 */
 };
 
 /* === HaReplV1 帧编解码 === */
@@ -139,18 +143,26 @@ static int frame_decode_hdr(const char *buf, ha_repl_frame_hdr_t *h)
     return 0;
 }
 
-/* 非阻塞 socket 全量发送：循环处理短写 + EAGAIN（poll 等待可写） */
-static int send_all(int fd, const char *buf, size_t len)
+/* 非阻塞 socket 全量发送：循环处理短写 + EAGAIN（poll 等待可写）。
+ * 仅允许 transport IO 线程调用（单写者原则，保证帧字节不交错）；
+ * 循环与等待处检查 t->stop，停机立即返回，防止 join 长时间卡住。 */
+static int send_all(ha_repl_trans_t *t, const char *buf, size_t len)
 {
+    if (!t) return -1;
+    int fd = t->peer_fd;
+    if (fd < 0) return -1;
     size_t off = 0;
     while (off < len) {
+        if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) return -1;
         ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
         if (n > 0) { off += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             struct pollfd p = { fd, POLLOUT, 0 };
-            int rc = poll(&p, 1, 1000);
-            if (rc <= 0) return -1;
+            int rc = poll(&p, 1, 500);
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc <= 0) return -1;   /* 超时或错误：交给上层触发重连 */
+            if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) return -1;
             continue;
         }
         return -1;
@@ -255,7 +267,7 @@ static int repl_ops_on_gap(void *ud, uint64_t expect, uint64_t got)
     char frame[sizeof(h) + sizeof(payload)];
     memcpy(frame, &h, sizeof(h));
     memcpy(frame + sizeof(h), &payload, sizeof(payload));
-    (void)send_all(t->peer_fd, frame, sizeof(frame));
+    (void)send_all(t, frame, sizeof(frame));
     return NSBC_OK;
 }
 
@@ -281,6 +293,7 @@ static void transport_resend_gap(ha_repl_trans_t *t,
 
     int sent = 0;
     for (uint64_t seq = gap_start; seq < gap_end; seq++) {
+        if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) return;
         repl_rec_t rec;
         if (repl_copy_at(t->repl, seq, &rec) != NSBC_OK) {
             /* seq 不在 ring 范围（已被 ack 淘汰 / 没 publish）— 跳过 */
@@ -289,7 +302,7 @@ static void transport_resend_gap(ha_repl_trans_t *t,
         char frame[sizeof(ha_repl_frame_hdr_t) + REPL_PAYLOAD_MAX];
         int n = frame_encode(&rec, frame, sizeof(frame));
         if (n < 0) continue;
-        if (send_all(t->peer_fd, frame, (size_t)n) != 0) {
+        if (send_all(t, frame, (size_t)n) != 0) {
             llog(LOG_WARN, "ha-repl", "ACTIVE gap resend send failed errno=%d", errno);
             return;
         }
@@ -308,7 +321,7 @@ static int transport_send_full_req(ha_repl_trans_t *t)
     h.ver   = htons(HA_REPL_FRAME_VER);
     h.type  = HA_REPL_FRAME_FULL_REQ_TYPE;
     h.payload_len = 0;
-    (void)send_all(t->peer_fd, (const char *)&h, sizeof(h));
+    (void)send_all(t, (const char *)&h, sizeof(h));
     return NSBC_OK;
 }
 
@@ -334,7 +347,7 @@ static void transport_send_full_snapshot(ha_repl_trans_t *t)
         h.seq         = htobe64(snap_seq + 1);  /* CLEAR 给一个独占 seq */
         h.type        = REPL_FULL;
         h.payload_len = 0;
-        if (send_all(t->peer_fd, (const char *)&h, sizeof(h)) != 0) {
+        if (send_all(t, (const char *)&h, sizeof(h)) != 0) {
             llog(LOG_WARN, "ha-repl", "FULL push CLEAR send failed errno=%d", errno);
             return;
         }
@@ -344,19 +357,18 @@ static void transport_send_full_snapshot(ha_repl_trans_t *t)
     int sent = 0;
     uint64_t ring_min = repl_ack_seq(t->repl);
     if (ring_min == 0 && repl_published_seq(t->repl) > 0) {
-        /* 初始状态 ack_seq 未置 — 从头重发可能被 ring 覆盖淘汰了，
-         * 从 pub_seq - REPL_RING_CAP 取 max(ack_seq+1, pub_seq - CAP) */
         uint64_t from = snap_seq > REPL_RING_CAP
                         ? snap_seq - REPL_RING_CAP + 1
                         : 1;
         if (from <= ring_min) from = ring_min + 1;
         for (uint64_t seq = from; seq <= snap_seq; seq++) {
+            if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) return;
             repl_rec_t rec;
             if (repl_copy_at(t->repl, seq, &rec) != NSBC_OK) continue;
             char frame[sizeof(ha_repl_frame_hdr_t) + REPL_PAYLOAD_MAX];
             int n = frame_encode(&rec, frame, sizeof(frame));
             if (n < 0) continue;
-            if (send_all(t->peer_fd, frame, (size_t)n) != 0) {
+            if (send_all(t, frame, (size_t)n) != 0) {
                 llog(LOG_WARN, "ha-repl", "FULL push send failed errno=%d", errno);
                 return;
             }
@@ -364,12 +376,13 @@ static void transport_send_full_snapshot(ha_repl_trans_t *t)
         }
     } else {
         for (uint64_t seq = ring_min + 1; seq <= snap_seq; seq++) {
+            if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) return;
             repl_rec_t rec;
             if (repl_copy_at(t->repl, seq, &rec) != NSBC_OK) continue;
             char frame[sizeof(ha_repl_frame_hdr_t) + REPL_PAYLOAD_MAX];
             int n = frame_encode(&rec, frame, sizeof(frame));
             if (n < 0) continue;
-            if (send_all(t->peer_fd, frame, (size_t)n) != 0) {
+            if (send_all(t, frame, (size_t)n) != 0) {
                 llog(LOG_WARN, "ha-repl", "FULL push send failed errno=%d", errno);
                 return;
             }
@@ -385,7 +398,7 @@ static void transport_send_full_snapshot(ha_repl_trans_t *t)
         ah.seq   = htobe64(snap_seq);
         ah.type  = HA_REPL_FRAME_ACK_TYPE;
         ah.payload_len = htonl(0);
-        (void)send_all(t->peer_fd, (const char *)&ah, sizeof(ah));
+        (void)send_all(t, (const char *)&ah, sizeof(ah));
     }
 
     llog(LOG_NOTICE, "ha-repl",
@@ -406,7 +419,7 @@ static int tcp_set_nonblock_cloexec(int fd)
     return 0;
 }
 
-static int tcp_connect_blocking(const nsbc_sa_t *peer, int timeout_ms)
+static int tcp_connect_blocking(ha_repl_trans_t *t, const nsbc_sa_t *peer, int timeout_ms)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -421,12 +434,19 @@ static int tcp_connect_blocking(const nsbc_sa_t *peer, int timeout_ms)
 
     int rc = connect(fd, (const struct sockaddr *)&peer->ss, peer->len);
     if (rc < 0 && errno == EINPROGRESS) {
-        struct pollfd pfd = { fd, POLLOUT, 0 };
-        rc = poll(&pfd, 1, timeout_ms);
-        if (rc <= 0) { close(fd); return -1; }
+        int waited = 0, ok = 0;
+        while (waited < timeout_ms) {
+            if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) break;
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            int pr = poll(&pfd, 1, 100);
+            if (pr > 0) { ok = 1; break; }
+            if (pr < 0 && errno != EINTR) break;
+            waited += 100;
+        }
+        if (!ok) { close(fd); return -1; }
         int sockerr = 0; socklen_t sl = sizeof(sockerr);
         getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockerr, &sl);
-        if (sockerr != 0) { close(fd); return -1; }
+        if (sockerr != 0) { errno = sockerr; close(fd); return -1; }
     } else if (rc < 0) {
         close(fd); return -1;
     }
@@ -442,12 +462,13 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
     ha_repl_frame_hdr_t hdr;
     if (t == NULL || t->repl == NULL) return;
     if (frame_decode_hdr(frame, &hdr) != 0) return;
+    int active = __atomic_load_n(&t->is_active, __ATOMIC_ACQUIRE);
 
     if (hdr.type == HA_REPL_FRAME_ACK_TYPE) {
         /* ACK 帧将 64 位 applied_seq 放在 hdr.seq，payload_len 恒为 0（避免重组帧长错位与 4096 断连） */
         uint64_t ack = hdr.seq;
         repl_ack(t->repl, ack);
-        t->last_ack_seq = ack;
+        __atomic_store_n(&t->last_ack_seq, ack, __ATOMIC_RELEASE);
         /* FULL resync 收尾：主端快照发完后最后一个 ACK 携带 snap_seq */
         if (t->full_resync_inflight) {
             repl_set_accept_any_seq(t->repl, 0);
@@ -467,7 +488,7 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
         if (hdr.payload_len >= sizeof(ha_repl_gap_req_t)) {
             ha_repl_gap_req_t gap;
             memcpy(&gap, frame + sizeof(hdr), sizeof(gap));
-            if (t->is_active) {
+            if (active) {
                 transport_resend_gap(t, gap.gap_start, gap.gap_end);
             } else {
                 llog(LOG_DEBUG, "ha-repl", "STANDBY got GAP_REQ — ignore (not active)");
@@ -478,7 +499,7 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
 
     if (hdr.type == HA_REPL_FRAME_FULL_REQ_TYPE) {
         /* FULL_REQ：备端请求主端推全量快照（gap 连续超限兜底） */
-        if (t->is_active) {
+        if (active) {
             transport_send_full_snapshot(t);
         } else {
             llog(LOG_DEBUG, "ha-repl", "STANDBY got FULL_REQ — ignore (not active)");
@@ -489,7 +510,7 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
     /* REPL_FULL + len==0 = CLEAR 控制帧：必须清库，但绝不推进 applied_seq，
      * 否则随后 seq <= snap_seq 的快照帧会被幂等分支全部吞掉 */
     if (hdr.type == REPL_FULL && hdr.payload_len == 0) {
-        if (!t->is_active) {
+        if (!active) {
             repl_rec_t rec;
             memset(&rec, 0, sizeof(rec));
             rec.seq = hdr.seq;
@@ -502,6 +523,16 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
             llog(LOG_NOTICE, "ha-repl",
                  "STANDBY REPL_FULL_CLEAR: cleared + accept_any_seq=1");
         }
+        return;
+    }
+
+    /* 防双 ACTIVE 写冲突：本端处于 ACTIVE 角色时拒绝 ingest 对端推来的复制数据帧 */
+    if (active) {
+        static unsigned s_drop_active_ingest = 0;
+        if (s_drop_active_ingest++ % 100 == 0)
+            llog(LOG_WARN, "ha-repl",
+                 "ACTIVE node dropping inbound repl data frame type=%u seq=%llu (refuse cross-active ingest)",
+                 (unsigned)hdr.type, (unsigned long long)hdr.seq);
         return;
     }
 
@@ -526,7 +557,7 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
         ah.seq   = htobe64(repl_applied_seq(t->repl));
         ah.type  = HA_REPL_FRAME_ACK_TYPE;
         ah.payload_len = htonl(0);
-        (void)send_all(t->peer_fd, (const char *)&ah, sizeof(ah));
+        (void)send_all(t, (const char *)&ah, sizeof(ah));
     }
 }
 
@@ -535,10 +566,52 @@ static void transport_handle_frame(ha_repl_trans_t *t, const char *frame)
 static void *ha_repl_trans_thread(void *arg)
 {
     ha_repl_trans_t *t = arg;
+    int prev_active = -1;
+    uint64_t next_listen_err_log_ms = 0;
 
+    /* 唯一 socket 所有者线程：listen/accept/connect/send/close 全部只在本线程执行 */
     while (!__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) {
-        if (t->is_active && t->listen_fd >= 0 && t->peer_fd < 0) {
-            /* ACTIVE: 等备端 connect */
+        int cur_active = __atomic_load_n(&t->is_active, __ATOMIC_ACQUIRE);
+
+        /* 角色切换（含首轮同步 prev_active）：关闭旧方向连接与旧 listen，切到新角色数据通路 */
+        if (cur_active != prev_active) {
+            if (t->peer_fd >= 0) { close(t->peer_fd); t->peer_fd = -1; }
+            if (t->listen_fd >= 0) { close(t->listen_fd); t->listen_fd = -1; }
+            t->rxlen = 0;
+            __atomic_store_n(&t->connected, 0, __ATOMIC_RELEASE);
+            t->backoff_ms = 100;
+            /* 旧角色遗留未发增量帧丢弃（FULL 快照已覆盖） */
+            uint64_t h0 = __atomic_load_n(&t->send_head, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&t->send_tail, h0, __ATOMIC_RELEASE);
+            prev_active = cur_active;
+            llog(LOG_NOTICE, "ha-repl", "transport role switch → %s port=%u",
+                 cur_active ? "ACTIVE(listen)" : "STANDBY(connect)", t->port);
+        }
+
+        /* ACTIVE 未连接且未监听 → 打开 listen_fd（仅 transport 线程操作） */
+        if (cur_active && t->peer_fd < 0 && t->listen_fd < 0) {
+            int lfd = net_tcp_listen(NULL, t->port, 16, 0);
+            if (lfd >= 0) {
+                tcp_set_nonblock_cloexec(lfd);
+                t->listen_fd = lfd;
+            } else {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                uint64_t now_ms = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+                if (now_ms >= next_listen_err_log_ms) {
+                    next_listen_err_log_ms = now_ms + 5000;
+                    llog(LOG_WARN, "ha-repl",
+                         "ACTIVE listen tcp/%u errno=%d failed, retry in %dms",
+                         t->port, errno, TRANS_POLL_MS);
+                }
+                struct pollfd zfd = { -1, 0, 0 };
+                (void)poll(&zfd, 1, TRANS_POLL_MS);   /* 防 bind 持续失败空转 */
+                continue;
+            }
+        }
+
+        if (cur_active && t->listen_fd >= 0 && t->peer_fd < 0) {
+            /* ACTIVE: 等备端 connect（保持 listen_fd 常开，断链后无需重 bind 立即恢复 accept） */
             struct pollfd pfd = { t->listen_fd, POLLIN, 0 };
             int rc = poll(&pfd, 1, TRANS_POLL_MS);
             if (rc > 0 && (pfd.revents & POLLIN)) {
@@ -556,23 +629,20 @@ static void *ha_repl_trans_thread(void *arg)
                     tcp_set_nonblock_cloexec(afd);
                     t->peer_fd = afd;
                     t->rxlen = 0;   /* 新连接：重组缓冲从空开始 */
-                    t->connected = 1;
+                    __atomic_store_n(&t->connected, 1, __ATOMIC_RELEASE);
                     t->backoff_ms = 100;
                     llog(LOG_NOTICE, "ha-repl",
                          "ACTIVE accepted peer repl tcp port=%u", t->port);
-                    /* 关闭 listen —— 同一时间只接一个备端 */
-                    close(t->listen_fd);
-                    t->listen_fd = -1;
                 }
             }
-        } else if (!t->is_active && t->have_peer && t->peer_fd < 0) {
+        } else if (!cur_active && t->have_peer && t->peer_fd < 0) {
             /* STANDBY: 指数退避 connect 主端 */
             if (t->backoff_ms < TRANS_CONNECT_RETRY_MAX_MS) {
                 t->backoff_ms = t->backoff_ms * 2;
                 if (t->backoff_ms > TRANS_CONNECT_RETRY_MAX_MS)
                     t->backoff_ms = TRANS_CONNECT_RETRY_MAX_MS;
             }
-            uint64_t wait = t->backoff_ms;
+            uint64_t wait = (uint64_t)t->backoff_ms;
             /* 用 poll 做 sleep，响应 stop */
             int waited = 0;
             while (waited < (int)wait &&
@@ -582,15 +652,14 @@ static void *ha_repl_trans_thread(void *arg)
                 (void)rc; waited += 50;
             }
             if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE)) break;
-            int fd = tcp_connect_blocking(&t->peer_addr, 1000);
+            int fd = tcp_connect_blocking(t, &t->peer_addr, 1000);
             if (fd >= 0) {
                 t->peer_fd = fd;
                 t->rxlen = 0;   /* 新连接：重组缓冲从空开始 */
-                t->connected = 1;
+                __atomic_store_n(&t->connected, 1, __ATOMIC_RELEASE);
                 t->backoff_ms = 100;
                 llog(LOG_NOTICE, "ha-repl", "STANDBY repl tcp connected port=%u",
                      t->port);
-                /* 全量对齐：通知 ha_replica 立即触发 REPL_FULL（骨架中置位） */
             } else {
                 llog(LOG_DEBUG, "ha-repl",
                      "STANDBY repl connect failed errno=%d → retry %dms",
@@ -600,12 +669,7 @@ static void *ha_repl_trans_thread(void *arg)
 
         /* 收发：peer_fd >= 0 时才有数据通路 */
         if (t->peer_fd >= 0) {
-            /* ★ P1.5 NOSPC 主动 FULL: 业务线程累计 NOSPC ≥ 阈值 → transport 线程发 FULL push
-             * （NOSPC 意味着 SPSC send_q 满，备端 ACK 落后严重；FULL push 是比 gap 重传更彻底的恢复）
-             * ★ R1 fix: 全部 __atomic 跨线程可见
-             * ★ R2 fix: 触发前先检查窗口是否过期 —— 安静期残留值不能误触发
-             *   场景：T=0s 连爆 16 次 → cnt=16，然后 STANDBY 追上来安静了 10s，
-             *   poll 跑到时旧 cnt 还在 → 必须先清过期残留值再判断阈值 */
+            /* ★ P1.5 NOSPC 主动 FULL */
             {
                 int cnt = __atomic_load_n(&t->nospc_cnt, __ATOMIC_ACQUIRE);
                 if (cnt > 0) {
@@ -616,12 +680,11 @@ static void *ha_repl_trans_thread(void *arg)
                     uint64_t last_t = __atomic_load_n(&t->last_nospc_time_ms,
                                                       __ATOMIC_ACQUIRE);
                     if (last_t && now_t - last_t > TRANS_NOSPC_WINDOW_MS) {
-                        /* 窗口过期 → 残留值清零，本轮不再触发 */
                         __atomic_store_n(&t->nospc_cnt, 0, __ATOMIC_RELEASE);
                         cnt = 0;
                     }
                 }
-                if (t->is_active &&
+                if (cur_active &&
                     !__atomic_load_n(&t->full_on_nospc_pending, __ATOMIC_ACQUIRE) &&
                     cnt >= TRANS_NOSPC_MAX) {
                     llog(LOG_WARN, "ha-repl",
@@ -631,15 +694,18 @@ static void *ha_repl_trans_thread(void *arg)
                     __atomic_store_n(&t->nospc_cnt, 0, __ATOMIC_RELEASE);
                     transport_send_full_snapshot(t);
                     __atomic_store_n(&t->full_on_nospc_pending, 0, __ATOMIC_RELEASE);
-                    /* ★ 不清 nospc_cnt — FULL push 期间业务线程可能又加了几次，
-                     * pending 解除后下一轮 poll 继续判断累计（R4 fix） */
                 }
             }
 
-            /* === P1.6 周期性全量快照对齐 ===
-             * ACTIVE + connected + interval > 0 → 每 interval 秒调一次 FULL push，
-             * 防长期运行 gap/NOSPC 漏帧累积的缺口；和 NOSPC FULL 互斥（pending 跳过） */
-            if (t->is_active && t->full_resync_interval_sec > 0 &&
+            /* === Hitless 手动异步 FULL push（在 transport 线程内执行，单写者不交错） === */
+            if (__atomic_exchange_n(&t->force_full_pending, 0, __ATOMIC_ACQ_REL) != 0 &&
+                cur_active) {
+                llog(LOG_WARN, "ha-repl", "ACTIVE executing requested FULL push");
+                transport_send_full_snapshot(t);
+            }
+
+            /* === P1.6 周期性全量快照对齐 === */
+            if (cur_active && t->full_resync_interval_sec > 0 &&
                 !__atomic_load_n(&t->full_on_nospc_pending, __ATOMIC_ACQUIRE)) {
                 struct timespec ts_c;
                 clock_gettime(CLOCK_MONOTONIC, &ts_c);
@@ -656,99 +722,100 @@ static void *ha_repl_trans_thread(void *arg)
                 }
             }
 
-            struct pollfd pfds[2];
-            int np = 0;
-            pfds[np].fd = t->peer_fd;
-            pfds[np].events = POLLIN | POLLOUT;
-            np++;
-            int rc = poll(pfds, np, TRANS_POLL_MS);
-            if (rc < 0 && errno != EINTR) {
-                llog(LOG_WARN, "ha-repl", "poll errno=%d → reconnect", errno);
-                goto reconnect;
-            }
-            /* === 发 === */
-            if (rc > 0 && (pfds[0].revents & POLLOUT)) {
+            {
+                struct pollfd pfd;
+                pfd.fd = t->peer_fd;
+                pfd.revents = 0;
+                /* 仅当确有未发队列数据时才关注 POLLOUT，纯空闲只等 POLLIN，消除 100% CPU 忙转 */
                 uint64_t head = __atomic_load_n(&t->send_head, __ATOMIC_ACQUIRE);
                 uint64_t tail = __atomic_load_n(&t->send_tail, __ATOMIC_ACQUIRE);
-                while (tail < head) {
-                    uint64_t slot = tail % REPL_RING_CAP;
-                    char frame[REPL_PAYLOAD_MAX + 128];
-                    int flen = frame_encode(&t->send_q[slot], frame, sizeof(frame));
-                    if (flen <= 0) break;
-                    /* 非阻塞 socket 可能短写：必须发完整个帧再推进 tail */
-                    if (send_all(t->peer_fd, frame, (size_t)flen) != 0) {
-                        llog(LOG_WARN, "ha-repl", "repl send errno=%d → reconnect",
-                             errno);
+                pfd.events = (short)(POLLIN | ((head != tail) ? POLLOUT : 0));
+                int rc = poll(&pfd, 1, TRANS_POLL_MS);
+                if (rc < 0) {
+                    if (errno == EINTR) continue;
+                    llog(LOG_WARN, "ha-repl", "poll errno=%d → reconnect", errno);
+                    goto reconnect;
+                }
+                /* === 发 === */
+                if (rc > 0 && (pfd.revents & POLLOUT)) {
+                    uint64_t h2 = __atomic_load_n(&t->send_head, __ATOMIC_ACQUIRE);
+                    uint64_t tl2 = __atomic_load_n(&t->send_tail, __ATOMIC_ACQUIRE);
+                    while (tl2 < h2) {
+                        uint64_t slot = tl2 % REPL_RING_CAP;
+                        char frame[REPL_PAYLOAD_MAX + 128];
+                        int flen = frame_encode(&t->send_q[slot], frame, sizeof(frame));
+                        if (flen <= 0) break;
+                        /* 非阻塞 socket 可能短写：必须发完整个帧再推进 tail */
+                        if (send_all(t, frame, (size_t)flen) != 0) {
+                            if (__atomic_load_n(&t->stop, __ATOMIC_ACQUIRE))
+                                goto out_stop;
+                            llog(LOG_WARN, "ha-repl", "repl send errno=%d → reconnect",
+                                 errno);
+                            goto reconnect;
+                        }
+                        tl2++;
+                        __atomic_store_n(&t->send_tail, tl2, __ATOMIC_RELEASE);
+                    }
+                }
+                /* === 收（TCP 字节流重组）=== */
+                if (rc > 0 && (pfd.revents & POLLIN)) {
+                    size_t space;
+                    if (t->rxlen >= sizeof(t->rxbuf)) {
+                        llog(LOG_WARN, "ha-repl", "repl rxbuf overflow → reconnect");
                         goto reconnect;
                     }
-                    tail++;
-                    __atomic_store_n(&t->send_tail, tail, __ATOMIC_RELEASE);
-                }
-            }
-            /* === 收（TCP 字节流重组）=== */
-            if (rc > 0 && (pfds[0].revents & POLLIN)) {
-                size_t space;
-                if (t->rxlen >= sizeof(t->rxbuf)) {
-                    llog(LOG_WARN, "ha-repl", "repl rxbuf overflow → reconnect");
-                    goto reconnect;
-                }
-                space = sizeof(t->rxbuf) - t->rxlen;
-                ssize_t r = recv(t->peer_fd, t->rxbuf + t->rxlen, space, 0);
-                if (r == 0) {
-                    /* 对端关 */
-                    llog(LOG_WARN, "ha-repl", "peer closed repl tcp → reconnect");
-                    goto reconnect;
-                }
-                if (r < 0 && errno == EAGAIN) continue;
-                if (r < 0) {
-                    llog(LOG_WARN, "ha-repl", "repl recv errno=%d → reconnect",
-                         errno);
-                    goto reconnect;
-                }
-                t->rxlen += (size_t)r;
-                /* 循环处理完整帧；半帧留在缓冲里等下次 recv */
-                while (t->rxlen >= sizeof(ha_repl_frame_hdr_t)) {
-                    ha_repl_frame_hdr_t hdr;
-                    size_t total;
-                    if (frame_decode_hdr(t->rxbuf, &hdr) != 0) {
-                        llog(LOG_WARN, "ha-repl",
-                             "bad repl frame hdr (magic/ver/len) → reconnect");
+                    space = sizeof(t->rxbuf) - t->rxlen;
+                    ssize_t r = recv(t->peer_fd, t->rxbuf + t->rxlen, space, 0);
+                    if (r == 0) {
+                        llog(LOG_WARN, "ha-repl", "peer closed repl tcp → reconnect");
                         goto reconnect;
                     }
-                    total = sizeof(ha_repl_frame_hdr_t) + hdr.payload_len;
-                    if (t->rxlen < total) break;
-                    transport_handle_frame(t, t->rxbuf);
-                    if (t->rxlen > total)
-                        memmove(t->rxbuf, t->rxbuf + total, t->rxlen - total);
-                    t->rxlen -= total;
+                    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        /* 继续检查 ERR/HUP */
+                    } else if (r < 0 && errno == EINTR) {
+                        /* EINTR 忽略本次读 */
+                    } else if (r < 0) {
+                        llog(LOG_WARN, "ha-repl", "repl recv errno=%d → reconnect", errno);
+                        goto reconnect;
+                    } else {
+                        t->rxlen += (size_t)r;
+                        while (t->rxlen >= sizeof(ha_repl_frame_hdr_t)) {
+                            ha_repl_frame_hdr_t hdr;
+                            size_t total;
+                            if (frame_decode_hdr(t->rxbuf, &hdr) != 0) {
+                                llog(LOG_WARN, "ha-repl",
+                                     "bad repl frame hdr (magic/ver/len) → reconnect");
+                                goto reconnect;
+                            }
+                            total = sizeof(ha_repl_frame_hdr_t) + hdr.payload_len;
+                            if (t->rxlen < total) break;
+                            transport_handle_frame(t, t->rxbuf);
+                            if (t->rxlen > total)
+                                memmove(t->rxbuf, t->rxbuf + total, t->rxlen - total);
+                            t->rxlen -= total;
+                        }
+                    }
                 }
-            }
-            if (rc > 0 && (pfds[0].revents & (POLLERR | POLLHUP))) {
-                llog(LOG_WARN, "ha-repl", "peer POLLERR/HUP → reconnect");
-                goto reconnect;
+                if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP))) {
+                    llog(LOG_WARN, "ha-repl", "peer POLLERR/HUP → reconnect");
+                    goto reconnect;
+                }
             }
         }
         continue;
 
 reconnect:
+        /* 仅关闭本线程持有的 peer_fd；listen_fd 保持常开（角色切换时统一处理） */
         if (t->peer_fd >= 0) { close(t->peer_fd); t->peer_fd = -1; }
-        t->rxlen = 0;   /* 丢弃半帧，防止错误流延续 */
-        t->connected = 0;
-        if (t->is_active && t->listen_fd < 0) {
-            /* ACTIVE 重新 listen 等备端 */
-            int lfd = net_tcp_listen(NULL, t->port, 16, 0);
-            if (lfd >= 0) {
-                tcp_set_nonblock_cloexec(lfd);
-                t->listen_fd = lfd;
-            } else {
-                llog(LOG_WARN, "ha-repl",
-                     "ACTIVE relisten errno=%d; degrade to solo-active", errno);
-            }
-        }
+        t->rxlen = 0;
+        __atomic_store_n(&t->connected, 0, __ATOMIC_RELEASE);
     }
-    /* transport 线程退出前 close socket */
-    if (t->peer_fd >= 0) close(t->peer_fd);
-    if (t->listen_fd >= 0) close(t->listen_fd);
+
+out_stop:
+    /* transport 线程退出前在本线程内 close socket（绝不跨线程 close 导致 fd 复用误关） */
+    if (t->peer_fd >= 0) { close(t->peer_fd); t->peer_fd = -1; }
+    if (t->listen_fd >= 0) { close(t->listen_fd); t->listen_fd = -1; }
+    __atomic_store_n(&t->connected, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -796,27 +863,12 @@ int ha_repl_trans_create(const ha_repl_trans_cfg_t *cfg, ha_repl_trans_t **out)
         return NSBC_NOMEM;
     }
 
-    /* ACTIVE: 立即 listen；STANDBY: 线程里指数退避 connect */
-    if (t->is_active) {
-        int lfd = net_tcp_listen(NULL, t->port, 16, 0);
-        if (lfd < 0) {
-            llog(LOG_WARN, "ha-repl",
-                 "listen tcp/%u errno=%d; degrade to solo-active",
-                 t->port, errno);
-            repl_destroy(t->repl);
-            free(t);
-            *out = NULL;
-            return NSBC_OK; /* 降级，不拖死整机 */
-        }
-        tcp_set_nonblock_cloexec(lfd);
-        t->listen_fd = lfd;
-    }
-
+    /* listen_fd 与 peer_fd 统一交由 transport 线程创建/关闭（单 fd 所有者原则） */
+    __atomic_store_n(&t->force_full_pending, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&t->stop, 0, __ATOMIC_RELEASE);
     if (pthread_create(&t->thr, NULL, ha_repl_trans_thread, t) != 0) {
         llog(LOG_WARN, "ha-repl",
              "transport thread create errno=%d; degrade", errno);
-        if (t->listen_fd >= 0) close(t->listen_fd);
         repl_destroy(t->repl);
         free(t);
         *out = NULL;
@@ -859,45 +911,41 @@ void ha_repl_trans_set_apply_ops(ha_repl_trans_t *t,
 
 int ha_repl_trans_connected(ha_repl_trans_t *t)
 {
-    return t ? t->connected : 0;
+    return t ? __atomic_load_n(&t->connected, __ATOMIC_ACQUIRE) : 0;
 }
 
 uint64_t ha_repl_trans_last_ack(ha_repl_trans_t *t)
 {
-    return t ? t->last_ack_seq : 0;
+    return t ? __atomic_load_n(&t->last_ack_seq, __ATOMIC_ACQUIRE) : 0;
 }
 
 int ha_repl_trans_force_full_push(ha_repl_trans_t *t)
 {
-    if (!t || !t->repl || !t->is_active) return NSBC_NOENT;
-    if (t->peer_fd < 0) return NSBC_NOENT;  /* 未连上 STANDBY — FULL push 没用 */
-    llog(LOG_WARN, "ha-repl", "Hitless Upgrade: ACTIVE force FULL push");
-    transport_send_full_snapshot(t);
+    if (!t || !t->repl || !__atomic_load_n(&t->is_active, __ATOMIC_ACQUIRE))
+        return NSBC_NOENT;
+    if (__atomic_load_n(&t->peer_fd, __ATOMIC_ACQUIRE) < 0)
+        return NSBC_NOENT;  /* 未连上 STANDBY — FULL push 没用 */
+    llog(LOG_WARN, "ha-repl", "Hitless Upgrade: queue async ACTIVE force FULL push");
+    /* 只投递原子请求标志，由 transport 单写者线程发送并立即返回（符合头文件异步契约，
+     * 避免 OAM 线程与 transport 线程并发 send 同一 TCP 流导致帧字节交错损坏） */
+    __atomic_store_n(&t->force_full_pending, 1, __ATOMIC_RELEASE);
     return NSBC_OK;
 }
 
 void ha_repl_trans_notify_role(ha_repl_trans_t *t, ha_role_t role)
 {
     if (t == NULL) return;
-    int new_active = (role == HA_ROLE_ACTIVE);
-    if (new_active == t->is_active) return;
-    t->is_active = new_active;
-    /* 角色切换：transport 线程下次 poll 周期起走新分支
-     * （ACTIVE=accept listen；STANDBY=connect 对端） */
-    llog(LOG_NOTICE, "ha-repl",
-         "notify_role → %s listen=%d peer_fd=%d",
-         new_active ? "ACTIVE" : "STANDBY",
-         t->listen_fd, t->peer_fd);
-    /* ACTIVE 切换回来时若 listen_fd 已关，重新 open */
-    if (new_active && t->listen_fd < 0 && t->enabled) {
-        int lfd = net_tcp_listen(NULL, t->port, 16, 0);
-        if (lfd >= 0) {
-            tcp_set_nonblock_cloexec(lfd);
-            t->listen_fd = lfd;
-        } else {
-            llog(LOG_WARN, "ha-repl",
-                 "ACTIVE notify: relisten errno=%d", errno);
-        }
+    int new_active = (role == HA_ROLE_ACTIVE) ? 1 : 0;
+    int old_active = __atomic_load_n(&t->is_active, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&t->is_active, new_active, __ATOMIC_RELEASE);
+    /* 同步底层 ha_repl_t.active 水位与守卫（即使数值未变也幂等对齐初始状态） */
+    if (t->repl)
+        repl_set_active(t->repl, new_active);
+    if (new_active != old_active) {
+        /* socket listen/close/reconnect 全部由 transport 线程在下个 ≤100ms 周期执行 */
+        llog(LOG_NOTICE, "ha-repl",
+             "notify_role → %s (transport thread will reconnect)",
+             new_active ? "ACTIVE" : "STANDBY");
     }
 }
 

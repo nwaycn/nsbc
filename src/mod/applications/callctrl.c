@@ -54,6 +54,8 @@ void ccf_destroy(ccf_mgr_t *m)
 static ccf_sub_t *sub_find(ccf_mgr_t *m, const char *tenant, const char *ext)
 {
     int i;
+    if (m == NULL || tenant == NULL || ext == NULL)
+        return NULL;
     for (i = 0; i < m->n_subs; ++i) {
         if (strcmp(m->subs[i].tenant, tenant) == 0 &&
             strcmp(m->subs[i].ext, ext) == 0)
@@ -64,7 +66,10 @@ static ccf_sub_t *sub_find(ccf_mgr_t *m, const char *tenant, const char *ext)
 
 static ccf_sub_t *sub_get(ccf_mgr_t *m, const char *tenant, const char *ext)
 {
-    ccf_sub_t *s = sub_find(m, tenant, ext);
+    ccf_sub_t *s;
+    if (m == NULL || tenant == NULL || ext == NULL)
+        return NULL;
+    s = sub_find(m, tenant, ext);
     if (s != NULL)
         return s;
     if (m->n_subs >= CCF_FWD_CAP)
@@ -86,6 +91,7 @@ int ccf_fwd_set(ccf_mgr_t *m, const char *tenant, const char *ext,
     if (s == NULL)
         return NSBC_NOSPC;
     s->rule[kind] = *r;
+    s->rule[kind].target[CCF_NUMBER_MAX - 1] = '\0';
     return NSBC_OK;
 }
 
@@ -159,20 +165,41 @@ int ccf_transfer(ccf_mgr_t *m, void *call_key, const char *target,
 int ccf_park(ccf_mgr_t *m, void *call_key, char *orbit_out, size_t cap)
 {
     ccf_park_slot_t *s;
-    int n;
+    char cand[CCF_ORBIT_MAX];
+    int found = 0;
     if (m == NULL || call_key == NULL || orbit_out == NULL || cap < 8)
         return NSBC_INVAL;
     if (m->n_park >= CCF_PARK_CAP)
         return NSBC_NOSPC;
-    s = &m->park[m->n_park++];
+
+    /* 在 %10000 空间内挑未被占用的 orbit，避免 %100 超过 100 路后撞号顶掉旧驻留 */
+    for (int attempt = 0; attempt < 10000; ++attempt) {
+        unsigned seq = m->orbit_seq++;
+        int used = 0;
+        snprintf(cand, sizeof(cand), "*%04u", seq % 10000u);
+        for (int j = 0; j < m->n_park; ++j) {
+            if (strcmp(m->park[j].orbit, cand) == 0) {
+                used = 1;
+                break;
+            }
+        }
+        if (!used) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found)
+        return NSBC_BUSY;
+
+    /* 槽位填充完整后再提交 n_park，杜绝失败路径泄漏半初始化槽位 */
+    s = &m->park[m->n_park];
+    snprintf(s->orbit, sizeof(s->orbit), "%s", cand);
     s->call_key = call_key;
-    s->parked_ms = 0; /* TODO：nsbc_now_ms 注入（头不引 base 函数也行） */
-    n = snprintf(s->orbit, sizeof(s->orbit), "*%02u",
-                 m->orbit_seq++ % 100u);
+    s->parked_ms = nsbc_now_ms();
+    m->n_park++;
     /* TODO：呼叫置 parked（媒体播 MoH），orbit 超时自动回叫原驻留者 */
-    if ((size_t)n >= cap)
-        return NSBC_NOSPC;
-    memcpy(orbit_out, s->orbit, (size_t)n + 1);
+    size_t ol = strlen(s->orbit);
+    memcpy(orbit_out, s->orbit, ol + 1);
     return NSBC_OK;
 }
 

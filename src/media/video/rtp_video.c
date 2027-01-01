@@ -363,14 +363,49 @@ int rtp_vp9_depack_feed(rtp_vp9_depack_t *d,
         d->len = 0;
 
     uint8_t desc = payload[0];
-    int b = (desc & 0x08) != 0;   /* 帧起始 */
-    int e = (desc & 0x04) != 0;   /* 帧结束 */
+    int b = (desc & 0x08) != 0;   /* B: 帧起始 */
+    int e = (desc & 0x04) != 0;   /* E: 帧结束 */
+    /* RFC 9628 / RFC 7742 §4.2 描述符字段顺序：
+     * [PictureID][LayerIndices(+TL0PICIDX)][ReferenceIndices][ScalabilityStructure] */
     size_t off = 1;
-    if (desc & 0x80)                       /* I: picture id 存在 */
-        off += (desc & 0x40) ? 2 : 1;      /* P 决定 7/15 bit */
-    if (desc & 0x20) {                     /* L: 可选帧大小 */
+    if (desc & 0x80) {                     /* I: PictureID 存在，长度由 PID 首字节 M 位决定（非 P 位） */
+        if (off >= len) return 0;
+        off += (payload[off] & 0x80) ? 2 : 1;
+    }
+    if (desc & 0x20) {                     /* L: 层索引 1B */
+        if (off >= len) return 0;
         off += 1;
-        if (desc & 0x10) off += 1;         /* F + L = 2 字节 */
+        if (!(desc & 0x10)) {              /* F=0 非灵活模式：L 后跟 1B TL0PICIDX */
+            if (off >= len) return 0;
+            off += 1;
+        }
+    }
+    if ((desc & 0x10) && (desc & 0x40)) {  /* F=1 且 P=1：P_DIFF(7)|N(1) 参考索引最多 3 个（不依赖 L 位） */
+        for (int k = 0; k < 3; ++k) {
+            if (off >= len) return 0;
+            uint8_t rd = payload[off++];
+            if (!(rd & 0x01)) break;       /* N=0 表示最后一个参考索引 */
+        }
+    }
+    if (desc & 0x02) {                     /* V: Scalability Structure（RFC 9628 §4.2.1） */
+        if (off >= len) return 0;
+        uint8_t ss = payload[off++];
+        size_t ns = (size_t)((ss >> 5) & 0x07) + 1;  /* N_S 高 3 位 = 空间层数减 1 */
+        if (ss & 0x10) {                   /* Y: 每层 WIDTH(2B)+HEIGHT(2B) */
+            size_t need = ns * 4;
+            if (need > len - off) return 0;
+            off += need;
+        }
+        if (ss & 0x08) {                   /* G: N_G(1B) + 每项 {TID|U|R(1B) + R×P_DIFF(1B)} */
+            if (off >= len) return 0;
+            unsigned ng = payload[off++];
+            for (unsigned g = 0; g < ng; ++g) {
+                if (off >= len) return 0;
+                unsigned r = (payload[off++] >> 2) & 0x03;  /* R 位于 bits 3..2 */
+                if (r > len - off) return 0;
+                off += r;
+            }
+        }
     }
     if (off >= len) return 0;
     if (b) d->len = 0;                     /* 新帧起始，丢弃残留 */

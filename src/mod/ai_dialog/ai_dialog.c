@@ -42,6 +42,7 @@
 #include "ai_backend_registry.h"
 
 #include <pthread.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +52,8 @@
 #include <unistd.h>
 
 extern bridge_mgr_t *sig_bridge_instance(void);
+/* 防御性声明：b2b_call_ref 由主二进制 b2bua.c 提供并以 -Wl,--export-dynamic 导出给本 .so */
+extern void b2b_call_ref(b2b_call_t *c);
 
 /* ================================================================== */
 /* 配置结构体                                                          */
@@ -199,6 +202,7 @@ typedef struct ai_session {
     transcode_sess_t *rx_tc;        /* in_codec → PCMA（收流转码）*/
     transcode_sess_t *tx_tc;        /* PCMA → in_codec（发流转码，format=0 用）*/
     codec_sess_t     *tx_pcm16_enc; /* in_codec encoder（format=1，PCM16 raw → in_codec 一次编码）*/
+    const codec_ops_t *tx_enc_ops;  /* tx_pcm16_enc 对应的 ops：释放/encode 严格配对，防换 codec 错用新 ops 释放旧句柄 */
     uint32_t  ssrc;                 /* 自己注入用的 SSRC */
     uint16_t  seq;
     uint32_t  ts;
@@ -242,6 +246,14 @@ typedef struct ai_session {
 
     struct ai_session *next;
     struct ai_session *hnext;   /* P1-3：call_key 哈希桶链，替代热路径 O(N) 线性扫描 */
+    /* ★ P1-14 会话生命周期治理（引用计数 + 专职 reaper，禁止原地重启线程） */
+    b2b_call_t *call_ref;           /* 会话持有的 b2b 呼叫引用，防 call_destroy 后 slab 复用 UAF */
+    int         refcnt;             /* 原子：1=线程生命周期；link +1（链表）；reaper +1（回收中） */
+    int         linked;             /* 仅持 st->lock 访问：1=当前仍挂在 store 链表/哈希表上 */
+    int         closing;            /* 原子：1=正在关闭，禁止复用/媒体写入 */
+    int         th_started;         /* 1=pthread_create 已成功启动过线程（reaper 据此决定是否 join） */
+    int         reap_queued;        /* 原子 CAS 0→1：保证每个 session 一生只投递 reaper 队列一次 */
+    struct ai_session *reap_next;   /* reaper 待 join 队列专用链指针（不混用 next/hnext） */
 } ai_session_t;
 
 #define AI_STORE_BUCKETS 256   /* 2 的幂 */
@@ -253,6 +265,7 @@ typedef struct ai_store {
      * hcount 用原子读作快速判空（无会话时热路径直接返回，不取锁）。 */
     ai_session_t   *htab[AI_STORE_BUCKETS];
     int             hcount;
+    int             unloading;   /* 原子：1=正在 fini，入口立即拒绝新建/复用会话 */
     bridge_mgr_t   *bridge;
     void           *bridge_hook;
     ai_cfg_t        cfg;
@@ -261,6 +274,38 @@ typedef struct ai_store {
 
 static ai_store_t g_ai;
 static cfg_t *g_cfg_ptr = NULL;
+
+/* ★ P1-14 专职回收线程（reaper）全局状态：
+ * 所有会话线程的 pthread_join 只允许由 reaper 执行，SIP reactor 与媒体线程零阻塞 join。
+ * 锁/条件变量用静态初始化器，不随 g_ai memset 重建；g_reap_started 保证不重复创建 reaper。 */
+static pthread_mutex_t g_reap_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_reap_cond = PTHREAD_COND_INITIALIZER;
+static ai_session_t   *g_reap_head = NULL;
+static pthread_t       g_reap_th;
+static int             g_reap_started = 0;     /* 仅 ai_init / ai_fini 控制路径读写 */
+static int             g_reap_stop = 0;        /* g_reap_lock 保护：排空队列后退出 reaper */
+static int             g_reap_shutdown = 0;    /* 原子：fini 超时收尾，晚退出线程不再投 reaper */
+static int             g_live_threads = 0;     /* 原子：尚未走完退出收尾的会话线程数 */
+static int             g_end_inflight = 0;     /* 原子：正在 ai_on_call_destroy 内的回调数 */
+static void           *g_ai_keep_handle = NULL;/* 卸载超时兜底 dlopen 自映射句柄，故意永不 dlclose */
+
+/* modmgr_unload 在 fini 返回后无条件 dlclose，主二进制 b2b_hooks/app_chain 等仍存在
+ * 快照后未调用的栈上函数指针；若尚有在飞线程或注册项残留，宁可泄漏一份 dlopen 映射引用
+ * 也绝不让执行中的 .so 代码/rodata 被 unmap（不置 MOD_F_CALL_PATH/REQUIRED，保持可 dlopen 加载）。 */
+static void ai_keep_self_mapped(const char *why)
+{
+    if (g_ai_keep_handle) return;
+    Dl_info di;
+    memset(&di, 0, sizeof(di));
+    if (dladdr((void *)&ai_keep_self_mapped, &di) && di.dli_fname && di.dli_fname[0]) {
+        void *h = dlopen(di.dli_fname, RTLD_NOW | RTLD_LOCAL);
+        if (h) {
+            g_ai_keep_handle = h;
+            llog(LOG_WARN, "ai", "keep ai_dialog .so mapped via extra dlopen (%s): %s",
+                 why ? why : "timeout", di.dli_fname);
+        }
+    }
+}
 
 /* 前向声明：ai_rec_feed 里 pthread_create 要用；ai_session_thread_stub 在文件底部定义 */
 static void *ai_session_thread_stub(void *arg);
@@ -335,18 +380,120 @@ static ai_session_t *ai_store_find_locked(ai_store_t *st, void *call_key)
     return NULL;
 }
 
+/* ★ P1-14 引用计数辅助：
+ * refcnt 固定来源只有两类——线程生命周期 1 份（创建时置 1，线程退出前最后归还）、
+ * store 链表 1 份（link +1，unlink -1）、reaper 回收 1 份（schedule_reap +1，reaper join 后 -1），
+ * 以及查找方短暂持有的临时引用（如 ai_rec_feed / ai_send_tx_audio 整段使用期间持 1 份）。
+ * 只有 refcnt 归 0 才销毁 mutex 并 free(s)，因此绝不在持 s->lock 时调用 ai_session_unref！ */
+static void ai_session_ref(ai_session_t *s)
+{
+    if (s) __atomic_add_fetch(&s->refcnt, 1, __ATOMIC_RELAXED);
+}
+
+static void ai_session_unref(ai_session_t *s)
+{
+    if (!s) return;
+    if (__atomic_sub_fetch(&s->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+        /* 资源（dsp/transcode/call_ref）已在线程退出路径释放；此处只释放外壳，绝不重复释放 */
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+    }
+}
+
+static void ai_session_schedule_reap(ai_session_t *s)
+{
+    int exp = 0;
+    if (!__atomic_compare_exchange_n(&s->reap_queued, &exp, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;   /* CAS 保证最多只有一方投递一次，绝不重复 join */
+    pthread_mutex_lock(&g_reap_lock);
+    if (!__atomic_load_n(&g_reap_shutdown, __ATOMIC_ACQUIRE)) {
+        ai_session_ref(s);   /* reaper 专属引用：pthread_join 完成后由 reaper unref */
+        s->reap_next = g_reap_head;
+        g_reap_head = s;
+        pthread_cond_signal(&g_reap_cond);
+    }
+    /* g_reap_shutdown==1（fini 超时收尾）：不投队列也不取引用，线程随后的 unref 自释放 s */
+    pthread_mutex_unlock(&g_reap_lock);
+}
+
+static void *ai_reaper_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_reap_lock);
+        while (!g_reap_head && !g_reap_stop)
+            pthread_cond_wait(&g_reap_cond, &g_reap_lock);
+        if (!g_reap_head && g_reap_stop) {
+            pthread_mutex_unlock(&g_reap_lock);
+            break;
+        }
+        ai_session_t *list = g_reap_head;
+        g_reap_head = NULL;
+        pthread_mutex_unlock(&g_reap_lock);
+
+        for (ai_session_t *s = list; s; ) {
+            ai_session_t *nx = s->reap_next;
+            if (s->th_started) {
+                /* 在专职 reaper 线程内放心阻塞 join；会话线程绝不自己 join 自己 */
+                pthread_join(s->th, NULL);
+            }
+            ai_session_unref(s);   /* 归还 reaper 那份引用 → 引用归零时 free(s) */
+            s = nx;
+        }
+    }
+    return NULL;
+}
+
+/* 停止并 join reaper（仅在确认已无存活会话线程或 reaper 队列必然为空的 init 错误路径调用） */
+static void ai_reaper_stop_sync(void)
+{
+    if (!g_reap_started) return;
+    pthread_mutex_lock(&g_reap_lock);
+    g_reap_stop = 1;
+    pthread_cond_broadcast(&g_reap_cond);
+    pthread_mutex_unlock(&g_reap_lock);
+    pthread_join(g_reap_th, NULL);
+    g_reap_started = 0;
+    __atomic_store_n(&g_reap_shutdown, 1, __ATOMIC_RELEASE);
+}
+
+/* 释放会话级转码/编码/DSP 实例：调用期间在 s->lock 内操作，与持 s->lock 访问这些
+ * 字段的 ai_rec_feed / ai_send_tx_audio 互斥。reaper / ai_session_unref 绝不调用本函数。 */
+static void ai_session_free_media_res(ai_session_t *s)
+{
+    pthread_mutex_lock(&s->lock);
+    if (s->rx_tc) { transcode_close(s->rx_tc); s->rx_tc = NULL; }
+    if (s->tx_tc) { transcode_close(s->tx_tc); s->tx_tc = NULL; }
+    if (s->tx_pcm16_enc) {
+        const codec_ops_t *ops = s->tx_enc_ops ? s->tx_enc_ops
+            : codec_registry_find(s->in_codec != CODEC_NONE ? s->in_codec : CODEC_PCMA);
+        if (ops && ops->fini) ops->fini(s->tx_pcm16_enc);
+        s->tx_pcm16_enc = NULL;
+        s->tx_enc_ops = NULL;
+    }
+    for (int i = 0; i < 2; i++) {
+        ai_dsp_free(&s->dsp[i]);
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
 static void ai_store_link_locked(ai_store_t *st, ai_session_t *s)
 {
+    if (s->linked) return;   /* 幂等保护 */
     unsigned b = ai_ck_bucket(s->call_key);
     s->hnext = st->htab[b];
     st->htab[b] = s;
     __atomic_add_fetch(&st->hcount, 1, __ATOMIC_RELAXED);
     s->next = st->head;
     st->head = s;
+    s->linked = 1;
+    ai_session_ref(s);       /* 链表归属引用：与 ai_store_unlink_locked 严格配对 */
 }
 
 static void ai_store_unlink_locked(ai_store_t *st, ai_session_t *s)
 {
+    if (!s->linked) return;  /* ★ 幂等：不在链表上直接返回，杜绝重复减链表引用 */
     unsigned b = ai_ck_bucket(s->call_key);
     ai_session_t **hp = &st->htab[b];
     while (*hp && *hp != s)
@@ -360,6 +507,130 @@ static void ai_store_unlink_locked(ai_store_t *st, ai_session_t *s)
         pp = &(*pp)->next;
     if (*pp)
         *pp = s->next;
+    s->hnext = NULL;
+    s->next = NULL;
+    s->linked = 0;
+    /* 释放链表那份引用（放最后一步，之后绝不再访问 s）：
+     * 因线程退出总是先 unlink 再归还线程引用，此处 refcnt 至少还剩线程那 1 份，不会 free(s)。 */
+    ai_session_unref(s);
+}
+
+/* 调用方必须持 st->lock，返回时仍持 st->lock；失败返回 NULL（已自行清理干净）。 */
+static ai_session_t *ai_session_create_new_locked(ai_store_t *st, void *call_key,
+                                                  int pt_in, const char *src,
+                                                  const char *backend,
+                                                  const char *profile)
+{
+    ai_session_t *s = (ai_session_t *)calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->call_key = call_key;
+    s->b_leg = 1;
+    s->tx_leg = 1;
+    s->pt_in = pt_in;
+    /* 用 A 腿协商 PT 直接确定 codec。
+     * 原来硬编码 PCMA：开场白在首帧 RX 之前发送，此时 in_codec 仍是默认 PCMA，
+     * 于是 RTP 以 pt=8 发出；若对端 SDP 协商的是 PCMU(pt=0)，
+     * 话机会因未知 payload type 直接丢弃 → "AI 不说话"。 */
+    s->in_codec = CODEC_PCMA;
+    if (pt_in >= 0) {
+        const codec_ops_t *cops0 = codec_registry_find_pt((int)pt_in, 8000);
+        if (cops0) s->in_codec = cops0->id;
+    }
+    s->ssrc = 0x4E534243 ^ ((uintptr_t)call_key & 0xFFFFFFFFu);
+    s->seq = (uint16_t)(rand() & 0xFFFF);
+    s->ts = 0;
+    s->opened_at = time(NULL);
+    pthread_mutex_init(&s->lock, NULL);
+
+    /* ★ 引用初值 = 1（线程生命周期引用，即便线程尚未 pthread_create 也由创建者代持）；
+     * ai_store_link_locked 再加链表 1 份变 2。call_ref 绑定呼叫 slab 引用防 UAF。 */
+    s->refcnt = 1;
+    s->linked = 0;
+    s->closing = 0;
+    s->reap_queued = 0;
+    s->th_started = 0;
+    if (call_key && b2b_call_is_alive(call_key)) {
+        s->call_ref = (b2b_call_t *)call_key;
+        b2b_call_ref(s->call_ref);
+    }
+
+    /* per-leg HPF init, 50Hz cutoff / 8kHz mono — same coefficients as vad_engine*/
+    vad_hpf_init(&s->hpf[0], 50.0f, 8000.0f);
+    vad_hpf_init(&s->hpf[1], 50.0f, 8000.0f);
+
+    /* per-leg WebRTC DSP：AECM(回声消除) + NS(降噪 Mild 6dB) + AGC(数字增益)。
+     * 两腿音频状态不能混，各一套实例；某一级创建失败只降级该级，不影响通话 */
+    for (int i = 0; i < 2; i++) {
+        ai_dsp_init(&s->dsp[i]);
+    }
+    ai_store_link_locked(st, s);
+    llog(LOG_INFO, "ai",
+         "session opened call=%p pt=%d via=%s HPF init AECM=%s NS=%s AGC=%s",
+         call_key, pt_in, src,
+         (s->dsp[0].aecm && s->dsp[1].aecm) ? "on(8k)" : "off",
+         (s->dsp[0].ns && s->dsp[1].ns) ? "on(8k,mild)" : "off",
+         (s->dsp[0].agc && s->dsp[1].agc) ? "on(8k,0dB)" : "off");
+
+    __atomic_store_n(&s->running, 1, __ATOMIC_RELEASE);
+    s->th_started = 1;
+    int prc = pthread_create(&s->th, NULL, ai_session_thread_stub, s);
+    if (prc != 0) {
+        llog(LOG_ERR, "ai", "session opened but pthread_create failed rc=%d (EAGAIN=%d)! thread NOT started", prc, 11);
+        /* ★ 启动失败不留僵尸 session 在表里：摘除链表（释放链表引用），自行释放媒体资源、
+         * call_ref 与线程那份初始引用后返回 NULL（线程从未启动，无需 join，reaper 不介入）。 */
+        s->th_started = 0;
+        __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->closing, 1, __ATOMIC_RELEASE);
+        ai_store_unlink_locked(st, s);
+        ai_session_free_media_res(s);
+        if (s->call_ref) { b2b_call_put(s->call_ref); s->call_ref = NULL; }
+        ai_session_unref(s);
+        return NULL;
+    }
+    __atomic_add_fetch(&g_live_threads, 1, __ATOMIC_ACQ_REL);
+    llog(LOG_INFO, "ai", "pthread_create OK thread started call=%p tid=%lu", call_key, (unsigned long)s->th);
+
+    /* emit AI_SESSION_OPENED via uds_send_session('session' topic)
+     * → UDS data.sock → uds_server.rs → calls_tx.send()
+     * → /calls/stream (SSE) → Go SseEventToFrame fallback:
+     *   payload["event"]="ai_session_opened" → strings.ToUpper → Domain="AI_SESSION_OPENED" ✅
+     * Go agent's aiSessionTracker.markOpened(callID) on receive.
+     * Must NOT use obs_event here — obs_event writes to C-internal g_ev ring,
+     * web/src has zero subscribers, Go agent would never see it (confirmed
+     * by poller.rs comment + grep for calls_tx.send = only uds_server.rs). */
+    {
+        /* 用 s->call_ref（会话已持有引用，slab 内存不会回收复用）；仅在线程启动成功后发 OPENED */
+        b2b_call_t *b2b = s->call_ref;
+        /* 呼入/桥接：主叫腿 leg[0] 有 callid；单腿 originate 外呼：只有
+         * leg[1]（被叫）有 callid，必须回退到 leg[1] —— 否则事件里是
+         * "unknown"，Go agent 的 CALL_ANSWERED/AI_SESSION_OPENED 门控
+         * （按 call_id 匹配）永远配不上，外呼就接管不了 AI 对话。 */
+        const char *cid = (b2b && b2b->leg[0].callid[0]) ? b2b->leg[0].callid
+                        : (b2b && b2b->leg[1].callid[0]) ? b2b->leg[1].callid
+                        : "unknown";
+        /* in_codec 字段用 pt_in 解析真实 codec_id（PCMA=8 → CODEC_PCMA），
+         * 不能直接报 s->in_codec（默认 PCMA，首帧才动态修正）——否则 Go agent
+         * 会在 AI_SESSION_OPENED 阶段把 PCMA 误判成 PCMU。 */
+        const codec_ops_t *opsc = (pt_in > 0) ? codec_registry_find_pt(pt_in, 8000) : NULL;
+        int in_codec_report = opsc ? (int)opsc->id : (int)s->in_codec;
+        char sess[448];
+        /* backend：拨号规则指定的 ai_backends.name（可空）。
+         * Go agent 收到后按名拉取页面配置；为空时用 agent 自己的默认值。
+         * profile：命中规则的 sip_profile（internal/external）。路由目标改成
+         * local:ai（不带场景名）后，agent 靠 (profile, 被叫号) 自己选场景。 */
+        if (backend && backend[0])
+            snprintf(sess, sizeof(sess),
+                "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
+                "\"pt_in\":%d,\"in_codec\":%d,\"backend\":\"%s\",\"profile\":\"%s\"}",
+                cid, pt_in, in_codec_report, backend, profile);
+        else
+            snprintf(sess, sizeof(sess),
+                "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
+                "\"pt_in\":%d,\"in_codec\":%d,\"profile\":\"%s\"}",
+                cid, pt_in, in_codec_report, profile);
+        uds_send_session(sess);
+    }
+    return s;
 }
 
 static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
@@ -367,114 +638,39 @@ static ai_session_t *ai_session_find_or_create(ai_store_t *st, void *call_key,
                                                const char *backend,
                                                const char *profile)
 {
-    pthread_mutex_lock(&st->lock);
-    ai_session_t *s = ai_store_find_locked(st, call_key);
-    if (!s) {
-        s = (ai_session_t *)calloc(1, sizeof(*s));
-        if (!s) { pthread_mutex_unlock(&st->lock); return NULL; }
-        s->call_key = call_key;
-        s->b_leg = 1;
-        s->tx_leg = 1;
-        s->pt_in = pt_in;
-        /* 用 A 腿协商 PT 直接确定 codec。
-         * 原来硬编码 PCMA：开场白在首帧 RX 之前发送，此时 in_codec 仍是默认 PCMA，
-         * 于是 RTP 以 pt=8 发出；若对端 SDP 协商的是 PCMU(pt=0)，
-         * 话机会因未知 payload type 直接丢弃 → "AI 不说话"。 */
-        s->in_codec = CODEC_PCMA;
-        if (pt_in >= 0) {
-            const codec_ops_t *cops0 = codec_registry_find_pt((int)pt_in, 8000);
-            if (cops0) s->in_codec = cops0->id;
+    for (;;) {
+        pthread_mutex_lock(&st->lock);
+        if (__atomic_load_n(&st->unloading, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&st->lock);
+            return NULL;
         }
-        s->ssrc = 0x4E534243 ^ ((uintptr_t)call_key & 0xFFFFFFFFu);
-        s->seq = (uint16_t)(rand() & 0xFFFF);
-        s->ts = 0;
-        s->opened_at = time(NULL);
-        pthread_mutex_init(&s->lock, NULL);
-
-        /* per-leg HPF init, 50Hz cutoff / 8kHz mono — same coefficients as vad_engine*/
-        vad_hpf_init(&s->hpf[0], 50.0f, 8000.0f);
-        vad_hpf_init(&s->hpf[1], 50.0f, 8000.0f);
-
-        /* per-leg WebRTC DSP：AECM(回声消除) + NS(降噪 Mild 6dB) + AGC(数字增益)。
-         * 两腿音频状态不能混，各一套实例；某一级创建失败只降级该级，不影响通话 */
-        for (int i = 0; i < 2; i++) {
-            ai_dsp_init(&s->dsp[i]);
+        ai_session_t *s = ai_store_find_locked(st, call_key);
+        if (!s) {
+            ai_session_t *ns = ai_session_create_new_locked(st, call_key, pt_in, src,
+                                                            backend, profile);
+            pthread_mutex_unlock(&st->lock);
+            return ns;
         }
-        ai_store_link_locked(st, s);
+        int running = __atomic_load_n(&s->running, __ATOMIC_ACQUIRE);
+        int closing = __atomic_load_n(&s->closing, __ATOMIC_ACQUIRE);
+        if (running && !closing) {
+            /* 复用旧 session（仅健康运行中的实例；不再对 running=0 的旧实例原地重启线程） */
+            llog(LOG_INFO, "ai", "session found (reuse) call=%p pt=%d running=%d",
+                 call_key, pt_in, running);
+            pthread_mutex_unlock(&st->lock);
+            return s;
+        }
+        /* ★ 绝不原地重启旧 session 线程：旧线程可能正在退出清理，原地 pthread_create 覆盖
+         * s->th 会造成两个线程并发跑在同一 ai_session_t 上。改为摘除旧实例（其退出时自行
+         * 投递 reaper 回收），并循环重查新建独立实例（并发创建者会在下轮复用已建好的新实例）。 */
+        __atomic_store_n(&s->closing, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
+        ai_store_unlink_locked(st, s);
+        pthread_mutex_unlock(&st->lock);
         llog(LOG_INFO, "ai",
-             "session opened call=%p pt=%d via=%s HPF init AECM=%s NS=%s AGC=%s",
-             call_key, pt_in, src,
-             (s->dsp[0].aecm && s->dsp[1].aecm) ? "on(8k)" : "off",
-             (s->dsp[0].ns && s->dsp[1].ns) ? "on(8k,mild)" : "off",
-             (s->dsp[0].agc && s->dsp[1].agc) ? "on(8k,0dB)" : "off");
-
-        /* emit AI_SESSION_OPENED via uds_send_session('session' topic)
-         * → UDS data.sock → uds_server.rs → calls_tx.send()
-         * → /calls/stream (SSE) → Go SseEventToFrame fallback:
-         *   payload["event"]="ai_session_opened" → strings.ToUpper → Domain="AI_SESSION_OPENED" ✅
-         * Go agent's aiSessionTracker.markOpened(callID) on receive.
-         * Must NOT use obs_event here — obs_event writes to C-internal g_ev ring,
-         * web/src has zero subscribers, Go agent would never see it (confirmed
-         * by poller.rs comment + grep for calls_tx.send = only uds_server.rs). */
-        {
-            b2b_call_t *b2b = (b2b_call_t *)call_key;
-            /* 呼入/桥接：主叫腿 leg[0] 有 callid；单腿 originate 外呼：只有
-             * leg[1]（被叫）有 callid，必须回退到 leg[1] —— 否则事件里是
-             * "unknown"，Go agent 的 CALL_ANSWERED/AI_SESSION_OPENED 门控
-             * （按 call_id 匹配）永远配不上，外呼就接管不了 AI 对话。 */
-            const char *cid = (b2b && b2b->leg[0].callid[0]) ? b2b->leg[0].callid
-                            : (b2b && b2b->leg[1].callid[0]) ? b2b->leg[1].callid
-                            : "unknown";
-            /* in_codec 字段用 pt_in 解析真实 codec_id（PCMA=8 → CODEC_PCMA），
-             * 不能直接报 s->in_codec（默认 PCMA，首帧才动态修正）——否则 Go agent
-             * 会在 AI_SESSION_OPENED 阶段把 PCMA 误判成 PCMU。 */
-            const codec_ops_t *opsc = (pt_in > 0) ? codec_registry_find_pt(pt_in, 8000) : NULL;
-            int in_codec_report = opsc ? (int)opsc->id : (int)s->in_codec;
-            char sess[448];
-            /* backend：拨号规则指定的 ai_backends.name（可空）。
-             * Go agent 收到后按名拉取页面配置；为空时用 agent 自己的默认值。
-             * profile：命中规则的 sip_profile（internal/external）。路由目标改成
-             * local:ai（不带场景名）后，agent 靠 (profile, 被叫号) 自己选场景。 */
-            if (backend && backend[0])
-                snprintf(sess, sizeof(sess),
-                    "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
-                    "\"pt_in\":%d,\"in_codec\":%d,\"backend\":\"%s\",\"profile\":\"%s\"}",
-                    cid, pt_in, in_codec_report, backend, profile);
-            else
-                snprintf(sess, sizeof(sess),
-                    "{\"event\":\"ai_session_opened\",\"call_id\":\"%s\","
-                    "\"pt_in\":%d,\"in_codec\":%d,\"profile\":\"%s\"}",
-                    cid, pt_in, in_codec_report, profile);
-            uds_send_session(sess);
-        }
-        s->running = 1;
-        int prc = pthread_create(&s->th, NULL, ai_session_thread_stub, s);
-        if (prc != 0) {
-            llog(LOG_ERR, "ai", "session opened but pthread_create failed rc=%d (EAGAIN=%d)! thread NOT started", prc, 11);
-            s->running = 0;
-        } else {
-            llog(LOG_INFO, "ai", "pthread_create OK thread started call=%p tid=%lu", call_key, (unsigned long)s->th);
-        }
-    } else {
-        /* 复用旧 session —— 如果 thread 已退出（running=0 或 th=0），重新启动 */
-        llog(LOG_INFO, "ai", "session found (reuse) call=%p pt=%d running=%d → check thread state",
-             call_key, pt_in, s->running);
-        pthread_mutex_lock(&s->lock);
-        int need_restart = (s->running == 0);
-        pthread_mutex_unlock(&s->lock);
-        if (need_restart) {
-            s->running = 1;
-            int prc = pthread_create(&s->th, NULL, ai_session_thread_stub, s);
-            if (prc != 0) {
-                llog(LOG_ERR, "ai", "reuse session pthread_create failed rc=%d (EAGAIN=%d)! running=0", prc, 11);
-                s->running = 0;
-            } else {
-                llog(LOG_INFO, "ai", "reuse pthread_create OK call=%p tid=%lu", call_key, (unsigned long)s->th);
-            }
-        }
+             "old session closing (running=%d closing=%d) call=%p → create new instance (no thread restart on old s)",
+             running, closing, call_key);
     }
-    pthread_mutex_unlock(&st->lock);
-    return s;
 }
 
 /* ================================================================== */
@@ -813,7 +1009,8 @@ static void ai_rec_feed(void *ud, void *call_key,
                         int leg, int pt)
 {
     ai_store_t *st = (ai_store_t *)ud;
-    if (!st || !st->cfg.enabled || !call_key) return;
+    if (!st || !st->cfg.enabled || !call_key ||
+        __atomic_load_n(&st->unloading, __ATOMIC_ACQUIRE)) return;
 
     /*  2026-11-17 修复：两边都抓（leg=0 主叫 + leg=1 被叫）。
      * previously only leg=1 (B side), but SIPp UAS B side sends no RTP -> zero hook invocations.
@@ -830,13 +1027,16 @@ static void ai_rec_feed(void *ud, void *call_key,
         return;
     pthread_mutex_lock(&st->lock);
     ai_session_t *s = ai_store_find_locked(st, call_key);
+    if (s) ai_session_ref(s);   /* 出 st->lock 后持 1 份临时引用：防止会话退出/reaper 提前 free(s) */
     pthread_mutex_unlock(&st->lock);
     if (!s) return;   /* 没有 dialplan ai app 触发 → 跳过 */
 
     /* 转人工座席通话中：AI 不参与，不写 ring（否则座席挂机恢复后
      * agent 会把人和人之间的对话当成用户输入一起回复）。 */
-    if (__atomic_load_n(&s->suspended, __ATOMIC_RELAXED))
+    if (__atomic_load_n(&s->suspended, __ATOMIC_RELAXED)) {
+        ai_session_unref(s);
         return;
+    }
 
     /*  2026-12-26：只抓「客户腿」，过滤掉 AI 自己 TTS 的回流腿。
      * B2BUA 两条腿的 RTP 都会进 rec_feed hook；AI 播给客户的 TTS 会从对端回采
@@ -869,6 +1069,7 @@ static void ai_rec_feed(void *ud, void *call_key,
                          "rec_feed skip non-customer leg=%d (cust_leg=%d) call=%p",
                          leg, cust_leg, call_key);
                 }
+                ai_session_unref(s);
                 return;
             }
         }
@@ -879,6 +1080,7 @@ static void ai_rec_feed(void *ud, void *call_key,
     const codec_ops_t *ops = codec_registry_find_pt(pt, 8000);
     if (!ops) {
         llog(LOG_DEBUG, "ai", "rec_feed pt=%d 未注册/动态PT → drop call=%p", pt, call_key);
+        ai_session_unref(s);
         return;
     }
     codec_id_t in_codec = ops->id;
@@ -913,13 +1115,25 @@ static void ai_rec_feed(void *ud, void *call_key,
     const size_t pcm16_cap = sizeof(pcm16_buf) / sizeof(pcm16_buf[0]);
 
     /* 写 ring buffer（持 s->lock 保护并发写）；转码+解码都在锁内完成 ——
-     * rx_tc 是 per-session 会话，仅在媒体线程单线程访问，无并发。 */
+     * rx_tc 是 per-session 会话，仅在媒体线程单线程访问，无并发。
+     * ★ 会话退出清理同样在 s->lock 内释放 rx_tc/dsp，故先查 closing/running 防止用已释放资源。 */
     pthread_mutex_lock(&s->lock);
+    if (__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&s->running, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&s->lock);
+        ai_session_unref(s);
+        return;
+    }
     if (in_codec != s->in_codec) {
         /* first resolution / codec change (re-INVITE) -> rebuild RX+TX transcode sessions + PCM16 encoder */
         if (s->rx_tc) { transcode_close(s->rx_tc); s->rx_tc = NULL; }
         if (s->tx_tc) { transcode_close(s->tx_tc); s->tx_tc = NULL; }
-        if (s->tx_pcm16_enc) { codec_registry_find(in_codec)->fini(s->tx_pcm16_enc); s->tx_pcm16_enc = NULL; }
+        /* 释放旧编码器必须用它创建时的 ops（s->tx_enc_ops），绝不能用新 codec 的 fini */
+        if (s->tx_pcm16_enc) {
+            if (s->tx_enc_ops && s->tx_enc_ops->fini) s->tx_enc_ops->fini(s->tx_pcm16_enc);
+            s->tx_pcm16_enc = NULL;
+            s->tx_enc_ops = NULL;
+        }
         s->in_codec = in_codec;
         if (in_codec != CODEC_PCMA && in_codec != CODEC_PCMU) {
             /* 只有非 G.711 codec 才走 transcode（G729/G722/Opus → PCMA）
@@ -931,11 +1145,16 @@ static void ai_rec_feed(void *ud, void *call_key,
             if (transcode_open(CODEC_PCMA, in_codec, &tx) == NSBC_OK) s->tx_tc = tx;
             /* format=1/2 优化：raw PCM16 直接 encode 到 in_codec，跳过中间 PCMA 有损编码 */
             const codec_ops_t *enc_ops = codec_registry_find(in_codec);
-            if (enc_ops) {
+            if (enc_ops && (enc_ops->encoder_init || enc_ops->init)) {
                 codec_sess_t *enc = NULL;
-                if (enc_ops->encoder_init) enc_ops->encoder_init(NULL, &enc);
-                else if (enc_ops->init)    enc_ops->init(NULL, &enc);
-                s->tx_pcm16_enc = enc;
+                int erc = enc_ops->encoder_init ? enc_ops->encoder_init(NULL, &enc)
+                                                : enc_ops->init(NULL, &enc);
+                if (erc == NSBC_OK && enc) {
+                    s->tx_pcm16_enc = enc;
+                    s->tx_enc_ops = enc_ops;
+                } else if (enc && enc_ops->fini) {
+                    enc_ops->fini(enc);
+                }
             }
             llog(LOG_INFO, "ai", "transcode init call=%p in=%d→PCMA rx=%p PCMA→in tx=%p pcm16_enc=%p",
                  call_key, (int)in_codec, (void*)s->rx_tc, (void*)s->tx_tc, (void*)s->tx_pcm16_enc);
@@ -959,6 +1178,7 @@ static void ai_rec_feed(void *ud, void *call_key,
         int rc = transcode_process(s->rx_tc, payload, len, tc_buf, sizeof(tc_buf), &out_len);
         if (rc != NSBC_OK) {
             pthread_mutex_unlock(&s->lock);
+            ai_session_unref(s);
             return;  /* AGAIN/错误：本帧跳过 */
         }
         tc_len = out_len;
@@ -968,6 +1188,7 @@ static void ai_rec_feed(void *ud, void *call_key,
         llog(LOG_WARN, "ai", "⚠️ rec_feed codec=%d(%s) 既不是 G.711 也没 rx_tc → drop call=%p",
              (int)in_codec, ops ? ops->name : "?", call_key);
         pthread_mutex_unlock(&s->lock);
+        ai_session_unref(s);
         return;
     }
 
@@ -1018,6 +1239,7 @@ static void ai_rec_feed(void *ud, void *call_key,
     }
 
     pthread_mutex_unlock(&s->lock);
+    ai_session_unref(s);   /* 归还本帧临时引用（必须先解锁 s->lock 再 unref） */
 }
 
 /* ================================================================== */
@@ -1061,19 +1283,71 @@ static void ai_rec_feed(void *ud, void *call_key,
  * producer:   1 = 外部 AI 喂 tx_audio（producer 模式，直接接管音频）
  *             0 = 默认（纯媒体桥接，无内部管道）
  * 返回：NSBC_OK / NSBC_NOENT（没 session）/ NSBC_INVAL */
+/* VAD 启停跨会话代次保护：g_vad_ops_lock 串行化本模块全部 VAD start/stop，
+ * 并在短暂持 g_ai.lock 核对 store 当前归属后才调底层按 call_key 硬启停的接口。
+ * 彻底消除旧会话退出时 vad_stop_for_call 误杀同 call_key 新会话 VAD 的竞态。
+ * 锁序固定 g_vad_ops_lock -> g_ai.lock（持本锁时只短暂查表，不调外部回调）。 */
+static pthread_mutex_t g_vad_ops_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void ai_vad_start_guarded(ai_session_t *s)
+{
+    void *ck = NULL;
+    int valid = 0;
+    pthread_mutex_lock(&g_vad_ops_lock);
+    pthread_mutex_lock(&g_ai.lock);
+    ck = s->call_key;
+    valid = (ai_store_find_locked(&g_ai, ck) == s) &&
+            s->producer == 1 &&
+            !__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_ai.lock);
+    int rc = -1;
+    if (valid)
+        rc = vad_start_for_call(ck, 3 /* leg_mask=3 双腿：bit0=A, bit1=B */, 0 /* 默认阈值 */);
+    pthread_mutex_unlock(&g_vad_ops_lock);
+    if (valid)
+        llog(rc == 0 ? LOG_DEBUG : LOG_WARN, "ai",
+             "vad_start_for_call call=%p (auto by producer=1) rc=%d", ck, rc);
+}
+
+static void ai_vad_stop_guarded(ai_session_t *s, int on_thread_exit)
+{
+    void *ck = NULL;
+    int can_stop = 0;
+    pthread_mutex_lock(&g_vad_ops_lock);
+    pthread_mutex_lock(&g_ai.lock);
+    ck = s->call_key;
+    ai_session_t *cur = ai_store_find_locked(&g_ai, ck);
+    if (on_thread_exit) {
+        /* 线程退出：调用方已先摘除 s；仅当 store 已无其它同 call_key 会话时才停 VAD */
+        can_stop = (cur == NULL);
+    } else {
+        /* producer=0 主动停：仅当本 s 仍是 store 当前归属会话时才有权停 */
+        can_stop = (cur == s);
+    }
+    pthread_mutex_unlock(&g_ai.lock);
+    if (can_stop) {
+        int rc = vad_stop_for_call(ck);
+        if (rc != 0)
+            llog(LOG_WARN, "ai", "vad_stop_for_call call=%p rc=%d", ck, rc);
+    }
+    pthread_mutex_unlock(&g_vad_ops_lock);
+}
+
 int ai_set_producer(void *call_key, int producer)
 {
     if (!call_key) return NSBC_INVAL;
     pthread_mutex_lock(&g_ai.lock);
     ai_session_t *s = ai_store_find_locked(&g_ai, call_key);
     if (!s) { pthread_mutex_unlock(&g_ai.lock); return NSBC_NOENT; }
+    ai_session_ref(s);   /* 出锁后调 VAD 启停 helper 期间保活 s */
     pthread_mutex_lock(&s->lock);
     int old_producer = s->producer;
-    s->producer = producer ? 1 : 0;
+    int closing = __atomic_load_n(&s->closing, __ATOMIC_ACQUIRE);
+    s->producer = (producer && !closing) ? 1 : 0;
     /* producer=1 是"恢复到 AI 服务"的信号（AI 转人工座席挂机后由 b2bua 调）：
      * 解除挂起，让 ring/注入/VAD 重新工作。 */
     int was_suspended = 0;
-    if (producer && s->suspended) {
+    if (producer && !closing && s->suspended) {
         was_suspended = 1;
         s->suspended = 0;
     }
@@ -1082,18 +1356,13 @@ int ai_set_producer(void *call_key, int producer)
     llog(LOG_INFO, "ai", "ai_set_producer call=%p producer=%d%s", call_key,
          producer, was_suspended ? " (resume: 解除转人工挂起)" : "");
 
-    /* producer mode auto-starts/stops VAD monitoring
-     * producer=1 → 对 A 腿（被叫用户腿）启动 VAD，Go 侧按 VAD 边界切句
-     * producer=0 → 停止 VAD，call_destroy 时也会停 */
+    /* producer mode auto-starts/stops VAD monitoring（代次保护：绝不误改新会话 VAD） */
     if (producer && !old_producer) {
-        int rc = vad_start_for_call(call_key, 3 /* leg_mask=3 双腿：bit0=A, bit1=B */, 0 /* 默认阈值 */);
-        llog(rc == 0 ? LOG_INFO : LOG_WARN, "ai",
-             "vad_start_for_call call=%p (auto by producer=1) rc=%d", call_key, rc);
+        ai_vad_start_guarded(s);
     } else if (!producer && old_producer) {
-        int rc = vad_stop_for_call(call_key);
-        llog(LOG_INFO, "ai", "vad_stop_for_call call=%p (auto by producer=0) rc=%d",
-             call_key, rc);
+        ai_vad_stop_guarded(s, 0);
     }
+    ai_session_unref(s);
     return NSBC_OK;
 }
 
@@ -1114,7 +1383,11 @@ size_t ai_get_rx_audio(void *call_key, uint8_t *out_buf, size_t out_max_len)
     if (out_max_len == 0) return 0;
     pthread_mutex_lock(&g_ai.lock);
     ai_session_t *s = ai_store_find_locked(&g_ai, call_key);
-    if (!s || !s->running) { pthread_mutex_unlock(&g_ai.lock); return 0; }
+    if (!s || !__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_ai.lock);
+        return 0;
+    }
 
     pthread_mutex_lock(&s->lock);
     pthread_mutex_unlock(&g_ai.lock);   /* 避免死锁：g_ai.lock → s->lock 已按顺序 */
@@ -1151,12 +1424,21 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
     pthread_mutex_lock(&g_ai.lock);
     ai_session_t *s = ai_store_find_locked(&g_ai, call_key);
     if (!s) { pthread_mutex_unlock(&g_ai.lock); return NSBC_NOENT; }
+    /* ★ 生命周期修复：在 g_ai.lock 内先拿 s->lock（与 ai_get_rx_audio 一致），
+     * 消除原代码先放 g_ai.lock 再锁 s->lock 之间 s 被退出清理/reaper free 的 UAF 窗口。 */
+    pthread_mutex_lock(&s->lock);
+    ai_session_ref(s);   /* 在 g_ai.lock/s->lock 内取引用：出锁期间保证 s 外壳内存始终有效 */
     pthread_mutex_unlock(&g_ai.lock);
 
     /* 读 session 字段用 s->lock —— 与 ai_rec_feed 更新 in_codec/rx_tc/tx_tc 同一把锁，
-     * 避免 codec 重建（re-INVITE）与 TX 转码的并发竞态。 */
-    pthread_mutex_lock(&s->lock);
-    if (!s->running || s->suspended) { pthread_mutex_unlock(&s->lock); return NSBC_NOENT; }
+     * 避免 codec 重建（re-INVITE）与 TX 转码的并发竞态。（s->lock 已在上方 g_ai.lock 内持有） */
+    int ret = NSBC_OK;
+    if (!__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s->closing, __ATOMIC_ACQUIRE) || s->suspended) {
+        pthread_mutex_unlock(&s->lock);
+        ret = NSBC_NOENT;
+        goto tx_out;
+    }
 
     codec_id_t in_codec = s->in_codec;
     {
@@ -1172,8 +1454,6 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
         const codec_ops_t *cops = codec_registry_find(in_codec);
         if (cops && cops->default_pt >= 0) pt = (uint8_t)cops->default_pt;
     }
-    transcode_sess_t *tx_tc       = s->tx_tc;
-    codec_sess_t     *tx_pcm16_enc = s->tx_pcm16_enc;
     uint32_t  ssrc     = s->ssrc;
     uint16_t *seq_ptr  = &s->seq;
     uint32_t *ts_ptr   = &s->ts;
@@ -1193,19 +1473,27 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
          * 用 G.711 encoder.encode() 一次编码到 in_codec。
          * 对比原来两次编码（Go PCM16→PCMA + C PCMA→in_codec），
          * 现在只编码 1 次 = 和用户说话链路同保真度。 */
-        const codec_ops_t *enc_ops = codec_registry_find(
-            in_codec != CODEC_NONE ? in_codec : CODEC_PCMA);
-        if (!enc_ops || !enc_ops->encode) return NSBC_NOENT;
+        /* 编码器 ops 与句柄逐帧在 s->lock 内按当前 in_codec 配对解析 */
 
         /* 懒创建 encoder sess（欢迎语阶段 in_codec 可能还是默认 CODEC_PCMA）*/
-        codec_sess_t *enc = tx_pcm16_enc;
-        if (!enc) {
-            if (enc_ops->encoder_init) enc_ops->encoder_init(NULL, &enc);
-            else if (enc_ops->init)    enc_ops->init(NULL, &enc);
+        /* 在 s->lock 内懒创建/取用：会话退出清理也在 s->lock 内释放 tx_pcm16_enc，杜绝 UAF */
+        const codec_ops_t *enc_ops = NULL;
+        pthread_mutex_lock(&s->lock);
+        if (!s->tx_pcm16_enc) {
+            codec_sess_t *enc = NULL;
+            const codec_ops_t *init_ops = codec_registry_find(s->in_codec != CODEC_NONE ? s->in_codec : CODEC_PCMA);
+            int erc0 = (init_ops && init_ops->encoder_init) ? init_ops->encoder_init(NULL, &enc)
+                     : (init_ops && init_ops->init ? init_ops->init(NULL, &enc) : NSBC_ERR);
+            if (erc0 == NSBC_OK && enc) s->tx_enc_ops = init_ops;
+            else enc = NULL;
             /* 赋值回 session（下次就懒不到了）*/
-            pthread_mutex_lock(&s->lock);
-            if (!s->tx_pcm16_enc) s->tx_pcm16_enc = enc;
-            pthread_mutex_unlock(&s->lock);
+            s->tx_pcm16_enc = enc;
+        }
+        enc_ops = s->tx_enc_ops;
+        pthread_mutex_unlock(&s->lock);
+        if (!enc_ops) {
+            ai_session_unref(s);
+            return NSBC_NOENT;
         }
 
         /* dynamic sample rate from codec_ops->clock_rate instead of hardcoded 8000
@@ -1251,7 +1539,49 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
          * G.711 编码静音成本极低（每帧 160B），不值得冒 timestamp gap 的风险。 */
         int16_t pcm_frame_buf[1024];  /* 栈上局部缓冲（最多 1024 samples ≈ 64ms @8k）*/
 
-        for (size_t off = 0; off < len; off += bytes_per_frame) {
+        for (size_t off = 0; off < len; ) {
+            const codec_ops_t *enc_ops = NULL;
+            uint16_t lseq = 0;
+            uint32_t lts = 0;
+            /* 锁内按当前 s->in_codec 解析 ops/句柄与帧长；若 re-INVITE 换 codec 先释放旧会话再建新会话 */
+            pthread_mutex_lock(&s->lock);
+            codec_id_t cur_c = s->in_codec != CODEC_NONE ? s->in_codec : CODEC_PCMA;
+            enc_ops = codec_registry_find(cur_c);
+            if (!enc_ops || !enc_ops->encode || (!enc_ops->encoder_init && !enc_ops->init)) {
+                pthread_mutex_unlock(&s->lock);
+                ret = NSBC_NOENT;
+                goto tx_out;
+            }
+            if (s->tx_pcm16_enc && s->tx_enc_ops != enc_ops) {
+                if (s->tx_enc_ops && s->tx_enc_ops->fini)
+                    s->tx_enc_ops->fini(s->tx_pcm16_enc);
+                s->tx_pcm16_enc = NULL;
+                s->tx_enc_ops = NULL;
+            }
+            if (!s->tx_pcm16_enc) {
+                codec_sess_t *enc = NULL;
+                int erc = enc_ops->encoder_init ? enc_ops->encoder_init(NULL, &enc)
+                                                : enc_ops->init(NULL, &enc);
+                if (erc == NSBC_OK && enc) { s->tx_pcm16_enc = enc; s->tx_enc_ops = enc_ops; }
+                else {
+                    if (enc && enc_ops->fini) enc_ops->fini(enc);
+                    pthread_mutex_unlock(&s->lock);
+                    ret = NSBC_NOENT;
+                    goto tx_out;
+                }
+            }
+            codec_rate = enc_ops->clock_rate > 0 ? enc_ops->clock_rate : 8000;
+            ptime_ms = enc_ops->ptime_ms > 0 ? enc_ops->ptime_ms : 20;
+            samples_per_frame = (size_t)ptime_ms * (size_t)codec_rate / 1000;
+            bytes_per_frame = samples_per_frame * 2;
+            ts_inc = (uint32_t)ptime_ms * (uint32_t)codec_rate / 1000;
+            if (bytes_per_frame == 0 || bytes_per_frame > sizeof(pcm_frame_buf) ||
+                samples_per_frame == 0) {
+                pthread_mutex_unlock(&s->lock);
+                ret = NSBC_INVAL;
+                goto tx_out;
+            }
+            pt = enc_ops->default_pt >= 0 ? (uint8_t)enc_ops->default_pt : (cur_c == CODEC_PCMU ? 0 : 8);
             size_t remaining = len - off;
             size_t frame_bytes = (remaining > bytes_per_frame) ? bytes_per_frame : remaining;
 
@@ -1268,14 +1598,14 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
              * 原实现写死 dsp[0]：呼入(tx_leg=1→cust_leg=0) 恰好正确，
              * 但单腿外呼(tx_leg=0→cust_leg=1) 时 far 进了 dsp[0]、near 走 dsp[1]，
              * 后者 far_ever 永远为 0 → AECM 根本不启用 → 外呼免提回音全进 ASR。 */
+            /* 持 s->lock 保护 dsp 与编码器（会话退出清理在 s->lock 内释放它们） */
+
             if (codec_rate == 8000) {
                 int far_leg = s->cust_leg_fixed
                     ? s->cust_leg
                     : (1 - __atomic_load_n(&s->tx_leg, __ATOMIC_RELAXED));
                 if (far_leg < 0 || far_leg > 1) far_leg = 0;
-                pthread_mutex_lock(&s->lock);
                 ai_dsp_far(&s->dsp[far_leg], pcm_frame_buf, samples_per_frame);
-                pthread_mutex_unlock(&s->lock);
             }
 
             media_frame_t mf = {
@@ -1285,7 +1615,14 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
                 .channels = 1,
             };
             size_t out_len = 0;
-            int rc = enc_ops->encode(enc, &mf, tc_buf, sizeof(tc_buf), &out_len);
+            int rc = enc_ops->encode(s->tx_pcm16_enc, &mf, tc_buf, sizeof(tc_buf), &out_len);
+            codec_sess_t *enc = s->tx_pcm16_enc;
+            lseq = s->seq;
+            lts = s->ts;
+            s->seq = (uint16_t)(s->seq + 1);
+            s->ts += ts_inc;
+            pthread_mutex_unlock(&s->lock);
+            off += bytes_per_frame;   /* 失败分支 continue 前推进 off，防死循环 */
             if (rc != NSBC_OK || out_len == 0) {
                 /* 诊断：encode 失败原来静默 continue，导致整段音频零包发出但仍返回 OK。
                  * 真实话机 PCMA(pt=8) 场景实测走到这里。 */
@@ -1308,7 +1645,7 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
              * 单腿本地媒体（local_media）时 bridge_send_raw 会强制 dst_side=0，
              * 因此呼入场景 leg 取 0 或 1 结果相同，此改动无副作用。 */
             int n = bridge_send_raw(g_ai.bridge, call_key, tx_leg,
-                                    tc_buf, out_len, pt, ssrc, seq_ptr, ts_ptr, ts_inc);
+                                    tc_buf, out_len, pt, ssrc, &lseq, &lts, ts_inc);
             /* 诊断：原来 n<0 且非 -ENODEV 时静默忽略，导致"命令返回 OK 但没有 RTP 发出"。
              * 重启后前 6 帧打 INFO（含 rc），之后只在失败时打 WARN。 */
             {
@@ -1320,12 +1657,13 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
                 } else if (ai_tx_dbg++ % 50 == 0) {
                     llog(LOG_INFO, "ai",
                          "TX#%u ok rc=%d leg=%d codec=%s out_len=%zu pt=%u ssrc=%u seq=%u ts=%u ts_inc=%u",
-                         ai_tx_dbg, n, tx_leg, enc_ops->name, out_len, pt, ssrc, *seq_ptr, *ts_ptr, ts_inc);
+                         ai_tx_dbg, n, tx_leg, enc_ops->name, out_len, pt, ssrc, lseq, lts, ts_inc);
                 }
             }
-            if (n < 0 && n == -ENODEV) return NSBC_AGAIN;
+            if (n < 0 && n == -ENODEV) { ret = NSBC_AGAIN; goto tx_out; }
         }
-        return NSBC_OK;
+        ret = NSBC_OK;
+        goto tx_out;
     }
 
     /* --- format=0：PCMA → in_codec（transcode 一次或直通）---
@@ -1338,26 +1676,31 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
         size_t  far_n = (len < sizeof(far_pcm) / 2) ? len : sizeof(far_pcm) / 2;
         size_t  got = g711_alaw_decode(data, far_n, far_pcm);
         if (got > 0) {
+            pthread_mutex_lock(&s->lock);
             int far_leg = s->cust_leg_fixed
                 ? s->cust_leg
                 : (1 - __atomic_load_n(&s->tx_leg, __ATOMIC_RELAXED));
             if (far_leg < 0 || far_leg > 1) far_leg = 0;
-            pthread_mutex_lock(&s->lock);
             ai_dsp_far(&s->dsp[far_leg], far_pcm, got);
             pthread_mutex_unlock(&s->lock);
         }
     }
 
-    if (tx_tc) {
+    /* 持 s->lock 使用 s->tx_tc：会话线程退出清理也在 s->lock 内关闭 tx_tc，防并发释放 UAF */
+    pthread_mutex_lock(&s->lock);
+    if (s->tx_tc) {
         size_t out_len = 0;
-        int rc = transcode_process(tx_tc, data, len, tc_buf, sizeof(tc_buf), &out_len);
+        int rc = transcode_process(s->tx_tc, data, len, tc_buf, sizeof(tc_buf), &out_len);
+        pthread_mutex_unlock(&s->lock);
         if (rc != NSBC_OK) {
-            if (rc == NSBC_AGAIN) return NSBC_OK;
-            return NSBC_NOENT;
+            ret = (rc == NSBC_AGAIN) ? NSBC_OK : NSBC_NOENT;
+            goto tx_out;
         }
-        if (out_len == 0) return NSBC_OK;
+        if (out_len == 0) { ret = NSBC_OK; goto tx_out; }
         tx_data = tc_buf;
         tx_len = out_len;
+    } else {
+        pthread_mutex_unlock(&s->lock);
     }
 
     /* bridge_send_raw 签名：
@@ -1375,10 +1718,15 @@ int ai_send_tx_audio(void *call_key, const uint8_t *data, size_t len, int format
         }
     }
     if (n < 0) {
-        if (n == -ENODEV) return NSBC_AGAIN;
-        return NSBC_NOENT;
+        ret = (n == -ENODEV) ? NSBC_AGAIN : NSBC_NOENT;
+        goto tx_out;
     }
-    return NSBC_OK;
+    ret = NSBC_OK;
+
+tx_out:
+    /* 所有跳到这里的路径均已释放 s->lock，只有此处统一归还函数持有的 s 引用 */
+    ai_session_unref(s);
+    return ret;
 }
 
 /* ================================================================== */
@@ -1391,7 +1739,15 @@ static void *ai_session_thread_stub(void *arg)
     ai_store_t *st = &g_ai;
     llog(LOG_INFO, "ai", "thread start call=%p", s->call_key);
 
-    while (s->running) {
+    /* running / closing 全部走 __atomic 访问，消除跨线程非原子读写 UB */
+    while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+        /* ★ 会话持有 call_ref，但若呼叫已销毁（magic==0）则自终止：
+         * 覆盖「call_destroy 早于 session 入表、end hook 未查到 s」的极端竞态窗口。 */
+        if (!s->call_ref || !b2b_call_is_alive(s->call_ref)) {
+            __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
+            break;
+        }
         /* transfer 触发（移到最前，producer 与任何模式都能触发，修复原 bug）
          * 锁只用来摘 transfer_dest/pending，之后必须已经释放（原实现在
          * 分支内 unlock 后又在循环尾 unlock 一次 → 重复解锁 UB）。 */
@@ -1415,8 +1771,28 @@ static void *ai_session_thread_stub(void *arg)
              * 应答后也没有对端媒体（1001 一听无声立刻挂机）。
              * 改走服务端补 B 腿（与 IVR 转接同一能力）：INVITE 坐席 → 应答后
              * offer/answer hook 复用 A 腿已通告的 relay 端口，A↔B 双向桥接。 */
-            b2b_call_t *xc = (b2b_call_t *)s->call_key;
-            int single_leg = (xc->local_media != 0);
+            /* ★ UAF/错转防护：只用会话持有的 s->call_ref（保证 slab 内存不被回收复用），
+             * 转接前必须过 b2b_call_is_alive + call_lock 内 !dead 双重检查，绝不把已销毁
+             * 呼叫转走或错转给 slab 复用后的其他电话。 */
+            b2b_call_t *xc = s->call_ref;
+            if (!xc || !b2b_call_is_alive(xc)) {
+                llog(LOG_WARN, "ai", "call not alive before xfer, stop AI thread call=%p",
+                     s->call_key);
+                __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
+                break;
+            }
+            int single_leg = 0;
+            int call_dead = 0;
+            call_lock(xc);
+            call_dead = xc->dead;
+            single_leg = (xc->local_media != 0);
+            call_unlock(xc);
+            if (call_dead || !b2b_call_is_alive(xc)) {
+                llog(LOG_WARN, "ai", "call dead before xfer, stop AI thread call=%p",
+                     s->call_key);
+                __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
+                break;
+            }
             int trc;
             if (single_leg) {
                 /* 标记：坐席（B 腿）挂机时不拆呼叫，交还 AI 继续服务 */
@@ -1447,7 +1823,7 @@ static void *ai_session_thread_stub(void *arg)
                      "ai_session 挂起（转人工座席通话中）call=%p — 座席挂机后自动恢复",
                      s->call_key);
             } else if (trc == NSBC_OK) {
-                s->running = 0;
+                __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
                 break;
             } else {
                 /* 失败（目标未注册 404 / 目标拒绝）不能结束会话：
@@ -1460,33 +1836,42 @@ static void *ai_session_thread_stub(void *arg)
         nanosleep((const struct timespec[]){{0, 20 * 1000 * 1000}}, NULL);
     }
 
-    /* ★ transfer 或其他原因退出线程前，必须先停 producer → 停 VAD 引擎 + 通知 ai_agent。
-     * VAD 是独立注册在媒体桥的回调，session free 不会自动停它，
-     * 会继续把音频转发给 ai_agent → 出现几百条 "grace DONE" 刷屏。 */
-    llog(LOG_INFO, "ai", "thread exit cleanup call=%p (producer→0, vad_stop)", s->call_key);
-    ai_set_producer(s->call_key, 0);
+    __atomic_store_n(&s->closing, 1, __ATOMIC_RELEASE);
 
-    /* 线程退出清理 */
+    /* 线程退出清理（★ 顺序调整：先 unlink 从 store 摘除再清理资源，外部立即查不到本 s；
+     * 线程仍持有自身生命周期 1 份引用，unlink 只释放链表那份引用，此后 s 结构体仍存活） */
     pthread_mutex_lock(&st->lock);
     pthread_mutex_lock(&s->lock);
     ai_store_unlink_locked(st, s);
+    s->producer = 0;
     pthread_mutex_unlock(&s->lock);
     pthread_mutex_unlock(&st->lock);
 
-    if (s->rx_tc) { transcode_close(s->rx_tc); s->rx_tc = NULL; }
-    if (s->tx_tc) { transcode_close(s->tx_tc); s->tx_tc = NULL; }
-    if (s->tx_pcm16_enc) {
-        const codec_ops_t *ops = codec_registry_find(s->in_codec != CODEC_NONE ? s->in_codec : CODEC_PCMA);
-        if (ops && ops->fini) ops->fini(s->tx_pcm16_enc);
-        s->tx_pcm16_enc = NULL;
-    }
-    for (int i = 0; i < 2; i++) {
-        ai_dsp_free(&s->dsp[i]);
+    /* ★ transfer 或其他原因退出线程前，必须先停 producer → 停 VAD 引擎 + 通知 ai_agent。
+     * VAD 按 call_key 硬启停（无引用计数），上面已从 store unlink；
+     * 经 ai_vad_stop_guarded 在 g_vad_ops_lock 内复查 store 无新会话后才调底层 stop，
+     * 避免误杀同 call_key 新会话刚建好的 VAD 实例。 */
+    llog(LOG_INFO, "ai", "thread exit cleanup call=%p (producer→0, vad_stop)", s->call_key);
+    ai_vad_stop_guarded(s, 1);
+
+    /* 转码/编码/DSP 资源在 s->lock 内释放（与持 s->lock 的媒体收发互斥），全生命周期只释放这一次 */
+    ai_session_free_media_res(s);
+
+    /* call_ref 在所有对呼叫内容的使用结束之后再释放（防止过早释放 slab 后被复用）；
+     * 释放后只按 %p 打印指针值，绝不再解引用呼叫结构体字段。 */
+    if (s->call_ref) {
+        b2b_call_put(s->call_ref);
+        s->call_ref = NULL;
     }
 
     llog(LOG_INFO, "ai", "thread exit call=%p", s->call_key);
-    pthread_mutex_destroy(&s->lock);
-    free(s);
+    /* ★ 原代码此处直接 pthread_mutex_destroy(&s->lock); free(s); 会与外部清理/reaper 双重释放，
+     * 且 joinable 线程自行退出无人 join 会泄漏 pthread 控制块（zombie thread）。
+     * 现改为自我投递专职 reaper（reaper 负责唯一一次 pthread_join 并归还 reaper 引用），
+     * 随后归还线程生命周期引用；此后 s 可能已被释放（fini shutdown 路径），绝不再触碰 s。 */
+    ai_session_schedule_reap(s);
+    ai_session_unref(s);
+    __atomic_sub_fetch(&g_live_threads, 1, __ATOMIC_ACQ_REL);
     return NULL;
 }
 
@@ -1494,14 +1879,24 @@ static void *ai_session_thread_stub(void *arg)
  * 在 call_destroy 末尾（mem_obj_release 之前）调，must return quickly (no blocking).
  * 这里只做 running=0 + 异步 pthread_join（timeout 1s，超时 log 但不阻塞 call_destroy）。
  * 线程退出时会从链表摘除 session 并 free。*/
-static void ai_on_call_destroy(void *call_key, int a_final, void *ud)
+static void ai_on_call_destroy_body(void *call_key, int a_final, void *ud)
 {
     ai_store_t *st = (ai_store_t *)ud;
-    if (!st || !call_key) return;
+    if (!st || !call_key || __atomic_load_n(&st->unloading, __ATOMIC_ACQUIRE)) return;
 
+    /* ★ P1-14 reactor 零阻塞与防 UAF 设计：
+     * 1) 持 st->lock 期间 victim 必挂在链表中（持链表引用），绝不可能被线程/reaper free；
+     * 2) 在 st->lock 内直接原子置 closing=1、running=0，立即解锁，此后绝不再解引用 victim
+     *    （下方 if (!victim) 只比较局部指针变量值是否为 NULL，不读 victim 指向的内存）；
+     * 3) 不做 pthread_join / pthread_timedjoin_np / usleep：原实现最长 10s 阻塞会把 SIP
+     *    reactor 卡死。会话线程 20ms tick 醒来自然退出、自我 unlink、释放资源并投 reaper。 */
     ai_session_t *victim = NULL;
     pthread_mutex_lock(&st->lock);
     victim = ai_store_find_locked(st, call_key);
+    if (victim) {
+        __atomic_store_n(&victim->closing, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&victim->running, 0, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&st->lock);
 
     if (!victim) return;
@@ -1509,11 +1904,11 @@ static void ai_on_call_destroy(void *call_key, int a_final, void *ud)
          call_key, a_final);
 
     /* emit AI_SESSION_CLOSED via uds_send_session (same 'session' topic path as OPENED) */
-    {
+    if (b2b_call_is_alive(call_key)) {
         b2b_call_t *b2b = (b2b_call_t *)call_key;
         /* 同 AI_SESSION_OPENED：单腿 originate 只有 leg[1] 有 callid */
-        const char *cid = (b2b && b2b->leg[0].callid[0]) ? b2b->leg[0].callid
-                        : (b2b && b2b->leg[1].callid[0]) ? b2b->leg[1].callid
+        const char *cid = (b2b->leg[0].callid[0]) ? b2b->leg[0].callid
+                        : (b2b->leg[1].callid[0]) ? b2b->leg[1].callid
                         : "unknown";
         char sess[256];
         snprintf(sess, sizeof(sess),
@@ -1522,23 +1917,24 @@ static void ai_on_call_destroy(void *call_key, int a_final, void *ud)
         uds_send_session(sess);
     }
 
-    /* 告诉线程该退出了 */
-    victim->running = 0;
-
-    /* 最多等 10s pthread_join —— transfer 触发 + 线程清理可能耗时，
+    /* 原阻塞等待代码已废弃（保留原注释说明历史背景）：
+     * 最多等 10s pthread_join —— transfer 触发 + 线程清理可能耗时，
      * 加长到 10s 避免 call_destroy 还没等完 AI 请求就释放 call 对象。
      *  pthread_timedjoin_np 的 timespec 是**绝对时间**（CLOCK_REALTIME），
      * old code wrote {10,0} = year 1970, immediate timeout -> call_destroy releases call early
-     * 对象，空转线程随后解引用已释放内存（延时崩溃/段错误）。 */
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 10;
-    if (pthread_timedjoin_np(victim->th, NULL, &ts) != 0) {
-        llog(LOG_WARN, "ai", "call_destroy join timeout (10s) — thread may still run (leak)");
-    }
-    /* 线程自己会 free session —— 如果 join 成功线程退出时已经 free 了；
+     * 对象，空转线程随后解引用已释放内存（延时崩溃/段错误）。
+     * 线程自己会 free session —— 如果 join 成功线程退出时已经 free 了；
      * 如果 timeout，我们在这里兜底 free（但要先从链表摘——可能线程也在 free，
-     * 简单起见 timeout 时不 free，让进程退出时 fini 统一清）*/
+     * 简单起见 timeout 时不 free，让进程退出时 fini 统一清）
+     * —— 现由 s->call_ref 持引用保护 slab 不被复用 + 专职 reaper 后台 join 取代，本函数微秒级返回。 */
+}
+
+static void ai_on_call_destroy(void *call_key, int a_final, void *ud)
+{
+    __atomic_add_fetch(&g_end_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&g_ai.unloading, __ATOMIC_ACQUIRE))
+        ai_on_call_destroy_body(call_key, a_final, ud);
+    __atomic_sub_fetch(&g_end_inflight, 1, __ATOMIC_SEQ_CST);
 }
 
 /* ================================================================== */
@@ -1744,32 +2140,30 @@ static void ai_dp_backend_name(const char *data, const char *target,
 static app_rc_t ai_app_exec(app_ctx_t *c, const char *data, void *ud)
 {
     ai_store_t *st = (ai_store_t *)ud;
-    if (!st || !st->cfg.enabled || !c || !c->call_key)
+    if (!st || __atomic_load_n(&st->unloading, __ATOMIC_ACQUIRE) ||
+        !st->cfg.enabled || !c || !c->call_key)
         return APP_RC_FAILED;
 
     /* 页面「AI Backends」里的后端名：app data > target 后缀 local:ai:<name> */
     char backend[64];
     ai_dp_backend_name(data, c->dp_target, backend, sizeof(backend));
 
-    pthread_mutex_lock(&st->lock);
-    ai_session_t *s = ai_store_find_locked(st, c->call_key);
-    if (!s) {
-        pthread_mutex_unlock(&st->lock);
+    /* 统一走 ai_session_find_or_create（内部持 st->lock 查找）：健康会话直接复用，
+     * 正在关闭的旧实例会被摘除并新建，避免原逻辑查到 closing 旧实例而漏建新会话。 */
+    {
         /* ★ 修复 payload 误判：pt_in 不能硬编码 0（PCMU）。
          * 从 A 腿 SDP offer 解析真实 codec PT（microsip 配 PCMA 时 = 8），
          * AI_SESSION_OPENED 事件带正确的 pt_in/in_codec，Go agent 才能正确编码 TX 音频。 */
         int real_pt = ai_first_audio_pt((b2b_call_t *)c->call_key);
         llog(LOG_INFO, "ai", "ai_app_exec: A-leg offer first audio pt=%d backend='%s'",
              real_pt, backend);
-        s = ai_session_find_or_create(st, c->call_key, real_pt, "dp_ai", backend,
+        ai_session_t *s = ai_session_find_or_create(st, c->call_key, real_pt, "dp_ai", backend,
                                       c->dp_profile ? c->dp_profile : "");
         if (!s) {
             llog(LOG_WARN, "ai", "ai_app_exec: session create failed");
             return APP_RC_FAILED;
         }
-        pthread_mutex_lock(&st->lock);
     }
-    pthread_mutex_unlock(&st->lock);
 
     llog(LOG_INFO, "ai", "dp ai app fired call=%p target=%s backend='%s'",
          c->call_key, c->dp_target ? c->dp_target : "", backend);
@@ -1788,7 +2182,7 @@ static int ai_attach_call_impl(void *call_key, const char *backend)
 {
     if (!call_key) return NSBC_INVAL;
     ai_store_t *st = &g_ai;
-    if (!st->cfg.enabled) return NSBC_ERR;
+    if (!st->cfg.enabled || __atomic_load_n(&st->unloading, __ATOMIC_ACQUIRE)) return NSBC_ERR;
 
     b2b_call_t *b2b = (b2b_call_t *)call_key;
     int pt = ai_originate_audio_pt(b2b);
@@ -1802,10 +2196,21 @@ static int ai_attach_call_impl(void *call_key, const char *backend)
         return NSBC_NOMEM;
     }
     /* 单腿外呼：AI 的语音必须发往 side=1（被叫），故 tx_leg=0。
-     * 会话线程/外部 agent 可能已开始读写，用 s->lock 保护字段更新。 */
-    pthread_mutex_lock(&s->lock);
-    s->tx_leg = 0;
-    pthread_mutex_unlock(&s->lock);
+     * 会话线程/外部 agent 可能已开始读写，用 s->lock 保护字段更新。
+     * ★ 先持 st->lock 确认 s 仍在 store（仍有链表引用）再锁 s->lock，防止极端并发退出时
+     * 出 find_or_create 后 s 已被 reaper 释放而锁到已销毁的 mutex（UAF）。 */
+    pthread_mutex_lock(&st->lock);
+    if (ai_store_find_locked(st, call_key) == s &&
+        !__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&s->lock);
+        pthread_mutex_unlock(&st->lock);
+        s->tx_leg = 0;
+        pthread_mutex_unlock(&s->lock);
+    } else {
+        pthread_mutex_unlock(&st->lock);
+        llog(LOG_WARN, "ai", "attach(originate): session closed before tx_leg set call=%p", call_key);
+        return NSBC_NOENT;
+    }
 
     llog(LOG_INFO, "ai", "attach(originate) ok call=%p tx_leg=0", call_key);
     return NSBC_OK;
@@ -1855,6 +2260,22 @@ static int ai_init(struct nsbc_ctx *ctx)
     if (!g_ai.cfg.enabled) {
         llog(LOG_INFO, "ai", "disabled by config");
         return NSBC_OK;
+    }
+
+    /* ★ P1-14：启动专职会话回收线程（reaper），负责所有会话线程的 pthread_join。
+     * 若上次 fini 因个别卡死线程超时未 join 掉 reaper（g_reap_started==1），直接复用。 */
+    __atomic_store_n(&g_reap_shutdown, 0, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_reap_lock);
+    g_reap_stop = 0;
+    pthread_mutex_unlock(&g_reap_lock);
+    if (!g_reap_started) {
+        __atomic_store_n(&g_live_threads, 0, __ATOMIC_RELEASE);
+        int rrc = pthread_create(&g_reap_th, NULL, ai_reaper_main, NULL);
+        if (rrc != 0) {
+            llog(LOG_ERR, "ai", "reaper pthread_create failed rc=%d — refuse init without reaper", rrc);
+            return NSBC_ERR;
+        }
+        g_reap_started = 1;
     }
 
     /* 只抓客户腿开关：未配置时保持默认 1（启用）。配 0 可回退双腿抓音。*/
@@ -1930,6 +2351,7 @@ static int ai_init(struct nsbc_ctx *ctx)
     g_ai.bridge = sig_bridge_instance();
     if (!g_ai.bridge) {
         llog(LOG_ERR, "ai", "bridge_mgr null");
+        ai_reaper_stop_sync();   /* init 失败回收已启动的空闲 reaper，防线程泄漏 */
         return NSBC_ERR;
     }
 
@@ -1937,6 +2359,7 @@ static int ai_init(struct nsbc_ctx *ctx)
     g_ai.bridge_hook = bridge_add_rec_feed_hook(g_ai.bridge, ai_rec_feed, &g_ai);
     if (!g_ai.bridge_hook) {
         llog(LOG_ERR, "ai", "bridge_add_rec_feed_hook failed");
+        ai_reaper_stop_sync();
         return NSBC_ERR;
     }
     llog(LOG_INFO, "ai", "hook registered on bridge %p", (void *)g_ai.bridge);
@@ -1991,10 +2414,21 @@ static void ai_fini(struct nsbc_ctx *ctx)
     (void)ctx;
     llog(LOG_INFO, "ai", "ai_dialog fini");
 
-    /* unregister passthrough fns first to avoid late calls during fini*/
+    /* 1. 先置 unloading：ai_app_exec / ai_rec_feed / ai_on_call_destroy / attach / find_or_create
+     * 所有入口见 unloading=1 立即拒绝，不再产生新会话或新引用 */
+    __atomic_store_n(&g_ai.unloading, 1, __ATOMIC_RELEASE);
+
+    /* 2. 注销 dialplan "ai" app：app_registry_unload_wait 先置 app->unloading=1 阻止新调用、
+     * 有界等待 refcnt 归零后从注册表 swap 删除（name/help 为 .so 内字符串指针，必须移除） */
+    app_reg_t *reg = dp_sleep_app_reg();
+    int arc = reg ? app_unregister(reg, "ai") : NSBC_NOENT;
+    llog(arc == NSBC_OK || arc == NSBC_NOENT ? LOG_INFO : LOG_WARN, "ai",
+         "app_unregister(ai) rc=%d", arc);
+
+    /* 3. unregister passthrough fns（registry 自带 refcnt+cond 排空） */
     ai_passthrough_unregister();
 
-    /* P0-1: 卸载 call_destroy hook */
+    /* 4. 卸载 call_destroy hook */
     b2b_call_destroy_rm(ai_on_call_destroy, &g_ai);
 
     if (g_ai.bridge_hook && g_ai.bridge) {
@@ -2005,69 +2439,83 @@ static void ai_fini(struct nsbc_ctx *ctx)
     /* 先持锁标记所有 session 退出，再在锁外 join：
      * 线程退出路径会调 ai_set_producer() 反向获取 g_ai.lock，原实现持锁
      * pthread_join 在存在活跃 AI 会话时必然死锁；且 join 成功后线程已自行
-     * 从链表摘除并 free(session)，原实现随后再 free 一次是双重释放。 */
+     * 从链表摘除并 free(session)，原实现随后再 free 一次是双重释放。
+     * ★ P1-14 改为 reaper 模型：fini 只原子置 closing=1/running=0 并做幂等 unlink
+     * （释放链表引用），不在 g_ai.lock 内 join，也绝不再手动 ai_dsp_free/free(s)
+     * （否则与线程退出清理 / reaper 的 ai_session_unref 双重释放！）。
+     * 各会话线程退出时自行在 s->lock 内释放 dsp/转码器、b2b_call_put(call_ref)、
+     * 投递 reaper 并归还线程引用；reaper pthread_join 完成后归还最后引用释放 s。 */
     pthread_mutex_lock(&g_ai.lock);
-    size_t nsess = 0;
-    for (ai_session_t *s = g_ai.head; s; s = s->next) {
-        s->running = 0;
-        ++nsess;
-    }
-    pthread_t *ths = nsess ? (pthread_t *)calloc(nsess, sizeof(*ths)) : NULL;
-    size_t nth = 0;
-    if (ths || nsess == 0) {
-        for (ai_session_t *s = g_ai.head; s; s = s->next)
-            if (s->th)          /* 0 = 从未成功创建线程（calloc 初值） */
-                ths[nth++] = s->th;
+    for (ai_session_t *s = g_ai.head; s; ) {
+        ai_session_t *nx = s->next;   /* unlink 会清 s->next，先保存后继 */
+        __atomic_store_n(&s->closing, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
+        ai_store_unlink_locked(&g_ai, s);
+        s = nx;
     }
     pthread_mutex_unlock(&g_ai.lock);
 
-    if (ths || nsess == 0) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += 10;
-        for (size_t i = 0; i < nth; ++i) {
-            if (pthread_timedjoin_np(ths[i], NULL, &ts) != 0)
-                llog(LOG_WARN, "ai", "fini join timeout — thread left for process exit");
-        }
-        free(ths);
-
+    /* 轮询等待所有会话线程走完退出收尾（正常 20ms tick 下几十~百毫秒内归零，上限 2s）。
+     * 每轮顺带清理轮询期间并发新挂进 store 的会话。 */
+    int waited_ms = 0;
+    while (__atomic_load_n(&g_live_threads, __ATOMIC_ACQUIRE) > 0 && waited_ms < 2000) {
         pthread_mutex_lock(&g_ai.lock);
-        ai_session_t *s = g_ai.head;
-        while (s) {
+        for (ai_session_t *s = g_ai.head; s; ) {
             ai_session_t *nx = s->next;
-            if (s->th) {
-                /* 线程超时未退出：不释放，避免 UAF（进程即将退出） */
-                s = nx;
-                continue;
-            }
-            /* 线程从未启动的 session 也可能已被媒体线程建过转码器，需一并释放 */
-            if (s->rx_tc) { transcode_close(s->rx_tc); s->rx_tc = NULL; }
-            if (s->tx_tc) { transcode_close(s->tx_tc); s->tx_tc = NULL; }
-            if (s->tx_pcm16_enc) {
-                const codec_ops_t *ops = codec_registry_find(
-                    s->in_codec != CODEC_NONE ? s->in_codec : CODEC_PCMA);
-                if (ops && ops->fini) ops->fini(s->tx_pcm16_enc);
-                s->tx_pcm16_enc = NULL;
-            }
-            for (int i = 0; i < 2; i++) {
-                ai_dsp_free(&s->dsp[i]);
-            }
-            pthread_mutex_destroy(&s->lock);
-            free(s);
+            __atomic_store_n(&s->closing, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&s->running, 0, __ATOMIC_RELEASE);
+            ai_store_unlink_locked(&g_ai, s);
             s = nx;
         }
+        pthread_mutex_unlock(&g_ai.lock);
+        nanosleep((const struct timespec[]){{0, 20 * 1000 * 1000}}, NULL);
+        waited_ms += 20;
+    }
+
+    int live_left = __atomic_load_n(&g_live_threads, __ATOMIC_ACQUIRE);
+    /* 给 b2b_hooks 栈快照已摘出但尚未进入 wrapper 的调用留短暂进入窗口，再等待在飞回调归零 */
+    nanosleep((const struct timespec[]){{0, 50 * 1000 * 1000}}, NULL);
+    for (int w = 0; w < 100; ++w) {
+        if (__atomic_load_n(&g_end_inflight, __ATOMIC_SEQ_CST) == 0) break;
+        nanosleep((const struct timespec[]){{0, 10 * 1000 * 1000}}, NULL);
+    }
+    int end_left = __atomic_load_n(&g_end_inflight, __ATOMIC_SEQ_CST);
+
+    if (arc != NSBC_OK && arc != NSBC_NOENT) {
+        /* app 项仍留在主二进制注册表（含指向本 .so 的 fn/name/help）：必须保持映射不卸载 */
+        ai_keep_self_mapped("dialplan app still registered");
+    }
+    if (live_left == 0 && end_left == 0 && (arc == NSBC_OK || arc == NSBC_NOENT) && !g_ai_keep_handle) {
+        /* 所有线程均已完成 schedule_reap 与线程引用归还：reaper 排空队列（join 均立即返回）后退出 */
+        ai_reaper_stop_sync();
+        pthread_mutex_lock(&g_ai.lock);
+        /* 线程超时未退出：不释放，避免 UAF（进程即将退出）
+         * 线程从未启动的 session 也可能已被媒体线程建过转码器，需一并释放
+         * —— 以上两条旧手动 free 兜底逻辑已废弃（原注释保留备查）：超时未退出/未启动 session
+         * 均不再由 fini 直接 free，统一走引用计数 ai_session_unref，彻底消灭 double free/UAF。 */
         g_ai.head = NULL;
         for (int i = 0; i < AI_STORE_BUCKETS; ++i)
             g_ai.htab[i] = NULL;
         __atomic_store_n(&g_ai.hcount, 0, __ATOMIC_RELAXED);
+        /* 保持 unloading=1 与 g_ai.lock 可用、不整体 memset/destroy：
+         * 防止 b2b_hooks 栈快照晚到的 call_destroy 回调在 dlclose 前进入时看到 unloading=0 或已销毁锁。
+         * g_ai.head/htab/hcount 已清空，无残留会话内存引用。 */
         pthread_mutex_unlock(&g_ai.lock);
     } else {
-        llog(LOG_WARN, "ai", "fini: calloc failed, %zu session(s) left for process exit",
-             nsess);
+        /* 极端情况：个别会话线程卡在同步调用超过 2s 仍未退出，或 app/hook 尚有在飞回调。
+         * 置 g_reap_shutdown=1 使这些晚退出线程在 schedule_reap 时跳过投队列、靠自身
+         * ai_session_unref 自释放 s（无引用时直接 free，无 UAF）；保留 reaper 线程休眠待命
+         * （不销毁 g_ai.lock，保证晚退出线程锁 st->lock / unlink 依然合法）。
+         * 关键：modmgr_unload 随后会 dlclose 本模块 —— 必须额外 dlopen 自映射保持代码常驻，
+         * 否则残留线程、reaper 或 app 回调一执行即跳转到已 unmap 地址崩溃。 */
+        llog(LOG_WARN, "ai",
+             "fini: live_threads=%d end_inflight=%d app_rc=%d — keep .so mapped and self-cleanup",
+             live_left, end_left, arc);
+        pthread_mutex_lock(&g_reap_lock);
+        __atomic_store_n(&g_reap_shutdown, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_reap_lock);
+        ai_keep_self_mapped("residual threads or callbacks at unload");
     }
-    pthread_mutex_destroy(&g_ai.lock);
-
-    memset(&g_ai, 0, sizeof(g_ai));
 }
 
 /* deps：signaling 必须先 init（桥接层） */

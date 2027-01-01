@@ -36,6 +36,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +68,10 @@
 
 
 static __thread unsigned rec_hook_dispatch_depth;
+
+/* P2-4：动态 rec_hooks 全局有效计数（__atomic 访问）——为 0 时热路径零锁短路跳过 hook 块；
+ * >0 时仍走原「rec_hook_lock 快照 + refs 引用计数 + 注销等待归零」逻辑，保证注销 free 安全。 */
+static int g_rec_hook_cnt;
 
 
 static uint32_t smap_lookup(smap_t *m, uint32_t in)
@@ -533,6 +538,23 @@ typedef struct {
     int          other;
 } relay_video_ctx_t;
 
+/* #2 出向 SRTP protect 串行化：send_ctx 由媒体转发与外部注入线程共享。
+ * 锁内只做一次 libsrtp protect（纯内存运算），绝不跨 sendto I/O 或外部回调；
+ * 预留 ≥32B 余量避免 srtp_session.c 内部容量检查每包打 LOG_WARN。 */
+static int relay_srtp_protect(rtp_relay_t *r, int side, uint8_t *buf,
+                              size_t *len, size_t cap, int is_rtcp)
+{
+    nsbc_srtp_sess_t *sr = __atomic_load_n(&r->srtp[side], __ATOMIC_ACQUIRE);
+    if (!sr) return NSBC_OK;
+    if (*len + 32 > cap) return NSBC_NOSPC;
+    pthread_mutex_lock(&r->srtp_tx_lock[side]);
+    int rc = is_rtcp
+        ? nsbc_srtp_protect_rtcp(sr, buf, len, cap)
+        : nsbc_srtp_protect_rtp(sr, buf, len, cap);
+    pthread_mutex_unlock(&r->srtp_tx_lock[side]);
+    return rc;
+}
+
 static void relay_video_emit(void *ud, const uint8_t *pkt, size_t len)
 {
     relay_video_ctx_t *c = (relay_video_ctx_t *)ud;
@@ -551,8 +573,8 @@ static void relay_video_emit(void *ud, const uint8_t *pkt, size_t len)
     memcpy(sbuf, pkt, len);
     size_t slen = len;
     if (r->srtp[c->other] && r->node && r->node->dtls[c->other]) {
-        if (nsbc_srtp_protect_rtp(r->srtp[c->other], sbuf, &slen,
-                                  sizeof(sbuf)) != NSBC_OK)
+        if (relay_srtp_protect(r, c->other, sbuf, &slen,
+                               sizeof(sbuf), 0) != NSBC_OK)
             return;
     }
     /*  明文腿有独立视频 socket 时从该端口发出（源端口与对端发送目标一致，
@@ -637,8 +659,8 @@ static void relay_video_request_pli(rtp_relay_t *r, int side, uint32_t media_ssr
     size_t pli_send_len = pli_len;
     memcpy(pli_send, pli_buf, pli_len);
     if (r->srtp[side])
-        nsbc_srtp_protect_rtcp(r->srtp[side], pli_send, &pli_send_len,
-                               sizeof(pli_send));
+        relay_srtp_protect(r, side, pli_send, &pli_send_len,
+                           sizeof(pli_send), 1);
 
     nsbc_sa_t dst;
     int ofd = -1;
@@ -714,8 +736,24 @@ static void relay_rtcp_rewrite_ssrc(uint8_t *buf, size_t len, uint32_t to,
     }
 }
 
+/* P0-2：截断报文丢弃统计（多 reactor 媒体线程并发累加，第 1 次及每 100 次限频 WARN） */
+static uint64_t g_relay_trunc_drops;
+
+static void relay_note_trunc_drop(rtp_relay_t *r, int fd, ssize_t n, size_t bufsize)
+{
+    uint64_t drops = __atomic_add_fetch(&g_relay_trunc_drops, 1,
+                                        __ATOMIC_RELAXED);
+    if (r)
+        ++r->drops;
+    if (drops == 1 || drops % 100 == 0) {
+        llog(LOG_WARN, "media",
+             "relay recv truncated datagram drop fd=%d len=%zd bufsize=%zu drops=%llu",
+             fd, n, bufsize, (unsigned long long)drops);
+    }
+}
+
 static void relay_recv_one(rtp_relay_t *r, int side, int is_rtcp,
-                           int fd)
+                           int fd, uint64_t now_ms)
 {
     uint8_t buf[RELAY_BUF];
     /* REQ-DTLS-001：本侧是否 DTLS lane（WebRTC 混流 fd：STUN/DTLS/SRTP）。
@@ -763,26 +801,44 @@ static void relay_recv_one(rtp_relay_t *r, int side, int is_rtcp,
             int established = ds && dtls_server_state(ds) == DTLS_ST_ESTABLISHED;
             ssize_t pn;
             if (established) {
-                pn = recvfrom(fd, buf, sizeof(buf), 0,
+                pn = recvfrom(fd, buf, sizeof(buf), MSG_TRUNC,
                               (struct sockaddr *)&ss, &sl);
                 if (pn <= 0)
                     return;
+                if (pn > (ssize_t)sizeof(buf)) {
+                    /* P0-2：带 MSG_TRUNC 时返回真实数据报长度，超长即截断直接丢弃 */
+                    relay_note_trunc_drop(r, fd, pn, sizeof(buf));
+                    continue;
+                }
                 n = pn;
                 src.ss = ss;
                 src.len = sl;
             } else {
-                pn = recvfrom(fd, buf, sizeof(buf), MSG_PEEK,
+                pn = recvfrom(fd, buf, sizeof(buf), MSG_PEEK | MSG_TRUNC,
                               (struct sockaddr *)&ss, &sl);
                 if (pn <= 0)
                     return;
+                if (pn > (ssize_t)sizeof(buf)) {
+                    /* P0-2：MSG_PEEK 下截断包仍在内核队列，必须先消费丢弃防反复 peek 活锁 */
+                    ssize_t dn = recvfrom(fd, buf, sizeof(buf), MSG_TRUNC,
+                                          (struct sockaddr *)&ss, &sl);
+                    if (dn <= 0)
+                        return;
+                    relay_note_trunc_drop(r, fd, dn, sizeof(buf));
+                    continue;
+                }
             }
             int cls = rx_classify(buf, (size_t)pn);
             if (cls == 1) { /* STUN：消费 + Binding Response（ICE consent） */
                 if (!established) {
-                    n = recvfrom(fd, buf, sizeof(buf), 0,
+                    n = recvfrom(fd, buf, sizeof(buf), MSG_TRUNC,
                                  (struct sockaddr *)&ss, &sl);
                     if (n <= 0)
                         return;
+                    if (n > (ssize_t)sizeof(buf)) {
+                        relay_note_trunc_drop(r, fd, n, sizeof(buf));
+                        continue;
+                    }
                     src.ss = ss;
                     src.len = sl;
                 }
@@ -827,8 +883,13 @@ static void relay_recv_one(rtp_relay_t *r, int side, int is_rtcp,
                 }
                 int st_before = dtls_server_state(ds);
 #if NSBC_OPENSSL_HAS_DTLS_FEED
-                n = recvfrom(fd, buf, sizeof(buf), 0,
+                n = recvfrom(fd, buf, sizeof(buf), MSG_TRUNC,
                              (struct sockaddr *)&ss, &sl);
+                if (n > (ssize_t)sizeof(buf)) {
+                    /* P0-2：截断的 DTLS record 不喂 dtls_server_feed，防破坏握手状态机 */
+                    relay_note_trunc_drop(r, fd, n, sizeof(buf));
+                    continue;
+                }
                 if (n > 0)
                     dtls_server_feed(ds, buf, (size_t)n); /* 注入+握手+导出 */
 #else
@@ -836,7 +897,7 @@ static void relay_recv_one(rtp_relay_t *r, int side, int is_rtcp,
                     /* ESTABLISHED 后的残留 record（close_notify 等）：
                      * 消费丢弃——此路径 BIO_dgram 已不再读 fd，不消费
                      * 的话 peek 会反复命中同一包形成死循环 */
-                    recvfrom(fd, buf, sizeof(buf), 0,
+                    recvfrom(fd, buf, sizeof(buf), MSG_TRUNC,
                              (struct sockaddr *)&ss, &sl);
                 } else {
                     /* 不消费——BIO_dgram 从 fd 自读 + SSL_accept 推进 */
@@ -876,10 +937,14 @@ static void relay_recv_one(rtp_relay_t *r, int side, int is_rtcp,
             }
         }
 
-        n = recvfrom(fd, buf, sizeof(buf), 0,
+        n = recvfrom(fd, buf, sizeof(buf), MSG_TRUNC,
                      (struct sockaddr *)&ss, &sl);
         if (n <= 0)
             return;
+        if (n > (ssize_t)sizeof(buf)) {
+            relay_note_trunc_drop(r, fd, n, sizeof(buf));
+            continue;
+        }
         src.ss = ss;
         src.len = sl;
 packet_ready:
@@ -1021,9 +1086,9 @@ packet_ready:
          * 命中该腿完整视频 PT 集合（vid_feed_pt）才 rtp_parse + 喂 H.264 重组器。
          * latch 未就绪 / precondition / direction gate 均不影响录制路径。 */
         if (!is_rtcp && n >= 2 && r->node != NULL &&
-            (r->node->vid_reasm[side] != NULL ||
-             r->node->rec_xcode[side] != NULL ||
-             r->node->tap_xcode[side] != NULL)) {
+            (__atomic_load_n(&r->node->vid_reasm[side], __ATOMIC_ACQUIRE) != NULL ||
+             __atomic_load_n(&r->node->rec_xcode[side], __ATOMIC_ACQUIRE) != NULL ||
+             __atomic_load_n(&r->node->tap_xcode[side], __ATOMIC_ACQUIRE) != NULL)) {
             uint8_t vpt = (uint8_t)(buf[1] & 0x7F);
             /* ★ P1-14 RCU FIX: double-check —— bridge_confirm 是 reactor 线程
              * 写 vid_feed_pt[] + vid_feed_pt_n[]，本函数 media 线程无锁读。
@@ -1041,9 +1106,11 @@ packet_ready:
                 rtp_pkt_t pkt;
                 if (rtp_parse(buf, (size_t)n, &pkt) == NSBC_OK &&
                     pkt.version == 2) {
-                    /* H.264 腿：vid_reasm 重组 Annex-B → rec_feed_video */
-                    if (r->node->vid_reasm[side] != NULL) {
-                        vid_reasm_feed(r->node->vid_reasm[side],
+                    /* H.264 腿：vid_reasm 重组 Annex-B → 单次 acquire load 后统一用本地 vr */
+                    vid_reasm_t *vr = __atomic_load_n(&r->node->vid_reasm[side],
+                                                      __ATOMIC_ACQUIRE);
+                    if (vr != NULL) {
+                        vid_reasm_feed(vr,
                                        pkt.payload, pkt.payload_len,
                                        pkt.marker, pkt.seq, pkt.ts,
                                        nsbc_now_ms());
@@ -1052,7 +1119,7 @@ packet_ready:
                          *   Chrome SVC WebRTC 只发初始 IDR，丢包后参考链永久断裂 → 花屏。
                          *   发 PLI 请求新关键帧，Chrome 收到后立即发新 IDR → 参考链重置。
                          *   限频：同 side 间隔 ≥ 2 秒才发（避免淹没 RTCP 通道）。 */
-                        if (vid_reasm_consume_pli_request(r->node->vid_reasm[side])) {
+                        if (vid_reasm_consume_pli_request(vr)) {
                             /* P2-18：per-relay 限频（原函数级 static 使所有呼叫共用计时） */
                             uint64_t now = nsbc_now_ms();
                             if (now - r->last_pli_ms[side] >= 2000) {
@@ -1067,7 +1134,7 @@ packet_ready:
                                     size_t pli_send_len = pli_len;
                                     memcpy(pli_send, pli_buf, pli_len);
                                     if (r->srtp[side]) {
-                                        nsbc_srtp_protect_rtcp(r->srtp[side], pli_send, &pli_send_len, sizeof(pli_send));
+                                        relay_srtp_protect(r, side, pli_send, &pli_send_len, sizeof(pli_send), 1);
                                     }
                                     /* 关键帧请求同样必须走视频 RTCP 端口（见 relay_vrtcp_dst） */
                                     nsbc_sa_t kf_dst;
@@ -1161,6 +1228,14 @@ packet_ready:
                      side, srtp_lane, diag_drop_before_dtls[side]);
                 ++diag_drop_before_dtls[side];  /* 停打 */
             }
+            continue;
+        }
+
+        /* #3 latch/comedia 前置最低合法性过滤：只让 V=2 的 RTP/RTCP 参与
+         * peer mismatch / comedia 学习，非 RTP 垃圾包直接丢弃，防单包劫持 latch。
+         * 正常 RTP 首包（V=2、≥12B）与 STUN（前文已消费）均不受影响。 */
+        if (n < 4 || (buf[0] & 0xC0) != 0x80 || (!is_rtcp && n < 12)) {
+            ++r->drops;
             continue;
         }
 
@@ -1475,7 +1550,7 @@ packet_ready:
                 }
             }
             src_decision_t dc = ssrc_policy_on_rtp(
-                &r->pol[side], pkt.ssrc, (uint8_t)pkt.pt, nsbc_now_ms());
+                &r->pol[side], pkt.ssrc, (uint8_t)pkt.pt, now_ms);
             if (dc == SRC_DEC_DROP) {
                 /*  诊断日志：ssrc_policy 丢弃了这个 SSRC。
                  * 如果大量出现 pt=96-127（视频 PT 范围），说明 ssrc_policy 默认策略
@@ -1505,11 +1580,13 @@ packet_ready:
                 }
                 /*  动态 hooks（ai_dialog）：SSRC 被 drop 但 G.711 音频仍然喂 */
                 if ((uint8_t)pkt.pt == 0 || (uint8_t)pkt.pt == 8) {
-                    void *hhead = __atomic_load_n(&r->m->rec_hooks, __ATOMIC_ACQUIRE);
+                    /* P2-4：原子计数为 0 时零锁跳过；>0 走原持锁引用计数逻辑 */
+                    void *hhead = __atomic_load_n(&g_rec_hook_cnt, __ATOMIC_ACQUIRE) > 0
+                        ? __atomic_load_n(&r->m->rec_hooks, __ATOMIC_ACQUIRE) : NULL;
                     if (hhead) {
                         static __thread int dh_cnt = 0;
                         if (dh_cnt++ < 3)
-                            llog(LOG_INFO, "relay", "SSRC_DROP_REC_HOOK m=%p hooks=%p side=%d pt=%u len=%zu",
+                            llog(LOG_DEBUG, "relay", "SSRC_DROP_REC_HOOK m=%p hooks=%p side=%d pt=%u len=%zu",
                                  (void *)r->m, hhead, side, (unsigned)pkt.pt, pkt.payload_len);
                         mb_rec_hook_t *local[MB_REC_HOOK_MAX];
                         int nh = 0;
@@ -1552,24 +1629,33 @@ packet_ready:
                 continue;
             }
 
-            /*  DTMF RFC4733 拦截：本 side 的 telephone-event PT → 消费不转发。
-             * 位置：SSRC policy 之后（过了合法性校验），PT rewrite/transcode 之前（DTMF 不走 codec 链）。 */
-            if (r->node && r->node->dtmf_pt[side] &&
-                (uint8_t)pkt.pt == r->node->dtmf_pt[side] &&
+            /*  DTMF RFC4733：本侧 telephone-event PT。仅被本地 IVR/会议实际消费时才截获；
+             * 无本地消费者（普通呼叫）透传给对端（下游 peer_event_pt 会做 TE PT 映射）。
+             * 位置：SSRC policy 之后（过了合法性校验），PT rewrite/transcode 之前。 */
+            uint8_t dtmf_pt = r->node
+                ? __atomic_load_n(&r->node->dtmf_pt[side], __ATOMIC_ACQUIRE) : 0;
+            if (r->node && dtmf_pt &&
+                (uint8_t)pkt.pt == dtmf_pt &&
                 (int)pkt.payload_len >= 4) {  /* RFC4733 最少 4 字节 payload */
+                int dtmf_consumed = 0;
                 rtp_dtmf_t d;
                 if (rtp_parse_dtmf(pkt.payload, pkt.payload_len, &d) == NSBC_OK) {
-                    dtmf_rx_t *dx = (dtmf_rx_t *)r->node->dtmf_rx[side];
+                    dtmf_rx_t *dx = (dtmf_rx_t *)__atomic_load_n(
+                        &r->node->dtmf_rx[side], __ATOMIC_ACQUIRE);
                     dtmf_event_t ev;
-                    if (dtmf_rx_on_rfc4733(dx, &d, &ev) == 1) {
+                    if (dx && dtmf_rx_on_rfc4733(dx, &d, &ev) == 1) {
                         /* dtmf_rx 去重通过（首个 end-of-event 包或状态转移）→ 喂 IVR */
-                        if (b2b_call_is_alive(r->node->call)) {
-                            b2b_call_t *call = (b2b_call_t *)r->node->call;
+                        b2b_call_t *call = (b2b_call_t *)r->node->call;
+                        if (call && b2b_call_is_alive(call)) {
+                            /* 消费标志存栈上：回调内可能重入 call_destroy → bridge_release_call
+                             * → rtp_relay_stop。返回后只读局部变量，不碰可能已释放的 call。 */
                             if (call->conf_room[0]) {
                                 /* 会议主持人指令：*1 静音 / *3 锁房 / *4 录音 */
+                                dtmf_consumed = 1;
                                 (void)conf_engine_dtmf(call, ev.digit);
                             } else if (call->ivr_sess) {
                                 /* 统一走 IVR glue：状态机 + 终态动作（转接/挂机）+ 会话回收 */
+                                dtmf_consumed = 1;
                                 int rc = ivr_glue_on_dtmf(call, ev.digit);
                                 static __thread int di_cnt = 0;
                                 ++di_cnt;
@@ -1581,7 +1667,8 @@ packet_ready:
                         }
                     }
                 }
-                continue;  /* 丢弃 DTMF RTP 包 — 对端不需要收到 RFC4733 */
+                if (dtmf_consumed)
+                    continue;  /* 本地 IVR/会议已消费，不重复发给对端 */
             }
 
             /*  视频转码（VP9↔H264）：本腿视频 PT 且已规划 video_xcode。
@@ -1590,7 +1677,8 @@ packet_ready:
             if (r->node) {
                 video_xcode_t *vx = __atomic_load_n(&r->node->vxcode[side],
                                                     __ATOMIC_ACQUIRE);
-                int is_vpt = r->node->video_pt_allowed_count[side] > 0 &&
+                int is_vpt = (uint8_t)pkt.pt != dtmf_pt &&
+                             r->node->video_pt_allowed_count[side] > 0 &&
                              pt_in_list((uint8_t)pkt.pt,
                                         r->node->video_pt_allowed[side],
                                         r->node->video_pt_allowed_count[side]);
@@ -1884,17 +1972,19 @@ packet_ready:
                     /* codec registry 未注册目标 codec — 记一次 WARN，
                      * 继续转发原始包（让上层决定是否丢弃） */
                     static __thread int notsup_seen = 0;
-                    if (notsup_seen < 5 || ++notsup_seen % 1000 == 0) {
+                    if (++notsup_seen <= 5 || notsup_seen % 1000 == 0) {
                         llog(LOG_WARN, "relay",
                              "transcode_process side=%d pt=%u rc=%d — "
                              "payload forwarded as-is (codec not registered)",
                              side, (unsigned)pkt.pt, rc);
                     }
                 } else {
-                    /* 其他错误（NOMEM / INVAL）— 记一次 WARN 后继续原样转发 */
-                    llog(LOG_WARN, "relay",
-                         "transcode_process FAIL side=%d pt=%u rc=%d",
-                         side, (unsigned)pkt.pt, rc);
+                    /* 其他错误（NOMEM / INVAL）— 限频 WARN（首 5 次 + 每 1000 次）后继续原样转发 */
+                    uint32_t xn = ++r->diag_xcode_fail[side];
+                    if (xn <= 5 || xn % 1000 == 0)
+                        llog(LOG_WARN, "relay",
+                             "transcode_process FAIL side=%d pt=%u rc=%d (total=%u)",
+                             side, (unsigned)pkt.pt, rc, (unsigned)xn);
                 }
             }
             /* REQ-REC-006：raw RTP payload 录制回调
@@ -1920,10 +2010,11 @@ packet_ready:
              * 模块 dlopen 后追加的 hook。锁内拷贝 fn+ud 到栈、解锁后执行 ——
              * Phase 0: 锁内执行外部 hook 会嵌套 recording.c 的 sess.lock（之前 P0-2 锁内套锁）。*/
             {
-                void *hooks_head = __atomic_load_n(&r->m->rec_hooks, __ATOMIC_ACQUIRE);
+                void *hooks_head = __atomic_load_n(&g_rec_hook_cnt, __ATOMIC_ACQUIRE) > 0
+                    ? __atomic_load_n(&r->m->rec_hooks, __ATOMIC_ACQUIRE) : NULL;
                 static __thread int rh_cnt = 0;
                 if (rh_cnt++ < 5)
-                    llog(LOG_INFO, "relay", "REC_HOOK_CHECK m=%p hooks=%p side=%d pt=%u len=%zu payload=%p",
+                    llog(LOG_DEBUG, "relay", "REC_HOOK_CHECK m=%p hooks=%p side=%d pt=%u len=%zu payload=%p",
                          (void *)r->m, hooks_head, side, (unsigned)pkt.pt, pkt.payload_len, pkt.payload);
                 if (pkt.payload && pkt.payload_len && hooks_head) {
                     mb_rec_hook_t *local[MB_REC_HOOK_MAX];
@@ -2044,7 +2135,7 @@ packet_ready:
             }
             /* SSRC 白名单：过 ssrc_policy（与 RTP 一致） */
             src_decision_t rdc = ssrc_policy_on_rtp(
-                &r->pol[side], rtcp_ssrc, rtcp_pt, nsbc_now_ms());
+                &r->pol[side], rtcp_ssrc, rtcp_pt, now_ms);
             if (rdc == SRC_DEC_DROP) {
                 static __thread int p17_drp = 0;
                 if (p17_drp++ % 1000 == 0)
@@ -2167,13 +2258,14 @@ packet_ready:
         if (r->node && r->node->dtls[other] && r->srtp[other]) {
             int out_rtcp = is_rtcp_packet(buf, (size_t)n);
             size_t cap = sizeof(buf);
-            int rc = out_rtcp
-                ? nsbc_srtp_protect_rtcp(r->srtp[other], buf, &send_len, cap)
-                : nsbc_srtp_protect_rtp(r->srtp[other], buf, &send_len, cap);
+            int rc = relay_srtp_protect(r, other, buf, &send_len, cap, out_rtcp);
             if (rc != NSBC_OK) {
-                llog(LOG_WARN, "relay", "SRTP protect FAIL side=%d→%d rc=%d "
-                     "out_rtcp=%d send_len_before=%zu cap=%zu",
-                     side, other, rc, out_rtcp, send_len, cap);
+                /* #12 热路径日志防洪：per-relay 首 5 次 + 每 1000 次一条 */
+                uint32_t pn = ++r->diag_srtp_prot_fail[other];
+                if (pn <= 5 || pn % 1000 == 0)
+                    llog(LOG_WARN, "relay", "SRTP protect FAIL side=%d→%d rc=%d "
+                         "out_rtcp=%d send_len_before=%zu cap=%zu (total=%u)",
+                         side, other, rc, out_rtcp, send_len, cap, (unsigned)pn);
                 ++r->drops;
                 continue;
             }
@@ -2224,8 +2316,11 @@ packet_ready:
         ssize_t sret = sendto(out_fd, buf, send_len, MSG_NOSIGNAL,
                               (const struct sockaddr *)&dst->ss, dst->len);
         if (sret != (ssize_t)send_len) {
-            llog(LOG_WARN, "relay", "sendto FAIL side=%d→%d ret=%zd errno=%d "
-                 "expected=%zd dst=%s", side, other, sret, errno, send_len, "?");
+            uint32_t sn = ++r->diag_sendto_fail[side];
+            if (sn <= 5 || sn % 1000 == 0)
+                llog(LOG_WARN, "relay", "sendto FAIL side=%d→%d ret=%zd errno=%d "
+                     "expected=%zd dst=%s (total=%u)",
+                     side, other, sret, errno, send_len, "?", (unsigned)sn);
         }
         ++r->pkts;
         /*  诊断：每 100 包打一条（P3-16：降为 DEBUG，避免默认级别下每通话刷屏） */
@@ -2298,6 +2393,191 @@ static void relay_rtcp_observe(rtp_relay_t *r, int side, const uint8_t *buf,
     }
 }
 
+/* 就地替换对象（vid_reasm / dtmf_rx）的退役节点：只挂链不就地销毁，
+ * 统一在 cnode_destroy_all（release 或重入延迟释放）时析构。 */
+struct mb_retire_node {
+    void *ptr;
+    void (*dtor)(void *);
+    struct mb_retire_node *next;
+};
+
+static void retire_dtor_vid_reasm(void *p) { vid_reasm_destroy((vid_reasm_t *)p); }
+static void retire_dtor_dtmf_rx(void *p)   { dtmf_rx_destroy((dtmf_rx_t *)p); }
+
+static void cnode_retire_ptr(cnode_t *e, void *old, void (*dtor)(void *))
+{
+    if (!e || !old || !dtor) return;
+    struct mb_retire_node *n = (struct mb_retire_node *)malloc(sizeof(*n));
+    if (!n) {
+        /* ENOMEM 极端路径宁可保留旧实例内存到进程回收也绝不提前 destroy（防 UAF） */
+        llog(LOG_WARN, "media", "retire node ENOMEM — old obj kept leaked for safety");
+        return;
+    }
+    n->ptr = old;
+    n->dtor = dtor;
+    n->next = e->retire_list;
+    e->retire_list = n;
+}
+
+static void cnode_drop_vid_reasm(cnode_t *e, int side)
+{
+    if (!e || side < 0 || side > 1) return;
+    vid_reasm_t *old = __atomic_exchange_n(&e->vid_reasm[side], NULL,
+                                           __ATOMIC_ACQ_REL);
+    if (old) cnode_retire_ptr(e, old, retire_dtor_vid_reasm);
+}
+
+static void cnode_drop_dtmf_rx(cnode_t *e, int side)
+{
+    if (!e || side < 0 || side > 1) return;
+    void *old = __atomic_exchange_n(&e->dtmf_rx[side], NULL, __ATOMIC_ACQ_REL);
+    if (old) cnode_retire_ptr(e, old, retire_dtor_dtmf_rx);
+}
+
+/* DTLS 终结器由 cnode 统一持有销毁（原在 rtp_relay_stop 经 r->node 销毁，
+ * 改为 cnode 侧销毁避免延迟释放 r 时反向触碰可能已释放的 r->node）。 */
+static void cnode_destroy_dtls(cnode_t *e)
+{
+    if (!e) return;
+    for (int i = 0; i < 2; ++i) {
+        if (e->dtls[i]) {
+            dtls_server_destroy((dtls_server_t *)e->dtls[i]);
+            e->dtls[i] = NULL;
+        }
+    }
+}
+
+/* 调用前提：e 已从 shard 摘链，且不会有任何线程再经 shard 找到 e；
+ * 对当前/曾挂载该 e 的 relay 也已确保不在 relay_recv_one 栈内访问 e。 */
+static void cnode_destroy_all(cnode_t *e)
+{
+    if (!e) return;
+    cnode_destroy_dtls(e);
+    /*  转码会话清理（REQ-TRANS-004）：当前 + re-INVITE 退役的旧会话 */
+    for (int si = 0; si < 2; ++si) {
+        transcode_sess_t *tc =
+            __atomic_load_n(&e->transcode[si], __ATOMIC_ACQUIRE);
+        if (tc) transcode_close(tc);
+        e->transcode[si] = NULL;
+    }
+    for (int i = 0; i < e->n_xcode_retired; ++i) {
+        if (e->xcode_retired[i])
+            transcode_close(e->xcode_retired[i]);
+        e->xcode_retired[i] = NULL;
+    }
+    e->n_xcode_retired = 0;
+    /*  视频转码会话清理（VP9↔H264）：当前 + re-INVITE 退役的旧会话 */
+    for (int si = 0; si < 2; ++si) {
+        video_xcode_t *vx =
+            __atomic_load_n(&e->vxcode[si], __ATOMIC_ACQUIRE);
+        if (vx) video_xcode_destroy(vx);
+        e->vxcode[si] = NULL;
+    }
+    for (int i = 0; i < e->n_vxcode_retired; ++i) {
+        if (e->vxcode_retired[i])
+            video_xcode_destroy(e->vxcode_retired[i]);
+        e->vxcode_retired[i] = NULL;
+    }
+    e->n_vxcode_retired = 0;
+    /*  DTMF RFC4733 去重器清理 */
+    for (int si = 0; si < 2; ++si) {
+        dtmf_rx_t *dx = (dtmf_rx_t *)__atomic_exchange_n(&e->dtmf_rx[si], NULL,
+                                                         __ATOMIC_ACQ_REL);
+        if (dx) dtmf_rx_destroy(dx);
+        __atomic_store_n(&e->dtmf_pt[si], 0, __ATOMIC_RELEASE);
+    }
+    /* M1 视频重组器清理 */
+    for (int si = 0; si < 2; ++si) {
+        vid_reasm_t *vr = __atomic_exchange_n(&e->vid_reasm[si], NULL,
+                                              __ATOMIC_ACQ_REL);
+        if (vr) vid_reasm_destroy(vr);
+    }
+    /* M2 录制定向转码清理（VP8/VP9/H.265 → H.264） */
+    for (int si = 0; si < 2; ++si) {
+        video_xcode_t *rx =
+            __atomic_load_n(&e->rec_xcode[si], __ATOMIC_ACQUIRE);
+        if (rx) video_xcode_destroy(rx);
+        e->rec_xcode[si] = NULL;
+    }
+    /* 观察实例（tap）清理：只解包，无解码/编码资源 */
+    for (int si = 0; si < 2; ++si) {
+        video_xcode_t *tx =
+            __atomic_load_n(&e->tap_xcode[si], __ATOMIC_ACQUIRE);
+        if (tx) video_xcode_destroy(tx);
+        e->tap_xcode[si] = NULL;
+    }
+    struct mb_retire_node *rn = e->retire_list;
+    while (rn) {
+        struct mb_retire_node *nx = rn->next;
+        if (rn->dtor) rn->dtor(rn->ptr);
+        free(rn);
+        rn = nx;
+    }
+    e->retire_list = NULL;
+    free(e->a_offer_sdp);
+    e->a_offer_sdp = NULL;
+    e->a_offer_len = 0;
+    free(e->b_offer_sdp);
+    e->b_offer_sdp = NULL;
+    e->b_offer_len = 0;
+    free(e->b_answer_sdp);
+    e->b_answer_sdp = NULL;
+    e->b_answer_len = 0;
+    free(e);
+}
+
+/* refs 最后引用归零时的真实析构（调用方保证 relay slot 已从 home_reactor 摘除，
+ * 且无其他 relay_recv_one / 外部发送者并发持有 r）。绝不触碰 r->node。 */
+void mb__relay_free_final(struct rtp_relay *r)
+{
+    if (!r) return;
+    bridge_mgr_t *m = r->m;
+    for (int i = 0; i < 2; ++i) {
+        if (r->srtp[i]) {
+            nsbc_srtp_session_destroy(r->srtp[i]);
+            r->srtp[i] = NULL;
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (r->fd_rtp[i] >= 0) {
+            close(r->fd_rtp[i]);
+            r->fd_rtp[i] = -1;
+        }
+        if (r->fd_rtcp[i] >= 0) {
+            close(r->fd_rtcp[i]);
+            r->fd_rtcp[i] = -1;
+        }
+        if (r->fd_vrtp[i] >= 0) {
+            close(r->fd_vrtp[i]);
+            r->fd_vrtp[i] = -1;
+        }
+        if (r->fd_vrtcp[i] >= 0) {
+            close(r->fd_vrtcp[i]);
+            r->fd_vrtcp[i] = -1;
+        }
+        if (m && m->cfg.ptable) {
+            if (r->rtp_port[i])
+                ptable_release_pair(m->cfg.ptable, m->cfg.local_ip,
+                                    r->rtp_port[i]);
+            if (r->vrtp_port[i])
+                ptable_release_pair(m->cfg.ptable, m->cfg.local_ip,
+                                    r->vrtp_port[i]);
+        }
+        r->rtp_port[i] = 0;
+        r->vrtp_port[i] = 0;
+    }
+    free(r->inj_q);
+    r->inj_q = NULL;
+    pthread_mutex_destroy(&r->inj_lock);
+    for (int i = 0; i < 2; ++i)
+        pthread_mutex_destroy(&r->srtp_tx_lock[i]);
+    if (r->retire_node) {
+        cnode_destroy_all(r->retire_node);
+        r->retire_node = NULL;
+    }
+    free(r);
+}
+
 static void relay_cb(int fd, uint32_t ev, void *arg)
 {
     (void)ev;
@@ -2309,28 +2589,30 @@ static void relay_cb(int fd, uint32_t ev, void *arg)
      * 清 slots[fd].cb，这里也能拦截。 */
     if (__atomic_load_n(&r->dead, __ATOMIC_ACQUIRE))
         return;
+    /* #1 在途计数：若回调栈内重入 rtp_relay_stop（DTMF → IVR → call_destroy），
+     * 资源释放延后到本函数退出（relay_recv_one 已完全出栈）再执行。 */
+    __atomic_add_fetch(&r->in_cb, 1, __ATOMIC_RELAXED);
     /* DEBUG 已清除（热路径 fprintf(stderr) 全局锁争用 P0 — 生产日志走 llog） */
     /* REQ-DTLS-001：STUN/DTLS/SRTP demux 全在 relay_recv_one 内部
      * （peek 分型：STUN 应答、DTLS 喂握手、SRTP 解密后 relay）——
      * 此处不做状态分流，避免 BIO_dgram 与 relay 层抢读同 fd。 */
+    /* P1-6：每次回调批量收包入口取一次毫秒时间，批内 ssrc_policy_on_rtp 复用 */
+    const uint64_t batch_now_ms = nsbc_now_ms();
     for (int side = 0; side < 2; ++side) {
-        if (fd == r->fd_rtp[side]) {
-            relay_recv_one(r, side, 0, fd);
-            return;
-        }
-        if (fd == r->fd_rtcp[side]) {
-            relay_recv_one(r, side, 1, fd);
-            return;
-        }
+        int is_rtcp = -1;
+        if (fd == r->fd_rtp[side]) is_rtcp = 0;
+        else if (fd == r->fd_rtcp[side]) is_rtcp = 1;
         /* 明文腿独立视频通道（与 audio 同一套 PT 分流逻辑） */
-        if (fd == r->fd_vrtp[side]) {
-            relay_recv_one(r, side, 0, fd);
-            return;
+        else if (fd == r->fd_vrtp[side]) is_rtcp = 0;
+        else if (fd == r->fd_vrtcp[side]) is_rtcp = 1;
+        if (is_rtcp >= 0) {
+            relay_recv_one(r, side, is_rtcp, fd, batch_now_ms);
+            break;
         }
-        if (fd == r->fd_vrtcp[side]) {
-            relay_recv_one(r, side, 1, fd);
-            return;
-        }
+    }
+    if (__atomic_sub_fetch(&r->in_cb, 1, __ATOMIC_ACQ_REL) == 0 &&
+        __atomic_load_n(&r->stop_pending, __ATOMIC_ACQUIRE)) {
+        mb__relay_unref(r);
     }
 }
 
@@ -2375,7 +2657,12 @@ void bridge_mgr_destroy(bridge_mgr_t *m)
     if (h)
         __atomic_sub_fetch(&m->rec_hook_waiters, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&m->rec_hook_lock);
-    while (h) { mb_rec_hook_t *nx = h->next; free(h); h = nx; }
+    while (h) {
+        mb_rec_hook_t *nx = h->next;
+        __atomic_sub_fetch(&g_rec_hook_cnt, 1, __ATOMIC_RELAXED);
+        free(h);
+        h = nx;
+    }
     pthread_cond_destroy(&m->rec_hook_cond);
     pthread_mutex_destroy(&m->rec_hook_lock);
     free(m);
@@ -2398,6 +2685,9 @@ int rtp_relay_start(bridge_mgr_t *m, rtp_relay_t **out,
     /* calloc 已把 dead/armed 等全部清零 → dead=0, armed=0 天然正确 */
     r->m = m;
     pthread_mutex_init(&r->inj_lock, NULL);
+    for (int i = 0; i < 2; ++i)
+        pthread_mutex_init(&r->srtp_tx_lock[i], NULL);
+    __atomic_store_n(&r->refs, 1, __ATOMIC_RELAXED);
     /*  mixed-mode 出向音频 SSRC 预分配：answer SDP 要在此之前宣告 a=ssrc，
      *  故不能等到首包再随机分配。两方向都预置，值互不相同且非 0。 */
     r->plan_out_ssrc[0] = nsbc_ssrc_random();
@@ -2557,6 +2847,9 @@ static int relay_batch_arm_fn(void *arg)
 {
     rtp_relay_t *r = (rtp_relay_t *)arg;
     if (!r) return NSBC_INVAL;
+    /* 并发 stop 先于 arm 到达 owner 时不再注册已废弃 relay */
+    if (__atomic_load_n(&r->dead, __ATOMIC_ACQUIRE)) return NSBC_ERR;
+    if (__atomic_load_n(&r->armed, __ATOMIC_ACQUIRE)) return NSBC_OK;
     reactor_t *target = r->home_reactor;
     if (!target) return NSBC_INVAL;
 
@@ -2564,7 +2857,8 @@ static int relay_batch_arm_fn(void *arg)
     llog(LOG_NOTICE, "media",
          "relay_batch_arm_fn ENTER r=%p target=%p home_reactor=%p armed=%d "
          "fd_rtp[0]=%d fd_rtp[1]=%d fd_rtcp[0]=%d fd_rtcp[1]=%d",
-         (void *)r, (void *)target, (void *)r->home_reactor, r->armed,
+         (void *)r, (void *)target, (void *)r->home_reactor,
+         __atomic_load_n(&r->armed, __ATOMIC_RELAXED),
          r->fd_rtp[0], r->fd_rtp[1], r->fd_rtcp[0], r->fd_rtcp[1]);
 
     int rc;
@@ -2605,7 +2899,7 @@ static int relay_batch_arm_fn(void *arg)
         }
     }
 
-    r->armed = 1;
+    __atomic_store_n(&r->armed, 1, __ATOMIC_RELEASE);
     return NSBC_OK;
 
 rollback:
@@ -2639,7 +2933,70 @@ static int relay_batch_stop_fn(void *arg)
         if (r->fd_vrtcp[i] >= 0)
             reactor_del(target, r->fd_vrtcp[i]);
     }
+    __atomic_store_n(&r->armed, 0, __ATOMIC_RELEASE);
     return NSBC_OK;
+}
+
+/* reactor_call 在 stop 时持续失败（队列满/停机中）的兜底重投线程。
+ * 非 reactor / ticker 回调，允许 20ms 休眠；slot 摘除成功前绝不释放 r。 */
+/* AMR 仅支持 octet-align=1：远端 fmtp 显式声明 octet-align=0 时该候选不可用，
+ * 选码阶段跳过以便回退到其它双向可编解码的 codec，绝不强写错误 fmtp 上线。 */
+static int mb_fmtp_usable(codec_id_t cid, const char *sdp, size_t len, int pt)
+{
+    if (cid != CODEC_AMR_NB && cid != CODEC_AMR_WB) return 1;
+    if (!sdp || len == 0 || pt < 0) return 1;
+    char tag[32];
+    int tn = snprintf(tag, sizeof(tag), "a=fmtp:%d", pt);
+    if (tn <= 0 || (size_t)tn >= sizeof(tag)) return 0;
+    const char *end = sdp + len;
+    const char *p = sdp;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *eol = nl ? nl : end;
+        const char *le = eol;
+        if (le > p && le[-1] == '\r') --le;
+        if ((size_t)(le - p) > (size_t)tn &&
+            memcmp(p, tag, (size_t)tn) == 0 &&
+            (p[tn] == ' ' || p[tn] == '\t')) {
+            const char *q = p + tn;
+            while (q < le) {
+                while (q < le && (*q == ' ' || *q == '\t' || *q == ';')) ++q;
+                if (q >= le) break;
+                const char *ks = q;
+                while (q < le && *q != ';') ++q;
+                const char *ke = q;
+                while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
+                if ((size_t)(ke - ks) == sizeof("octet-align=0") - 1 &&
+                    memcmp(ks, "octet-align=0", sizeof("octet-align=0") - 1) == 0)
+                    return 0;
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+    return 1;
+}
+
+static void *relay_stop_retry_thread(void *arg)
+{
+    rtp_relay_t *r = (rtp_relay_t *)arg;
+    reactor_t *hr = r->home_reactor;
+    int ok = 0;
+    for (int i = 0; i < 1500; ++i) {
+        if (reactor_call(hr, relay_batch_stop_fn, r) == NSBC_OK) {
+            ok = 1;
+            break;
+        }
+        usleep(20000);
+    }
+    if (ok) {
+        mb__relay_unref(r);
+    } else {
+        /* 极端：owner 卡死超过 30s 且 loop 未退出 —— 保留 dead=1 空壳不释放，绝不 UAF */
+        llog(LOG_ERR, "media",
+             "relay_stop: give up slot detach r=%p reactor=%p — keep dead shell",
+             (void *)r, (void *)hr);
+    }
+    return NULL;
 }
 
 /*  RACE-FIX: 延迟 arm — 所有 dtls 创建 + admit_ssrc 完成后才注册 reactor fd。
@@ -2649,7 +3006,9 @@ static int relay_batch_stop_fn(void *arg)
  * reactor_call 同步等待 owner 完成后才返回——arm 完成即表示 fd 已注册完毕。 */
 static void rtp_relay_arm(bridge_mgr_t *m, rtp_relay_t *r)
 {
-    if (!m || !r || r->armed) return;
+    if (!m || !r || __atomic_load_n(&r->armed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&r->dead, __ATOMIC_ACQUIRE))
+        return;
 
     reactor_t *target = NULL;
     if (m->cfg.mgr) {
@@ -2680,123 +3039,61 @@ void rtp_relay_stop(rtp_relay_t *r)
 {
     if (!r)
         return;
-    bridge_mgr_t *m = r->m;
 
-    /* P0-3 RACE-FIX: armed 提前清 0 做幂等 guard —— 防止第二次调用
-     * （通过 DTLS 降级路径或 bridge_release_call 重入）再次进 reactor_call
-     * 或 reactor_del 路径，操作已 close/free 的资源。 */
-    if (r->armed == 0 && r->dead) {
-        llog(LOG_WARN, "media", "relay_stop: SKIP (already stopped) r=%p", (void *)r);
+    /* 幂等 guard：只允许第一个 stopper 拆解，防止重入/并发二次进 reactor_call
+     * 或重复释放生命周期引用（原 armed==0 && dead 判断在多线程下不原子）。 */
+    if (__atomic_exchange_n(&r->stopping, 1, __ATOMIC_ACQ_REL) != 0) {
+        llog(LOG_DEBUG, "media", "relay_stop: SKIP (already stopped) r=%p", (void *)r);
         return;
     }
-    r->armed = 0;
 
     /*  P0-2 RACE-FIX: 先置 dead=1 再 reactor_call。
-     * relay_recv_one for(;;) 循环每次迭代检查 dead，检测到立即 return。
-     * 这样 reactor_call 返回时即使已进入的 relay_recv_one 还在内核队列里有
-     * 残留数据包，也会在下一次迭代迅速退出，不会在 bridge_release_call free(r/e)
-     * 后继续访问 r->node 等成员。 */
+     * relay_recv_one for(;;) 循环每次迭代检查 dead，检测到立即 return。 */
     __atomic_store_n(&r->dead, 1, __ATOMIC_RELEASE);
 
     /* P3: 通过 reactor_call 在 reactor owner 线程里批量删除所有 fd。
-     * reactor_call 同步等待——owner 执行完 reactor_del 才返回，
-     * 之后 close fd / free relay 安全（reactor 不会再触发 relay_cb）。
-     *
-     * ★ P0-3 BUGFIX: reactor_call 失败时（task_closing 重载 / !task_started /
-     * 队列满）fallback 直接 reactor_del —— 不能跳过！否则 reactor slots 里
-     * 还保留着 cb/arg 指向本 relay，free(r) 后 reactor 继续 dispatch → UAF！ */
-    int need_fallback = 0;
-    if (r->home_reactor && m && m->cfg.mgr) {
+     * reactor_call 同步等待——owner 执行完 reactor_del 才返回，之后 slot cb 已清 NULL。
+     * #4 修复：删除旧的非 owner 直接 reactor_del fallback（与 reactor_wait 并发读写
+     * slots[fd] 的 UAF 风险），失败时改重试 / 兜底线程异步重投，slot 摘除前绝不 close/free。 */
+    if (r->home_reactor) {
         int rc = reactor_call(r->home_reactor, relay_batch_stop_fn, r);
         if (rc != NSBC_OK) {
-            llog(LOG_WARN, "media",
-                 "relay_stop: reactor_call rc=%d — fallback direct reactor_del", rc);
-            need_fallback = 1;
-        }
-    } else if (r->home_reactor) {
-        /* 单 reactor 模式，home_reactor 就是 m->cfg.re */
-        int rc = reactor_call(r->home_reactor, relay_batch_stop_fn, r);
-        if (rc != NSBC_OK) {
-            llog(LOG_WARN, "media",
-                 "relay_stop: reactor_call rc=%d — fallback direct reactor_del", rc);
-            need_fallback = 1;
-        }
-    } else {
-        /* 无 home_reactor — reactor 还没 start 或已销毁，直接删 */
-        need_fallback = 1;
-    }
-    if (need_fallback && m && m->cfg.re) {
-        for (int i = 0; i < 2; ++i) {
-            if (r->fd_rtp[i] >= 0)
-                reactor_del(m->cfg.re, r->fd_rtp[i]);
-            if (r->fd_rtcp[i] >= 0)
-                reactor_del(m->cfg.re, r->fd_rtcp[i]);
-            if (r->fd_vrtp[i] >= 0)
-                reactor_del(m->cfg.re, r->fd_vrtp[i]);
-            if (r->fd_vrtcp[i] >= 0)
-                reactor_del(m->cfg.re, r->fd_vrtcp[i]);
-        }
-    } else if (need_fallback && r->home_reactor) {
-        /* reactor_call 失败但 home_reactor 还在 —— 直接调 reactor_del（非 owner
-         * 线程路径，生产构建 owner check 关闭；此时 reactor 大概率也在 shutdown） */
-        for (int i = 0; i < 2; ++i) {
-            if (r->fd_rtp[i] >= 0)
-                reactor_del(r->home_reactor, r->fd_rtp[i]);
-            if (r->fd_rtcp[i] >= 0)
-                reactor_del(r->home_reactor, r->fd_rtcp[i]);
-            if (r->fd_vrtp[i] >= 0)
-                reactor_del(r->home_reactor, r->fd_vrtp[i]);
-            if (r->fd_vrtcp[i] >= 0)
-                reactor_del(r->home_reactor, r->fd_vrtcp[i]);
-        }
-    }
-
-    /* REQ-DTLS-001：释放 SRTP 会话 */
-    for (int i = 0; i < 2; ++i) {
-        if (r->srtp[i]) {
-            nsbc_srtp_session_destroy(r->srtp[i]);
-            r->srtp[i] = NULL;
-        }
-    }
-    /* cnode_t 持有的 dtls_server（按侧）——relay_stop 释放前先拆关联；
-     * cnode 本身由 bridge_release_call 释放（dtls_server_destroy 在这里） */
-    if (r->node) {
-        for (int i = 0; i < 2; ++i) {
-            if (r->node->dtls[i]) {
-                dtls_server_destroy((dtls_server_t *)r->node->dtls[i]);
-                r->node->dtls[i] = NULL;
+            for (int k = 0; k < 32 && rc != NSBC_OK; ++k) {
+                sched_yield();
+                rc = reactor_call(r->home_reactor, relay_batch_stop_fn, r);
+            }
+            if (rc != NSBC_OK) {
+                pthread_t th;
+                if (pthread_create(&th, NULL, relay_stop_retry_thread, r) == 0) {
+                    pthread_detach(th);
+                    llog(LOG_WARN, "media",
+                         "relay_stop: reactor_call rc=%d — retry thread takes over r=%p",
+                         rc, (void *)r);
+                    return;
+                }
+                /* 兜底线程也创建失败：保留 dead=1 空壳（slot cb 入口见 dead 直接返回），
+                 * 不跨线程 reactor_del 也不 free，宁可驻留也不 UAF。 */
+                llog(LOG_ERR, "media",
+                     "relay_stop: reactor_call rc=%d & thread create fail — keep dead shell r=%p",
+                     rc, (void *)r);
+                return;
             }
         }
     }
-    for (int i = 0; i < 2; ++i) {
-        if (r->fd_rtp[i] >= 0) {
-            close(r->fd_rtp[i]);
-            r->fd_rtp[i] = -1;
-        }
-        if (r->fd_rtcp[i] >= 0) {
-            close(r->fd_rtcp[i]);
-            r->fd_rtcp[i] = -1;
-        }
-        if (r->fd_vrtp[i] >= 0) {
-            close(r->fd_vrtp[i]);
-            r->fd_vrtp[i] = -1;
-        }
-        if (r->fd_vrtcp[i] >= 0) {
-            close(r->fd_vrtcp[i]);
-            r->fd_vrtcp[i] = -1;
-        }
-        if (r->rtp_port[i])
-            ptable_release_pair(m->cfg.ptable, m->cfg.local_ip,
-                                r->rtp_port[i]);
-        if (r->vrtp_port[i])
-            ptable_release_pair(m->cfg.ptable, m->cfg.local_ip,
-                                r->vrtp_port[i]);
+
+    /* 到这里：r 的 fd 均已从 home_reactor 摘除（或从未 arm / home_reactor 为空）。 */
+    if (r->home_reactor &&
+        reactor_is_current(r->home_reactor) &&
+        __atomic_load_n(&r->in_cb, __ATOMIC_ACQUIRE) > 0) {
+        /* #1 DTMF/IVR 重入：当前仍在 relay_cb → relay_recv_one 栈内，r 及其资源
+         * 原样保留给栈上剩余代码安全使用；生命周期引用挂到 relay_cb 退出再 drop。 */
+        __atomic_store_n(&r->stop_pending, 1, __ATOMIC_RELEASE);
+        return;
     }
-    /* AI 注入预锁存缓冲（懒分配，可能从未分配） */
-    free(r->inj_q);
-    r->inj_q = NULL;
-    pthread_mutex_destroy(&r->inj_lock);
-    free(r);
+
+    /* 非重入路径：跨线程 reactor_call 返回时已构成屏障（owner 不在任何 relay_cb 内，
+     * 且 slot cb 已清 NULL）；生命周期引用 drop 后若无外部临时引用则同步释放 r。 */
+    mb__relay_unref(r);
 }
 
 void rtp_relay_set_peer_a(rtp_relay_t *r, const nsbc_sa_t *sa)
@@ -3420,8 +3717,15 @@ int bridge_offer_hook(void *call, const char *in, size_t inlen,
                  "(need_dtls=[%d,%d])",
                  need_dtls_on_side[0], need_dtls_on_side[1]);
             if (e->relay) {
-                rtp_relay_stop(e->relay);
+                rtp_relay_t *old_r = e->relay;
+                /* 先在 shard 锁内摘除 e->relay 再 stop：持 shard 锁读 e->relay 的
+                 * OAM/diag 查询不会再拿到即将释放的 r */
+                br_shard_t *s = &m->sh[ptr_shard(call)];
+                pthread_mutex_lock(&s->lock);
                 e->relay = NULL;
+                pthread_mutex_unlock(&s->lock);
+                rtp_relay_stop(old_r);
+                cnode_destroy_dtls(e);
             }
             e->mode = MB_BYPASS;
             /*  降级后必须立即按 BYPASS 返回原始 SDP。
@@ -3753,8 +4057,15 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
                  "local_start: dtls_server_create FAIL fd=%d — WebRTC A-leg "
                  "无法终结 DTLS(检查 OpenSSL/SRTP 编译开关) → 488",
                  e->relay->fd_rtp[0]);
-            rtp_relay_stop(e->relay);
-            e->relay = NULL;
+            rtp_relay_t *old_r = e->relay;
+            {
+                br_shard_t *s = &m->sh[ptr_shard(call_key)];
+                pthread_mutex_lock(&s->lock);
+                e->relay = NULL;
+                pthread_mutex_unlock(&s->lock);
+            }
+            rtp_relay_stop(old_r);
+            cnode_destroy_dtls(e);
             return NSBC_NOTSUP;
         }
     }
@@ -3765,14 +4076,16 @@ int bridge_local_start(void *call_key, const char *offer, size_t offer_len,
     /* 单腿本地媒体（IVR/AI 等无 B leg）没有 bridge_confirm 流程，
      * 必须在这里单独完成 RFC4733 收号初始化，否则 relay_recv_one 里
      * dtmf_pt[0]==0 → DTMF 分支永不命中 → IVR 收不到按键。 */
-    e->dtmf_pt[0] = find_dtmf_pt(offer, offer_len);
-    if (e->dtmf_pt[0]) {
+    uint8_t l_dtmf_pt = find_dtmf_pt(offer, offer_len);
+    __atomic_store_n(&e->dtmf_pt[0], l_dtmf_pt, __ATOMIC_RELEASE);
+    cnode_drop_dtmf_rx(e, 0);
+    if (l_dtmf_pt) {
         dtmf_rx_t *rx = NULL;
-        if (dtmf_rx_create((int)e->dtmf_pt[0], &rx) == NSBC_OK)
-            e->dtmf_rx[0] = rx;
+        if (dtmf_rx_create((int)l_dtmf_pt, &rx) == NSBC_OK)
+            __atomic_store_n(&e->dtmf_rx[0], rx, __ATOMIC_RELEASE);
         llog(LOG_INFO, "media",
              "local_start DTMF call=%p dtmf_pt[0]=%u rx=%s",
-             call_key, (unsigned)e->dtmf_pt[0], rx ? "ok" : "fail");
+             call_key, (unsigned)l_dtmf_pt, rx ? "ok" : "fail");
     }
 
     /*  answer SDP 改写方向（与 offer_hook / answer_hook 同一套枚举）：
@@ -4151,14 +4464,16 @@ int bridge_answer_hook(void *call, const char *in, size_t inlen,
         int ai = -1, bi = -1;
         for (int i = 0; i < an; ++i) {
             if (acids[i] != CODEC_NONE && codec_can_decode(acids[i]) &&
-                codec_can_encode(acids[i])) {
+                codec_can_encode(acids[i]) &&
+                mb_fmtp_usable(acids[i], e->a_offer_sdp, e->a_offer_len, apts[i])) {
                 ai = i;
                 break;
             }
         }
         for (int i = 0; i < bn; ++i) {
             if (bcids[i] != CODEC_NONE && codec_can_decode(bcids[i]) &&
-                codec_can_encode(bcids[i])) {
+                codec_can_encode(bcids[i]) &&
+                mb_fmtp_usable(bcids[i], in, (size_t)inlen, bpts[i])) {
                 bi = i;
                 break;
             }
@@ -4482,14 +4797,16 @@ int bridge_answer_hook_rev(void *call, const char *in, size_t inlen,
     int ai = -1, bi = -1;
     for (int i = 0; i < an; ++i) {
         if (acids[i] != CODEC_NONE && codec_can_decode(acids[i]) &&
-            codec_can_encode(acids[i])) {
+            codec_can_encode(acids[i]) &&
+            mb_fmtp_usable(acids[i], in, (size_t)inlen, apts[i])) {
             ai = i;
             break;
         }
     }
     for (int i = 0; i < bn; ++i) {
         if (bcids[i] != CODEC_NONE && codec_can_decode(bcids[i]) &&
-            codec_can_encode(bcids[i])) {
+            codec_can_encode(bcids[i]) &&
+            mb_fmtp_usable(bcids[i], e->b_offer_sdp, e->b_offer_len, bpts[i])) {
             bi = i;
             break;
         }
@@ -4565,95 +4882,49 @@ int bridge_answer_hook_rev(void *call, const char *in, size_t inlen,
 
 void bridge_release_call(bridge_mgr_t *m, void *call)
 {
+    if (!m || !call) return;
     br_shard_t *s = &m->sh[ptr_shard(call)];
+    cnode_t *found = NULL;
     pthread_mutex_lock(&s->lock);
     cnode_t **pp = &s->head;
     while (*pp) {
         if ((*pp)->call == call) {
-            cnode_t *e = *pp;
-            *pp = e->next;
-            pthread_mutex_unlock(&s->lock);
-            llog(LOG_INFO, "media", "bridge_release_call: call=%p relay=%p mode=%d",
-                 call, (void *)e->relay, e->mode);
-            if (e->relay)
-                rtp_relay_stop(e->relay);
-            /*  转码会话清理（REQ-TRANS-004）：当前 + re-INVITE 退役的旧会话 */
-            for (int si = 0; si < 2; ++si) {
-                transcode_sess_t *tc =
-                    __atomic_load_n(&e->transcode[si], __ATOMIC_ACQUIRE);
-                if (tc) transcode_close(tc);
-                e->transcode[si] = NULL;
-            }
-            for (int i = 0; i < e->n_xcode_retired; ++i) {
-                if (e->xcode_retired[i])
-                    transcode_close(e->xcode_retired[i]);
-                e->xcode_retired[i] = NULL;
-            }
-            e->n_xcode_retired = 0;
-            /*  视频转码会话清理（VP9↔H264）：当前 + re-INVITE 退役的旧会话 */
-            for (int si = 0; si < 2; ++si) {
-                video_xcode_t *vx =
-                    __atomic_load_n(&e->vxcode[si], __ATOMIC_ACQUIRE);
-                if (vx) video_xcode_destroy(vx);
-                e->vxcode[si] = NULL;
-            }
-            for (int i = 0; i < e->n_vxcode_retired; ++i) {
-                if (e->vxcode_retired[i])
-                    video_xcode_destroy(e->vxcode_retired[i]);
-                e->vxcode_retired[i] = NULL;
-            }
-            e->n_vxcode_retired = 0;
-            /*  DTMF RFC4733 去重器清理 */
-            for (int si = 0; si < 2; ++si) {
-                if (e->dtmf_rx[si]) {
-                    dtmf_rx_destroy((dtmf_rx_t *)e->dtmf_rx[si]);
-                    e->dtmf_rx[si] = NULL;
-                }
-                e->dtmf_pt[si] = 0;
-            }
-            /* M1 视频重组器清理（rtp_relay_stop 已置 dead=1，
-             * relay_recv_one 循环退出后才走到这里 —— 无并发 feed） */
-            for (int si = 0; si < 2; ++si) {
-                if (e->vid_reasm[si]) {
-                    vid_reasm_destroy(e->vid_reasm[si]);
-                    e->vid_reasm[si] = NULL;
-                }
-            }
-            /* M2 录制定向转码清理（VP8/VP9/H.265 → H.264） */
-            for (int si = 0; si < 2; ++si) {
-                video_xcode_t *rx =
-                    __atomic_load_n(&e->rec_xcode[si], __ATOMIC_ACQUIRE);
-                if (rx) video_xcode_destroy(rx);
-                e->rec_xcode[si] = NULL;
-            }
-            /* 观察实例（tap）清理：只解包，无解码/编码资源 */
-            for (int si = 0; si < 2; ++si) {
-                video_xcode_t *tx =
-                    __atomic_load_n(&e->tap_xcode[si], __ATOMIC_ACQUIRE);
-                if (tx) video_xcode_destroy(tx);
-                e->tap_xcode[si] = NULL;
-            }
-            free(e->a_offer_sdp);
-            e->a_offer_sdp = NULL;
-            e->a_offer_len = 0;
-            free(e->b_offer_sdp);
-            e->b_offer_sdp = NULL;
-            e->b_offer_len = 0;
-            free(e->b_answer_sdp);
-            e->b_answer_sdp = NULL;
-            e->b_answer_len = 0;
-            free(e);
-            return;
+            found = *pp;
+            *pp = found->next;
+            found->next = NULL;
+            break;
         }
         pp = &(*pp)->next;
     }
+    rtp_relay_t *r = found ? found->relay : NULL;
+    if (r)
+        /* cnode 所有权统一移交 r->retire_node（已摘 shard 链，外部注入不再能找到），
+         * 由 mb__relay_free_final 在 r 最后引用归零时销毁：
+         *  - 普通路径：rtp_relay_stop 内 reactor_call 屏障后同步 drop 引用即完成销毁；
+         *  - 回调栈内重入路径：延后到 relay_cb 退出（relay_recv_one 出栈后）销毁；
+         *  - reactor_call 持续失败兜底路径：等 slot 真正摘除后再销毁。
+         * 三种路径下 e 都不会在 relay_recv_one 或外部发送者仍使用时被提前释放。 */
+        r->retire_node = found;
     pthread_mutex_unlock(&s->lock);
-    llog(LOG_INFO, "media", "bridge_release_call: call=%p NOT FOUND in shard", call);
+    if (!found) {
+        llog(LOG_INFO, "media", "bridge_release_call: call=%p NOT FOUND in shard", call);
+        return;
+    }
+
+    llog(LOG_INFO, "media", "bridge_release_call: call=%p relay=%p mode=%d",
+         call, (void *)r, found->mode);
+    if (r) {
+        rtp_relay_stop(r);
+        /* 此后 r 与 found 均已由 r 的引用计数链接管，绝不再解引用 */
+    } else {
+        cnode_destroy_all(found);
+    }
 }
 
 /*  HA P1: 反向绑定 — 给定新 call_key 挂入 bridge_mgr shard。
  * 和 bridge_release_call 对称：同 ptr_shard → 同 shard 锁 → 同 cnode 生命周期。
- * rebuild 侧负责 rtp_relay_start + set_peer 把 relay 内部状态建好再调此函数。 */
+ * rebuild 侧负责 rtp_relay_start + set_peer 把 relay 内部状态建好再调此函数；
+ * 本函数补齐 relay->node 绑定并在锁外 arm relay（b2b_ha.c 依赖此契约）。 */
 int bridge_register_call(bridge_mgr_t *m, void *call_key,
                          rtp_relay_t *relay, mb_mode_t mode)
 {
@@ -4669,16 +4940,23 @@ int bridge_register_call(bridge_mgr_t *m, void *call_key,
         return NSBC_AGAIN;
     }
 
-    cnode_t *ne = malloc(sizeof(*ne));
+    cnode_t *ne = calloc(1, sizeof(*ne));
     if (!ne) { pthread_mutex_unlock(&s->lock); return NSBC_NOMEM; }
-    memset(ne, 0, sizeof(*ne));
     ne->call  = call_key;
     ne->relay = relay;
     ne->mode  = mode;
+    ne->xcode_src_pt[0] = ne->xcode_src_pt[1] = 0xFF;
+    ne->xcode_dst_pt[0] = ne->xcode_dst_pt[1] = 0xFF;
+    ne->neg_a_pt = ne->neg_b_pt = 0xFF;
+    ne->dir[0] = ne->dir[1] = SDP_DIR_SENDRECV;
     ne->next  = s->head;
     s->head   = ne;
+    /* #10 补齐反向指针，与 offer_hook 的 e->relay->node = e 对称 */
+    relay->node = ne;
 
     pthread_mutex_unlock(&s->lock);
+    /* #10 在 shard 锁外 arm（内部走 reactor_call，禁止持 shard 锁跨线程等待） */
+    rtp_relay_arm(m, relay);
     llog(LOG_INFO, "media", "HA rebuild: bridge_register_call call=%p relay=%p mode=%d",
          call_key, (void *)relay, mode);
     return NSBC_OK;
@@ -4695,7 +4973,8 @@ static void bridge_rec_dispatch(bridge_mgr_t *m, void *call_key,
     if (m->cfg.rec_feed_fn)
         m->cfg.rec_feed_fn(m->cfg.rec_feed_ud, call_key, payload, len, leg, pt);
 
-    void *head = __atomic_load_n(&m->rec_hooks, __ATOMIC_ACQUIRE);
+    void *head = __atomic_load_n(&g_rec_hook_cnt, __ATOMIC_ACQUIRE) > 0
+        ? __atomic_load_n(&m->rec_hooks, __ATOMIC_ACQUIRE) : NULL;
     if (!head) return;
 
     mb_rec_hook_t *local[MB_REC_HOOK_MAX];
@@ -4750,8 +5029,8 @@ static int relay_raw_send(rtp_relay_t *r, bridge_mgr_t *m, void *call_key,
     /* ★ P1-22 FIX: 注入方向必须经过 SRTP protect 再发。
      * 原实现直接 sendto 明文 RTP —— AI 音频注入在 mixed-mode
      * （明文腿 → WebRTC 腿）下会被 WebRTC 客户端丢弃（解不开 SRTP）。 */
-    if (r->srtp[side]) {
-        int prc = nsbc_srtp_protect_rtp(r->srtp[side], frame, &flen, cap);
+    if (__atomic_load_n(&r->srtp[side], __ATOMIC_ACQUIRE)) {
+        int prc = relay_srtp_protect(r, side, frame, &flen, cap, 0);
         if (prc != NSBC_OK) {
             static __thread int p22_seen = 0;
             if (p22_seen++ % 100 == 0)
@@ -4881,12 +5160,25 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
     if (!m || !call_key || !payload || len == 0 || leg < 0 || leg > 1) return -EINVAL;
 
     rtp_relay_t *r = NULL;
-    nsbc_sa_t peer[2];
-    if (bridge_lookup_relay(m, call_key, &r, peer) != NSBC_OK || !r)
-        return -ENODEV; /* bypass 或 relay 还没建 */
+    int local_media = 0;
+    {
+        br_shard_t *s = &m->sh[ptr_shard(call_key)];
+        pthread_mutex_lock(&s->lock);
+        cnode_t *e = entry_find(m, call_key);
+        if (e && e->relay) {
+            r = e->relay;
+            mb__relay_ref(r);
+            local_media = e->local_media ? 1 : 0;
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
+    if (!r || __atomic_load_n(&r->dead, __ATOMIC_ACQUIRE)) {
+        if (r) mb__relay_unref(r);
+        return -ENODEV;
+    }
 
     int dst_side = 1 - leg;  /* 向 leg 对侧发 */
-    const int local_media = (r->node && r->node->local_media) ? 1 : 0;
+    int ret = 0;
     /*  单腿本地媒体：只有 A 侧（side=0），AI 注入一律发回 A，
      * 否则 1-leg 会算到不存在对侧 → -ENODEV（"听不到 AI"根因之一）。 */
     if (local_media)
@@ -4920,7 +5212,7 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
         }
     }
 
-    if (len + 12 > 2048) return -EMSGSIZE; /* 大帧安全兜底 */
+    if (len + 12 > 2048) { ret = -EMSGSIZE; goto out; } /* 大帧安全兜底 */
 
     /* 构造 RTP 头 + payload —— 栈上 2KB，不分配 */
     unsigned char frame[2048];
@@ -4955,7 +5247,8 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
                      "send_raw BUFFER leg=%d dst_side=%d latched=0 have_peer=%d "
                      "len=%zu drop=%u (等 comedia latch 后补发)",
                      leg, dst_side, r->have_peer[dst_side], len, r->inj_q_drop);
-            return (int)(12 + len);
+            ret = (int)(12 + len);
+            goto out;
         }
         /* 入队失败（帧过大 / 内存不足）→ 落到下面的原路径 */
     }
@@ -4965,16 +5258,18 @@ int bridge_send_raw(bridge_mgr_t *m, void *call_key, int leg,
         relay_inj_flush(r, m, call_key, MB_INJ_FLUSH_PER_CALL);
     }
 
-    if (!dst) return -ENODEV;
+    if (!dst) { ret = -ENODEV; goto out; }
 
     size_t frame_len = 12 + len;
-    int ret = relay_raw_send(r, m, call_key, dst_side, frame, &frame_len,
-                             sizeof(frame), payload, len, pt);
+    ret = relay_raw_send(r, m, call_key, dst_side, frame, &frame_len,
+                         sizeof(frame), payload, len, pt);
     if (ret > 0) {
         /* 成功才推进计数器（让调用方知道下次用什么值） */
         *seq = (uint16_t)(seq_cur + 1);
         *ts  = ts_cur + ts_inc;
     }
+out:
+    mb__relay_unref(r);
     return ret;
 }
 
@@ -4992,38 +5287,60 @@ int bridge_send_video(bridge_mgr_t *m, void *call_key, int leg,
                       const void *rtp_pkt, size_t len)
 {
     rtp_relay_t *r = NULL;
-    nsbc_sa_t peer[2];
     const nsbc_sa_t *dst;
     uint8_t buf[RELAY_BUF];
     size_t slen;
-    int dst_side, ofd;
+    int dst_side, ofd, ret, local_media = 0;
 
     if (!m || !call_key || !rtp_pkt || len < 12 || leg < 0 || leg > 1)
         return -EINVAL;
-    if (bridge_lookup_relay(m, call_key, &r, peer) != NSBC_OK || !r)
+
+    /* #2 同 bridge_send_raw：shard 锁内取引用 + 读 local_media，解锁后只碰 r */
+    {
+        br_shard_t *s = &m->sh[ptr_shard(call_key)];
+        pthread_mutex_lock(&s->lock);
+        cnode_t *e = entry_find(m, call_key);
+        if (e && e->relay) {
+            r = e->relay;
+            mb__relay_ref(r);
+            local_media = e->local_media ? 1 : 0;
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
+    if (!r || __atomic_load_n(&r->dead, __ATOMIC_ACQUIRE)) {
+        if (r) mb__relay_unref(r);
         return -ENODEV;
+    }
 
     dst_side = 1 - leg;
-    if (r->node && r->node->local_media)
+    if (local_media)
         dst_side = 0;
 
     dst = relay_video_dst_sel(r, dst_side);
-    if (!dst || dst->ss.ss_family == AF_UNSPEC || dst->len == 0)
-        return -ENODEV;
-    if (len + 128 > sizeof(buf))
-        return -EMSGSIZE;
+    if (!dst || dst->ss.ss_family == AF_UNSPEC || dst->len == 0) {
+        ret = -ENODEV;
+        goto out;
+    }
+    if (len + 128 > sizeof(buf)) {
+        ret = -EMSGSIZE;
+        goto out;
+    }
 
     memcpy(buf, rtp_pkt, len);
     slen = len;
-    if (r->srtp[dst_side]) {
-        if (nsbc_srtp_protect_rtp(r->srtp[dst_side], buf, &slen,
-                                  sizeof(buf)) != NSBC_OK)
-            return -EIO;
+    if (__atomic_load_n(&r->srtp[dst_side], __ATOMIC_ACQUIRE)) {
+        if (relay_srtp_protect(r, dst_side, buf, &slen, sizeof(buf), 0) != NSBC_OK) {
+            ret = -EIO;
+            goto out;
+        }
     }
     ofd = (r->fd_vrtp[dst_side] >= 0) ? r->fd_vrtp[dst_side]
                                       : r->fd_rtp[dst_side];
-    return (int)sendto(ofd, buf, slen, MSG_NOSIGNAL,
-                       (const struct sockaddr *)&dst->ss, dst->len);
+    ret = (int)sendto(ofd, buf, slen, MSG_NOSIGNAL,
+                      (const struct sockaddr *)&dst->ss, dst->len);
+out:
+    mb__relay_unref(r);
+    return ret;
 }
 
 int bridge_enable_conf_video(bridge_mgr_t *m, void *call_key, int on)
@@ -5093,6 +5410,8 @@ void *bridge_add_rec_feed_hook(bridge_mgr_t *m, mb_rec_hook_fn fn, void *ud)
     }
     h->next = __atomic_load_n(&m->rec_hooks, __ATOMIC_RELAXED);
     __atomic_store_n(&m->rec_hooks, h, __ATOMIC_RELEASE);
+    /* 先挂链发布再递增有效计数：读者在 cnt>0 后还会进锁重读链表，顺序安全 */
+    __atomic_add_fetch(&g_rec_hook_cnt, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->rec_hook_lock);
     return h;
 }
@@ -5117,6 +5436,8 @@ int bridge_remove_rec_feed_hook(bridge_mgr_t *m, void *hook_ptr)
                 pthread_cond_wait(&m->rec_hook_cond, &m->rec_hook_lock);
             __atomic_sub_fetch(&m->rec_hook_waiters, 1, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&m->rec_hook_lock);
+            /* 已摘链并确认无在途回调后再减计数：cnt 归零时绝无可达 hook 残留 */
+            __atomic_sub_fetch(&g_rec_hook_cnt, 1, __ATOMIC_RELEASE);
             free(target);
             return 0;
         }
@@ -5349,7 +5670,7 @@ static void build_leg_pmap(cnode_t *e, int side, const char *sdp, size_t len,
  *   - _locked 版：调用方已持有 shard 锁（bridge_confirm 内部），
  *     直接复用传入的 e，绝不 entry_get（entry_get 会再锁同一 shard → 死锁）
  *   - 对外版：无锁上下文（signaling resolve_cb / recording app_record），
- *     先 entry_get 拿 e 再调 _locked */
+ *     自持 shard 锁用 entry_find 拿 e 后调 _locked（全程持锁，禁止再 entry_get） */
 static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
                                               void *call_key)
 {
@@ -5401,10 +5722,8 @@ static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
         if (cid == CODEC_NONE) {
             if (e->rec_xcode[side] != NULL)  cnode_drop_rec_xcode(e, side);
             if (e->tap_xcode[side] != NULL)  cnode_drop_tap(e, side);
-            if (e->vid_reasm[side] != NULL) {
-                vid_reasm_destroy(e->vid_reasm[side]);
-                e->vid_reasm[side] = NULL;
-            }
+            if (e->vid_reasm[side] != NULL)
+                cnode_drop_vid_reasm(e, side); /* retire 延迟释放，防媒体线程并发 feed UAF */
             continue;
         }
 
@@ -5453,8 +5772,7 @@ static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
                      call_key, side);
             }
             if (e->vid_reasm[side] != NULL) {
-                vid_reasm_destroy(e->vid_reasm[side]);
-                e->vid_reasm[side] = NULL;
+                cnode_drop_vid_reasm(e, side); /* retire 延迟释放 */
                 llog(LOG_INFO, "media",
                      "VIDEO_REASM call=%p side=%d DESTROYED (no rec sess)",
                      call_key, side);
@@ -5491,7 +5809,7 @@ static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
             }
             e->rec_ud[side].node = e;
             e->rec_ud[side].side = side;
-            e->vid_reasm[side] = vr;
+            __atomic_store_n(&e->vid_reasm[side], vr, __ATOMIC_RELEASE);
             llog(LOG_INFO, "media",
                  "VIDEO_REASM call=%p side=%d H264(pt=%u) CREATED (零转码录制)",
                  call_key, side, (unsigned)r_pt[side]);
@@ -5502,8 +5820,7 @@ static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
 
         /* 清理之前残留的 vid_reasm（非 H264 腿不该有）*/
         if (e->vid_reasm[side] != NULL) {
-            vid_reasm_destroy(e->vid_reasm[side]);
-            e->vid_reasm[side] = NULL;
+            cnode_drop_vid_reasm(e, side); /* retire 延迟释放 */
             llog(LOG_INFO, "media",
                  "VIDEO_REASM call=%p side=%d DESTROYED (non-H264 uses rec_xcode)",
                  call_key, side);
@@ -5566,16 +5883,19 @@ static int bridge_plan_video_recording_locked(bridge_mgr_t *m, cnode_t *e,
     return NSBC_OK;
 }
 
-/* 对外版（无锁上下文用）：entry_get 拿 e 再调 _locked。
- * entry_get 是 find-or-create，呼叫存在期调用 entry 必在；
- * release 之后调用会新建孤儿 entry —— 调用方需保证呼叫生命周期内调用。 */
+/* 对外版（无锁上下文用）：自持 shard 锁查已存在的 e 并调 _locked（不新建孤儿 entry）。
+ * 呼叫尚未建 entry 时返回 NSBC_NOENT（调用方仅记 WARN，bridge_confirm 会再次规划）；
+ * 锁全程覆盖 _locked 期间，release 无法并发 free(e)。 */
 int bridge_plan_video_recording(bridge_mgr_t *m, void *call_key)
 {
     if (!m || !call_key) return NSBC_INVAL;
-
-    cnode_t *e = entry_get(m, call_key);
-    if (!e) return NSBC_NOMEM;
-    return bridge_plan_video_recording_locked(m, e, call_key);
+    int rc;
+    br_shard_t *s = &m->sh[ptr_shard(call_key)];
+    pthread_mutex_lock(&s->lock);
+    cnode_t *e = entry_find(m, call_key);
+    rc = e ? bridge_plan_video_recording_locked(m, e, call_key) : NSBC_NOENT;
+    pthread_mutex_unlock(&s->lock);
+    return rc;
 }
 
 int bridge_confirm(bridge_mgr_t *m, void *call, const char *offer,
@@ -5932,42 +6252,34 @@ video_plan_done: ;
 
         /*  DTMF RFC4733：扫描 offer/answer SDP 提取 telephone-event PT
          * 顶层 static find_dtmf_pt（函数外定义）负责实际解析 */
-        e->dtmf_pt[0] = find_dtmf_pt(offer, offer_len);
-        e->dtmf_pt[1] = find_dtmf_pt(b_sdp, b_sdp_len);
+        uint8_t dpt0 = find_dtmf_pt(offer, offer_len);
+        uint8_t dpt1 = find_dtmf_pt(b_sdp, b_sdp_len);
         /*  第 1 项：answer 已改写成 A 的 PT 域 —— 不能再用它推断 B 侧的
          *  telephone-event PT，必须用终结时从 B 原始 answer 里取的值。 */
         if (e->neg_valid) {
-            if (e->neg_a_te) e->dtmf_pt[0] = e->neg_a_te;
-            if (e->neg_b_te) e->dtmf_pt[1] = e->neg_b_te;
+            if (e->neg_a_te) dpt0 = e->neg_a_te;
+            if (e->neg_b_te) dpt1 = e->neg_b_te;
         }
+        __atomic_store_n(&e->dtmf_pt[0], dpt0, __ATOMIC_RELEASE);
+        __atomic_store_n(&e->dtmf_pt[1], dpt1, __ATOMIC_RELEASE);
         /* ★ P1-15 FIX: re-INVITE/refresh 重建 dtmf_rx 前先 destroy 旧实例。
          * 原实现直接 e->dtmf_rx[side] = rx 覆盖 → 旧 dtmf_rx 对象泄漏。
          * 900s session timer refresh 每通小时级泄漏 8 个对象 →
          * dtmf_rx_create 最终失败 → DTMF 静默失效。
-         * 修复：两方向统一 destroy + create（PT 变 0 时只 destroy）。 */
+         * 修复：两方向统一 摘旧 + create 新（PT 变 0 时只摘旧）；
+         * #5 旧实例改挂 retire 链延迟到 release 销毁，防媒体线程并发 on_rfc4733 UAF。 */
         {
-            int p15_any = 0;
-            for (int si = 0; si < 2; ++si) if (e->dtmf_pt[si]) p15_any = 1;
-            if (p15_any)
+            if (dpt0 || dpt1)
                 llog(LOG_INFO, "media",
                      "DTMF call=%p dtmf_pt[0]=%u dtmf_pt[1]=%u",
-                     call, (unsigned)e->dtmf_pt[0], (unsigned)e->dtmf_pt[1]);
+                     call, (unsigned)dpt0, (unsigned)dpt1);
             for (int si = 0; si < 2; ++si) {
-                if (!e->dtmf_pt[si]) {
-                    /* PT 变 0 → destroy 旧实例（如果有） */
-                    if (e->dtmf_rx[si]) {
-                        dtmf_rx_destroy((dtmf_rx_t *)e->dtmf_rx[si]);
-                        e->dtmf_rx[si] = NULL;
-                    }
-                } else {
-                    /* PT 非 0 → destroy 旧 + create 新 */
-                    if (e->dtmf_rx[si]) {
-                        dtmf_rx_destroy((dtmf_rx_t *)e->dtmf_rx[si]);
-                        e->dtmf_rx[si] = NULL;
-                    }
+                uint8_t spt = (si == 0) ? dpt0 : dpt1;
+                cnode_drop_dtmf_rx(e, si); /* 原子置 NULL 并 retire 旧实例 */
+                if (spt) {
                     dtmf_rx_t *rx = NULL;
-                    if (dtmf_rx_create((int)e->dtmf_pt[si], &rx) == NSBC_OK)
-                        e->dtmf_rx[si] = rx;
+                    if (dtmf_rx_create((int)spt, &rx) == NSBC_OK && rx)
+                        __atomic_store_n(&e->dtmf_rx[si], rx, __ATOMIC_RELEASE);
                 }
             }
         }

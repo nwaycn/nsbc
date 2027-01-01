@@ -46,6 +46,9 @@
 #include "app_ctx.h"       /* nsbc_get_ctx() —— 每次取最新 ctx->rt（RCU reload 原子换表） */
 #include "uDS_client.h"    /* REQ-UDS-002: uds_send_session（精确大小写，Linux 编译区分） */
 #include "ws_listener.h"   /* ws_conn_alive — WS conn dead 检查（pong miss 防 UAF） */
+/* b2b_originate.c 实现的顺序外呼监督线程停机入口（本文件 b2b_core_destroy 调用） */
+extern void b2b__originate_supervisor_stop(void);
+
 /* 从 AF_UNSPEC nsbc_sa_t padding 提取 ws_conn* — signaling.c 定义 */
 void *sig_ws_bridge_conn_from_sa(const nsbc_sa_t *sa);
 /* WS 桥 src → 真实对端 sockaddr（安全围栏按 IP 判定用）— signaling.c 定义 */
@@ -61,7 +64,7 @@ static inline route_table_t *b2b_rt(b2b_core_t *co)
 {
     (void)co;
     nsbc_ctx_t *ctx = nsbc_get_ctx();
-    return ctx ? ctx->rt : NULL;
+    return ctx ? __atomic_load_n(&ctx->rt, __ATOMIC_ACQUIRE) : NULL;
 }
 
 /* JSON 字符串转义：只处理会破坏 JSON 的字符（" \ \\ 和 <0x20 控制字符）。
@@ -96,6 +99,7 @@ static void b2b_json_esc(const char *in, char *out, size_t outsz)
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <strings.h>
@@ -163,8 +167,10 @@ static void sa_ip_str(const nsbc_sa_t *sa, char *out, size_t outsz)
 }
 
 /* Session Timer 时间轮回调前置声明（定义在文件末尾） */
-static void sess_timer_refresh_cb(uint64_t cb_now, void *arg);
-static void sess_timer_expire_cb(uint64_t cb_now, void *arg);
+static void sess_timer_refresh_cb0(uint64_t cb_now, void *arg);
+static void sess_timer_refresh_cb1(uint64_t cb_now, void *arg);
+static void sess_timer_expire_cb0(uint64_t cb_now, void *arg);
+static void sess_timer_expire_cb1(uint64_t cb_now, void *arg);
 static void extract_sess_timer_hdrs(const sip_msg_t *m,
                                     char *se, size_t sesz,
                                     char *minse, size_t msz,
@@ -175,6 +181,38 @@ static void extract_sess_timer_hdrs(const sip_msg_t *m,
 /* 小工具                                                               */
 /* ------------------------------------------------------------------ */
 static uint64_t now_ms(void) { return nsbc_now_ms(); }
+
+/* 将 user@host 形式串中的 host 替换为 dom（保留尾部 ;参数/> 等），带容量边界检查 */
+static void replace_uri_domain(char *s, size_t cap, const char *dom)
+{
+    if (!s || cap == 0 || !dom || !dom[0])
+        return;
+    char *at = strchr(s, '@');
+    if (!at)
+        return;
+    char *end = strpbrk(at + 1, ">;:? \t");
+    size_t prefix = (size_t)(at + 1 - s);
+    size_t domlen = strlen(dom);
+    size_t taillen = end ? strlen(end) : 0;
+    if (prefix + domlen + taillen >= cap)
+        return;   /* 空间不足放弃替换，避免截断 URI 或越界写 */
+    if (taillen > 0)
+        memmove(at + 1 + domlen, end, taillen);
+    memcpy(at + 1, dom, domlen);
+    s[prefix + domlen + taillen] = '\0';
+}
+
+/* ACL 拦截日志节流：全局限频每秒最多 1 条，防止扫描器/洪泛打爆日志盘与 CPU */
+static int acl_log_allow(void)
+{
+    static uint64_t last_ms = 0;
+    uint64_t now = now_ms();
+    uint64_t last = __atomic_load_n(&last_ms, __ATOMIC_RELAXED);
+    if (now >= last && now - last < 1000)
+        return 0;
+    return __atomic_compare_exchange_n(&last_ms, &last, now, 0,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED) ? 1 : 0;
+}
 
 /* === NAT SDP 改写（REQ-NAT-001）===
  * 扫描 SDP o=/c= 行，将 IN IP4 后的 RFC1918/CGNAT/回环/LinkLocal 私网 IP
@@ -443,36 +481,56 @@ void call_unlock(b2b_call_t *c) { pthread_mutex_unlock(&c->lock); }
 /* ------------------------------------------------------------------ */
 /* 呼叫表                                                               */
 /* ------------------------------------------------------------------ */
-static void tbl_link(b2b_core_t *co, b2b_call_t *c, int leg)
-{
-    b2b_leg_t *l = &c->leg[leg];
-    if (!l->callid[0])
-        return;
-    call_shard_t *s = &co->sh[shard_of(l->callid, strlen(l->callid))];
-    c->link[leg].call = c;
-    c->link[leg].leg = leg;
-    pthread_mutex_lock(&s->lock);
-    c->link[leg].next = s->head;
-    s->head = &c->link[leg];
-    pthread_mutex_unlock(&s->lock);
-}
-
 static void tbl_unlink(b2b_core_t *co, b2b_call_t *c, int leg)
 {
-    b2b_leg_t *l = &c->leg[leg];
-    if (!l->callid[0])
+    if (!co || !c || leg < 0 || leg > 1)
         return;
-    call_shard_t *s = &co->sh[shard_of(l->callid, strlen(l->callid))];
+    call_link_t *lnk = &c->link[leg];
+    /* 原子占住摘除权：只有看到 linked 由 1→0 成功的一方负责从链表中摘除 */
+    if (!__atomic_exchange_n(&lnk->linked, 0, __ATOMIC_ACQ_REL))
+        return;
+    int sh_idx = lnk->shard_idx;
+    if (sh_idx < 0 || sh_idx >= B2B_CALL_SHARDS)
+        return;
+    call_shard_t *s = &co->sh[sh_idx];
     pthread_mutex_lock(&s->lock);
     call_link_t **pp = &s->head;
     while (*pp) {
-        if (*pp == &c->link[leg]) {
-            *pp = (*pp)->next;
-            c->link[leg].next = NULL;
+        if (*pp == lnk) {
+            *pp = lnk->next;
+            lnk->next = NULL;
             break;
         }
         pp = &(*pp)->next;
     }
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void tbl_link(b2b_core_t *co, b2b_call_t *c, int leg)
+{
+    if (!co || !c || leg < 0 || leg > 1)
+        return;
+    b2b_leg_t *l = &c->leg[leg];
+    if (!l->callid[0])
+        return;
+    /* 幂等：先按记录的旧分片摘除旧链（换 callid/换分片也不会串链或自环） */
+    tbl_unlink(co, c, leg);
+    uint32_t sh_idx = shard_of(l->callid, strlen(l->callid));
+    call_shard_t *s = &co->sh[sh_idx];
+    call_link_t *lnk = &c->link[leg];
+    pthread_mutex_lock(&s->lock);
+    /* 分片锁与 call_destroy→tbl_unlink 互斥：dead 已置位的呼叫绝不重新挂链 */
+    if (c->dead || !l->callid[0]) {
+        lnk->linked = 0;
+        pthread_mutex_unlock(&s->lock);
+        return;
+    }
+    lnk->call = c;
+    lnk->leg = leg;
+    lnk->next = s->head;
+    s->head = lnk;
+    lnk->shard_idx = (int)sh_idx;
+    __atomic_store_n(&lnk->linked, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s->lock);
 }
 
@@ -594,6 +652,98 @@ void b2b_call_put(b2b_call_t *c)
     call_put(c);
 }
 
+/* 对外增加呼叫引用计数（契约 1：供 mod_ai_dialog / 外呼模块跨线程保活） */
+void b2b_call_ref(b2b_call_t *c)
+{
+    call_ref(c);
+}
+
+/* 定时器引用配对说明：
+ * 每次成功 tw_add 持有的 1 个 call_ref，只会由一方释放：
+ *  1) 在 tmr_lock 内 tw_del 返回 1（已从时间轮/fired 链摘除，回调必不再执行）的取消方；
+ *  2) 回调入口在 tmr_lock 内认领（tmr_refs 减 1）并在回调退出时 call_put。
+ * tw_mod 原地改期不改变节点归属，其失败也保留原节点，因此无需改动引用计数。
+ * 即使 tw_advance 已摘节点但回调尚未执行，call_ref 也能保证对象不被归还 slab 复用。 */
+static int b2b_tmr_add_ref(b2b_call_t *c, int slot, tw_node_t *node,
+                           uint64_t expire_ms, tw_cb_fn cb, void *arg)
+{
+    b2b_core_t *co = c ? c->core : NULL;
+    if (!co || !co->cfg.tw || slot < 0 || slot >= B2B_TMR_SLOT_MAX)
+        return NSBC_INVAL;
+    tw_t *tw = co->cfg.tw;
+    int put_old = 0;
+    int rc;
+    pthread_mutex_lock(&c->tmr_lock);
+    if (c->dead || c->magic != B2B_CALL_MAGIC) {
+        if (tw_del(tw, node) && c->tmr_refs[slot] > 0) {
+            c->tmr_refs[slot]--;
+            put_old = 1;
+        }
+        pthread_mutex_unlock(&c->tmr_lock);
+        if (put_old)
+            call_put(c);
+        return NSBC_ERR;
+    }
+    call_ref(c);   /* 新定时器实例引用 */
+    if (tw_del(tw, node) && c->tmr_refs[slot] > 0) {
+        c->tmr_refs[slot]--;
+        put_old = 1;
+    }
+    rc = tw_add(tw, node, expire_ms, cb, arg);
+    if (rc == NSBC_OK) {
+        c->tmr_refs[slot]++;
+    } else {
+        call_put(c);   /* tw_add 失败：本次新引用立即归还 */
+    }
+    pthread_mutex_unlock(&c->tmr_lock);
+    if (put_old)
+        call_put(c);   /* 旧定时器已摘除，在 tmr_lock 外释放其引用 */
+    return rc;
+}
+
+static void b2b_tmr_del_ref(b2b_call_t *c, int slot, tw_node_t *node)
+{
+    b2b_core_t *co = c ? c->core : NULL;
+    if (!co || !co->cfg.tw || slot < 0 || slot >= B2B_TMR_SLOT_MAX)
+        return;
+    int put_now = 0;
+    pthread_mutex_lock(&c->tmr_lock);
+    if (tw_del(co->cfg.tw, node) && c->tmr_refs[slot] > 0) {
+        c->tmr_refs[slot]--;
+        put_now = 1;
+    }
+    /* tw_del 返回 0 说明节点已被 tw_advance 摘出（回调即将执行）或本就未挂：
+     * 若是已摘出，其引用归在途回调所有，这里不能代领，由回调认领后自行 put。 */
+    pthread_mutex_unlock(&c->tmr_lock);
+    if (put_now)
+        call_put(c);
+}
+
+static int b2b_tmr_cb_claim(b2b_call_t *c, int slot)
+{
+    if (!c || slot < 0 || slot >= B2B_TMR_SLOT_MAX)
+        return 0;
+    int ok = 0;
+    pthread_mutex_lock(&c->tmr_lock);
+    if (c->tmr_refs[slot] > 0) {
+        c->tmr_refs[slot]--;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&c->tmr_lock);
+    return ok;
+}
+
+/* originate 后置 app 定时器包装：外层 timer ref 保证 cb 期间 hint 存活；
+ * 转发给 b2b_originate.c 的分步续试实现（relay 未就绪每 50ms 重挂，内部自行 tbl_find_ref 持引用） */
+static void b2b_post_app_timer_cb(uint64_t cb_now, void *arg)
+{
+    b2b_call_t *c = (b2b_call_t *)arg;
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_POST_APP))
+        return;
+    b2b__originate_post_app_cb(cb_now, arg);
+    call_put(c);
+}
+
 /*  不透明呼叫键 magic 守卫（见 b2bua.h 注释）。
  * media 层在解引用 call_key 前调用；call_destroy 会把 magic 清 0，
  * slab 复用由新呼叫 memset + 重设 magic，旧指针读到的 magic 不匹配即
@@ -631,6 +781,7 @@ static void call_ctor(void *obj, void *ud)
     (void)ud;
     b2b_call_t *c = obj;
     pthread_mutex_init(&c->lock, NULL);
+    pthread_mutex_init(&c->tmr_lock, NULL);
     tw_node_init(&c->noanswer_node);
     tw_node_init(&c->call_limit_node);
     tw_node_init(&c->sched_hangup_node);
@@ -709,6 +860,7 @@ int b2b_core_create(const b2b_cfg_t *cfg, b2b_core_t **out)
             free(co);
             return arc;
         }
+        co->own_sig_arena = 1;
         size_t free_payload = mem_arena_free_payload(co->cfg.sig_arena);
         size_t largest = mem_arena_largest_free(co->cfg.sig_arena);
         llog(LOG_INFO, "b2b",
@@ -749,6 +901,8 @@ int b2b_core_create(const b2b_cfg_t *cfg, b2b_core_t **out)
              "或调小 sip.max_concurrent_calls",
              rc, co->cfg.capacity, free_n, largest_n,
              mem_arena_frag_rate(co->cfg.sig_arena));
+        if (co->own_sig_arena && co->cfg.sig_arena)
+            mem_arena_destroy(co->cfg.sig_arena);
         free(co);
         return rc;
     }
@@ -776,11 +930,55 @@ int b2b_core_create(const b2b_cfg_t *cfg, b2b_core_t **out)
     return NSBC_OK;
 }
 
+static void call_destroy(b2b_call_t *c);
+
 void b2b_core_destroy(b2b_core_t *co)
 {
     if (!co)
         return;
     co->stopping = 1;   /* REQ-ORIGINATE-003 待补：唤醒 bridge wait loop 尽快退出 */
+    __atomic_store_n(&co->stopping, 1, __ATOMIC_RELEASE);
+
+    /* HA 退订必须在释放 co 与分片锁之前、且不持业务锁处调用：
+     * 内部 cond_wait 等所有在飞 HA 回调退出，防止 co 释放后 HA 线程回调 UAF */
+    ha_repl_unsubscribe_apply(co);
+    ha_repl_unsubscribe_role_switch(co);
+    ha_drain_unsubscribe(co);
+    /* 停机 bridge 监督线程并回收其持有的 call_ref，必须先于呼叫表/slab 销毁执行 */
+    b2b__originate_supervisor_stop();
+
+    /* 先注销指标源，避免 co 释放后 scrape 回调读到悬垂 ud */
+    metric_source_unregister("nsbc_calls", r_calls, co);
+
+    /* 销毁剩余在表呼叫：释放 dialog/txn/vars/录音与事件引用，归还 slab 槽位。
+     * 逐条从分片链表头摘下（节点 linked 同步清零，call_destroy 内 tbl_unlink 幂等），
+     * 每次循环链表长度减一保证必然终止；call_ref 保证跨 call_destroy 期间内存有效。 */
+    for (int s = 0; s < B2B_CALL_SHARDS; ++s) {
+        for (;;) {
+            call_link_t *lnk;
+            b2b_call_t *c = NULL;
+            pthread_mutex_lock(&co->sh[s].lock);
+            lnk = co->sh[s].head;
+            if (lnk) {
+                co->sh[s].head = lnk->next;
+                lnk->next = NULL;
+                __atomic_store_n(&lnk->linked, 0, __ATOMIC_RELEASE);
+                c = lnk->call;
+                if (c && c->magic == B2B_CALL_MAGIC && c->core == co)
+                    call_ref(c);
+                else
+                    c = NULL;
+            }
+            pthread_mutex_unlock(&co->sh[s].lock);
+            if (!lnk)
+                break;
+            if (c) {
+                call_destroy(c);
+                call_put(c);
+            }
+        }
+    }
+
     /* external_*_ip 由 signaling 侧 strdup 后随 b2b_cfg_t 按值转入，创建成功即由
      * core 拥有；旧实现只 free(co) 导致每次创建/销毁泄漏两份字符串。 */
     free((void *)co->cfg.external_sip_ip);
@@ -790,6 +988,10 @@ void b2b_core_destroy(b2b_core_t *co)
         pthread_mutex_destroy(&co->sh[i].lock);
     for (int i = 0; i < B2B_PERKEY_N; ++i)
         pthread_mutex_destroy(&co->pk[i].lock);
+    pthread_mutex_destroy(&co->ha_dlg_lock);
+    /* 仅回收本 core 自建的 arena（外部传入的全局信令池归 main/ctx 所有，不可销毁） */
+    if (co->own_sig_arena && co->cfg.sig_arena)
+        mem_arena_destroy(co->cfg.sig_arena);
     free(co);
 }
 
@@ -900,8 +1102,9 @@ static void call_destroy(b2b_call_t *c)
     /* SIP Profile active_calls 对称递减（handle_new_invite 归属时 +1 配对）。
      * ★ 注意：不能在这里置 c->prof=NULL —— 后面 g_end_hooks / on_end / b2b_emit_cdr(END)
      * 都要读 c->prof->name 发事件。真正的 NULL 赋值在 mem_obj_release 之前。 */
-    if (c->prof) {
+    if (c->prof && c->prof_cnt_held) {
         __sync_fetch_and_sub(&c->prof->active_calls, 1u);
+        c->prof_cnt_held = 0;
     }
     disarm_noanswer_timer(c); /* catch-all：所有终止路径最终走到这里 */
     disarm_rel1xx_timer(c);   /* 100rel reliable 1xx 重传定时器 */
@@ -910,16 +1113,13 @@ static void call_destroy(b2b_call_t *c)
     disarm_sched_hangup_timer(c); /* REQ-DP-TIMEOUT-001：应用层硬上限 timer */
     b2b__disarm_ws_lost_timer(c);      /* WebRTC 断线宽限：call 结束时取消，避免回调悬垂 */
     c->ws_lost_conn = NULL;
-    /* Session Timer: disarm all timer nodes */
-    if (c->core->cfg.tw) {
-        tw_del(c->core->cfg.tw, &c->leg[0].refresh_node);
-        tw_del(c->core->cfg.tw, &c->leg[0].expire_node);
-        tw_del(c->core->cfg.tw, &c->leg[1].refresh_node);
-        tw_del(c->core->cfg.tw, &c->leg[1].expire_node);
-        /* originate 后置 app：B 腿 answer 后 20ms 才执行，期间可能被挂断，
-         * 必须在归还 slab 前撤销，避免回调拿到已回收的 call 指针。 */
-        tw_del(c->core->cfg.tw, &c->post_app_node);
-    }
+    /* Session Timer / originate 后置 app：统一经 b2b_tmr_del_ref 摘除并配平引用 */
+    b2b_tmr_del_ref(c, B2B_TMR_SE_REF0, &c->leg[0].refresh_node);
+    b2b_tmr_del_ref(c, B2B_TMR_SE_EXP0, &c->leg[0].expire_node);
+    b2b_tmr_del_ref(c, B2B_TMR_SE_REF1, &c->leg[1].refresh_node);
+    b2b_tmr_del_ref(c, B2B_TMR_SE_EXP1, &c->leg[1].expire_node);
+    b2b_tmr_del_ref(c, B2B_TMR_POST_APP, &c->post_app_node);
+    b2b_tmr_del_ref(c, B2B_TMR_REFER_FALLBACK, &c->refer_fallback_node);
     tbl_unlink(co, c, 0);
     tbl_unlink(co, c, 1);
     concurrent_dec(co); /* REQ-ARCH-015：call 生命周期结束，归还全局并发槽 */
@@ -1775,22 +1975,10 @@ static sip_txn_t *send_invite_b(b2b_call_t *c, int leg_idx,
     /* REQ-DP-SIP-001：sip_invite_domain 全局 host 替换（From/To/RURI/Contact 统一处理） */
     if (c->hdr_rw.sip_invite_domain[0]) {
         const char *dom = c->hdr_rw.sip_invite_domain;
-        #define APPLY_DOMAIN(field) do { \
-            char *_s = (field); \
-            char *_at = strchr(_s, '@'); \
-            char *_end = _at ? strpbrk(_at, ">;:? \t") : NULL; \
-            if (_at && _end && _end > _at) { \
-                char _tail[128] = {0}; \
-                strncpy(_tail, _end, sizeof(_tail) - 1); \
-                *_end = '\0'; \
-                snprintf(_at + 1, sizeof(*_s) - (size_t)(_at - _s + 1), "%s%s", dom, _tail); \
-            } \
-        } while(0)
-        APPLY_DOMAIN(b->from);
-        APPLY_DOMAIN(b->to);
-        APPLY_DOMAIN(b->ruri);
-        APPLY_DOMAIN(contact);
-        #undef APPLY_DOMAIN
+        replace_uri_domain(b->from, sizeof(b->from), dom);
+        replace_uri_domain(b->to, sizeof(b->to), dom);
+        replace_uri_domain(b->ruri, sizeof(b->ruri), dom);
+        replace_uri_domain(contact, sizeof(contact), dom);
     }
     long cseq;
     if (reinv) {
@@ -2075,27 +2263,10 @@ static sip_txn_t *send_invite_b(b2b_call_t *c, int leg_idx,
         llog(LOG_WARN, "b2b", "build B INVITE failed");
         return NULL;
     }
-    /* 诊断：完整 SIP 报文 dump（407 challenge 重发 / 初始 INVITE 各打一次）
-     * 用于定位"头重复 + SDP 截断"等构建层损坏问题。 */
-    {
-        /* 前 512B 头区 + SDP 起始，足够看到头重复和 m= 行状态 */
-        size_t dump_len = (size_t)n < 4096 ? (size_t)n : 4096;
-        llog(LOG_INFO, "b2b", "★send_invite_b built %dB reinv=%d cseq=%ld "
-             "branch=%s extra_len=%zu bodylen=%zu body_head=%.64s",
-             n, reinv, cseq, branch,
-             extra ? strlen(extra) : 0,
-             bodylen, body && bodylen ? body : "(null)");
-        llog(LOG_INFO, "b2b", "★send_invite_b MSG_DUMP_BEGIN total=%zu show=%zu",
-             (size_t)n, dump_len);
-        /* 分段打（每 256B 一行），避免单行过长被日志系统截断 */
-        for (size_t off = 0; off < dump_len; off += 256) {
-            size_t chunk = dump_len - off;
-            if (chunk > 256) chunk = 256;
-            llog(LOG_INFO, "b2b", "★MSG[%zu..%zu]: %.*s",
-                 off, off + chunk, (int)chunk, out + off);
-        }
-        llog(LOG_INFO, "b2b", "★send_invite_b MSG_DUMP_END");
-    }
+    /* 不再按 INFO 明文 dump 完整 INVITE（含 Authorization/Proxy-Authorization 凭证与 SDP）；
+     * 仅保留不含凭证的摘要 DEBUG 日志，避免热路径刷盘与凭证外泄。 */
+    llog(LOG_DEBUG, "b2b", "send_invite_b built %dB reinv=%d cseq=%ld branch=%s bodylen=%zu",
+         n, reinv, cseq, branch, bodylen);
     snprintf(b->last_branch, sizeof(b->last_branch), "%s", branch);
     /* 设本地发送端口 = adv_port（与 Via/Contact 宣告一致）
      * —— WS 入向场景 g_rx_local_port 为 0，必须显式设 */
@@ -2114,6 +2285,8 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                    void *ud);
 static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                    void *ud);
+static void cli_tu_body(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
+                        void *ud);
 static void finish_with_a_response(b2b_call_t *c, int status,
                                    const char *body, size_t bodylen);
 static void send_cancel_req(b2b_call_t *c, int leg);
@@ -2185,16 +2358,16 @@ static void sess_timer_arm_leg(b2b_core_t *co, b2b_call_t *c, int li,
     n.refresher  = i_refresh ? peer_refresher : SIP_REF_NONE;
     sess_timer_arm(&lg->st, &n, nm);
 
-    tw_del(co->cfg.tw, &lg->refresh_node);
+    tw_cb_fn rcb = (li == 0) ? sess_timer_refresh_cb0 : sess_timer_refresh_cb1;
+    tw_cb_fn ecb = (li == 0) ? sess_timer_expire_cb0 : sess_timer_expire_cb1;
+    b2b_tmr_del_ref(c, B2B_TMR_SE_REF0 + li, &lg->refresh_node);
     if (i_refresh) {
-        tw_add(co->cfg.tw, &lg->refresh_node,
-               nm + (uint64_t)interval_s * 500u + 200u,
-               sess_timer_refresh_cb, c);
+        b2b_tmr_add_ref(c, B2B_TMR_SE_REF0 + li, &lg->refresh_node,
+                        nm + (uint64_t)interval_s * 500u + 200u, rcb, c);
     }
-    tw_del(co->cfg.tw, &lg->expire_node);
-    tw_add(co->cfg.tw, &lg->expire_node,
-           nm + (uint64_t)interval_s * 1000u + SESS_TIMER_GRACE_MS,
-           sess_timer_expire_cb, c);
+    b2b_tmr_add_ref(c, B2B_TMR_SE_EXP0 + li, &lg->expire_node,
+                    nm + (uint64_t)interval_s * 1000u + SESS_TIMER_GRACE_MS,
+                    ecb, c);
 
     llog(LOG_NOTICE, "b2b",
          "Session Timer armed leg=%d interval=%ds refresher=%s(my=%s)",
@@ -2214,16 +2387,16 @@ static void sess_timer_on_refresh_received(b2b_core_t *co, b2b_call_t *c, int li
 
     uint64_t nm = now_ms();
     sess_timer_reset(&lg->st, nm);
-    tw_del(co->cfg.tw, &lg->expire_node);
-    tw_add(co->cfg.tw, &lg->expire_node,
-           nm + (uint64_t)lg->st.interval_s * 1000u + SESS_TIMER_GRACE_MS,
-           sess_timer_expire_cb, c);
+    tw_cb_fn ecb = (li == 0) ? sess_timer_expire_cb0 : sess_timer_expire_cb1;
+    tw_cb_fn rcb = (li == 0) ? sess_timer_refresh_cb0 : sess_timer_refresh_cb1;
+    b2b_tmr_add_ref(c, B2B_TMR_SE_EXP0 + li, &lg->expire_node,
+                    nm + (uint64_t)lg->st.interval_s * 1000u + SESS_TIMER_GRACE_MS,
+                    ecb, c);
     /* 本侧刷新者：重排下一次刷新；已有刷新在途则不排，等 2xx/失败处理。 */
     if (lg->st.refresher != SIP_REF_NONE && !lg->refresh_pending) {
-        tw_del(co->cfg.tw, &lg->refresh_node);
-        tw_add(co->cfg.tw, &lg->refresh_node,
-               nm + (uint64_t)lg->st.interval_s * 500u + 200u,
-               sess_timer_refresh_cb, c);
+        b2b_tmr_add_ref(c, B2B_TMR_SE_REF0 + li, &lg->refresh_node,
+                        nm + (uint64_t)lg->st.interval_s * 500u + 200u,
+                        rcb, c);
     }
 }
 
@@ -2290,12 +2463,22 @@ static void respond_a(b2b_call_t *c, int status, const char *body,
         if (sst == TXN_IST_PROCEEDING || sst == TXN_IST_COMPLETED)
             t = a->srv_txn;
     }
-    if (!t)
-        t = a->inv_txn;
-    llog(LOG_INFO, "b2b", "respond_a: st=%d bodylen=%zu a.srv_txn=%p a.inv_txn=%p → t=%p reinv=%d a_final=%d",
-         status, bodylen, a->srv_txn, a->inv_txn, t, c->leg[1].reinv, c->a_final);
-    if (!t)
+    /* ★ 回落仅限入向 server 事务 IST：入向初始 INVITE 存在 inv_txn（TXN_IST）；
+     * bridge 模式/外呼 A 腿的 inv_txn 是出向 ICT，txn_send_response 会把非 IST
+     * 当 NIST 处理，向 ICT 写响应会破坏其状态机。无合法 IST 时直接跳过。 */
+    if (!t && a->inv_txn && txn_kind(a->inv_txn) == TXN_IST) {
+        txn_state_t ist = txn_state(a->inv_txn);
+        if (ist == TXN_IST_PROCEEDING || ist == TXN_IST_COMPLETED)
+            t = a->inv_txn;
+    }
+    if (!t) {
+        llog(LOG_DEBUG, "b2b",
+             "respond_a skip: 无合法 IST（srv_txn=%p inv_txn=%p）st=%d cid=%s",
+             (void *)a->srv_txn, (void *)a->inv_txn, status, a->callid);
         return;
+    }
+    llog(LOG_DEBUG, "b2b", "respond_a: st=%d bodylen=%zu a.srv_txn=%p a.inv_txn=%p → t=%p reinv=%d a_final=%d",
+         status, bodylen, (void *)a->srv_txn, (void *)a->inv_txn, (void *)t, c->leg[1].reinv, c->a_final);
     txn_ref(t); /* ★ 防竞态：respond_a 可能被 Timer 回调触发，call_destroy 可并发释放 txn */
     /* REQ-NAT-001：respond_a 里构造的 Contact 也走 external_sip_ip
      * REQ-NAT-002：优先 per-call profile，fallback cfg
@@ -2438,7 +2621,7 @@ static void respond_a(b2b_call_t *c, int status, const char *body,
     snprintf(contact, sizeof(contact), "<sip:%s:%d>",
              adv_host, dlg_port);
     /* 初始 INVITE：to_tag 为本侧 tag；re-INVITE：已带 tag 传 NULL 不追加 */
-    const char *tag = a->srv_txn ? NULL : a->loc_tag;
+    const char *tag = (t == a->srv_txn) ? NULL : a->loc_tag;
     char out[SIP_MAX_MSG];
     int n = sip_build_response(out, sizeof(out), &req, status, NULL,
                                tag, contact, extra[0] ? extra : NULL,
@@ -3115,14 +3298,14 @@ static void b2b_queue_requeue(b2b_call_t *c, int cause)
 static void rel1xx_cb(uint64_t now_ms, void *arg)
 {
     b2b_call_t *c = arg;
-    if (!c)
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_REL1XX))
         return;
-    b2b_core_t *co = c->core;
     call_lock(c);
     if (c->dead || !c->rel1xx_active || c->a_final >= 200 ||
         c->leg[0].local_rseq == 0 || c->leg[0].srv_txn) {
         c->rel1xx_active = 0;
         call_unlock(c);
+        call_put(c);
         return;
     }
     /* 用同一 status + 同一 SDP 重发：respond_a 注入的 RSeq 不变，
@@ -3133,10 +3316,11 @@ static void rel1xx_cb(uint64_t now_ms, void *arg)
               c->rel1xx_has_body ? c->early_answer_len : 0);
     c->rel1xx_ms = (c->rel1xx_ms >= B2B_REL1XX_T2_MS / 2)
                        ? B2B_REL1XX_T2_MS : c->rel1xx_ms * 2;
-    if (tw_add(co->cfg.tw, &c->rel1xx_node, now_ms + c->rel1xx_ms,
-               rel1xx_cb, c) != NSBC_OK)
+    if (b2b_tmr_add_ref(c, B2B_TMR_REL1XX, &c->rel1xx_node,
+                        now_ms + c->rel1xx_ms, rel1xx_cb, c) != NSBC_OK)
         c->rel1xx_active = 0;
     call_unlock(c);
+    call_put(c);
 }
 
 static void arm_rel1xx_timer(b2b_call_t *c, int status, int has_body)
@@ -3148,16 +3332,14 @@ static void arm_rel1xx_timer(b2b_call_t *c, int status, int has_body)
     c->rel1xx_has_body = has_body ? 1 : 0;
     c->rel1xx_ms = B2B_REL1XX_T1_MS;
     c->rel1xx_active = 1;
-    tw_del(co->cfg.tw, &c->rel1xx_node);
-    if (tw_add(co->cfg.tw, &c->rel1xx_node, now_ms() + c->rel1xx_ms,
-               rel1xx_cb, c) != NSBC_OK)
+    if (b2b_tmr_add_ref(c, B2B_TMR_REL1XX, &c->rel1xx_node,
+                        now_ms() + c->rel1xx_ms, rel1xx_cb, c) != NSBC_OK)
         c->rel1xx_active = 0;
 }
 
 static void disarm_rel1xx_timer(b2b_call_t *c)
 {
-    if (c->core && c->core->cfg.tw)
-        tw_del(c->core->cfg.tw, &c->rel1xx_node);
+    b2b_tmr_del_ref(c, B2B_TMR_REL1XX, &c->rel1xx_node);
     c->rel1xx_active = 0;
 }
 
@@ -3165,19 +3347,34 @@ static void noanswer_cb(uint64_t now_ms, void *arg)
 {
     (void)now_ms;
     b2b_call_t *c = arg;
-    if (!c)
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_NOANSWER))
         return;
     b2b_core_t *co = c->core;
     call_lock(c);
     if (c->dead || c->a_final) {
         call_unlock(c);
-        return;
+        goto out_put;
+    }
+    /* bridge 等 A 腿为出向 UAC（inv_txn 为 ICT）且已接通的场景：
+     * B 腿振铃超时不能向 ICT 回 SIP 响应，而是 CANCEL B 腿 + BYE 已接通的 A 腿，
+     * 由 BYE 终态/超时回调销毁呼叫（BYE 未建立 out_txn 时此处兜底销毁）。 */
+    if (c->leg[0].state == LEG_CONFIRMED && c->leg[0].inv_txn &&
+        txn_kind(c->leg[0].inv_txn) == TXN_ICT &&
+        (c->leg[1].state == LEG_CALLING || c->leg[1].state == LEG_EARLY)) {
+        send_cancel_req(c, 1);
+        send_bye_leg(c, 0);
+        add_atomic(&co->failed, 1);
+        int bye_inflight = (c->leg[0].out_txn != NULL);
+        call_unlock(c);
+        if (!bye_inflight)
+            call_destroy(c);
+        goto out_put;
     }
     /* 仅在仍处于 EARLY 时才算超时；CONFIRMED/TERMINATING 是竞态（极罕见） */
     if (c->leg[0].state == LEG_CONFIRMED ||
         c->leg[1].state == LEG_CONFIRMED) {
         call_unlock(c);
-        return;
+        goto out_put;
     }
     llog(LOG_INFO, "b2b", "ring_noanswer: call timed out, send 480 + CANCEL B-leg");
     /* 3.3：队列等待中的呼叫不结束——CANCEL 当前成员后重新排队等下一个空闲座席 */
@@ -3188,7 +3385,7 @@ static void noanswer_cb(uint64_t now_ms, void *arg)
             leg_txn_store(&c->cancel_wait_inv, c->leg[1].inv_txn);
         b2b_queue_requeue(c, 480);
         call_unlock(c);
-        return;
+        goto out_put;
     }
     /* ★ 同时终止两腿：
      *   A 腿（leg[0]，主叫/WebRTC）：我们是 server → respond_a(480)
@@ -3209,10 +3406,12 @@ static void noanswer_cb(uint64_t now_ms, void *arg)
     add_atomic(&co->failed, 1);
     if (c->cancel_wait_inv) {
         call_unlock(c);
-        return;
+        goto out_put;
     }
     call_unlock(c);
     call_destroy(c);
+out_put:
+    call_put(c);
 }
 
 /* REQ-SIP-DIV-001 P0：从 302/380 响应的 Contact 头提取新目的地 URI。
@@ -3315,14 +3514,11 @@ static int arm_noanswer_timer(b2b_call_t *c)
     }
     if (ms == 0)
         return NSBC_OK;
-    tw_del(co->cfg.tw, &c->noanswer_node); /* 续约先摘再挂（幂等） */
-    /* P2-19：tw_add 失败（时间/跨度非法或节点仍挂轮）时不能再静默忽略，
-     * 否则呼叫无 ring 超时保护会永久挂起。WARN 后由调用方走既有
-     * 终止/清理路径（已持 call_lock 的调用方解锁后 b2b_terminate；
-     * 其余沿用呼叫建立失败的 call_destroy）。 */
-    if (tw_add(co->cfg.tw, &c->noanswer_node,
-               now_ms() + ms,
-               noanswer_cb, c) != NSBC_OK) {
+    /* P2-19：定时器挂轮失败时不能再静默忽略，否则呼叫无 ring 超时保护会永久挂起。
+     * b2b_tmr_add_ref 内部已先摘除旧节点再挂新节点并配平引用；
+     * 失败 WARN 后由调用方走既有终止/清理路径。 */
+    if (b2b_tmr_add_ref(c, B2B_TMR_NOANSWER, &c->noanswer_node,
+                        now_ms() + ms, noanswer_cb, c) != NSBC_OK) {
         llog(LOG_WARN, "b2b",
              "noanswer timer arm FAILED callid=%s ms=%u — caller aborts",
              c->leg[0].callid, ms);
@@ -3333,10 +3529,7 @@ static int arm_noanswer_timer(b2b_call_t *c)
 
 static void disarm_noanswer_timer(b2b_call_t *c)
 {
-    b2b_core_t *co = c->core;
-    if (!co->cfg.tw)
-        return;
-    tw_del(co->cfg.tw, &c->noanswer_node);
+    b2b_tmr_del_ref(c, B2B_TMR_NOANSWER, &c->noanswer_node);
 }
 
 /* REQ-ORIGINATE-005：originate 呼出通话时长上限 — arm/disarm/expire 三函数。
@@ -3349,41 +3542,43 @@ static void arm_call_limit_timer(b2b_call_t *c)
         return;
     if (!c->originate_created)
         return; /* 仅 originate 创建的 call 走此路径 */
-    if (c->dead || c->a_final)
+    /* c->a_final==200 是已接通正常态，必须允许 arm（否则接通后计时不生效） */
+    if (c->dead || (c->a_final && (c->a_final < 200 || c->a_final >= 300)))
         return;
     uint32_t ms = co->cfg.originate_caller_timeout_ms;
     if (ms == 0)
         return;
-    tw_del(co->cfg.tw, &c->call_limit_node);
-    tw_add(co->cfg.tw, &c->call_limit_node,
-           now_ms() + ms,
-           call_limit_expire_cb, c);
+    b2b_tmr_add_ref(c, B2B_TMR_CALL_LIMIT, &c->call_limit_node,
+                    now_ms() + ms, call_limit_expire_cb, c);
     llog(LOG_NOTICE, "b2b", "call_limit armed callid=%s timeout_ms=%u",
          c->leg[0].callid, ms);
 }
 
 static void disarm_call_limit_timer(b2b_call_t *c)
 {
-    b2b_core_t *co = c->core;
-    if (!co->cfg.tw)
-        return;
-    tw_del(co->cfg.tw, &c->call_limit_node);
+    b2b_tmr_del_ref(c, B2B_TMR_CALL_LIMIT, &c->call_limit_node);
 }
 
 static void call_limit_expire_cb(uint64_t cb_now, void *arg)
 {
     b2b_call_t *c = (b2b_call_t *)arg;
     (void)cb_now;
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_CALL_LIMIT))
+        return;
     call_lock(c);
-    if (c->dead) { call_unlock(c); return; }
-    if (!c->leg[0].st.active && !c->leg[1].st.active) { call_unlock(c); return; }
+    if (c->dead) {
+        call_unlock(c);
+        call_put(c);
+        return;
+    }
+    /* 不能依赖 st.active：未协商 Session-Expires 时 st.active 恒为 0，导致永不挂断 */
     uint64_t dur_ms = c->answer_ms ? (now_ms() - c->answer_ms) : 0;
     llog(LOG_WARN, "b2b",
          "call_limit EXPIRED callid=%s dur_ms=%llu → terminate cause=486",
          c->leg[0].callid, (unsigned long long)dur_ms);
-    disarm_call_limit_timer(c);
     call_unlock(c);
     b2b_terminate(c, 486);
+    call_put(c);
 }
 
 /* ====================================================================
@@ -3425,15 +3620,13 @@ static void arm_sched_hangup_timer(b2b_call_t *c)
     b2b_core_t *co = c->core;
     if (!co->cfg.tw)
         return;
-    if (c->dead || c->a_final)
+    if (c->dead || (c->a_final && (c->a_final < 200 || c->a_final >= 300)))
         return;
     uint32_t ms = decide_sched_hangup_ms(c);
     if (ms == 0)
         return;
-    tw_del(co->cfg.tw, &c->sched_hangup_node);
-    tw_add(co->cfg.tw, &c->sched_hangup_node,
-           now_ms() + ms,
-           sched_hangup_expire_cb, c);
+    b2b_tmr_add_ref(c, B2B_TMR_SCHED_HANGUP, &c->sched_hangup_node,
+                    now_ms() + ms, sched_hangup_expire_cb, c);
     llog(LOG_NOTICE, "b2b",
          "sched_hangup armed callid=%s timeout_ms=%u (override=%d originate=%d)",
          c->leg[0].callid, ms, c->sched_hangup_ms_override, c->originate_created);
@@ -3441,27 +3634,29 @@ static void arm_sched_hangup_timer(b2b_call_t *c)
 
 static void disarm_sched_hangup_timer(b2b_call_t *c)
 {
-    b2b_core_t *co = c->core;
-    if (!co->cfg.tw)
-        return;
-    tw_del(co->cfg.tw, &c->sched_hangup_node);
+    b2b_tmr_del_ref(c, B2B_TMR_SCHED_HANGUP, &c->sched_hangup_node);
 }
 
 static void sched_hangup_expire_cb(uint64_t cb_now, void *arg)
 {
     b2b_call_t *c = (b2b_call_t *)arg;
-    b2b_core_t *co = c->core;
-    (void)cb_now; (void)co;
+    (void)cb_now;
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_SCHED_HANGUP))
+        return;
     call_lock(c);
-    if (c->dead) { call_unlock(c); return; }
-    if (!c->leg[0].st.active && !c->leg[1].st.active) { call_unlock(c); return; }
+    if (c->dead) {
+        call_unlock(c);
+        call_put(c);
+        return;
+    }
+    /* 不依赖 st.active：应用层硬上限不依赖是否协商 Session-Expires */
     uint64_t dur_ms = c->answer_ms ? (now_ms() - c->answer_ms) : 0;
     llog(LOG_WARN, "b2b",
          "sched_hangup EXPIRED callid=%s dur_ms=%llu override=%d → terminate cause=486",
          c->leg[0].callid, (unsigned long long)dur_ms, c->sched_hangup_ms_override);
-    disarm_sched_hangup_timer(c);
     call_unlock(c);
     b2b_terminate(c, 486);
+    call_put(c);
 }
 
 /* ==================================================================== */
@@ -3646,9 +3841,13 @@ static void refer_fallback_expire_cb(uint64_t cb_now, void *arg)
 {
     b2b_call_t *c = (b2b_call_t *)arg;
     (void)cb_now;
-    if (!c || c->magic != B2B_CALL_MAGIC) return;
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_REFER_FALLBACK))
+        return;
     b2b_core_t *co = c->core;
-    if (!co) return;
+    if (!co) {
+        call_put(c);
+        return;
+    }
 
     char dest[sizeof(c->ivr_xfer_dest)];
     char cid[DLG_CALLID_MAX];
@@ -3657,6 +3856,7 @@ static void refer_fallback_expire_cb(uint64_t cb_now, void *arg)
     if (c->dead || !c->ivr_xfer_dest[0] ||
         c->leg[0].state != LEG_CONFIRMED || c->leg[1].state != LEG_IDLE) {
         call_unlock(c);
+        call_put(c);
         return;
     }
     snprintf(dest, sizeof(dest), "%s", c->ivr_xfer_dest);
@@ -3667,15 +3867,15 @@ static void refer_fallback_expire_cb(uint64_t cb_now, void *arg)
          "REFER 看门狗超时（话机未完成转接）→ 服务端转接 dest=%s cid=%s",
          dest, cid);
     (void)b2b_transfer_attach_bid(co, cid, dest, 1);
+    call_put(c);
 }
 
 void b2b_refer_fallback_arm(b2b_call_t *c, int delay_ms)
 {
     if (!c || !c->core || !c->core->cfg.tw) return;
-    tw_del(c->core->cfg.tw, &c->refer_fallback_node);
     uint64_t dl = now_ms() + (uint64_t)(delay_ms > 0 ? delay_ms : 1);
-    if (tw_add(c->core->cfg.tw, &c->refer_fallback_node, dl,
-               refer_fallback_expire_cb, c) == NSBC_OK) {
+    if (b2b_tmr_add_ref(c, B2B_TMR_REFER_FALLBACK, &c->refer_fallback_node, dl,
+                        refer_fallback_expire_cb, c) == NSBC_OK) {
         c->refer_fallback_armed = 1;
         llog(LOG_INFO, "b2b", "REFER 看门狗 armed %dms cid=%s",
              delay_ms, c->leg[0].callid);
@@ -3685,7 +3885,7 @@ void b2b_refer_fallback_arm(b2b_call_t *c, int delay_ms)
 void b2b_refer_fallback_cancel(b2b_call_t *c)
 {
     if (!c || !c->core || !c->core->cfg.tw) return;
-    tw_del(c->core->cfg.tw, &c->refer_fallback_node);
+    b2b_tmr_del_ref(c, B2B_TMR_REFER_FALLBACK, &c->refer_fallback_node);
     c->refer_fallback_armed = 0;
 }
 
@@ -3694,6 +3894,21 @@ void b2b_refer_fallback_cancel(b2b_call_t *c)
 /* ------------------------------------------------------------------ */
 static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                    void *ud)
+{
+    b2b_call_t *c0 = (b2b_call_t *)ud;
+    if (!c0 || c0->magic != B2B_CALL_MAGIC)
+        return;
+    call_ref(c0);
+    if (c0->magic != B2B_CALL_MAGIC) {
+        call_put(c0);
+        return;
+    }
+    cli_tu_body(t, m, ev, ud);
+    call_put(c0);
+}
+
+static void cli_tu_body(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
+                        void *ud)
 {
     /* P1-13：事务静默回收前清理 leg 里的裸指针（对象此时仍存活）。
      * ud 可能已被 detach_txn 置 NULL，或用魔数确认呼叫未被回收。 */
@@ -3940,10 +4155,11 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                 send_ack_leg(c, li, NULL);   /* re-INVITE 2xx 必须 ACK */
                 sess_timer_refresh_acked(&lg->st, nm);
                 if (lg->st.active && co->cfg.tw) {
-                    tw_del(co->cfg.tw, &lg->refresh_node);
-                    tw_add(co->cfg.tw, &lg->refresh_node,
-                           nm + (uint64_t)lg->st.interval_s * 500u + 200u,
-                           sess_timer_refresh_cb, c);
+                    tw_cb_fn rcb = (li == 0) ? sess_timer_refresh_cb0
+                                             : sess_timer_refresh_cb1;
+                    b2b_tmr_add_ref(c, B2B_TMR_SE_REF0 + li, &lg->refresh_node,
+                                    nm + (uint64_t)lg->st.interval_s * 500u + 200u,
+                                    rcb, c);
                     tw_mod(co->cfg.tw, &lg->expire_node,
                            nm + (uint64_t)lg->st.interval_s * 1000u + SESS_TIMER_GRACE_MS);
                 }
@@ -4452,10 +4668,9 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                  * 原实现在 SIP 收包线程忙等 answer，最长 60s 冻死收包 →
                  * INVITE Timer B(32s) 超时（originate &echo 永远"连接中"）。 */
                 if (c->post_app != B2B_APP_NONE && !reinv && co->cfg.tw) {
-                    tw_del(co->cfg.tw, &c->post_app_node);
-                    if (tw_add(co->cfg.tw, &c->post_app_node,
-                               now_ms() + 20, b2b__originate_post_app_cb,
-                               c) != NSBC_OK)
+                    if (b2b_tmr_add_ref(c, B2B_TMR_POST_APP, &c->post_app_node,
+                                        now_ms() + 20, b2b_post_app_timer_cb,
+                                        c) != NSBC_OK)
                         llog(LOG_WARN, "b2b",
                              "post_app timer arm FAILED callid=%s",
                              c->leg[1].callid);
@@ -4474,58 +4689,8 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                  * v3 payload：在 v2 call 状态机基础上，追加 profile 查找名 + relay 端口
                  * + peer 地址 + codec 协商 — rebuild 时能完整重建对话 + 媒体 anchor */
                 {
-                    typedef struct {
-                        uint8_t  action;      /* 0=CONFIRMED, 1=END */
-                        uint8_t  media_done;
-                        uint8_t  hangup_by;
-                        uint8_t  hold_legs;
-                        char callid_a[80];
-                        char callid_b[80];
-                        char loc_tag_a[32];
-                        char rem_tag_a[32];
-                        char loc_tag_b[32];
-                        char rem_tag_b[32];
-                        char aor[256];
-                        char prof_name[128];  /* ★ v3: profile module 按名查用 */
-                        char orig_to[128];
-                        char clip[48];
-                        char dst_number[48];
-                        uint32_t cseq_a;
-                        uint32_t cseq_b;
-                        uint64_t start_ms;
-                        uint8_t  leg0_state;
-                        uint8_t  leg1_state;
-                        uint8_t  a_final;
-                        /* ★ v3: media anchor — relay 端口 + 对端地址 + codec 协商 */
-                        uint16_t a_rtp, a_rtcp;   /* relay 朝 A 侧 */
-                        uint16_t b_rtp, b_rtcp;   /* relay 朝 B 侧 */
-                        uint8_t  relay_latched_a; /* peer A 是否已 latch */
-                        uint8_t  relay_latched_b; /* peer B 是否已 latch */
-                        uint8_t  relay_mode;      /* mb_mode_t: RELAY/BYPASS/SRTP */
-                        char peer_a_ip[INET6_ADDRSTRLEN];
-                        char peer_b_ip[INET6_ADDRSTRLEN];
-                        uint16_t peer_a_port;
-                        uint16_t peer_b_port;
-                        uint8_t  codec_pt_a;      /* payload type (PCMU=0, G722=9...) */
-                        uint8_t  codec_pt_b;
-                        uint16_t codec_cr_a;      /* clock rate (8000=PCMU, 16000=G722) */
-                        uint16_t codec_cr_b;
-                        uint32_t ssrc_a;
-                        uint32_t ssrc_b;
-                        /* ★ v5: 入向 SSRC — 让 rebuild 时能预填 relay smap */
-                        uint32_t ssrc_in_a;
-                        uint32_t ssrc_in_b;
-                        /* ★ v6: SRTP material — failover rebuild 恢复 SRTP session */
-                        uint8_t  srtp_cipher_a;
-                        uint8_t  srtp_keylen_a;
-                        uint8_t  srtp_out_a[SRTP_KEY_MAX];
-                        uint8_t  srtp_in_a[SRTP_KEY_MAX];
-                        uint8_t  srtp_cipher_b;
-                        uint8_t  srtp_keylen_b;
-                        uint8_t  srtp_out_b[SRTP_KEY_MAX];
-                        uint8_t  srtp_in_b[SRTP_KEY_MAX];
-                    } repl_dialog_v3_t;
-                    repl_dialog_v3_t dlg; memset(&dlg, 0, sizeof(dlg));
+                    /* 与 HA 重建侧共用同一结构体定义，杜绝本地 struct 与接收端字段长度漂移 */
+                    b2b_repl_dlg_confirm_t dlg; memset(&dlg, 0, sizeof(dlg));
                     dlg.action = 0;
                     dlg.media_done = (uint8_t)c->media_done;
                     dlg.hold_legs = c->hold_legs;
@@ -4641,6 +4806,10 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                         }
                     }
 
+                    /* 单调时钟不跨机比较：改传本机已流逝毫秒，重建端用本机 now-elapsed 换算 */
+                    uint64_t pub_now = now_ms();
+                    dlg.elapsed_ms = (c->start_ms && pub_now >= c->start_ms)
+                                   ? (pub_now - c->start_ms) : 0;
                     int64_t rc = ha_repl_publish(REPL_DIALOG, 4, &dlg, sizeof(dlg));
                     if (rc < 0 && rc != NSBC_NOSPC)
                         llog(LOG_WARN, "b2b",
@@ -5279,12 +5448,9 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                     }
 
                     /* ★ P0-2 FIX: B 发起 re-INVITE → A 回 200 OK → 必须 ACK A。
-                     * RFC 3261 §13.2.2.4 要求 UAC 对每个 2xx 回 ACK。
-                     * 这里的 CSeq 必须来自当前 re-INVITE 事务 t（= leg[0].out_txn），
-                     * 而 send_ack_leg 默认的 inv_txn 槽里存的是最初始 INVITE，
-                     * 会把 re-INVITE 的 CSeq 搞错导致 ACK 被 A 腿忽略 →
-                     * A 侧 Timer H 重传 200 OK 至 32s 后判会话失效发 BYE。 */
-                    send_ack_leg(c, 0, t);
+                     * 仅 INVITE 的 2xx 回 ACK（RFC 3311：UPDATE 等 NIST 请求禁止回 ACK）。 */
+                    if (txn_method(t) == SIP_M_INVITE)
+                        send_ack_leg(c, 0, t);
 
                     /* ★ re-INVITE 200 OK: 存 answer 到 leg[0]（A 腿=应答腿）
                      * 初始 INVITE 时 answer 也存 leg[1].answer，bridge_confirm
@@ -5303,7 +5469,9 @@ static void cli_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
                         c->media_done = 0;
                     }
                 } else {
-                    send_ack_non2xx(c, 0, t);
+                    /* 仅 INVITE 非 2xx 需 ACK 终止 IST；UPDATE/MESSAGE/INFO 走 NIST 不回 ACK */
+                    if (txn_method(t) == SIP_M_INVITE)
+                        send_ack_non2xx(c, 0, t);
                     respond_txn(co, c->leg[1].srv_txn, st, NULL, NULL,
                                 NULL, 0);
                 }
@@ -5568,8 +5736,8 @@ static void finish_with_a_response(b2b_call_t *c, int status,
                                    const char *body, size_t bodylen)
 {
     b2b_leg_t *a = &c->leg[0];
-    if (a->callid[0] && c->a_final == 200 && !c->dead) {
-        /* A 腿已 200 确认（IVR 服务端转接补的 B 腿失败/被拒）：
+    if (a->callid[0] && (c->a_final == 200 || a->state == LEG_CONFIRMED) && !c->dead) {
+        /* A 腿已接通（含 bridge leg0 已确认、a_final 未置 200）：
          * 无法再回 4xx，只能 BYE 收尾，否则主叫停在静音里挂不断。 */
         llog(LOG_WARN, "b2b", "B leg failed (%d) after A answered → BYE A cid=%s",
              status, a->callid);
@@ -5578,7 +5746,9 @@ static void finish_with_a_response(b2b_call_t *c, int status,
         respond_a(c, status, body, bodylen);
         c->a_final = status;
     }
-    a->state = LEG_TERMINATED;
+    /* send_bye_leg 已把 A 置 LEG_TERMINATING 以驱动 BYE 终态收尾，不覆盖 */
+    if (a->state != LEG_TERMINATING)
+        a->state = LEG_TERMINATED;
     /* ★ B 腿还在 CALLING/EARLY → 先发 CANCEL，再设 TERMINATED
      * send_cancel_req 内部 guard：只对 CALLING/EARLY 发，CONFIRMED/已结束则跳过 */
     send_cancel_req(c, 1);
@@ -6380,7 +6550,7 @@ static void b2b_emit_cdr(b2b_call_t *c, cdr_phase_t phase)
 
     /* 通道 B：异步 Ring — 构造完整 CDR JSON（含计费字段）并推 */
     {
-        char cdr_json[768];
+        char cdr_json[1536];
         int cn = snprintf(cdr_json, sizeof(cdr_json),
             "{\"call_id\":\"%s\",\"from\":\"%s\",\"to\":\"%s\",\"phase\":%d,"
             "\"start_ms\":%llu,\"answer_ms\":%llu,\"billsec\":%u,"
@@ -6516,6 +6686,23 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
 {
     b2b_core_t *co = c->core;
     b2b_leg_t *a = &c->leg[0];
+    b2b_leg_t *b = &c->leg[1];
+
+    /* 并发防重与销毁保护：锁内检查 dead 与 B 腿状态并原子占位 b->state。
+     * 排队重派/转接挂接并发进入时只允许一个继续建 B 腿；呼叫已销毁时不再建链。 */
+    call_lock(c);
+    int start_dead = c->dead;
+    leg_state_t b_st0 = b->state;
+    if (start_dead || b_st0 != LEG_IDLE) {
+        call_unlock(c);
+        llog(LOG_INFO, "b2b", "b2b_start_b_leg skip: dead=%d b_state=%d",
+             start_dead, (int)b_st0);
+        if (!start_dead && t)
+            respond_txn(co, t, 486, NULL, NULL, NULL, 0);
+        return;
+    }
+    b->state = LEG_CALLING;
+    call_unlock(c);
 
     /* REQ-ARCH-015 per-key 并发硬限制：b_key 由 resolve_cb（signaling.c）预填
      * EXT 层 → AoR，OUT 层 → trunk_name；空 b_key 不限制。
@@ -6533,8 +6720,6 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
     if (c->b_key[0]) c->key_held = 1; /* AoR/trunk key 已占槽，call_destroy 时释放 */
 
     /* 构造 B 腿 */
-    b2b_leg_t *b = &c->leg[1];
-    b->state = LEG_CALLING;
     /* proto 按 resolve 结果推断（tr_send_cb 同款约定）：WS/WSS 注册的
      * dst 是 AF_UNSPEC（padding 藏 ws_conn*），必须用 WS/WSS proto —
      * 否则 send_ack_leg/tr_send_leg 直调 sip_tr_send 会走 UDP 分支，
@@ -6895,6 +7080,13 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
     } else {
         b->offer_len = 0;
     }
+    call_lock(c);
+    int cdead_pre_inv = c->dead;
+    call_unlock(c);
+    if (cdead_pre_inv) {
+        llog(LOG_INFO, "b2b", "b2b_start_b_leg: 呼叫在发 B INVITE 前已销毁，取消发送");
+        return;
+    }
     leg_txn_store(&b->inv_txn, send_invite_b(c, 1, out_sdp, out_sdp_len, 0, b_extra_ptr));
     char dstbuf[128];
     nsbc_sa_fmt(&b->dst, dstbuf, sizeof(dstbuf));
@@ -6927,6 +7119,19 @@ static void b2b_start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,
 
 /* Phase 5 XL: 去掉 static，暴露为 public（signaling endpoint_registry
  * 分发路径会调它，ctx 构造好所有参数后内部委托） */
+/* 早期校验失败（尚未 tbl_link/建 dialog/入事务槽）：回滚并发与 profile 计数并释放创建引用。
+ * 调用点均已通过 concurrent_try_inc；prof_cnt_held 确保 active_calls 只减一次（A#3）。 */
+static void early_reject_put(b2b_core_t *co, b2b_call_t *c)
+{
+    if (c->prof_cnt_held && c->prof) {
+        __sync_fetch_and_sub(&c->prof->active_calls, 1u);
+        c->prof_cnt_held = 0;
+    }
+    concurrent_dec(co);
+    c->magic = 0;
+    call_put(c);
+}
+
 void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
                               const sip_msg_t *m, sip_tr_proto_t proto,
                               const nsbc_sa_t *src, uint16_t local_port)
@@ -7150,8 +7355,10 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
                      "call profile: NO enabled profile — hard fallback to 'external'");
             }
         }
-        if (c->prof)
+        if (c->prof) {
             __sync_fetch_and_add(&c->prof->active_calls, 1u);
+            c->prof_cnt_held = 1;
+        }
 
         /* === P2-14：呼入 trunk 四层匹配（文档 §4.2.1） ===
          *
@@ -7239,7 +7446,7 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
     if (!cid || !from || !to) {
         llog(LOG_WARN, "b2b", "INVITE rejected 400: missing Call-ID/From/To hdr");
         respond_txn(co, t, 400, NULL, NULL, NULL, 0);
-        call_put(c);   /* P0-3：释放创建引用 */
+        early_reject_put(co, c);   /* 回滚并发计数并释放创建引用 */
         return;
     }
     copy_tok(a->callid, sizeof(a->callid), cid->value);
@@ -7282,7 +7489,7 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
                  (int)(cid->value.len < 127 ? cid->value.len : 127),
                  cid->value.p);
             respond_txn(co, t, 488, NULL, NULL, NULL, 0);
-            call_put(c);   /* P0-3：释放创建引用 */
+            early_reject_put(co, c);   /* 回滚并发计数并释放创建引用 */
             return;
         }
         memcpy(a->offer, m->body.p, m->body.len);
@@ -7326,7 +7533,7 @@ void handle_new_invite(b2b_core_t *co, sip_txn_t *t,
                 if (nin.interval_s < co->cfg.sess_timer_cfg.min_se_s) {
                     char msehdr[64]; snprintf(msehdr, sizeof(msehdr), "Min-SE: %d\r\n", co->cfg.sess_timer_cfg.min_se_s);
                     respond_txn(co, t, 422, NULL, msehdr, NULL, 0);
-                    call_put(c);   /* P0-3：释放创建引用 */
+                    early_reject_put(co, c);   /* 回滚并发计数并释放创建引用 */
                     return;
                 }
                 sess_timer_uas_negotiate(&co->cfg.sess_timer_cfg, &nin, &nout);
@@ -8945,7 +9152,9 @@ void b2b_server_tu(sip_txn_t *t, const sip_msg_t *m, txn_event_t ev,
         if (co->cfg.sess_timer_enabled &&
             sip_hdr_get(m, SIP_H_SESSION_EXPIRES))
             sess_timer_on_refresh_received(co, c, leg);
-        /* 注意：不要改 l->srv_txn —— 那是 INVITE 的 server txn */
+        /* UPDATE 的响应由对端腿 out_txn（NICT）在 cli_tu 中经 l->srv_txn 转回给本腿：
+         * 必须存 UPDATE 入向 NIST（有 guard 与 re-INVITE 互斥），否则对端收不到响应干等超时。 */
+        leg_txn_store(&l->srv_txn, t);
         txn_set_ud(t, c);
         txn_set_tu(t, b2b_server_tu);
 
@@ -9837,24 +10046,27 @@ void b2b_on_rx(void *ud, sip_tr_proto_t proto, const nsbc_sa_t *src,
             && prof->ip_whitelist[0] != '\0') {
             if (!sip_ip_in_cidr_list(prof->ip_whitelist, ip)) {
                 verdict = SIP_IP_REJECT;
-                llog(LOG_NOTICE, "b2b",
-                     "profile ACL reject %.*s from %s — IP not in whitelist of '%s' (silent, no response)",
-                     (int)m.method_str.len, m.method_str.p, ip, prof->name);
+                if (acl_log_allow())
+                    llog(LOG_NOTICE, "b2b",
+                         "profile ACL reject %.*s from %s — IP not in whitelist of '%s' (silent, no response, rate-limited)",
+                         (int)m.method_str.len, m.method_str.p, ip, prof->name);
                 return;
             }
         }
 
         if (verdict == SIP_IP_DROP) {
-            llog(LOG_INFO, "b2b",
-                 "profile ACL drop %.*s from %s (blacklist hit, silent)",
-                 (int)m.method_str.len, m.method_str.p, ip);
+            if (acl_log_allow())
+                llog(LOG_INFO, "b2b",
+                     "profile ACL drop %.*s from %s (blacklist hit, silent, rate-limited)",
+                     (int)m.method_str.len, m.method_str.p, ip);
             return;
         }
         if (verdict == SIP_IP_REJECT) {
             /* 兜底：Phase 1 无归属 profile 时全域 REJECT */
-            llog(LOG_NOTICE, "b2b",
-                 "profile ACL reject %.*s from %s (no profile whitelist hit, silent)",
-                 (int)m.method_str.len, m.method_str.p, ip);
+            if (acl_log_allow())
+                llog(LOG_NOTICE, "b2b",
+                     "profile ACL reject %.*s from %s (no profile whitelist hit, silent, rate-limited)",
+                     (int)m.method_str.len, m.method_str.p, ip);
             return;
         }
     }
@@ -10186,10 +10398,9 @@ static void extract_sess_timer_hdrs(const sip_msg_t *m,
     }
 }
 
-/* Session Timer 刷新回调（timer_wheel 驱动） */
-static void sess_timer_refresh_cb(uint64_t cb_now, void *arg)
+/* Session Timer 刷新公共体（引用由 cb0/cb1 包装器认领并保证跨解锁有效） */
+static void sess_timer_refresh_run(b2b_call_t *c, uint64_t cb_now)
 {
-    b2b_call_t *c = (b2b_call_t *)arg;
     b2b_core_t *co = c->core;
     int myleg = -1;
 
@@ -10269,12 +10480,9 @@ static void sess_timer_refresh_cb(uint64_t cb_now, void *arg)
     call_unlock(c);
 }
 
-/* Session Timer 超时回调（timer_wheel 驱动） */
-static void sess_timer_expire_cb(uint64_t cb_now, void *arg)
+/* Session Timer 超时公共体 */
+static void sess_timer_expire_run(b2b_call_t *c, uint64_t cb_now)
 {
-    b2b_call_t *c = (b2b_call_t *)arg;
-    b2b_core_t *co = c->core;
-
     call_lock(c);
 
     int expired_leg = -1;
@@ -10289,9 +10497,9 @@ static void sess_timer_expire_cb(uint64_t cb_now, void *arg)
 
     if (expired_leg >= 0) {
         b2b_leg_t *le = &c->leg[expired_leg];
-        /* disarm 所有 timer node */
-        tw_del(co->cfg.tw, &le->refresh_node);
-        tw_del(co->cfg.tw, &le->expire_node);
+        /* disarm 该腿 timer node 并配平引用（已摘出的在途回调引用不重复扣） */
+        b2b_tmr_del_ref(c, B2B_TMR_SE_REF0 + expired_leg, &le->refresh_node);
+        b2b_tmr_del_ref(c, B2B_TMR_SE_EXP0 + expired_leg, &le->expire_node);
         le->st.active = 0;
 
         /* 终止整个呼叫 */
@@ -10303,6 +10511,42 @@ static void sess_timer_expire_cb(uint64_t cb_now, void *arg)
     }
 
     call_unlock(c);
+}
+
+static void sess_timer_refresh_cb0(uint64_t cb_now, void *arg)
+{
+    b2b_call_t *c = (b2b_call_t *)arg;
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_SE_REF0))
+        return;
+    sess_timer_refresh_run(c, cb_now);
+    call_put(c);
+}
+
+static void sess_timer_refresh_cb1(uint64_t cb_now, void *arg)
+{
+    b2b_call_t *c = (b2b_call_t *)arg;
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_SE_REF1))
+        return;
+    sess_timer_refresh_run(c, cb_now);
+    call_put(c);
+}
+
+static void sess_timer_expire_cb0(uint64_t cb_now, void *arg)
+{
+    b2b_call_t *c = (b2b_call_t *)arg;
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_SE_EXP0))
+        return;
+    sess_timer_expire_run(c, cb_now);
+    call_put(c);
+}
+
+static void sess_timer_expire_cb1(uint64_t cb_now, void *arg)
+{
+    b2b_call_t *c = (b2b_call_t *)arg;
+    if (!b2b_tmr_cb_claim(c, B2B_TMR_SE_EXP1))
+        return;
+    sess_timer_expire_run(c, cb_now);
+    call_put(c);
 }
 
 
@@ -10342,8 +10586,47 @@ void b2b__call_put(b2b_call_t *c)
     call_put(c);
 }
 
+/* P1-11：跨线程 call_destroy 编组任务参数（栈上分配，reactor_call 同步等待） */
+typedef struct { b2b_call_t *c; int ran; } b2b_destroy_task_t;
+
+static int b2b_destroy_on_reactor(void *arg)
+{
+    b2b_destroy_task_t *t = (b2b_destroy_task_t *)arg;
+    call_destroy(t->c);
+    t->ran = 1;
+    return NSBC_OK;
+}
+
 void b2b__call_destroy(b2b_call_t *c)
 {
+    if (!c)
+        return;
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    reactor_t *re = ctx ? ctx->re : NULL;
+    /* 非 SIP reactor 线程调用时编组到主 SIP reactor 执行，避免跨线程横跨多个子系统锁；
+     * 已在 SIP reactor 线程或 reactor 停机时直接内联执行，防止关闭阶段无人消费队列。 */
+    if (re != NULL && !reactor_is_current(re) && !reactor_stopping(re)) {
+        call_ref(c);   /* 等待期间持引用（绝不持 c->lock），防并发路径先释放对象 */
+        b2b_destroy_task_t t = { c, 0 };
+        int rc = reactor_call(re, b2b_destroy_on_reactor, &t);
+        /* 队列满 NSPC 属瞬态背压：有界重投让活 reactor 自己销毁，避免非 reactor
+         * 线程内联执行 end_hooks/dialog/txn 销毁与 reactor 并发踩踏。
+         * NSBC_AGAIN（循环未启动）/NSBC_SHUTDOWN（关闭中）不在此分支进入或立即放行。 */
+        for (int retry = 0; retry < 200 && !t.ran && rc == NSBC_NOSPC &&
+             !reactor_stopping(re); ++retry) {
+            sched_yield();
+            t.ran = 0;
+            rc = reactor_call(re, b2b_destroy_on_reactor, &t);
+        }
+        if (!t.ran) {
+            llog(LOG_WARN, "b2b",
+                 "b2b__call_destroy reactor_call 未执行 rc=%d stopping=%d callid=%s",
+                 rc, reactor_stopping(re), c->leg[0].callid);
+            call_destroy(c);   /* 停机/极端超载兜底，绝不泄漏呼叫 */
+        }
+        call_put(c);           /* 配平保护引用（call_destroy 内部释放的是创建引用） */
+        return;
+    }
     call_destroy(c);
 }
 
@@ -10533,6 +10816,7 @@ void b2b_mark_ai_human_xfer(b2b_call_t *call, int on)
  * 调用约束：调用方已 call_unlock()，且仍持有 call 引用（call_put 由调用方做）。 */
 static void b2b_ai_resume_after_agent_bye(b2b_call_t *c)
 {
+    call_ref(c);
     b2b_core_t *co = c->core;
     b2b_leg_t *b = &c->leg[1];
 
@@ -10571,6 +10855,9 @@ static void b2b_ai_resume_after_agent_bye(b2b_call_t *c)
     c->ai_human_xfer = 0;
     c->media_done = 1;   /* relay 仍在，无需重走 maybe_start_media */
     call_unlock(c);
+    /* b->callid 已在锁内清空：tbl_unlink 按 link 自带 linked/shard_idx 摘链，不依赖 callid；
+     * 且不持 call_lock 调 tbl_unlink，避免与 OAM 遍历形成 call_lock↔分片锁 ABBA。 */
+    tbl_unlink(co, c, 1);
 
     pb_stop_if_playing(c);   /* 转接时给主叫放的回铃音必须停 */
     if (co->cfg.media_ud)
@@ -10580,6 +10867,7 @@ static void b2b_ai_resume_after_agent_bye(b2b_call_t *c)
     llog(LOG_NOTICE, "b2b",
          "AI 转人工结束（座席挂机/转接失败）→ 媒体交还 AI 会话 callid=%s",
          c->leg[0].callid);
+    call_put(c);
 }
 
 void b2b__start_b_leg(b2b_call_t *c, sip_txn_t *t, nsbc_sa_t bd,

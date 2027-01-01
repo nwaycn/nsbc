@@ -14,8 +14,9 @@
  *             → sendto relay fd_rtp[side] → 对端
  *               → player_eof → pb_stop 自动清理
  *
- * 线程模型：全部在 reactor 线程跑（定时器回调里 pull+send），零锁。
- * 呼叫结束时 bridge_release_call → pb 注册的 cleanup 回调自动 stop。
+ * 线程模型：定时器回调在全局 ticker 线程执行 pull+send（chain 文件启动时预打开），
+ * 会话表由 g_pb_lock 保护，停止/退役回收经 tw_del 与 cb_done_safe 握手防 UAF。
+ * side 仅允许 0(A)/1(B)/PB_SIDE_BOTH(-1)，其余返回 NSBC_INVAL。
  */
 #ifndef NSBC_PLAYBACK_ENGINE_H
 #define NSBC_PLAYBACK_ENGINE_H

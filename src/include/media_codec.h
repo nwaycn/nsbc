@@ -92,6 +92,9 @@ typedef struct {
     int      rate;      /* 采样率 8000/16000/48000 */
     int      channels;  /* 1 单 / 2 交织 */
     uint32_t rtp_ts;
+    /* decode 可选入参：out->pcm 可容纳的每声道样本数上限（0=调用方走默认 4096）。
+     * 解码器写入不得超过该上限；encode/plc 忽略。 */
+    size_t   cap_samples;
 } media_frame_t;
 
 /* 音频 RTP 载荷内的单个 codec 帧（AMR ToC / 多帧 G.729） */
@@ -209,7 +212,8 @@ int  codec_can_decode(codec_id_t id);
 int  codec_can_encode(codec_id_t id);
 int  codec_kind_of(codec_id_t id);
 
-/* 卸载安全：find_inc 成功后必须 codec_registry_dec */
+/* 卸载安全：find_inc 成功后必须配对调用 codec_registry_dec(out_slot)；
+ * refcnt 为槽位未配对引用总数，跨注册代次从不重置（旧持有者的 dec 不会误减新引用）。 */
 const codec_ops_t *codec_registry_find_inc(codec_id_t id, int *out_slot);
 void codec_registry_dec(int slot);
 int  codec_registry_unload_wait(codec_id_t id, int timeout_ms);

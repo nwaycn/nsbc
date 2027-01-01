@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* 保持内部调用简洁，映射到导出的 mb__* 符号 */
 #define pt_to_codec mb__pt_to_codec
@@ -381,28 +382,50 @@ int is_webrtc_sdp(const char *sdp, size_t len)
  * 之前用 sdp_parse → sdp_fingerprint_get，但 sdp_parse 对 CRLF 行尾
  * 或某些浏览器 SDP 的细节会返回 FAIL，导致 peer_fp 永远没注入 →
  * DTLS 握手走"宽松模式"（不校验证书指纹）。
- * 这里用 memmem 直接定位 "a=fingerprint:sha-256 " 前缀，
- * 完全绕过完整 SDP 解析器，顺手做 \r 清理 + 小写规范化。 */
+ * 按行定位 a=fingerprint:，哈希名与十六进制大小写不敏感，算法间允许空格/tab，
+ * 严格校验 32 组冒号分隔 hex（95 字符）后做小写规范化。 */
 static int extract_fp_simple(const char *sdp, size_t len,
                              char *out, size_t outsz)
 {
-    static const char pfx[] = "a=fingerprint:sha-256 ";
-    const size_t plen = sizeof(pfx) - 1;
-    const char *p = memmem(sdp, len, pfx, plen);
-    if (!p) return -1;
-    p += plen;
-    const char *end = memchr(p, '\n', (size_t)(sdp + len - p));
-    if (!end) end = sdp + len;
-    /* 回剥尾部 \r \t 空格 */
-    while (end > p && (end[-1] == '\r' || end[-1] == ' '
-                       || end[-1] == '\t'))
-        --end;
-    size_t n = (size_t)(end - p);
-    if (n == 0 || n >= outsz) return -1;
-    for (size_t i = 0; i < n; ++i)
-        out[i] = (char)tolower((unsigned char)p[i]);
-    out[n] = '\0';
-    return 0;
+    static const char lpfx[] = "a=fingerprint:";
+    static const char alg[] = "sha-256";
+    if (!sdp || !out || outsz < NSBC_SSL_FP_SHA256_SIZE) return -1;
+    const char *p = sdp, *endp = sdp + len;
+    while (p < endp) {
+        const char *nl = memchr(p, '\n', (size_t)(endp - p));
+        const char *le = nl ? nl : endp;
+        while (le > p && (le[-1] == '\r' || le[-1] == ' ' || le[-1] == '\t')) --le;
+        size_t ll = (size_t)(le - p);
+        if (ll >= sizeof(lpfx) - 1 &&
+            memcmp(p, lpfx, sizeof(lpfx) - 1) == 0) {
+            const char *q = p + sizeof(lpfx) - 1;
+            if ((size_t)(le - q) >= sizeof(alg) &&
+                strncasecmp(q, alg, sizeof(alg) - 1) == 0 &&
+                (q[sizeof(alg) - 1] == ' ' || q[sizeof(alg) - 1] == '\t')) {
+                q += sizeof(alg) - 1;
+                while (q < le && (*q == ' ' || *q == '\t')) ++q;
+                size_t n = (size_t)(le - q);
+                if (n == 95 && n < outsz) {
+                    int ok = 1;
+                    for (size_t i = 0; i < n; ++i) {
+                        if (i % 3 == 2) {
+                            if (q[i] != ':') { ok = 0; break; }
+                        } else if (!isxdigit((unsigned char)q[i])) {
+                            ok = 0; break;
+                        }
+                    }
+                    if (ok) {
+                        for (size_t i = 0; i < n; ++i)
+                            out[i] = (char)tolower((unsigned char)q[i]);
+                        out[n] = '\0';
+                        return 0;
+                    }
+                }
+            }
+        }
+        p = nl ? nl + 1 : endp;
+    }
+    return -1;
 }
 
 void inject_peer_fp(dtls_server_t *ds, const char *sdp, size_t len)
@@ -410,8 +433,18 @@ void inject_peer_fp(dtls_server_t *ds, const char *sdp, size_t len)
     if (!ds || !sdp || len == 0) return;
     char fp_str[NSBC_SSL_FP_SHA256_SIZE];
     if (extract_fp_simple(sdp, len, fp_str, sizeof(fp_str)) != 0) {
-        llog(LOG_WARN, "dtls", "inject_peer_fp: fp extract FAIL fd=%d",
-             dtls_server_fd(ds));
+        /* fail-closed：对端声明了 a=fingerprint: 但无法提取合法 sha-256 时，
+         * 注入不可能匹配的哨兵串，强制 dtls_verify_peer_fp 失败，绝不落入空串宽松免验。
+         * 未携带 a=fingerprint: 的 SDP（非 DTLS 场景）保持原策略不动。 */
+        if (memmem(sdp, len, "a=fingerprint:", 14)) {
+            llog(LOG_WARN, "dtls",
+                 "inject_peer_fp: invalid sha-256 fp fd=%d → fail-closed",
+                 dtls_server_fd(ds));
+            dtls_server_set_peer_fp(ds, "INVALID_MISSING_FP");
+        } else {
+            llog(LOG_WARN, "dtls", "inject_peer_fp: fp extract FAIL fd=%d",
+                 dtls_server_fd(ds));
+        }
         return;
     }
     llog(LOG_INFO, "dtls", "inject_peer_fp: fd=%d fp=[%s]",
@@ -707,7 +740,9 @@ static int plen_slim_fmt_list(char *mline, size_t mline_cap,
                      (int)port_len, port_str,
                      (int)proto_len, proto_str,
                      keep);
-    if (n > 0 && (size_t)n < mline_cap) {
+    /* tmp 是 128 字节内层缓冲：snprintf 截断时 n 会 ≥ sizeof(tmp)，
+     * 若仅按外层 mline_cap 判断就会把 tmp 之外栈数据拷进 mline */
+    if (n > 0 && (size_t)n < sizeof(tmp) && (size_t)n < mline_cap) {
         memcpy(mline, tmp, (size_t)n);
         mline[n] = '\0';
         return n;
@@ -2576,7 +2611,7 @@ static int sdp_put_dir_line(char *nb, size_t cap, size_t *used,
 {
     char db[24];
     int dn = snprintf(db, sizeof(db), "%s\r\n", sdp_dir_attr(d));
-    if (dn <= 0) return NSBC_ERR;
+    if (dn <= 0 || (size_t)dn >= sizeof(db)) return NSBC_ERR;
     size_t off = *used;
     if (put_line(nb, cap, used, db, (size_t)dn) != NSBC_OK) return NSBC_ERR;
     if (dir_off) *dir_off = off;
@@ -2963,7 +2998,7 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
                 char cbuf[96];
                 int cn = snprintf(cbuf, sizeof(cbuf),
                                   "c=IN IP4 %s\r\n", cinip);
-                if (cn <= 0 ||
+                if (cn <= 0 || (size_t)cn >= sizeof(cbuf) ||
                     put_line(nb, cap, &used, cbuf, (size_t)cn) != NSBC_OK) {
                     overflow = 1;
                     break;
@@ -2981,14 +3016,14 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
             }
             char tmp[32];
             int tn = snprintf(tmp, sizeof(tmp), "%d", a_pt);
-            if (tn <= 0 ||
+            if (tn <= 0 || (size_t)tn >= sizeof(tmp) ||
                 put_line(nb, cap, &used, tmp, (size_t)tn) != NSBC_OK) {
                 overflow = 1;
                 break;
             }
             if (a_te > 0 && a_te != a_pt) {
                 tn = snprintf(tmp, sizeof(tmp), " %d", a_te);
-                if (tn <= 0 ||
+                if (tn <= 0 || (size_t)tn >= sizeof(tmp) ||
                     put_line(nb, cap, &used, tmp, (size_t)tn) != NSBC_OK) {
                     overflow = 1;
                     break;
@@ -3003,7 +3038,7 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
             int an = snprintf(abuf, sizeof(abuf), "a=rtpmap:%d %s/%s%s",
                               a_pt, aenc, (arate && arate[0]) ? arate : "8000",
                               (ach > 1) ? "/2" : "");
-            if (an <= 0 ||
+            if (an <= 0 || (size_t)an >= sizeof(abuf) ||
                 put_line(nb, cap, &used, abuf, (size_t)an) != NSBC_OK ||
                 put_line(nb, cap, &used, "\r\n", 2) != NSBC_OK) {
                 overflow = 1;
@@ -3018,16 +3053,22 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
                 codec_id_t fcid = fo ? fo->id : pt_to_codec(a_pt);
                 int fn = 0;
                 nfmt[0] = '\0';
-                if (codec_fmtp_negotiate(fcid, afmtp, NULL,
-                                         nfmt, sizeof(nfmt)) != NSBC_OK ||
-                    nfmt[0] == '\0') {
+                int frc = codec_fmtp_negotiate(fcid, afmtp, NULL,
+                                              nfmt, sizeof(nfmt));
+                if (frc != NSBC_OK) {
+                    /* 协商器明确拒绝（如 AMR octet-align=0）或该 codec 未注册：
+                     * 绝不把被拒的远端 afmtp 照抄进 answer，判不适用返回 0 交上层回退 */
+                    overflow = 1;
+                    break;
+                }
+                if (nfmt[0] == '\0') {
                     size_t fl = strlen(afmtp);
                     if (fl >= sizeof(nfmt)) fl = sizeof(nfmt) - 1;
                     memcpy(nfmt, afmtp, fl);
                     nfmt[fl] = '\0';
                 }
                 fn = snprintf(abuf, sizeof(abuf), "a=fmtp:%d %s", a_pt, nfmt);
-                if (fn <= 0 ||
+                if (fn <= 0 || (size_t)fn >= sizeof(abuf) ||
                     put_line(nb, cap, &used, abuf, (size_t)fn) != NSBC_OK ||
                     put_line(nb, cap, &used, "\r\n", 2) != NSBC_OK) {
                     overflow = 1;
@@ -3046,7 +3087,7 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
                 }
                 an = snprintf(abuf, sizeof(abuf),
                               "a=rtpmap:%d telephone-event/%s", a_te, terate);
-                if (an <= 0 ||
+                if (an <= 0 || (size_t)an >= sizeof(abuf) ||
                     put_line(nb, cap, &used, abuf, (size_t)an) != NSBC_OK ||
                     put_line(nb, cap, &used, "\r\n", 2) != NSBC_OK) {
                     overflow = 1;
@@ -3055,7 +3096,7 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
                 if (tefmtp && tefmtp[0]) {
                     an = snprintf(abuf, sizeof(abuf), "a=fmtp:%d %s",
                                   a_te, tefmtp);
-                    if (an <= 0 ||
+                    if (an <= 0 || (size_t)an >= sizeof(abuf) ||
                         put_line(nb, cap, &used, abuf, (size_t)an) != NSBC_OK ||
                         put_line(nb, cap, &used, "\r\n", 2) != NSBC_OK) {
                         overflow = 1;
@@ -3091,7 +3132,7 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
             int tn = snprintf(tmp, sizeof(tmp), sp ? "%d" : " %d",
                               av.c[a_vidx].pt);
             if (put_line(nb, cap, &used, p, pre) != NSBC_OK ||
-                tn <= 0 ||
+                tn <= 0 || (size_t)tn >= sizeof(tmp) ||
                 put_line(nb, cap, &used, tmp, (size_t)tn) != NSBC_OK ||
                 put_line(nb, cap, &used, "\r\n", 2) != NSBC_OK) {
                 overflow = 1;
@@ -3101,7 +3142,7 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
                               av.c[a_vidx].pt, av.c[a_vidx].enc,
                               av.c[a_vidx].rate[0] ? av.c[a_vidx].rate
                                                    : "90000");
-            if (an <= 0 ||
+            if (an <= 0 || (size_t)an >= sizeof(abuf) ||
                 put_line(nb, cap, &used, abuf, (size_t)an) != NSBC_OK ||
                 put_line(nb, cap, &used, "\r\n", 2) != NSBC_OK) {
                 overflow = 1;
@@ -3129,7 +3170,7 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
              * 的必选反馈，Linphone/Chrome 都认；ccm fir 是可选扩展，不宣告。 */
             an = snprintf(abuf, sizeof(abuf), "a=rtcp-fb:%d nack pli",
                           av.c[a_vidx].pt);
-            if (an <= 0 ||
+            if (an <= 0 || (size_t)an >= sizeof(abuf) ||
                 put_line(nb, cap, &used, abuf, (size_t)an) != NSBC_OK ||
                 put_line(nb, cap, &used, "\r\n", 2) != NSBC_OK) {
                 overflow = 1;
@@ -3192,7 +3233,7 @@ int sdp_xc_answer_for_a(char *ans, size_t *lenp, size_t cap,
                 char cbuf[96];
                 int cn = snprintf(cbuf, sizeof(cbuf),
                                   "c=IN IP4 %s\r\n", cinip);
-                if (cn <= 0 ||
+                if (cn <= 0 || (size_t)cn >= sizeof(cbuf) ||
                     put_line(nb, cap, &used, cbuf, (size_t)cn) != NSBC_OK) {
                     overflow = 1;
                     break;

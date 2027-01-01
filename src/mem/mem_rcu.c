@@ -54,7 +54,7 @@ static void free_list(mem_rcu_t *r, rcu_node_t **head)
         rcu_node_t *next = n->next;
         n->fn(n->ptr);
         free(n);
-        r->nreclaimed++;
+        __atomic_fetch_add(&r->nreclaimed, 1, __ATOMIC_RELAXED);
         n = next;
     }
     *head = NULL;
@@ -64,10 +64,10 @@ void mem_rcu_destroy(mem_rcu_t *r)
 {
     if (!r)
         return;
-    /* P1: 先置 destroyed=1 + 释放 limbo 链表 —
-     * 让未退出的 reader 线程 thread_leave 跳过对 r->lock / r->readers 的访问 */
-    atomic_store(&r->destroyed, 1);
+    /* 持 r->lock 置 destroyed=1：与 thread_join（同锁内查 destroyed 再加 refcnt）互斥，
+     * 杜绝“join 查到未销毁、尚未加引用时 destroy 释放 r”的 UAF。 */
     pthread_mutex_lock(&r->lock);
+    atomic_store(&r->destroyed, 1);
     for (int i = 0; i < N_EPOCHS; i++)
         free_list(r, &r->limbo[i]);
     pthread_mutex_unlock(&r->lock);
@@ -86,9 +86,6 @@ mem_rcu_reader_t *mem_rcu_thread_join(mem_rcu_t *r)
 {
     if (!r)
         return NULL;
-    /* P1: 如果已经 destroyed，拒绝新 reader 加入 */
-    if (atomic_load(&r->destroyed))
-        return NULL;
     mem_rcu_reader_t *rd =
         (mem_rcu_reader_t *)calloc(1, sizeof(*rd));
     if (!rd)
@@ -96,10 +93,14 @@ mem_rcu_reader_t *mem_rcu_thread_join(mem_rcu_t *r)
     rd->state = (0);
     rd->rcu = r;
 
-    /* P1: 持有一个引用 */
-    atomic_fetch_add(&r->refcount, 1);
-
     pthread_mutex_lock(&r->lock);
+    if (atomic_load(&r->destroyed)) {
+        pthread_mutex_unlock(&r->lock);
+        free(rd);
+        return NULL;
+    }
+    /* P1: 持锁内先加引用再挂链表（rd 生命周期由调用者持有，未链入前其它读者不碰） */
+    atomic_fetch_add(&r->refcount, 1);
     rd->gnext = r->readers;
     r->readers = rd;
     pthread_mutex_unlock(&r->lock);
@@ -112,10 +113,9 @@ void mem_rcu_thread_leave(mem_rcu_reader_t *rd)
         return;
     mem_rcu_t *r = rd->rcu;
 
-    /* P1: 只有 r 没被 destroyed 时才安全访问 r->lock / r->readers。
-     * destroyed=1 时 destroy 方可能已经释放了 limbo，但 refcount>0 时 r 本身
-     * 还活着（不会 free），所以读 destroyed 是安全的。 */
-    if (r != NULL && !atomic_load(&r->destroyed)) {
+    /* rd 自身持有 r 的引用直到函数末尾才减，故 r/r->lock 必然存活。
+     * 无论 destroyed 与否都在锁内摘链后再 free(rd)，避免 advance_locked 遍历到悬空 rd。 */
+    if (r != NULL) {
         pthread_mutex_lock(&r->lock);
         mem_rcu_reader_t **pp = &r->readers;
         while (*pp && *pp != rd)
@@ -124,7 +124,6 @@ void mem_rcu_thread_leave(mem_rcu_reader_t *rd)
             *pp = rd->gnext;
         pthread_mutex_unlock(&r->lock);
     }
-    /* destroyed=1: 跳过链表摘除（destroy 方可能已经在处理/整个 readers 不重要了） */
 
     free(rd);
 
@@ -174,7 +173,12 @@ int mem_rcu_advance(mem_rcu_t *r)
 {
     if (!r)
         return NSBC_INVAL;
+    /* 仅推一个 epoch 并无任何 join/睡眠阻塞，可在 ticker 周期安全调用 */
     pthread_mutex_lock(&r->lock);
+    if (atomic_load(&r->destroyed)) {
+        pthread_mutex_unlock(&r->lock);
+        return NSBC_ERR;
+    }
     int ok = advance_locked(r);
     pthread_mutex_unlock(&r->lock);
     return ok ? NSBC_OK : NSBC_ERR;
@@ -186,30 +190,44 @@ void mem_rcu_retire(mem_rcu_t *r, void *ptr, mem_rcu_free_fn fn)
         return;
 
     rcu_node_t *n = (rcu_node_t *)malloc(sizeof(*n));
-    if (!n)
-        return; /* 回收路径属低频管理面；节点分配失败不影响信令 */
+    if (!n) {
+        /* OOM 退化为立即归还，绝不静默丢弃指针造成永久泄漏 */
+        fn(ptr);
+        return;
+    }
     n->ptr = ptr;
     n->fn = fn;
     n->next = NULL;
 
     pthread_mutex_lock(&r->lock);
+    if (atomic_load(&r->destroyed)) {
+        pthread_mutex_unlock(&r->lock);
+        free(n);
+        fn(ptr);
+        return;
+    }
     unsigned e = __atomic_load_n((&r->epoch), __ATOMIC_ACQUIRE);
     n->next = r->limbo[e];
     r->limbo[e] = n;
-    r->nretired++;
-    (void)advance_locked(r);
+    __atomic_fetch_add(&r->nretired, 1, __ATOMIC_RELAXED);
+    /* 每次 retire 只推 1 个 epoch：新入 limbo[e] 的节点至少还要再经一次成功推进
+     * （e+1→e+2，且旧 epoch 读者全部退出临界区）才会释放，不在 retire 内当场回收。 */
     (void)advance_locked(r);
     pthread_mutex_unlock(&r->lock);
 }
 
 uint64_t mem_rcu_pending(const mem_rcu_t *r)
 {
-    return r ? r->nretired - r->nreclaimed : 0;
+    if (!r)
+        return 0;
+    uint64_t rec = __atomic_load_n(&r->nreclaimed, __ATOMIC_RELAXED);
+    uint64_t ret = __atomic_load_n(&r->nretired, __ATOMIC_RELAXED);
+    return ret > rec ? ret - rec : 0;
 }
 
 uint64_t mem_rcu_reclaimed(const mem_rcu_t *r)
 {
-    return r ? r->nreclaimed : 0;
+    return r ? __atomic_load_n(&r->nreclaimed, __ATOMIC_RELAXED) : 0;
 }
 
 static void rcu_release_obj(void *obj)

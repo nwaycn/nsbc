@@ -172,7 +172,7 @@ uint64_t txn_mgr_retrans_in(txn_mgr_t *m);
 uint64_t txn_mgr_retrans_out(txn_mgr_t *m);
 uint64_t txn_mgr_timeouts(txn_mgr_t *m);
 
-/* 容量查询：slab 总容量（= core.max_calls 默认 200000） */
+/* 容量查询：slab 总容量（core.max_calls 默认与运行上限均为 20000，更高配置启动告警并钳到 20000） */
 uint64_t txn_mgr_capacity(txn_mgr_t *m);
 /* 使用率：0.0 ~ 1.0，O(1) 原子读 */
 double   txn_mgr_usage(txn_mgr_t *m);

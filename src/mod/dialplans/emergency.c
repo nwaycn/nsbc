@@ -33,9 +33,22 @@ int emg_add(emg_table_t *t, const emg_route_t *r)
 {
     if (t == NULL || r == NULL || r->pattern[0] == '\0')
         return NSBC_INVAL;
+    if (strnlen(r->pattern, sizeof(r->pattern)) >= sizeof(r->pattern) ||
+        strnlen(r->zone, sizeof(r->zone)) >= sizeof(r->zone) ||
+        strnlen(r->elin, sizeof(r->elin)) >= sizeof(r->elin) ||
+        strnlen(r->trunk, sizeof(r->trunk)) >= sizeof(r->trunk))
+        return NSBC_INVAL; /* 字段未 NUL 终止拒绝，防 pattern_match 中 strlen 越界 */
+    for (int i = 0; i < t->n; ++i) {
+        if (strcmp(t->routes[i].pattern, r->pattern) == 0 &&
+            strcmp(t->routes[i].zone, r->zone) == 0) {
+            t->routes[i] = *r;   /* 同 pattern+zone 幂等覆盖，不重复追加 */
+            return NSBC_OK;
+        }
+    }
     if (t->n >= EMG_TABLE_MAX)
         return NSBC_NOSPC;
-    t->routes[t->n++] = *r;
+    t->routes[t->n] = *r;
+    ++t->n;
     return NSBC_OK;
 }
 

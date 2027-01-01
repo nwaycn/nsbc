@@ -138,7 +138,10 @@ nsbc_rc_t sip_parse_ex(sip_msg_t *m, const char *buf, size_t len,
         if (cl->next_same != -1)
             return NSBC_ERR; /* 重复 Content-Length */
         long v;
-        if (!sip_parse_ulong(cl->value.p, cl->value.len, &v))
+        /* 限 1..9 位十进制（<=999999999 不溢出 signed long）：杜绝 20 位以上超大数字
+         * mod 2^64 回绕成 0/小正数后与 m->body.len 相等导致 CL 帧边界混淆 */
+        if (cl->value.len == 0 || cl->value.len > 9 ||
+            !sip_parse_ulong(cl->value.p, cl->value.len, &v) || v < 0)
             return NSBC_ERR;
         m->cl_seen = 1;
         m->content_length = v;

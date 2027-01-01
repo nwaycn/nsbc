@@ -177,12 +177,44 @@ static int pcm_wav_open(snd_src_t *s, const char *path)
                     s->bits, path);
                 return NSBC_NOTSUP;
             }
+            if (s->channels <= 0 || s->channels > 32) {
+                fclose(f); s->fp = NULL;
+                llog(LOG_WARN, "snd_file",
+                     "pcm_wav_open: bad channels=%d %s", s->channels, path);
+                return NSBC_INVAL;
+            }
             /* ★ BUGFIX B3：fmt chunk csz 可能 >16（extra size 等），
              * 必须对齐到 chunk 末尾才能继续找 data chunk */
-            fseek(f, cstart + (long)((csz + 1) & ~1u), SEEK_SET);
+            fseek(f, cstart + (long)((uint64_t)csz + (csz & 1u)), SEEK_SET);
         } else if (cid == 0x61746164) { /* "data" */
             if (!s->rate) break;            /* 没 fmt chunk */
-            s->data_bytes = csz;
+            const int frame_bytes = (s->bits / 8) * s->channels;
+            if (cstart < 0 || frame_bytes <= 0 || csz < (uint32_t)frame_bytes) {
+                fclose(f); s->fp = NULL;
+                llog(LOG_WARN, "snd_file",
+                     "pcm_wav_open: data size %u smaller than one frame (%dB) %s",
+                     csz, frame_bytes, path);
+                return NSBC_INVAL;
+            }
+            /* 按文件实际剩余字节截断声明的 data 长度：头部虚报但文件被截断时，
+             * 若不截断会导致 loop 回绕后 fread 永远 0 字节而空转 */
+            long saved_pos = ftell(f);
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long fend = ftell(f);
+                if (fend >= cstart) {
+                    uint64_t rem = (uint64_t)(fend - cstart);
+                    if (rem > 0xffffffffULL) rem = 0xffffffffULL;
+                    if ((uint64_t)csz > rem)
+                        csz = (uint32_t)rem;
+                }
+            }
+            if (saved_pos >= 0) fseek(f, saved_pos, SEEK_SET);
+            s->data_bytes = csz - (csz % (uint32_t)frame_bytes);
+            if (s->data_bytes < (uint32_t)frame_bytes) {
+                fclose(f); s->fp = NULL;
+                llog(LOG_WARN, "snd_file", "pcm_wav_open: no complete PCM frame %s", path);
+                return NSBC_INVAL;
+            }
             s->data_offset = (uint32_t)cstart;
             fseek(f, cstart, SEEK_SET);     /* 停在 data chunk 起点 */
             llog(LOG_INFO, "snd_file",
@@ -192,7 +224,7 @@ static int pcm_wav_open(snd_src_t *s, const char *path)
                 (s->rate != 8000 || s->channels != 1) ? "ON" : "off");
             return NSBC_OK;
         }
-        fseek(f, cstart + (long)((csz + 1) & ~1u), SEEK_SET);
+        fseek(f, cstart + (long)((uint64_t)csz + (csz & 1u)), SEEK_SET);
     }
 
     fclose(f); s->fp = NULL;
@@ -312,7 +344,10 @@ int snd_file_pull(snd_src_t *s, int16_t *out, int frames, int loop)
 {
     if (!s || !out || frames <= 0) return 0;
     int got = 0;
-    while (got < frames) {
+    int rewound = 0;
+    long guard = 0;
+    const long guard_max = (long)frames * 8 + 64; /* 硬迭代上限兜底：ticker 红线绝不死循环 */
+    while (got < frames && guard++ < guard_max) {
         /* 1. 从当前缓冲 pull */
         size_t avail = s->rbuf_used - s->rbuf_pos;
         if (avail > 0) {
@@ -325,16 +360,17 @@ int snd_file_pull(snd_src_t *s, int16_t *out, int frames, int loop)
         /* 2. 缓冲空：尝试 refill */
         pcm_wav_refill_buf(s);
         if (s->rbuf_pos < s->rbuf_used) continue;  /* refill 成功 */
-        /* 3. EOF：loop 回绕 */
-        if (!loop) break;
-        /* data 段为空/缓冲未分配时回绕也不会产生样本，直接退出防死循环 */
-        if (s->data_bytes == 0 || s->rbuf_cap == 0) break;
-        if (s->fp && fseek(s->fp, s->data_offset, SEEK_SET) == 0) {
-            s->pos = 0;
-            s->rbuf_used = s->rbuf_pos = 0;
-        } else {
-            break;
-        }
+        /* 3. EOF：loop 单次 pull 最多回绕一次 */
+        if (!loop || rewound) break;
+        /* data 段为空/缓冲未分配/文件未打开时回绕也不会产生样本，直接退出防死循环 */
+        if (s->data_bytes == 0 || s->rbuf_cap == 0 || !s->fp) break;
+        if (fseek(s->fp, (long)s->data_offset, SEEK_SET) != 0) break;
+        s->pos = 0;
+        s->rbuf_used = s->rbuf_pos = 0;
+        rewound = 1;
+        /* 回绕后立即 refill 验证：若仍 0 产出（截断/读失败）立即返回，绝不空转 */
+        pcm_wav_refill_buf(s);
+        if (s->rbuf_pos >= s->rbuf_used) break;
     }
     return got;
 }

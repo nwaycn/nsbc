@@ -42,6 +42,121 @@ static billing_t    *g_billing = NULL; /* 费率/余额引擎（init 时创建�
 static nsbc_ctx_t   *g_ctx    = NULL;  /* 对 nsbc_ctx 的弱引用（RCU reload 后 ctx->billing 才是真相）*/
 static cdr_wal_t    *g_wal    = NULL;  /* Phase 6: WAL 兜底（比 spool 强：有 CRC + 文件头 + replay truncate）*/
 
+/* CDR hook 在途计数与卸载门闩：供 billing_fini 注销后等待已分发 hook 退出 */
+static pthread_mutex_t  g_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t   g_cb_cv = PTHREAD_COND_INITIALIZER;
+static int              g_cb_inflight;
+static int              g_unloading;
+
+/* 异步拆线工作队列：b2b_cdr_hook 在 b2bua.c 持 call_lock(c) 内同步调用（非递归互斥锁），
+ * hook 内直接 b2b_terminate_callid → b2b_terminate → call_lock(c) 会同线程自死锁。
+ * 这里只做内存入队 + signal（不碰 call_lock、不做阻塞 I/O），由独立后台线程脱离 hook 栈后拆线。 */
+#define BILL_KILLQ_CAP 2048u
+static char             g_killq[BILL_KILLQ_CAP][CDR_CALLID_MAX];
+static uint32_t         g_killq_head;
+static uint32_t         g_killq_tail;
+static pthread_mutex_t  g_kill_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t   g_kill_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t        g_kill_thr;
+static int              g_kill_started;
+static int              g_kill_run;
+static b2b_core_t      *g_kill_co;
+
+static void billing_cb_leave(void)
+{
+    pthread_mutex_lock(&g_cb_mu);
+    if (g_cb_inflight > 0) --g_cb_inflight;
+    if (g_cb_inflight == 0) pthread_cond_signal(&g_cb_cv);
+    pthread_mutex_unlock(&g_cb_mu);
+}
+
+static void *billing_kill_worker(void *arg)
+{
+    b2b_core_t *co = (b2b_core_t *)arg;
+    for (;;) {
+        char cid[CDR_CALLID_MAX];
+        pthread_mutex_lock(&g_kill_mu);
+        while (g_killq_head == g_killq_tail && g_kill_run)
+            pthread_cond_wait(&g_kill_cv, &g_kill_mu);
+        if (g_killq_head == g_killq_tail && !g_kill_run) {
+            pthread_mutex_unlock(&g_kill_mu);
+            break;
+        }
+        memcpy(cid, g_killq[g_killq_head], sizeof(cid));
+        cid[CDR_CALLID_MAX - 1] = '\0';
+        g_killq_head = (g_killq_head + 1u) % BILL_KILLQ_CAP;
+        pthread_mutex_unlock(&g_kill_mu);
+
+        if (co && cid[0]) {
+            int krc = b2b_terminate_callid(co, cid, strlen(cid), 41);
+            if (krc == NSBC_OK)
+                log_info("billing", "async kill ok callid=%s", cid);
+            else if (krc != NSBC_NOENT)
+                log_warn("billing", "async terminate callid=%s rc=%d", cid, krc);
+        }
+    }
+    return NULL;
+}
+
+static void billing_kill_worker_start(b2b_core_t *co)
+{
+    pthread_mutex_lock(&g_kill_mu);
+    g_killq_head = g_killq_tail = 0;
+    g_kill_co = co;
+    g_kill_run = 1;
+    g_kill_started = 0;
+    if (pthread_create(&g_kill_thr, NULL, billing_kill_worker, (void *)co) == 0)
+        g_kill_started = 1;
+    else
+        g_kill_run = 0;
+    pthread_mutex_unlock(&g_kill_mu);
+    if (!g_kill_started)
+        log_err("billing", "failed to create billing kill worker thread");
+}
+
+static void billing_kill_worker_stop(void)
+{
+    int started;
+    pthread_mutex_lock(&g_kill_mu);
+    g_kill_run = 0;
+    started = g_kill_started;
+    pthread_cond_signal(&g_kill_cv);
+    pthread_mutex_unlock(&g_kill_mu);
+    if (started)
+        pthread_join(g_kill_thr, NULL);
+    pthread_mutex_lock(&g_kill_mu);
+    g_kill_started = 0;
+    pthread_mutex_unlock(&g_kill_mu);
+}
+
+static void billing_kill_enqueue(const char *call_id)
+{
+    if (!call_id || !call_id[0]) return;
+    pthread_mutex_lock(&g_kill_mu);
+    if (!g_kill_run || !g_kill_co) {
+        pthread_mutex_unlock(&g_kill_mu);
+        return;
+    }
+    /* 队列内去重：避免同一 call_id 重复堆积 */
+    for (uint32_t idx = g_killq_head; idx != g_killq_tail;
+         idx = (idx + 1u) % BILL_KILLQ_CAP) {
+        if (strcmp(g_killq[idx], call_id) == 0) {
+            pthread_mutex_unlock(&g_kill_mu);
+            return;
+        }
+    }
+    uint32_t next = (g_killq_tail + 1u) % BILL_KILLQ_CAP;
+    if (next != g_killq_head) {
+        snprintf(g_killq[g_killq_tail], sizeof(g_killq[g_killq_tail]),
+                 "%s", call_id);
+        g_killq_tail = next;
+        pthread_cond_signal(&g_kill_cv);
+    } else {
+        log_warn("billing", "kill queue full, defer callid=%s to retry", call_id);
+    }
+    pthread_mutex_unlock(&g_kill_mu);
+}
+
 /* ★ 统一入口：所有读 g_billing 的地方必须调 B() —— RCU reload 后
  * ctx->billing 是唯一真相；g_billing 在 rate.reload 后指向已 destroy 的旧对象 */
 static inline billing_t *B(void) { return g_ctx ? g_ctx->billing : g_billing; }
@@ -80,7 +195,9 @@ static int billing_persist_batch(void *ud, const cdr_event_t *ev, int n)
             }
             return NSBC_OK;
         }
-        /* WAL 也挂了 → 返回错误让 cdr_sink_flush 降级 spool */
+        /* 前 i 条可能已进 WAL 内存批，先尝试刷盘减少重复窗口；
+         * 本批仍返回错误让 sink 降级 spool（落库侧按唯一键幂等去重）。 */
+        (void)cdr_wal_flush(g_wal);
         log_err("billing", "Phase 6: cdr_wal batch failed, spooling %d events", n);
     }
     return NSBC_ERR;
@@ -153,16 +270,15 @@ static void billing_fill_snapshot(cdr_event_t *out, const rate_quote_t *q)
         out->rate_plan_id = q->rate_plan_id;
 }
 
-/* 未配置计费 / 费率未命中：严格口径拆线（呼出 ANSWER 阶段），记审计告警。 */
+/* 未配置计费 / 费率未命中：严格口径拆线（呼出 ANSWER 阶段），记审计告警。
+ * 非阻塞投递到后台 worker 拆线，不在持有 call_lock 的 CDR hook 内直接拆线。 */
 static void billing_kill_unconfigured(const cdr_event_t *ev, const char *why)
 {
     llog(LOG_ERR, "billing",
-         "UNCONFIGURED BILLING (%s) call_id=%s dir=%d acct=%s → terminate",
+         "UNCONFIGURED BILLING (%s) call_id=%s dir=%d acct=%s → enqueue terminate",
          why, ev->call_id, (int)ev->dir,
          ev->account_key[0] ? ev->account_key : "-");
-    if (g_ctx && g_ctx->b2b)
-        (void)b2b_terminate_callid((b2b_core_t *)g_ctx->b2b,
-                                   ev->call_id, strlen(ev->call_id), 41);
+    billing_kill_enqueue(ev->call_id);
 }
 
 static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
@@ -180,14 +296,26 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
 
     if (!sink || !ev) return;
 
+    pthread_mutex_lock(&g_cb_mu);
+    if (g_unloading) {
+        pthread_mutex_unlock(&g_cb_mu);
+        return;
+    }
+    ++g_cb_inflight;
+    pthread_mutex_unlock(&g_cb_mu);
+
     out = *ev;                 /* END 阶段补计费快照后再落库 */
     memset(&quote, 0, sizeof(quote));
     bl = B();
     if (bl != NULL) {
         enabled = bill_is_enabled(bl);
         billable = billing_dir_billable(bl, ev, &strict);
-        if (ev->trunk[0])
-            tr_id = billing_lookup_trunk_id(bl, ev->trunk);
+        /* START/ANSWER 阶段 ev->trunk 为空，真实中继名在 trunk_in / trunk_out 槽位 */
+        const char *tname = (ev->bill_inbound == 1) ? ev->trunk_in : ev->trunk_out;
+        if (!tname[0]) tname = ev->trunk;
+        if (!tname[0]) tname = (ev->bill_inbound == 1) ? ev->trunk_out : ev->trunk_in;
+        if (tname[0])
+            tr_id = billing_lookup_trunk_id(bl, tname);
     }
 
     switch (ev->phase) {
@@ -231,7 +359,7 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
         if (reserve_sec < 120) reserve_sec = 120;
         int64_t reserve = calc_stair_charge(tiers, n_tiers, reserve_sec);
         if (reserve < 0) reserve = 0;
-        reserve = reserve * 2 + tiers[0].connect_fee_uc;
+        reserve = reserve * 2;   /* calc_stair_charge 已含接通费，不重复累加 */
         if (reserve < 0) reserve = 0;
 
         uint64_t resv_id = 0;
@@ -240,7 +368,7 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
             /* 锁存费率快照：tick / END / CDR / billing_settle 全读这份 */
             (void)bill_resv_snapshot(bl, resv_id, ev->to, tr_id,
                                      ev->start_ms, tiers, n_tiers);
-            log_info("billing", "ANSWER %s reserved=%lld uc acct=%s plan=%lld resv_id=%llu",
+            log_debug("billing", "ANSWER %s reserved=%lld uc acct=%s plan=%lld resv_id=%llu",
                      ev->call_id, (long long)reserve, ev->account_key,
                      (long long)plan, (unsigned long long)resv_id);
         } else if (rc == NSBC_PERM_DENIED) {
@@ -250,6 +378,7 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
         } else {
             log_warn("billing", "ANSWER %s bill_reserve rc=%d reserve=%lld uc acct=%s",
                      ev->call_id, rc, (long long)reserve, ev->account_key);
+            if (strict) billing_kill_unconfigured(ev, "reserve failed (noent/nospc)");
         }
         break;
     }
@@ -282,7 +411,7 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
             bill_settle_ex(bl, ev->account_key, ev->call_id, ev->start_ms,
                            billsec, &quote) == NSBC_OK) {
             settled = 1;
-            log_info("billing", "END %s billsec=%u charge=%lld uc acct=%s prefix=%s settle=OK",
+            log_debug("billing", "END %s billsec=%u charge=%lld uc acct=%s prefix=%s settle=OK",
                      ev->call_id, billsec, (long long)quote.charge_uc,
                      ev->account_key, quote.prefix);
 
@@ -296,14 +425,14 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
             rate_entry_t tiers[8];
             int n_tiers = 0;
             char hhmm[8];
-            int64_t plan = bill_account_plan(bl, ev->account_key);
-            if (plan <= 0) plan = ev->rate_plan_id;
+            int64_t plan = ev->rate_plan_id;
+            if (plan <= 0) plan = bill_account_plan(bl, ev->account_key);
             int dir = (ev->bill_inbound == 1) ? 2 : 1;
             billing_now_hhmm(hhmm, sizeof(hhmm));
             if (rate_lookup_stair(bl, ev->to, tr_id, plan, hhmm, NULL,
                                   tiers, &n_tiers, 8, dir) == NSBC_OK && n_tiers > 0)
-                (void)rate_quote(&tiers[0], billsec, &quote);
-            log_warn("billing", "END %s no reservation (settle skipped) charge_snapshot=%lld uc acct=%s",
+                (void)rate_quote_stair(tiers, n_tiers, billsec, &quote);
+            log_debug("billing", "END %s no reservation (settle skipped) charge_snapshot=%lld uc acct=%s",
                      ev->call_id, (long long)quote.charge_uc, ev->account_key);
         }
 
@@ -352,6 +481,7 @@ static void billing_cdr_cb(void *ud, const cdr_event_t *ev)
             }
         }
     }
+    billing_cb_leave();
 }
 
 static int billing_init(struct nsbc_ctx *ctx)
@@ -363,6 +493,12 @@ static int billing_init(struct nsbc_ctx *ctx)
 
     if (ctx == NULL) return NSBC_INVAL;
     g_ctx = ctx;  /* ★ 记住 ctx — RCU reload 后 ctx->billing 才是唯一真相 */
+
+    pthread_mutex_lock(&g_cb_mu);
+    g_unloading = 0;
+    g_cb_inflight = 0;
+    pthread_mutex_unlock(&g_cb_mu);
+    billing_kill_worker_start((b2b_core_t *)ctx->b2b);
 
     /* Phase 6: 先构 WAL 路径（比 spool 新，replay 优先）*/
     if (ctx->data_dir && ctx->data_dir[0]) {
@@ -406,12 +542,6 @@ static int billing_init(struct nsbc_ctx *ctx)
     /* Phase 6: replay spool 兜底（WAL 之后；持久化成功才删文件）*/
     cdr_sink_replay_spool(g_sink);
 
-    /* Phase 0: 多槽自注册 —— billing 不再硬编码 ctx->cdr_emit 桥接，
-     * 改为 b2b_cdr_hook_add(billing_cdr_cb, g_sink) 自注册到 b2bua.c call_end
-     * 三阶段 CDR 链。signaling.c 的 ctx->cdr_emit END 路径保留作 fallback。 */
-    int arc = b2b_cdr_hook_add(billing_cdr_cb, g_sink);
-    log_info("billing", "Phase 0: b2b_cdr_hook_add billing arc=%d", arc);
-
     /* OAM cdr.recent / cdr.flush / show cdr 从 ctx->cdr_ud 取 sink
      * （obs_control.c 强转）。Phase 0 多槽重构时该挂接丢失，导致
      * Web poller 的 cdr.recent 兜底拉取恒为空（cdrs=0）、write-through
@@ -441,8 +571,10 @@ static int billing_init(struct nsbc_ctx *ctx)
         }
     }
 
-    /* CDR hook 始终注册 —— billing_cdr_cb 内部已有 enabled guard
-     * （CDR 落库始终要做，只是 reserve/settle/pre-auth 在开关关闭时跳过）。*/
+    /* CDR hook 始终注册 —— 放在 bill_create / ctx->billing 就绪之后，
+     * 保证 hook 一上线读到的账户/费率引擎已初始化。 */
+    int arc = b2b_cdr_hook_add(billing_cdr_cb, g_sink);
+    log_info("billing", "Phase 0: b2b_cdr_hook_add billing arc=%d", arc);
     log_info("billing", "init OK (cdr_sink=%p billing=%p enabled=%d cdr_arc=%d)",
              g_sink, g_billing, g_billing ? bill_is_enabled(g_billing) : 0, arc);
     return NSBC_OK;
@@ -450,32 +582,48 @@ static int billing_init(struct nsbc_ctx *ctx)
 
 static void billing_fini(struct nsbc_ctx *ctx)
 {
-    /* Phase 0: 先卸载 hook（rec_feed 回调不再进来）*/
+    /* 1) 先关门并摘除 CDR hook，再等待已分发进 billing_cdr_cb 的在途调用全部退出。
+     *    b2b_hooks 分发时不持锁，单靠 hook_rm 无法阻止已取出函数指针的线程随后进入回调。 */
+    pthread_mutex_lock(&g_cb_mu);
+    g_unloading = 1;
+    pthread_mutex_unlock(&g_cb_mu);
     if (g_sink) {
         b2b_cdr_hook_rm(billing_cdr_cb, g_sink);
         log_info("billing", "Phase 0: b2b_cdr_hook_rm billing");
-        (void)cdr_sink_flush(g_sink);
-        cdr_sink_destroy(g_sink);
-        g_sink = NULL;
     }
-    /* Phase 6: 先 flush WAL 残留（w->batch.count）再 destroy */
-    if (g_wal) {
-        cdr_wal_destroy(g_wal);
-        g_wal = NULL;
-    }
-    /* ctx->billing 是唯一真相 —— rate.reload 在 obs_control.c 里直接写 ctx->billing = newb
-     * 然后 bill_destroy(旧对象)；B() 辅助函数优先返回 ctx->billing，g_billing 在 reload 后
-     * 成为悬挂指针但再也不会被任何热路径读到（所有读都走 B() / ctx->billing）。*/
-    if (ctx != NULL && ctx->billing != NULL) {
-        bill_destroy(ctx->billing);
-        ctx->billing = NULL;
-    }
-    g_billing = NULL;  /* 清悬挂指针；不 destroy（已由 ctx->billing 覆盖） */
-    g_ctx = NULL;      /* ★ 清 ctx 弱引用 — 模块卸载后不再读 */
+    pthread_mutex_lock(&g_cb_mu);
+    while (g_cb_inflight > 0)
+        pthread_cond_wait(&g_cb_cv, &g_cb_mu);
+    pthread_mutex_unlock(&g_cb_mu);
+
+    /* 2) 停止并 join 后台拆线 worker（fini 在模块控制线程跑，允许 join，确保返回后不再动 billing 状态） */
+    billing_kill_worker_stop();
+
+    /* 3) 摘外部入口，flush sink 残余 ring（此时 g_wal 仍有效可落盘），再 flush+destroy WAL */
     if (ctx != NULL) {
         ctx->cdr_emit = NULL;
         ctx->cdr_ud = NULL;
     }
+    cdr_wal_set_global(NULL);
+    if (g_sink) {
+        (void)cdr_sink_flush(g_sink);
+        cdr_sink_destroy(g_sink);
+        g_sink = NULL;
+    }
+    if (g_wal) {
+        cdr_wal_t *w = g_wal;
+        g_wal = NULL;
+        (void)cdr_wal_flush(w);
+        cdr_wal_destroy(w);
+    }
+    /* ctx->billing 是唯一真相 —— rate.reload RCU 换的就是它 */
+    if (ctx != NULL && ctx->billing != NULL) {
+        billing_t *b = ctx->billing;
+        __atomic_store_n(&ctx->billing, NULL, __ATOMIC_RELEASE);
+        bill_destroy(b);
+    }
+    g_billing = NULL;
+    g_ctx = NULL;      /* ★ 清 ctx 弱引用 — 模块卸载后不再读 */
 }
 
 NSBC_MOD0_CAT(billing, 1, MOD_L_FINAL, 0, MOD_CAT_BILLING, billing_init, billing_fini);
@@ -498,7 +646,7 @@ static uint64_t g_last_tick_ms = 0;
 
 int billing_tick(nsbc_ctx_t *ctx)
 {
-    if (!ctx) return NSBC_INVAL;
+    if (!ctx || g_unloading) return NSBC_INVAL;
 
     /* 节流 */
     uint64_t now = nsbc_now_ms();
@@ -529,28 +677,17 @@ int billing_tick(nsbc_ctx_t *ctx)
         return NSBC_OK;
 
     /* 1. 遍历 resv + acct → OVERDRAWN kill_list */
-    char kill_list[256][40];
+    char kill_list[256][CDR_CALLID_MAX];
     int kill_sz = 0;
     int rc = billing_tick_internal(bl, kill_list, &kill_sz);
     if (rc != NSBC_OK) return rc;
     if (kill_sz == 0) return NSBC_OK;
 
-    /* 2. 释放 billing 锁后调 b2b_terminate_callid —— 锁序安全
-     *    cause_code=41 (NORMAL_CLEARING)；CDR END 后正常走 settle → billing_settle push → DB 落库。*/
-    b2b_core_t *co = (b2b_core_t *)ctx->b2b;
-    if (!co) {
-        log_warn("billing", "tick: no b2b core, can't kill %d OVERDRAWN calls", kill_sz);
-        return NSBC_OK;
-    }
-
+    /* 2. ticker 线程不直接等 call_lock/发 BYE：非阻塞投递后台拆线 worker 执行；
+     *    未入队/拆线失败的通话由 30s 重试机制在后续 tick 补收。 */
     for (int i = 0; i < kill_sz; ++i) {
-        int krc = b2b_terminate_callid(co, kill_list[i], strlen(kill_list[i]), 41);
-        if (krc == NSBC_OK) {
-            llog(LOG_INFO, "billing", "OVERDRAWN killed callid=%s", kill_list[i]);
-        } else {
-            llog(LOG_WARN, "billing", "OVERDRAWN kill failed callid=%s rc=%d",
-                 kill_list[i], krc);
-        }
+        billing_kill_enqueue(kill_list[i]);
+        llog(LOG_DEBUG, "billing", "OVERDRAWN kill enqueue callid=%s", kill_list[i]);
     }
     return NSBC_OK;
 }

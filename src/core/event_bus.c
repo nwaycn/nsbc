@@ -36,6 +36,14 @@
 #define RING_SIZE         (1 << 16)   /* 64KB per-core，每条事件平均 ~200B → ~300 条 */
 #define RING_MASK         (RING_SIZE - 1)
 
+/* 写端与读端共享同一组帧上限，保证写端能写入的帧读端一定能解析（槽位 64KB 远大于帧上限） */
+#define EVENT_FRAME_OVERHEAD 15       /* 2 + 4 + 8 + 1 */
+#define EVENT_FRAME_MAX_SIZE 4096     /* 写端 TLS 与读端栈帧缓冲统一容量 */
+#define EVENT_NAME_MAX_LEN   255
+#define EVENT_PAYLOAD_MAX_LEN \
+    (EVENT_FRAME_MAX_SIZE - EVENT_FRAME_OVERHEAD - EVENT_NAME_MAX_LEN)
+#define EVT_SUB_NAME_MAX     63       /* 订阅表 event_name[64] 最长键（不含 NUL） */
+
 /* Cacheline 对齐防 false sharing（percpu.h 已有 NSBC_CACHELINE）*/
 typedef struct {
     volatile uint64_t write_pos     NSBC_CACHELINE_ALIGNED;
@@ -62,6 +70,16 @@ static int g_ring_cores = 0;
 static nsbc_atomic_t g_bus_producers = 0;
 static volatile int   g_bus_stopping = 0;
 
+/* 自旋锁退避：x86 用 PAUSE 降低 SMT 争用与功耗，其他架构用编译器内存屏障 */
+static inline void eb_cpu_relax(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
 int event_bus_init(void)
 {
     __atomic_store_n(&g_bus_stopping, 0, __ATOMIC_RELEASE);
@@ -78,11 +96,12 @@ int event_bus_init(void)
     }
     /* 同时更新 per_core_ring_stat_t 缓冲区大小限制在 RING_MAX_CORES 以下 */
 
-    g_rings = (per_core_ring_t *)calloc((size_t)ncores, sizeof(per_core_ring_t));
-    if (!g_rings) return NSBC_NOMEM;
+    per_core_ring_t *nr = (per_core_ring_t *)calloc((size_t)ncores, sizeof(per_core_ring_t));
+    if (!nr) return NSBC_NOMEM;
 
     /* posix_memalign 确保 cacheline 对齐更干净，但 calloc 已按 page 对齐 */
-    g_ring_cores = ncores;
+    __atomic_store_n(&g_ring_cores, ncores, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rings, nr, __ATOMIC_RELEASE);
 
     log_info("event_bus", "init OK cores=%d ring_size=%d total_mem=%zuKB",
              ncores, RING_SIZE, (size_t)ncores * sizeof(per_core_ring_t) / 1024);
@@ -103,14 +122,18 @@ void event_bus_fini(void)
             return;  /* fail-safe：宁可泄漏也不 free 正在被使用的 rings */
         }
     }
-    if (g_rings) {
-        free(g_rings);
-        g_rings = NULL;
-        g_ring_cores = 0;
+    per_core_ring_t *old = __atomic_load_n(&g_rings, __ATOMIC_ACQUIRE);
+    if (old) {
+        __atomic_store_n(&g_ring_cores, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rings, NULL, __ATOMIC_RELEASE);
+        free(old);
     }
 }
 
-int event_bus_core_count(void) { return g_ring_cores; }
+int event_bus_core_count(void)
+{
+    return __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE);
+}
 
 /* P3：per-core 独立单调递增。
  * 每核零跨核 cache line 争用；ring 本来 per-core 存事件帧，
@@ -121,19 +144,23 @@ int event_bus_core_count(void) { return g_ring_cores; }
  * （早期模块 init 路径），g_rings 此时为 NULL，返回 0 保持安全。 */
 uint64_t event_bus_next_seq(void)
 {
-    if (!g_rings) return 0;
+    per_core_ring_t *rings = __atomic_load_n(&g_rings, __ATOMIC_ACQUIRE);
+    int cores = __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE);
+    if (!rings || cores <= 0) return 0;
     int core_id = pcpt_idx();
     /* F-06 修复：不折叠到 ring 0，安全 fallback 到最后一个有效 ring */
-    if (core_id < 0 || core_id >= g_ring_cores)
-        core_id = g_ring_cores - 1;
-    per_core_ring_t *rb = &g_rings[core_id];
+    if (core_id < 0 || core_id >= cores)
+        core_id = cores - 1;
+    per_core_ring_t *rb = &rings[core_id];
     return __atomic_fetch_add(&rb->local_seq, 1, __ATOMIC_RELAXED) + 1;
 }
 
 int event_bus_get_stat(int core_id, per_core_ring_stat_t *out)
 {
-    if (!out || core_id < 0 || core_id >= g_ring_cores) return NSBC_INVAL;
-    per_core_ring_t *rb = &g_rings[core_id];
+    per_core_ring_t *rings = __atomic_load_n(&g_rings, __ATOMIC_ACQUIRE);
+    int cores = __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE);
+    if (!out || !rings || core_id < 0 || core_id >= cores) return NSBC_INVAL;
+    per_core_ring_t *rb = &rings[core_id];
     out->core_id = core_id;
     out->write_pos     = __atomic_load_n(&rb->write_pos, __ATOMIC_ACQUIRE);
     out->read_pos      = __atomic_load_n(&rb->read_pos, __ATOMIC_ACQUIRE);
@@ -144,8 +171,9 @@ int event_bus_get_stat(int core_id, per_core_ring_stat_t *out)
 
 int event_bus_collect_all_stats(per_core_ring_stat_t *out, int max)
 {
+    int cores = __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE);
     if (!out || max <= 0) return 0;
-    int n = max < g_ring_cores ? max : g_ring_cores;
+    int n = max < cores ? max : cores;
     for (int i = 0; i < n; ++i) event_bus_get_stat(i, &out[i]);
     return n;
 }
@@ -162,7 +190,7 @@ int event_bus_collect_all_stats(per_core_ring_stat_t *out, int max)
  *   3. 最后 __atomic_store_n(&write_pos, new_wp, __ATOMIC_RELEASE)
  *
  * 满时 drop + dropped_count++，绝不阻塞。 */
-static __thread char tls_event_buf[2048];  /* TLS buffer 零 malloc */
+static __thread char tls_event_buf[EVENT_FRAME_MAX_SIZE];  /* TLS buffer 零 malloc */
 
 int nsbc_event_push(const char *event_name, const char *payload_json)
 {
@@ -171,28 +199,40 @@ int nsbc_event_push(const char *event_name, const char *payload_json)
     /* P2-14：先登记在途 producer，再复查停机标志；与 event_bus_fini 配对，
      * 保证 fini 释放 rings 时本函数不会仍持有 g_rings/rb 指针。 */
     sat_inc(g_bus_producers);
-    if (__atomic_load_n(&g_bus_stopping, __ATOMIC_ACQUIRE) || !g_rings) {
+    per_core_ring_t *rings = __atomic_load_n(&g_rings, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_bus_stopping, __ATOMIC_ACQUIRE) || !rings) {
         sat_dec(g_bus_producers);
         return NSBC_INVAL;
     }
 
     /* 1. 找到当前 core 的 ring */
     int core_id = pcpt_idx();  /* percpu.h 已定义 */
+    int cores = __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE);
+    if (cores <= 0) {
+        sat_dec(g_bus_producers);
+        return NSBC_INVAL;
+    }
     /* F-06 修复：不折叠到 ring 0，安全 fallback */
-    if (core_id < 0 || core_id >= g_ring_cores)
-        core_id = g_ring_cores - 1;
-    per_core_ring_t *rb = &g_rings[core_id];
+    if (core_id < 0 || core_id >= cores)
+        core_id = cores - 1;
+    per_core_ring_t *rb = &rings[core_id];
 
     /* 2. 构造帧（TLS buffer）：|u16 name_len|name bytes|u32 payload_len|payload|u64 seq|u8 end| */
     size_t name_size = strlen(event_name);
     size_t payload_size = payload_json ? strlen(payload_json) : 0;
-    const size_t frame_overhead = 2 + 4 + 8 + 1;
-    if (name_size > UINT16_MAX || payload_size > UINT32_MAX ||
+    const size_t frame_overhead = EVENT_FRAME_OVERHEAD;
+    if (name_size < 1 || name_size > (size_t)EVENT_NAME_MAX_LEN ||
+        payload_size > (size_t)EVENT_PAYLOAD_MAX_LEN ||
         name_size > sizeof(tls_event_buf) - frame_overhead ||
         payload_size > sizeof(tls_event_buf) - frame_overhead - name_size) {
-        /* 帧太大——不 push（生产绝对优先，不阻塞） */
-        log_warn("event_bus", "event frame too large name=%zu payload=%zu — skip",
-                 name_size, payload_size);
+        /* 帧太大/名字超长——明确拒绝并计入 dropped_count，绝不写入后由读端静默丢弃 */
+        __atomic_fetch_add(&rb->dropped_count, 1, __ATOMIC_RELAXED);
+        static uint32_t oversize_warn_n;
+        uint32_t wn = __atomic_fetch_add(&oversize_warn_n, 1, __ATOMIC_RELAXED);
+        if (wn % 256 == 0) {
+            log_warn("event_bus", "event frame too large name=%zu payload=%zu — skip (n=%u)",
+                     name_size, payload_size, wn + 1);
+        }
         sat_dec(g_bus_producers);
         return NSBC_NOMEM;
     }
@@ -217,8 +257,16 @@ int nsbc_event_push(const char *event_name, const char *payload_json)
         unsigned long expected = 0;
         while (!__atomic_compare_exchange_n(&rb->push_lock, &expected, 1,
                                              false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            /* 内层短自旋：pause 后重新原子读锁释放，64 次仍失败再 sched_yield */
+            int spins = 0;
+            for (; spins < 64; ++spins) {
+                eb_cpu_relax();
+                if (__atomic_load_n(&rb->push_lock, __ATOMIC_RELAXED) == 0)
+                    break;
+            }
+            if (spins == 64)
+                sched_yield();
             expected = 0;
-            sched_yield();
         }
     }
 
@@ -271,13 +319,13 @@ typedef struct {
     char event_name[64];       /* 事件名（或 "*" 通配）*/
     handler_slot_t slots[EVT_HANDLER_MAX];
     int count;
-    pthread_mutex_t lock;
+    pthread_rwlock_t lock;     /* 读写锁：trigger 读锁并发收集，register/unregister 写锁独占修改 */
     pthread_mutex_t unregister_lock;
 } handler_reg_t;
 
 #define MAX_EVENTS 16
 static handler_reg_t g_handlers[MAX_EVENTS];
-static pthread_mutex_t g_handlers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_handlers_lock = PTHREAD_RWLOCK_INITIALIZER;
 static int g_handlers_ready = 0;
 static __thread unsigned event_dispatch_depth;
 
@@ -293,7 +341,7 @@ static void handlers_init_once(void)
 {
     for (int i = 0; i < MAX_EVENTS; ++i) {
         memset(&g_handlers[i], 0, sizeof(g_handlers[i]));
-        pthread_mutex_init(&g_handlers[i].lock, NULL);
+        pthread_rwlock_init(&g_handlers[i].lock, NULL);
         pthread_mutex_init(&g_handlers[i].unregister_lock, NULL);
     }
     g_handlers_ready = 1;
@@ -303,13 +351,13 @@ static void handlers_init_once(void)
 static handler_reg_t *find_or_create_reg(const char *event_name)
 {
     handlers_init();
-    pthread_mutex_lock(&g_handlers_lock);
+    pthread_rwlock_wrlock(&g_handlers_lock);
 
     /* 已存在 → 直接返回 */
     for (int i = 0; i < MAX_EVENTS; ++i) {
         if (g_handlers[i].event_name[0] &&
             strcmp(g_handlers[i].event_name, event_name) == 0) {
-            pthread_mutex_unlock(&g_handlers_lock);
+            pthread_rwlock_unlock(&g_handlers_lock);
             return &g_handlers[i];
         }
     }
@@ -317,27 +365,28 @@ static handler_reg_t *find_or_create_reg(const char *event_name)
     for (int i = 0; i < MAX_EVENTS; ++i) {
         if (g_handlers[i].event_name[0] == '\0') {
             snprintf(g_handlers[i].event_name, sizeof(g_handlers[i].event_name), "%s", event_name);
-            pthread_mutex_unlock(&g_handlers_lock);
+            pthread_rwlock_unlock(&g_handlers_lock);
             return &g_handlers[i];
         }
     }
-    pthread_mutex_unlock(&g_handlers_lock);
+    pthread_rwlock_unlock(&g_handlers_lock);
     return NULL;  /* 表满 */
 }
 
 int event_handler_register(const char *event_name, event_handler_fn fn, void *ud)
 {
-    if (!event_name || !event_name[0] || !fn) return NSBC_INVAL;
+    if (!event_name || !event_name[0] || !fn ||
+        strlen(event_name) > EVT_SUB_NAME_MAX) return NSBC_INVAL;
 
     handler_reg_t *reg = find_or_create_reg(event_name);
     if (!reg) return NSBC_NOSPC;
 
-    pthread_mutex_lock(&reg->lock);
+    pthread_rwlock_wrlock(&reg->lock);
 
     /* 防重复：同 fn+ud 不重复注册 */
     for (int i = 0; i < reg->count; ++i) {
         if (reg->slots[i].fn == fn && reg->slots[i].ud == ud) {
-            pthread_mutex_unlock(&reg->lock);
+            pthread_rwlock_unlock(&reg->lock);
             return NSBC_EXISTS;
         }
     }
@@ -346,7 +395,7 @@ int event_handler_register(const char *event_name, event_handler_fn fn, void *ud
     while (idx < reg->count && reg->slots[idx].fn)
         ++idx;
     if (idx == reg->count && reg->count >= EVT_HANDLER_MAX) {
-        pthread_mutex_unlock(&reg->lock);
+        pthread_rwlock_unlock(&reg->lock);
         log_warn("event_bus", "handler table full for '%s'", event_name);
         return NSBC_NOSPC;
     }
@@ -358,7 +407,7 @@ int event_handler_register(const char *event_name, event_handler_fn fn, void *ud
     __atomic_store_n(&reg->slots[idx].refcnt, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&reg->slots[idx].unloading, 0, __ATOMIC_RELAXED);
 
-    pthread_mutex_unlock(&reg->lock);
+    pthread_rwlock_unlock(&reg->lock);
     log_info("event_bus", "handler '%s' idx=%d registered fn=%p",
              event_name, idx, (void *)fn);
     return NSBC_OK;
@@ -366,7 +415,8 @@ int event_handler_register(const char *event_name, event_handler_fn fn, void *ud
 
 int event_handler_unregister(const char *event_name, event_handler_fn fn, void *ud)
 {
-    if (!event_name || !fn) return NSBC_INVAL;
+    if (!event_name || !fn || strlen(event_name) > EVT_SUB_NAME_MAX)
+        return NSBC_INVAL;
     if (event_dispatch_depth > 0) {
         log_warn("event_bus",
                  "handler unregister from event callback is deferred");
@@ -375,7 +425,7 @@ int event_handler_unregister(const char *event_name, event_handler_fn fn, void *
     handlers_init();
 
     handler_reg_t *reg = NULL;
-    pthread_mutex_lock(&g_handlers_lock);
+    pthread_rwlock_rdlock(&g_handlers_lock);
     for (int i = 0; i < MAX_EVENTS; ++i) {
         if (g_handlers[i].event_name[0] &&
             strcmp(g_handlers[i].event_name, event_name) == 0) {
@@ -383,12 +433,12 @@ int event_handler_unregister(const char *event_name, event_handler_fn fn, void *
             break;
         }
     }
-    pthread_mutex_unlock(&g_handlers_lock);
+    pthread_rwlock_unlock(&g_handlers_lock);
 
     if (!reg) return NSBC_NOENT;
 
     pthread_mutex_lock(&reg->unregister_lock);
-    pthread_mutex_lock(&reg->lock);
+    pthread_rwlock_wrlock(&reg->lock);
     int target = -1;
     for (int i = 0; i < reg->count; ++i) {
         if (reg->slots[i].fn == fn && reg->slots[i].ud == ud) {
@@ -396,14 +446,14 @@ int event_handler_unregister(const char *event_name, event_handler_fn fn, void *
         }
     }
     if (target < 0) {
-        pthread_mutex_unlock(&reg->lock);
+        pthread_rwlock_unlock(&reg->lock);
         pthread_mutex_unlock(&reg->unregister_lock);
         return NSBC_NOENT;
     }
 
     /* 置 unloading=true → 阻止新调用 */
     __atomic_store_n(&reg->slots[target].unloading, 1, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&reg->lock);
+    pthread_rwlock_unlock(&reg->lock);
 
     /* 自旋等待 refcnt→0（默认 5s 超时） */
     int spins = 0;
@@ -421,11 +471,11 @@ int event_handler_unregister(const char *event_name, event_handler_fn fn, void *
     }
 
     /* Keep slot addresses stable: trigger snapshots may reference other slots. */
-    pthread_mutex_lock(&reg->lock);
+    pthread_rwlock_wrlock(&reg->lock);
     memset(&reg->slots[target], 0, sizeof(handler_slot_t));
     while (reg->count > 0 && !reg->slots[reg->count - 1].fn)
         --reg->count;
-    pthread_mutex_unlock(&reg->lock);
+    pthread_rwlock_unlock(&reg->lock);
     pthread_mutex_unlock(&reg->unregister_lock);
 
     log_info("event_bus", "handler '%s' fn=%p unregistered (clean)",
@@ -448,7 +498,8 @@ int event_handler_unregister(const char *event_name, event_handler_fn fn, void *
 int event_handler_trigger(const char *event_name, const char *payload,
                           const void *call_key, uint64_t *out_seq)
 {
-    if (!event_name || !event_name[0]) return NSBC_INVAL;
+    if (!event_name || !event_name[0] || strlen(event_name) > EVT_SUB_NAME_MAX)
+        return NSBC_INVAL;
     handlers_init();
 
     uint64_t seq = event_bus_next_seq();
@@ -470,48 +521,45 @@ int event_handler_trigger(const char *event_name, const char *payload,
     } collected[EVT_HANDLER_MAX * 2];
     int collected_n = 0;
 
-    /* 一次性锁内收集（通配 + 精确）—— 中途绝不解锁 */
-    pthread_mutex_lock(&g_handlers_lock);
-    {
-        /* 通配 "*" */
-        for (int i = 0; i < MAX_EVENTS && collected_n < EVT_HANDLER_MAX; ++i) {
-            if (g_handlers[i].event_name[0] &&
-                strcmp(g_handlers[i].event_name, "*") == 0) {
-                pthread_mutex_lock(&g_handlers[i].lock);
-                for (int k = 0; k < g_handlers[i].count && collected_n < EVT_HANDLER_MAX; ++k) {
-                    if (!g_handlers[i].slots[k].fn ||
-                        __atomic_load_n(&g_handlers[i].slots[k].unloading, __ATOMIC_ACQUIRE)) continue;
-                    __atomic_fetch_add(&g_handlers[i].slots[k].refcnt, 1, __ATOMIC_ACQ_REL);
-                    collected[collected_n].fn = g_handlers[i].slots[k].fn;
-                    collected[collected_n].ud = g_handlers[i].slots[k].ud;
-                    collected[collected_n].slot = &g_handlers[i].slots[k];
-                    collected_n++;
-                }
-                pthread_mutex_unlock(&g_handlers[i].lock);
-                break;
-            }
-        }
-
-        /* 精确匹配 */
-        for (int i = 0; i < MAX_EVENTS && collected_n < EVT_HANDLER_MAX * 2; ++i) {
-            if (g_handlers[i].event_name[0] &&
-                strcmp(g_handlers[i].event_name, event_name) == 0) {
-                pthread_mutex_lock(&g_handlers[i].lock);
-                for (int k = 0; k < g_handlers[i].count && collected_n < EVT_HANDLER_MAX * 2; ++k) {
-                    if (!g_handlers[i].slots[k].fn ||
-                        __atomic_load_n(&g_handlers[i].slots[k].unloading, __ATOMIC_ACQUIRE)) continue;
-                    __atomic_fetch_add(&g_handlers[i].slots[k].refcnt, 1, __ATOMIC_ACQ_REL);
-                    collected[collected_n].fn = g_handlers[i].slots[k].fn;
-                    collected[collected_n].ud = g_handlers[i].slots[k].ud;
-                    collected[collected_n].slot = &g_handlers[i].slots[k];
-                    collected_n++;
-                }
-                pthread_mutex_unlock(&g_handlers[i].lock);
-                break;
-            }
+    /* 并发读优化（原全局互斥锁 + 嵌套单事件互斥锁导致多核呼叫触发完全串行）：
+     * 1) 全局表只用读锁找出目标 reg（静态数组槽位永不释放，event_name 写一次后不变）；
+     * 2) 立即释放全局表读锁，再逐个对目标 reg 加读锁收集并原子 refcnt++。
+     * 全程任意时刻最多只持 1 把锁（零嵌套），多核同时触发同一事件可完全并行进入收集段。 */
+    handler_reg_t *targets[2] = { NULL, NULL };
+    pthread_rwlock_rdlock(&g_handlers_lock);
+    for (int i = 0; i < MAX_EVENTS; ++i) {
+        if (g_handlers[i].event_name[0] &&
+            strcmp(g_handlers[i].event_name, "*") == 0) {
+            targets[0] = &g_handlers[i];
+            break;
         }
     }
-    pthread_mutex_unlock(&g_handlers_lock);
+    for (int i = 0; i < MAX_EVENTS; ++i) {
+        if (g_handlers[i].event_name[0] &&
+            strcmp(g_handlers[i].event_name, event_name) == 0) {
+            targets[1] = &g_handlers[i];
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&g_handlers_lock);
+
+    for (int t = 0; t < 2; ++t) {
+        handler_reg_t *reg = targets[t];
+        if (!reg)
+            continue;
+        int cap = (t == 0) ? EVT_HANDLER_MAX : (EVT_HANDLER_MAX * 2);
+        pthread_rwlock_rdlock(&reg->lock);
+        for (int k = 0; k < reg->count && collected_n < cap; ++k) {
+            if (!reg->slots[k].fn ||
+                __atomic_load_n(&reg->slots[k].unloading, __ATOMIC_ACQUIRE)) continue;
+            __atomic_fetch_add(&reg->slots[k].refcnt, 1, __ATOMIC_ACQ_REL);
+            collected[collected_n].fn = reg->slots[k].fn;
+            collected[collected_n].ud = reg->slots[k].ud;
+            collected[collected_n].slot = &reg->slots[k];
+            collected_n++;
+        }
+        pthread_rwlock_unlock(&reg->lock);
+    }
 
     /* 解锁后逐个调回调（完全无锁，内部再触发事件安全）*/
     ++event_dispatch_depth;
@@ -604,7 +652,8 @@ static async_reg_t *async_find_or_create(const char *event_name)
 
 int event_async_register(const char *event_name, event_handler_fn fn, void *ud)
 {
-    if (!event_name || !event_name[0] || !fn) return NSBC_INVAL;
+    if (!event_name || !event_name[0] || !fn ||
+        strlen(event_name) > EVT_SUB_NAME_MAX) return NSBC_INVAL;
     async_reg_t *reg = async_find_or_create(event_name);
     if (!reg) return NSBC_NOSPC;
     pthread_mutex_lock(&reg->lock);
@@ -614,14 +663,19 @@ int event_async_register(const char *event_name, event_handler_fn fn, void *ud)
             return NSBC_EXISTS;
         }
     }
-    if (reg->count >= ASYNC_HANDLER_MAX) {
+    /* 扫描第一个 NULL 空位填补空洞，避免注销非尾部项后假满 */
+    int idx = 0;
+    while (idx < reg->count && reg->slots[idx])
+        ++idx;
+    if (idx == reg->count && reg->count >= ASYNC_HANDLER_MAX) {
         pthread_mutex_unlock(&reg->lock);
         log_warn("event_bus", "async handler table full for '%s'", event_name);
         return NSBC_NOSPC;
     }
-    reg->slots[reg->count] = fn;
-    reg->slots_ud[reg->count] = ud;
-    reg->count++;
+    reg->slots[idx] = fn;
+    reg->slots_ud[idx] = ud;
+    if (idx == reg->count)
+        reg->count++;
     pthread_mutex_unlock(&reg->lock);
     log_info("event_bus", "async handler '%s' registered fn=%p", event_name, (void *)fn);
     return NSBC_OK;
@@ -629,7 +683,8 @@ int event_async_register(const char *event_name, event_handler_fn fn, void *ud)
 
 int event_async_unregister(const char *event_name, event_handler_fn fn, void *ud)
 {
-    if (!event_name || !fn) return NSBC_INVAL;
+    if (!event_name || !fn || strlen(event_name) > EVT_SUB_NAME_MAX)
+        return NSBC_INVAL;
     async_handlers_init();
     async_reg_t *reg = NULL;
     pthread_mutex_lock(&g_async_handlers_lock);
@@ -698,22 +753,28 @@ static void async_fire(const char *event_name, const char *payload, uint64_t seq
 }
 
 /* --- Per-ring 帧解析器 ---
- *
- * 从 ring 的 read_pos 开始，解析出一帧。
- * 返回帧总长度（含帧内所有字节），或 0 表示 ring 空/截断/等待 writer。
- * 返回 1 表示 corruption——逐字节 skip 让 drain 线程重新对齐帧边界。
- *
+ * 从 ring 的 read_pos 开始解析一帧，按写端 nsbc_event_push 的真实帧布局切分。
+ * 返回 total_frame 字节数；0 表示暂无完整帧；1 表示损坏（跳过 1 字节重新对齐）。 */
+
+/* 环绕安全的绝对位置读取（pos 为单调字节游标，物理索引取 pos & RING_MASK） */
+static void ring_copy_out(const per_core_ring_t *rb, uint64_t pos, void *dst, size_t n)
+{
+    size_t off = (size_t)(pos & (uint64_t)RING_MASK);
+    if (off + n <= RING_SIZE) {
+        memcpy(dst, rb->buffer + off, n);
+    } else {
+        size_t first = RING_SIZE - off;
+        memcpy(dst, rb->buffer + off, first);
+        memcpy((char *)dst + first, rb->buffer, n - first);
+    }
+}
+
+/* 解析一帧：成功返回 total_frame 字节数；返回 0 表示数据不足（等下次）；返回 1 表示损坏（跳过 1 字节）
  * 帧格式: | u16 name_len | name bytes | u32 payload_len | payload | u64 seq | u8 0xFF |
- *
- * 两阶段 parse（修复 2026-10-26 崩溃）:
- *   Phase 1: 从 ring 头部读 name_len(2B) + payload_len(4B)，计算 total_frame_size
+ *   Phase 1: 读 name_len(2B)，再在偏移 2+name_len 处读 payload_len(4B)，计算 total_frame_size
  *   Phase 2: 校验 total_frame_size <= buf_size 且 <= avail，memcpy 整帧到 frame_buf
  *   Phase 3: 从完整拷贝里解包 name/payload/seq，校验 end_marker = 0xFF
- *
- * 之前的 bug (root cause): 只 memcpy 了 frame_overhead（=2+name_len+4+8+1, 不含 payload）
- * 然后 p+=pl 跳过未拷贝的 payload → 栈飞越界 → segfault。
- *
- * frame_buf 必须 >= 2048 字节（与 TLS buffer 同大小）。*/
+ * frame_buf 必须 >= EVENT_FRAME_MAX_SIZE 字节。*/
 static size_t ring_parse_one(per_core_ring_t *rb, size_t buf_size, char *frame_buf,
                              const char **out_name, const char **out_payload,
                              uint64_t *out_seq)
@@ -727,30 +788,17 @@ static size_t ring_parse_one(per_core_ring_t *rb, size_t buf_size, char *frame_b
     uint64_t offset = rp & RING_MASK;
     uint64_t avail = wp - rp;
 
-    /* ===== Phase 1: 先读 name_len(2B) + payload_len(4B) ===== */
-    const size_t HDR_SZ = 6;  /* name_len(2) + payload_len(4) */
-    if (avail < HDR_SZ) return 0;  /* 头部还没写完，等下轮 */
+    /* ===== Phase 1: 先读 name_len(2B)，再在偏移 2+name_len 处读 payload_len(4B) =====
+     * 写端布局为 name_len(2) 紧跟 name 字节再紧跟 payload_len(4)，payload_len 不在固定偏移 2 */
+    if (avail < 2u) return 0;  /* name_len 还没写完，等下轮 */
+    uint16_t name_len = 0;
+    ring_copy_out(rb, rp, &name_len, 2);
+    if (name_len < 1 || (size_t)name_len > (size_t)EVENT_NAME_MAX_LEN) return 1;
 
-    uint16_t name_len;
-    uint32_t payload_len;
-    {
-        char hdr[6];
-        if (offset + HDR_SZ <= RING_SIZE) {
-            memcpy(hdr, rb->buffer + offset, HDR_SZ);
-        } else {
-            size_t first = RING_SIZE - offset;
-            memcpy(hdr, rb->buffer + offset, first);
-            memcpy(hdr + first, rb->buffer, HDR_SZ - first);
-        }
-        memcpy(&name_len, hdr, 2);
-        memcpy(&payload_len, hdr + 2, 4);
-    }
-
-    /* name_len sanity: 空事件名非法（writer push 前已拒绝），255 是上限 */
-    if (name_len < 1 || name_len > 255) return 1;
-
-    /* payload_len sanity: writer TLS buffer 只有 2048，payload 不可能超过 2000 */
-    if (payload_len > 2000) return 1;
+    if (avail < (uint64_t)(2u + name_len + 4u)) return 0;  /* payload_len 字段还没写完 */
+    uint32_t payload_len = 0;
+    ring_copy_out(rb, rp + 2u + (uint64_t)name_len, &payload_len, 4);
+    if ((size_t)payload_len > (size_t)EVENT_PAYLOAD_MAX_LEN) return 1;
 
     /* ===== Phase 1b: 计算 total_frame_size 并校验 ===== */
     const size_t total_frame = 2 + name_len + 4 + payload_len + 8 + 1;
@@ -766,15 +814,8 @@ static size_t ring_parse_one(per_core_ring_t *rb, size_t buf_size, char *frame_b
         memcpy(frame_buf + first, rb->buffer, total_frame - first);
     }
 
-    /* ===== Phase 3: 从完整拷贝解包（复用 Phase 1 已解出的 nl/pl 局部变量！）=====
-     *
-     * ★ 关键修复：Phase 1 已经用原子快照从 ring buffer 解出了正确的
-     * name_len/payload_len 局部变量。Phase 2 跨 wrap 拷贝时 writer 可能正在
-     * buffer[0] 写新帧覆盖 frame_buf 尾部 → frame_buf 里的 payload_len 字段
-     * 被污染成垃圾值 → 重新解包会飞越界。
-     *
-     * 所以 Phase 3 **绝对不能再 memcpy nl/pl**——直接用 Phase 1 的局部变量！
-     * 只从 frame_buf 里取 name/payload/seq/end_marker 这些偏移量由 nl/pl 决定的字段。 */
+    /* ===== Phase 3: 从已整体拷入的 frame_buf 按局部 nl/pl 偏移解包 =====
+     * 所有偏移只依赖局部变量 name_len/payload_len，不再从 frame_buf 反读长度字段 */
     char *name = frame_buf + 2;
     char *payload = frame_buf + 2 + name_len + 4;
     char *seq_ptr = frame_buf + 2 + name_len + 4 + payload_len;
@@ -792,9 +833,10 @@ static size_t ring_parse_one(per_core_ring_t *rb, size_t buf_size, char *frame_b
         return 1;
     }
 
-    /* null-terminate（drain 线程内安全）*/
-    if (name_len < 256) name[name_len] = '\0';
-    if (payload_len > 0 && payload_len < (uint32_t)buf_size)
+    /* null-terminate：name[name_len] 落在已不再读取的 4B payload_len 槽首字节，
+     * payload 起始在其后 4B（偏移 6+name_len），二者互不覆盖；seq 已拷入局部变量 */
+    name[name_len] = '\0';
+    if (payload_len > 0)
         payload[payload_len] = '\0';
 
     *out_name = name;
@@ -806,14 +848,16 @@ static size_t ring_parse_one(per_core_ring_t *rb, size_t buf_size, char *frame_b
 /* 扫一遍 core_id 指定的 ring：解析所有 pending 帧 → fire 给 async chain */
 static void drain_one_ring(int core_id)
 {
-    if (!g_rings || core_id < 0 || core_id >= g_ring_cores) return;
-    per_core_ring_t *rb = &g_rings[core_id];
+    per_core_ring_t *rings = __atomic_load_n(&g_rings, __ATOMIC_ACQUIRE);
+    int cores = __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE);
+    if (!rings || core_id < 0 || core_id >= cores) return;
+    per_core_ring_t *rb = &rings[core_id];
 
     /* drain 线程栈上 buffer：零 malloc */
-    char frame_buf[4096];
+    char frame_buf[EVENT_FRAME_MAX_SIZE];
 
-    int safety = 0;
-    while (safety++ < 2048) {   /* 单 drain 周期最多处理 2048 帧 */
+    int safety = 0, skips = 0;
+    while (safety < 2048) {   /* 单 drain 周期最多处理 2048 有效帧 */
         const char *name, *payload;
         uint64_t seq;
         size_t frame_len = ring_parse_one(rb, sizeof(frame_buf), frame_buf,
@@ -821,15 +865,23 @@ static void drain_one_ring(int core_id)
         if (frame_len == 0) break;  /* ring 空或 writer 还没写完 */
         /* frame_len >= 16 = 完整帧（name=1B+pl=0 → 2+1+4+0+8+1=16）fire
          * frame_len == 1 = corruption（ring_parse_one 返回值）→ 逐字节 skip 对齐下一帧 */
+        uint64_t rp = __atomic_load_n(&rb->read_pos, __ATOMIC_ACQUIRE);
         if (frame_len >= 16) {
             async_fire(name, payload, seq);
-            uint64_t rp = __atomic_load_n(&rb->read_pos, __ATOMIC_ACQUIRE);
             __atomic_store_n(&rb->read_pos, rp + frame_len, __ATOMIC_RELEASE);
+            safety++;
         } else {
-            /* corruption 逐字节 skip：让 reader 重新对齐帧边界。
-             * 旧代码硬跳 8 字节几乎不可能对齐 → 永久错位 → 反复 crash（2026-10-26 修复）*/
-            uint64_t rp = __atomic_load_n(&rb->read_pos, __ATOMIC_ACQUIRE);
+            /* corruption 逐字节 skip：计数不静默，且跳过字节数独立限额不挤占有效帧预算 */
             __atomic_store_n(&rb->read_pos, rp + frame_len, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&rb->dropped_count, 1, __ATOMIC_RELAXED);
+            static uint32_t corrupt_warn_n;
+            uint32_t cn = __atomic_fetch_add(&corrupt_warn_n, 1, __ATOMIC_RELAXED);
+            if (cn % 256 == 0) {
+                log_warn("event_bus",
+                         "ring[%d] frame corruption skip at rp=%llu (corrupt=%u)",
+                         core_id, (unsigned long long)rp, cn + 1);
+            }
+            if (++skips > 8192) break;
         }
     }
 }
@@ -843,18 +895,21 @@ static volatile int    g_drain_stop_flag = 0;
 static void *drain_thread_fn(void *ud)
 {
     (void)ud;
-    log_info("event_bus", "drain thread started (cores=%d)", g_ring_cores);
+    log_info("event_bus", "drain thread started (cores=%d)",
+             __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE));
 
     struct timespec ts = { .tv_sec = 0, .tv_nsec = 50 * 1000 * 1000 };  /* 50ms 周期 */
 
     while (!__atomic_load_n(&g_drain_stop_flag, __ATOMIC_ACQUIRE)) {
-        for (int c = 0; c < g_ring_cores; ++c)
+        int cores = __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE);
+        for (int c = 0; c < cores; ++c)
             drain_one_ring(c);
         nanosleep(&ts, NULL);
     }
 
     /* 退出前 drain 最后一轮——确保 shutdown 期间 push 的帧不丢 */
-    for (int c = 0; c < g_ring_cores; ++c)
+    int cores = __atomic_load_n(&g_ring_cores, __ATOMIC_ACQUIRE);
+    for (int c = 0; c < cores; ++c)
         drain_one_ring(c);
 
     log_info("event_bus", "drain thread exiting");
@@ -864,7 +919,7 @@ static void *drain_thread_fn(void *ud)
 int event_bus_start_drain_thread(void)
 {
     /* F-03 配套：先 init（如果还没） */
-    if (!g_rings) {
+    if (!__atomic_load_n(&g_rings, __ATOMIC_ACQUIRE)) {
         int rc = event_bus_init();
         if (rc != NSBC_OK) return rc;
     }

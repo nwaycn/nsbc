@@ -214,6 +214,57 @@ static void unquote(char **pv)
     }
 }
 
+/* 剥 YAML 行内注释：仅当 # 不在单/双引号内且位于行首或前导空白后时视为注释。
+ * 在 unquote 前调用一次；读取侧不再二次剥离，避免密钥/字符串里的 # 被截断。 */
+static void strip_inline_comment(char *v)
+{
+    if (!v)
+        return;
+    int in_sq = 0, in_dq = 0;
+    for (char *q = v; *q; ++q) {
+        if (*q == '\'' && !in_dq)
+            in_sq = !in_sq;
+        else if (*q == '"' && !in_sq)
+            in_dq = !in_dq;
+        else if (*q == '#' && !in_sq && !in_dq &&
+                 (q == v || q[-1] == ' ' || q[-1] == '\t')) {
+            *q = '\0';
+            return;
+        }
+    }
+}
+
+/* 列表项 "- k: v" 判定：冒号须在引号外且后接空格或行尾（避免 http://、sip:1001 误判为 map） */
+static char *find_kv_colon(char *s)
+{
+    if (!s)
+        return NULL;
+    int in_sq = 0, in_dq = 0;
+    for (char *q = s; *q; ++q) {
+        if (*q == '\'' && !in_dq)
+            in_sq = !in_sq;
+        else if (*q == '"' && !in_sq)
+            in_dq = !in_dq;
+        else if (*q == ':' && !in_sq && !in_dq &&
+                 (q[1] == ' ' || q[1] == '\0'))
+            return q;
+    }
+    return NULL;
+}
+
+static void list_append(cfg_node_t *list, cfg_node_t *item)
+{
+    item->next = NULL;
+    if (!list->child) {
+        list->child = item;
+        return;
+    }
+    cfg_node_t *t = list->child;
+    while (t->next)
+        t = t->next;
+    t->next = item;
+}
+
 static const cfg_desc_t *find_desc(cfg_t *c, const char *path)
 {
     for (unsigned i = 0; i < c->ndesc; ++i)
@@ -379,29 +430,45 @@ static int parse_file(cfg_t *cfg, const char *path, int depth,
             if (parent->type != N_LIST)
                 continue;
             char *rest = (p[0] == '-') ? trim(p + 1) : "";
+            strip_inline_comment(rest);
+            rest = trim(rest);
             if (*rest == '\0')
                 continue;
-            /* "- key: value"：列表项是 map */
-            cfg_node_t *item = node_new(N_MAP, NULL);
-            item->next = parent->child;
-            parent->child = item;
-            char *colon = strchr(rest, ':');
+            char *colon = find_kv_colon(rest);
             if (colon) {
+                /* "- key: value"：列表项是 map，后续更深缩进行归入该 map */
                 *colon = '\0';
                 char *k = trim(rest);
                 char *v = trim(colon + 1);
                 unquote(&v);
-                cfg_node_t *sn = map_put(item, N_SCALAR, k);
-                free(sn->val);
-                sn->val = xstrdup(v);
+                cfg_node_t *item = node_new(N_MAP, NULL);
+                if (!item)
+                    continue;
+                list_append(parent, item);
+                if (k[0]) {
+                    cfg_node_t *sn = map_put(item, N_SCALAR, k);
+                    if (sn) {
+                        free(sn->val);
+                        sn->val = xstrdup(v);
+                    }
+                }
+                if (sp + 1 >= (int)(sizeof(stk) / sizeof(stk[0]))) {
+                    snprintf(err_path, 256, "%s:%d nesting too deep", path, lineno);
+                    fclose(fp);
+                    return NSBC_PROTO;
+                }
+                stk[++sp].indent = indent;
+                stk[sp].container = item;
+            } else {
+                /* "- scalar" 纯标量项：存 N_SCALAR 尾插（保文件顺序），不压栈当容器 */
+                char *v = rest;
+                unquote(&v);
+                cfg_node_t *item = node_new(N_SCALAR, NULL);
+                if (!item)
+                    continue;
+                item->val = xstrdup(v);
+                list_append(parent, item);
             }
-            if (sp + 1 >= (int)(sizeof(stk) / sizeof(stk[0]))) {
-                snprintf(err_path, 256, "%s:%d nesting too deep", path, lineno);
-                fclose(fp);
-                return NSBC_PROTO;
-            }
-            stk[++sp].indent = indent;
-            stk[sp].container = item;
             continue;
         }
         char *colon = strchr(p, ':');
@@ -413,23 +480,9 @@ static int parse_file(cfg_t *cfg, const char *path, int depth,
         *colon = '\0';
         char *k = trim(p);
         char *v = trim(colon + 1);
-        /* 行内注释截断：先剥注释（YAML 行尾 # 永远是注释，与值是否引号无关）
-         * 然后 trim 尾部空格，最后 unquote 去掉值外层引号 */
-        if (strchr(v, '#')) {
-            /* 边界：如果引号包住了 #（如 "#hashtag" 字符串），才保留。
-             * 简单实现：统计引号是否成对出现在 # 之前 */
-            int in_sq = 0, in_dq = 0;
-            for (char *q = v; *q && *q != '#'; ++q) {
-                if (*q == '\'' && !in_dq) in_sq = !in_sq;
-                else if (*q == '"' && !in_sq) in_dq = !in_dq;
-            }
-            if (!in_sq && !in_dq) {
-                /* 引号已成对闭合，# 不在值引号内 → 截断 */
-                char *h = strchr(v, '#');
-                *h = '\0';
-                v = trim(v);
-            }
-        }
+        /* 行内注释只在词法解析剥一次（尊重引号包裹），最后 trim 尾部空格再去外围引号 */
+        strip_inline_comment(v);
+        v = trim(v);
         unquote(&v);
         if (strcmp(k, "include") == 0) {
             int rc = do_include(cfg, v, path, depth, visited, nvisited + 1,
@@ -1288,12 +1341,12 @@ int cfg_version_parse(const char *s, int *major, int *minor)
         return NSBC_INVAL; /* 必须正好是 "M.N"，无空段、无多余字符 */
     int ma = 0, mi = 0;
     for (const char *p = s; p < dot; ++p) {
-        if (*p < '0' || *p > '9')
-            return NSBC_INVAL;
+        if (*p < '0' || *p > '9' || ma > 99)
+            return NSBC_INVAL; /* 先判界再累加，杜绝 int 有符号溢出回绕成合法值 */
         ma = ma * 10 + (*p - '0');
     }
     for (const char *p = dot + 1; *p; ++p) {
-        if (*p < '0' || *p > '9')
+        if (*p < '0' || *p > '9' || mi > 99)
             return NSBC_INVAL;
         mi = mi * 10 + (*p - '0');
     }
@@ -1659,40 +1712,29 @@ static cfg_node_t *find_effective(cfg_t *c, const char *path,
 int cfg_get_str(cfg_t *c, const char *path, const char **out,
                 cfg_layer_t *layer)
 {
+    if (!c || !out)
+        return NSBC_INVAL;
     layer_impl_t *l = NULL;
     cfg_node_t *n = find_effective(c, path, &l);
     if (!n)
         return NSBC_NOENT;
     /* 标量值会在热发布时整体替换节点（map_put 新建），指针安全窗口由
      * 调用方立即拷贝保证；规范做法见函数注释（P0 简化）。 */
-    static __thread char copy[512];
-    snprintf(copy, sizeof(copy), "%s", n->val ? n->val : "");
+    static __thread char copy[8192];
+    const char *val = n->val ? n->val : "";
+    size_t vlen = strlen(val);
+    int trunc = (vlen >= sizeof(copy));
+    size_t cplen = trunc ? sizeof(copy) - 1 : vlen;
+    memcpy(copy, val, cplen);
+    copy[cplen] = '\0';
     pthread_rwlock_unlock(&l->lock);
 
-    /* P0: YAML 行尾注释 strip 防御 + 外围引号剥离。
-     * 2026-10-01 Bug#2: extern_ip: ""          # 注释 → cfg_get_str 返回
-     * 整个 ""          # 注释 字符串，导致 extern_ip[0]='"'\0' ≠ '\0'
-     * 跳过 auto-detect → local_host 被污染 → net_udp_open 返回 -3 (NSBC_INVAL)。 */
-    {
-        size_t len = strlen(copy);
-        /* 找行尾注释: # 前有空白则截断 */
-        for (size_t i = 0; i < len; i++) {
-            if (copy[i] == '#' && (i == 0 || copy[i-1] == ' ' || copy[i-1] == '\t')) {
-                copy[i] = '\0';
-                while (i > 0 && (copy[i-1] == ' ' || copy[i-1] == '\t'))
-                    copy[--i] = '\0';
-                break;
-            }
-        }
-        /* 剥外围成对单/双引号 */
-        len = strlen(copy);
-        if (len >= 2 && (copy[0] == '"' || copy[0] == '\'')
-            && copy[0] == copy[len-1]) {
-            memmove(copy, copy+1, len-2);
-            copy[len-2] = '\0';
-        }
+    /* 清洗职责只在 parse_file（词法层已剥未引号注释/引号）；此处原样返回值。
+     * 超长不返回残缺值，返回 NSBC_NOSPC 且 *out=NULL，调用方不会误用半截配置。 */
+    if (trunc) {
+        *out = NULL;
+        return NSBC_NOSPC;
     }
-
     if (layer) {
         /* 层索引：ly 数组固定基址，可反推 */
         *layer = (cfg_layer_t)(l - c->ly);
@@ -1753,6 +1795,8 @@ int cfg_show(cfg_t *c, const char *path, char *out, size_t outsz, int reveal)
 
 int cfg_get_secret(cfg_t *c, const char *path, char *out, size_t outsz)
 {
+    if (!out || outsz == 0)
+        return NSBC_INVAL;
     const char *v = NULL;
     if (cfg_get_str(c, path, &v, NULL) != NSBC_OK)
         return NSBC_NOENT;
@@ -1762,6 +1806,8 @@ int cfg_get_secret(cfg_t *c, const char *path, char *out, size_t outsz)
                  path);
             return NSBC_PERM_DENIED;
         }
+        if (strlen(v + 6) >= outsz)
+            return NSBC_NOSPC;
         snprintf(out, outsz, "%s", v + 6);
         return NSBC_OK;
     }

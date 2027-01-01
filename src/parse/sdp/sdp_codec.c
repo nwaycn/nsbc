@@ -36,7 +36,7 @@ static nsbc_rc_t find_rtpmap(const sdp_attr_t *attrs, int n, int want_pt,
                  attrs[i].val.p ? attrs[i].val.p : "(null)");
             continue;
         }
-        llog(LOG_INFO, "sdp", "find_rtpmap: i=%d parsed pt=%d want_pt=%d %s",
+        llog(LOG_DEBUG, "sdp", "find_rtpmap: i=%d parsed pt=%d want_pt=%d %s",
              i, pt, want_pt, (pt == want_pt) ? "★MATCH" : "");
         if (pt == want_pt)
             return NSBC_OK;
@@ -59,7 +59,7 @@ static int find_fmtp(const sdp_attr_t *attrs, int n, int want_pt,
         while (sp < end && !sip_is_sp(*sp))
             ++sp;
         long pt;
-        if (sp == p || !sip_parse_ulong(p, (size_t)(sp - p), &pt))
+        if (sp == p || !sdp_parse_ulong_max(p, (size_t)(sp - p), 127, &pt))
             continue;
         if ((int)pt == want_pt) {
             const char *pv = sip_skip_lws_run(sp, end);
@@ -75,13 +75,13 @@ nsbc_rc_t sdp_media_build_codecs(sdp_t *s, sdp_media_t *m)
 {
     if (m->codecs_built)
         return NSBC_OK;
-    llog(LOG_INFO, "sdp",
+    llog(LOG_DEBUG, "sdp",
          "build_codecs: ENTER nfmt=%d nattrs(media)=%d nattrs(session)=%d",
          m->nfmt, m->nattrs, s->nattrs);
     int n = 0;
     for (int i = 0; i < m->nfmt; ++i) {
         int pt = m->fmt[i].pt;
-        llog(LOG_INFO, "sdp", "build_codecs: fmt[%d] pt=%d", i, pt);
+        llog(LOG_DEBUG, "sdp", "build_codecs: fmt[%d] pt=%d", i, pt);
         if (pt < 0)
             continue; /* 非数字 PT（如 webrtc-datachannel）非 RTP 编解码 */
         if (n >= SDP_MAX_FMT)
@@ -93,21 +93,21 @@ nsbc_rc_t sdp_media_build_codecs(sdp_t *s, sdp_media_t *m)
         sip_tok_t enc, rate, channels;
         nsbc_rc_t rc = find_rtpmap(m->attrs, m->nattrs, pt, &enc, &rate,
                                    &channels);
-        llog(LOG_INFO, "sdp", "build_codecs: pt=%d find_rtpmap(m) rc=%d", pt, rc);
+        llog(LOG_DEBUG, "sdp", "build_codecs: pt=%d find_rtpmap(m) rc=%d", pt, rc);
         if (rc != NSBC_OK && s->nattrs) {
             rc = find_rtpmap(s->attrs, s->nattrs, pt, &enc, &rate,
                              &channels);
-            llog(LOG_INFO, "sdp", "build_codecs: pt=%d find_rtpmap(s) rc=%d", pt, rc);
+            llog(LOG_DEBUG, "sdp", "build_codecs: pt=%d find_rtpmap(s) rc=%d", pt, rc);
         }
         if (rc != NSBC_OK) {
             /* 静态 PT 回退（sdp_attr.c） */
             sip_tok_t senc, srate;
             nsbc_rc_t src = sdp_static_pt_lookup(pt, &senc, &srate);
-            llog(LOG_INFO, "sdp", "build_codecs: pt=%d static_lookup rc=%d", pt, src);
+            llog(LOG_DEBUG, "sdp", "build_codecs: pt=%d static_lookup rc=%d", pt, src);
             if (src != NSBC_OK) {
                 /* ★ 之前直接 return NSBC_ERR 导致整个函数退出
                  * 现在改成 skip continue——不能因为一个不认识的 PT 就丢全部 */
-                llog(LOG_WARN, "sdp",
+                llog(LOG_DEBUG, "sdp",
                      "build_codecs: pt=%d unknown (no rtpmap, not static) — SKIP", pt);
                 continue;
             }
@@ -133,7 +133,7 @@ nsbc_rc_t sdp_media_build_codecs(sdp_t *s, sdp_media_t *m)
     }
     m->ncodecs = n;
     m->codecs_built = 1;
-    llog(LOG_INFO, "sdp", "build_codecs: DONE ncodecs=%d", n);
+    llog(LOG_DEBUG, "sdp", "build_codecs: DONE ncodecs=%d", n);
     return NSBC_OK;
 }
 
@@ -187,13 +187,25 @@ static int rtpmap_enc_is_t38(const sdp_attr_t *attrs, int n)
 
 int sdp_media_is_t38(const sdp_media_t *m)
 {
+    static const char *t38_attrs[] = {
+        "T38FaxVersion", "T38MaxBitRate", "T38FaxFillBitRemoval",
+        "T38FaxTranscodingMMR", "T38FaxTranscodingJBIG", "T38FaxRateManagement",
+        "T38FaxMaxBuffer", "T38FaxMaxDatagram", "T38FaxUdpEC", "T38VendorInfo",
+    };
     if (m->type == SDP_M_IMAGE &&
         m->proto.len == 5 && sip_ci_eq(m->proto.p, "udptl", 5))
         return 1;
-    for (int i = 0; i < m->nattrs; ++i)
-        if (m->attrs[i].name.len > 7 &&
-            sip_ci_eq(m->attrs[i].name.p, "T38Fax", 7))
+    for (int i = 0; i < m->nattrs; ++i) {
+        size_t nl = m->attrs[i].name.len;
+        /* 精确匹配标准 T.38 属性名，或厂商连字符形式 T38Fax-*，不误伤 T38FaxCustom 等自定义属性 */
+        if (nl > 7 && sip_ci_eq(m->attrs[i].name.p, "T38Fax-", 7))
             return 1;
+        for (size_t k = 0; k < NSBC_ARRAY_SIZE(t38_attrs); ++k) {
+            size_t an = strlen(t38_attrs[k]);
+            if (nl == an && sip_ci_eq(m->attrs[i].name.p, t38_attrs[k], an))
+                return 1;
+        }
+    }
     if (rtpmap_enc_is_t38(m->attrs, m->nattrs))
         return 1;
     return 0;

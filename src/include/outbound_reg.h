@@ -124,6 +124,12 @@ typedef struct outreg_trunk {
     uint32_t     ping_fail_count;
     uint64_t     last_ping_ms;
     uint8_t      health_state;          /* gw_health_t */
+
+    /* 401/407 防认证风暴与在飞 NICT 生命周期（仅 outreg 内部维护） */
+    uint8_t       sent_with_auth;       /* 最近发出的 REGISTER 是否带 Authorization */
+    uint32_t      auth_backoff_ms;      /* 带认证仍被拒后的递增退避 ms（200 OK 清零） */
+    uint32_t      auth_fail_streak;     /* 连续带认证仍被拒次数（200 OK 清零） */
+    void         *reg_txn;              /* 在飞 REGISTER sip_txn_t*（本模块持有 1 ref） */
 } outreg_trunk_t;
 
 /* 注册所有 TRUNK_REGISTER 类型中继；route_table=NULL 或空则跳过。 */

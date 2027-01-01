@@ -14,7 +14,8 @@
 extern "C" {
 #endif
 
-#define CDR_CALLID_MAX  40
+/* 与 DLG_CALLID_MAX(128) 对齐：最长容纳 127 字符 Call-ID + NUL，避免 39B 截断碰撞 */
+#define CDR_CALLID_MAX  128
 #define CDR_NUM_MAX     48
 #define CDR_TENANT_MAX  32
 #define CDR_TRUNK_MAX   32

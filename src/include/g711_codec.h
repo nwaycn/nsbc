@@ -1,14 +1,14 @@
-/* G.711 μ-law <→ PCM16 编解码（公开 ITU-T G.711 查表法）
+/* G.711 μ-law <→ PCM16 编解码（ITU-T G.711 标准算法）
  *
  * μ-law (PCMU): 1 字节编码 16bit 样本；压扩比 ≈ 255:32768
- * 本表按 ITU-T G.711 规范预计算（a-law 目前未用；若需可加 ulaw2alaw）。
+ * 按 ITU-T G.711 标准算法逐样本编解码（a-law 未用）。
  *
  * 16bit PCM 样本范围 -32768..+32767；μ-law 编码 0x00..0xFF（静音 0xFF 或 0x7F）。
  * PCMU 常见静音：0x7F（负幅值静音）或 0xFF（正幅值静音）——两都允许。
  *
- * 线程安全：纯查表无状态。 */
-#ifndef NSBC_G711_H
-#define NSBC_G711_H
+ * 线程安全：纯算法无状态。 */
+#ifndef NSBC_G711_CODEC_H
+#define NSBC_G711_CODEC_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -29,7 +29,7 @@ extern const uint8_t g711_ulaw_silence;
 #ifdef __cplusplus
 }
 #endif
-#endif
+#endif /* NSBC_G711_CODEC_H */
 
 /*
     Author:       李浩 (Li Hao)

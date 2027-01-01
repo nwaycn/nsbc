@@ -13,8 +13,12 @@
 #include "log.h"
 #include "security.h"   /* security_allow_add — trunk 对端 IP 加入 allowlist */
 
+#include "nsbc_common.h"
+
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
 #include <stdarg.h>
 #include <string.h>
 #include <ctype.h>
@@ -100,12 +104,64 @@ int  rec_feed_raw(rec_sess_t *s, int leg, const void *payload, size_t len,
  * ====================================================================== */
 
 static pthread_mutex_t g_reload_lock = PTHREAD_MUTEX_INITIALIZER;
-/* 保留三代：连续 3 次 reload 时仍在途的旧表不会被提前 destroy（读写者可能持有 2 代前指针） */
-#define STUB_OLD_GENS 3
-static route_table_t *g_rt_old[STUB_OLD_GENS];
-static dp_table_t *g_dp_old[STUB_OLD_GENS];
-static int g_rt_old_idx;
-static int g_dp_old_idx;
+/* 换表宽限期回收（F#7）：多 worker 并发 reload 可在毫秒级连续换表多次，
+ * 原“固定保留 3 代立即 free”在无锁读者（呼叫热路径持表指针遍历）场景下会 UAF。
+ * 改为挂入带时间戳的退休链，至少保留 60s 宽限期后才在锁外释放；
+ * 若退休节点 malloc 失败宁可本次不回收也不立即 free 仍被读者引用的旧表。 */
+#define STUB_RETIRE_GRACE_MS 60000ULL
+typedef struct stub_retired {
+    void *ptr;
+    uint64_t retired_ms;
+    int is_dp;
+    struct stub_retired *next;
+} stub_retired_t;
+static stub_retired_t *g_retired_head = NULL;
+
+/* 调用方持 g_reload_lock：旧表挂入退休链，并摘出已过宽限期的节点链表返回给调用方在锁外释放 */
+static stub_retired_t *stub_retire_locked(void *ptr, int is_dp)
+{
+    stub_retired_t *to_free = NULL;
+    uint64_t now = nsbc_now_ms();
+    stub_retired_t **pp = &g_retired_head;
+    while (*pp) {
+        stub_retired_t *n = *pp;
+        if (now >= n->retired_ms &&
+            now - n->retired_ms >= STUB_RETIRE_GRACE_MS) {
+            *pp = n->next;
+            n->next = to_free;
+            to_free = n;
+        } else {
+            pp = &n->next;
+        }
+    }
+    if (ptr) {
+        stub_retired_t *rn = (stub_retired_t *)malloc(sizeof(*rn));
+        if (rn) {
+            rn->ptr = ptr;
+            rn->retired_ms = now;
+            rn->is_dp = is_dp;
+            rn->next = g_retired_head;
+            g_retired_head = rn;
+        } else {
+            llog(LOG_WARN, "dialplan",
+                 "retire node OOM: keep old table unfreed to avoid UAF");
+        }
+    }
+    return to_free;
+}
+
+static void stub_free_retired_list(stub_retired_t *list)
+{
+    while (list) {
+        stub_retired_t *nx = list->next;
+        if (list->is_dp)
+            dp_table_free((dp_table_t *)list->ptr);
+        else
+            rt_destroy((route_table_t *)list->ptr);
+        free(list);
+        list = nx;
+    }
+}
 
 /* ---- trunks.reload：JSON → trunk_t[] → 全新 route_table 原子换 ---- */
 
@@ -480,16 +536,13 @@ int trunk_table_reload_json(const char *json, char *out_err, size_t err_sz)
 
     cJSON_Delete(root);
 
-    /* 原子换表 + 两代保留 */
+    /* 原子换表 + 60s 宽限期退休回收（锁外释放到期旧表） */
     pthread_mutex_lock(&g_reload_lock);
     route_table_t *prev =
         __atomic_exchange_n(&ctx->rt, nrt, __ATOMIC_ACQ_REL);
-    route_table_t *dead = g_rt_old[g_rt_old_idx];
-    g_rt_old[g_rt_old_idx] = prev;
-    g_rt_old_idx = (g_rt_old_idx + 1) % STUB_OLD_GENS;
+    stub_retired_t *rt_to_free = stub_retire_locked(prev, 0);
     pthread_mutex_unlock(&g_reload_lock);
-    if (dead)
-        rt_destroy(dead);
+    stub_free_retired_list(rt_to_free);
 
     /* 关键：换表后立即通知 outreg 做增量 reload（打通 Web UDS reload 链路，P0 核心） */
     if (reg_cnt > 0) {
@@ -936,7 +989,7 @@ int dp_rules_reload_json(const char *json, char *out_err, size_t err_sz)
     cJSON_Delete(root);
     dp_table_sort(tbl);
 
-    /* 原子发布（old 传非 NULL：dp_ctx_publish 不立即 free，交两代保留） */
+    /* 原子发布（old 传非 NULL：dp_ctx_publish 不立即 free，prev 交 60s 退休链宽限回收） */
     pthread_mutex_lock(&g_reload_lock);
     dp_table_t *prev = NULL;
     if (dp_ctx_publish(dpc, tbl, &prev) != NSBC_OK) {
@@ -945,19 +998,16 @@ int dp_rules_reload_json(const char *json, char *out_err, size_t err_sz)
         if (out_err) _snprintf_err(out_err, err_sz, "dp_ctx_publish failed");
         return NSBC_ERR;
     }
-    dp_table_t *dead = g_dp_old[g_dp_old_idx];
-    g_dp_old[g_dp_old_idx] = prev;
-    g_dp_old_idx = (g_dp_old_idx + 1) % STUB_OLD_GENS;
+    stub_retired_t *dp_to_free = stub_retire_locked(prev, 1);
     pthread_mutex_unlock(&g_reload_lock);
-    if (dead)
-        dp_table_free(dead);
+    stub_free_retired_list(dp_to_free);
 
     llog(LOG_NOTICE, "dialplan", "rules reload: %d active (from %d pushed)",
          loaded, n);
-    /* §15 debug：dump 每条规则的 profile/match/target，解决 dp_hit=0 时无据可查 */
+    /* §15 debug：逐规则 dump 降为 DEBUG，避免大表 reload 刷数万条 INFO */
     for (size_t i = 0; i < tbl->count; ++i) {
         const dp_rule_t *r = &tbl->rules[i];
-        llog(LOG_INFO, "dialplan",
+        llog(LOG_DEBUG, "dialplan",
              "rule[%zu] id=%u prio=%d prof=%s match='%s' target=%s rec_action=%d app_chain_n=%zu",
              i, r->id, r->prio, r->profile_name,
              r->match.pattern, r->target, r->rec_action, r->app_chain_n);
@@ -982,26 +1032,20 @@ int gw_table_reload_json(const char *json, char *out_err, size_t err_sz)
 
 /* nsbcm_dialplan 定义在 src/mod/dialplans/dialplan.c，本文件不重复定义 */
 
-/* ---- fini 清理：drain reload 链留下的两代 route_table / dp_table ----
+/* ---- fini 清理：drain 退休链中全部未到期的 route_table / dp_table ----
  *
- * reload 用"三代保留"（g_rt_old[STUB_OLD_GENS] / g_dp_old[STUB_OLD_GENS]）：
- * 当前代换表后上一代存 g_rt_old[idx]，再过 STUB_OLD_GENS-1 次 reload 才 destroy。
- * 进程退出时若 reload 次数不足，g_rt_old[] 里还有活表没人 destroy → LSan 泄漏。
- * main.c fini 在 modmgr_fini_all 之后调本函数，统一 drain 所有残留。 */
+ * reload 换下的旧表统一挂在 g_retired_head 60s 宽限退休链中延迟释放，防止无锁读者 UAF。
+ * 进程退出时退休链里可能还有未到宽限期的表，main.c fini 在 modmgr_fini_all 之后
+ * 调本函数（此时已无并发 reload/呼叫读者），统一摘链并在锁外销毁，避免 LSan 泄漏。 */
 void stub_mods_reload_fini(void)
 {
+    /* 进程退出阶段（modmgr_fini_all 后、不再有并发 reload/呼叫读者）：
+     * 在锁内摘下全部退休链节点，锁外统一释放，回收 60s 宽限期内尚未到期的旧表 */
     pthread_mutex_lock(&g_reload_lock);
-    for (int i = 0; i < STUB_OLD_GENS; ++i) {
-        if (g_rt_old[i]) {
-            rt_destroy(g_rt_old[i]);
-            g_rt_old[i] = NULL;
-        }
-        if (g_dp_old[i]) {
-            dp_table_free(g_dp_old[i]);
-            g_dp_old[i] = NULL;
-        }
-    }
+    stub_retired_t *list = g_retired_head;
+    g_retired_head = NULL;
     pthread_mutex_unlock(&g_reload_lock);
+    stub_free_retired_list(list);
 }
 
 /*

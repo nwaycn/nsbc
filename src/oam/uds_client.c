@@ -305,18 +305,34 @@ static int uds_open_dgram(const char *server_path, const char *bind_path)
     return fd;
 }
 
-/* send_lock 内：datagram 不需要循环发（内核保证一次性递送）。 */
+/* send_lock 内：datagram 不需要循环发（内核保证一次性原子递送，绝无半帧）。
+ * 统一加 MSG_DONTWAIT：对端接收缓冲满时立即返回 -1（errno=EAGAIN 表瞬时拥塞），
+ * 绝不持锁阻塞在 send 上拖死全部 worker 与停机 join。 */
 static int dgram_send_locked(int fd, const uint8_t *buf, size_t len)
 {
-    ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
+    ssize_t n = send(fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (n < 0 && errno == EINTR) {
-        n = send(fd, buf, len, MSG_NOSIGNAL);
+        n = send(fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
-    if ((size_t)n != len) return -1;
+    if (n < 0) {
+        if (errno == EWOULDBLOCK || errno == ENOBUFS)
+            errno = EAGAIN;
+        return -1;
+    }
+    if ((size_t)n != len) {
+        errno = EMSGSIZE;
+        return -1;
+    }
     return 0;
 }
 
-/* 标记所有连接断开（调用方持 conn_lock）
+static int uds_is_transient_send_errno(int err)
+{
+    return err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS;
+}
+
+/* 标记所有连接断开（调用方须先持 g.cmd_lock 再持 g.conn_lock，锁序统一：
+ * cmd_lock → conn_lock → shard.send_lock）
  * 关闭 fd 前先取所有 shard 的 send_lock：flush 在 send_lock 下使用 fd_push，
  * 两把锁不互斥时重连可能写到被复用/已关闭的 fd */
 static void mark_broken_locked(void)
@@ -331,6 +347,7 @@ static void mark_broken_locked(void)
 }
 
 /* 全量重建两个 datagram 连接（先 bind 自身源路径，再 connect 服务端）。
+ * 调用方须先持 g.cmd_lock 再持 g.conn_lock。
  * 成功返回 0，失败返回 -1。 */
 static int uds_reconnect_both(void)
 {
@@ -369,11 +386,13 @@ static void send_hello(void)
                                   frame, sizeof(frame));
     if (fsz == 0) return;
     pthread_mutex_lock(&g.cmd_lock);
+    pthread_mutex_lock(&g.conn_lock);
     if (g.fd_cmd >= 0 && dgram_send_locked(g.fd_cmd, frame, fsz) != 0) {
-        pthread_mutex_lock(&g.conn_lock);
-        mark_broken_locked();
-        pthread_mutex_unlock(&g.conn_lock);
+        /* 瞬时拥塞不拆链；真实错误在 cmd_lock+conn_lock 保护下原子关闭 fd */
+        if (!uds_is_transient_send_errno(errno))
+            mark_broken_locked();
     }
+    pthread_mutex_unlock(&g.conn_lock);
     pthread_mutex_unlock(&g.cmd_lock);
 }
 
@@ -404,11 +423,12 @@ static void send_heartbeat(void)
     frame[11] = 0;  /* rsvd */
     frame[12] = 0;  /* 空 payload */
     pthread_mutex_lock(&g.cmd_lock);
+    pthread_mutex_lock(&g.conn_lock);
     if (g.fd_cmd >= 0 && dgram_send_locked(g.fd_cmd, frame, sizeof(frame)) != 0) {
-        pthread_mutex_lock(&g.conn_lock);
-        mark_broken_locked();
-        pthread_mutex_unlock(&g.conn_lock);
+        if (!uds_is_transient_send_errno(errno))
+            mark_broken_locked();
     }
+    pthread_mutex_unlock(&g.conn_lock);
     pthread_mutex_unlock(&g.cmd_lock);
 }
 
@@ -540,26 +560,69 @@ static int uds_io_printf(void *io_ud, const char *fmt, ...)
 }
 
 /* 前向声明 — uds_handle_core_cmd 在下方定义，worker 线程需要先调 */
-static void uds_handle_core_cmd(uint32_t ticket, const char *line, size_t len);
+static void uds_handle_core_cmd(const uint32_t *tickets, int n_tickets,
+                                const char *line, size_t len);
 
 /* CMD_REQ 异步 worker —— 让 poll thread 立即回去 poll 不被 43s 的 extensions.reload 阻塞 */
-typedef struct _cmd_job { uint32_t ticket; char *payload; size_t len; } _cmd_job_t;
-static void *uds_handle_core_cmd_worker(void *arg) {
-    _cmd_job_t *j = arg;
-    uds_handle_core_cmd(j->ticket, j->payload, j->len);
-    free(j->payload);
-    free(j);
-    return NULL;
+/* P1-10：固定 worker 池 + 有界队列任务结构（替代原先每命令一个 detached pthread） */
+#define UDS_CMD_WORKERS      4
+#define UDS_CMD_QCAP         64
+#define UDS_JOB_MAX_TICKETS  16
+
+typedef struct _cmd_job {
+    uint32_t tickets[UDS_JOB_MAX_TICKETS]; /* 合并共享一次执行结果的请求 ticket */
+    int      n_tickets;
+    char    *payload;                       /* 堆上深拷贝命令原文（worker 负责 free） */
+    size_t   len;
+    int      is_reload;                    /* 1 = .reload 命令，排队中可合并去重 */
+    char     cmd_name[CMD_NAME_MAX];        /* 命令名（合并去重匹配键） */
+} uds_cmd_job_t;
+
+/* 向一组请求 ticket 发送 FT_CMD_RSP（相同 payload 合并的 reload 共享同一执行结果，逐个 ticket 回包）。
+ * 锁序：先 cmd_lock 后 conn_lock，两把锁全程持到非阻塞 send 完成，
+ * 确保 close/reconnect 与 send 严格互斥，不再把分片写入已关闭或被复用的 fd。
+ * conn_lock 保护 fd_cmd 不被 reconnect 并发重建，
+ * cmd_lock 保护 send 分片（uds_send_fragmented_locked 假设调用者持锁）。 */
+static void uds_send_cmd_rsp_multi(const uint32_t *tickets, int n_tickets,
+                                   const char *buf, size_t len)
+{
+    if (!tickets || n_tickets <= 0 || !buf || len == 0)
+        return;
+    pthread_mutex_lock(&g.cmd_lock);
+    pthread_mutex_lock(&g.conn_lock);
+    if (g.fd_cmd >= 0) {
+        for (int i = 0; i < n_tickets; ++i) {
+            if (uds_send_fragmented_locked(g.fd_cmd, FT_CMD_RSP, tickets[i],
+                                           buf, len) != 0) {
+                if (!uds_is_transient_send_errno(errno)) {
+                    llog(LOG_WARN, "uds",
+                         "failed to send CMD_RSP ticket=%u, reset link",
+                         tickets[i]);
+                    mark_broken_locked();
+                    break;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g.conn_lock);
+    pthread_mutex_unlock(&g.cmd_lock);
 }
 
 /* 处理 Rust 发来的 CMD_REQ payload（行协议："extensions.reload <json>"），
  * 调 cmd_registry → 把结果作为 FT_CMD_RSP 发回。
  * send_lock 必须由调用者持有。 */
-static void uds_handle_core_cmd(uint32_t ticket, const char *line, size_t len)
+static void uds_handle_core_cmd(const uint32_t *tickets, int n_tickets,
+                                const char *line, size_t len)
 {
+    if (!tickets || n_tickets <= 0 || !line)
+        return;
+    uint32_t ticket0 = tickets[0];
     cmd_reg_t *reg = obs_control_get_cmd_reg();
     if (!reg) {
         llog(LOG_WARN, "uds", "handle CMD_REQ but cmd_registry not ready");
+        uds_send_cmd_rsp_multi(tickets, n_tickets,
+                               "ERR cmd registry not ready\n",
+                               strlen("ERR cmd registry not ready\n"));
         return;
     }
 
@@ -577,11 +640,20 @@ static void uds_handle_core_cmd(uint32_t ticket, const char *line, size_t len)
     memcpy(cmd_name, line, name_len);
     cmd_name[name_len] = '\0';
 
-    if (!cmd_name[0]) return;
+    if (!cmd_name[0]) {
+        uds_send_cmd_rsp_multi(tickets, n_tickets,
+                               "ERR empty command\n",
+                               strlen("ERR empty command\n"));
+        return;
+    }
 
     /* Step 2: 先查命令是否存在（用纯命令名） */
     if (!cmd_registered(reg, cmd_name)) {
         llog(LOG_WARN, "uds", "unknown CMD_REQ command: %s", cmd_name);
+        char eb[128];
+        int en = snprintf(eb, sizeof(eb), "ERR unknown CMD_REQ command: %s\n", cmd_name);
+        size_t elen = (en > 0 && (size_t)en < sizeof(eb)) ? (size_t)en : sizeof(eb) - 1;
+        uds_send_cmd_rsp_multi(tickets, n_tickets, eb, elen);
         return;
     }
 
@@ -597,6 +669,8 @@ static void uds_handle_core_cmd(uint32_t ticket, const char *line, size_t len)
     char *work = (char *)malloc(len + 1);
     if (!work) {
         llog(LOG_WARN, "uds", "CMD_REQ: malloc work failed");
+        uds_send_cmd_rsp_multi(tickets, n_tickets,
+                               "ERR oom\n", strlen("ERR oom\n"));
         return;
     }
     memcpy(work, line, len);
@@ -639,29 +713,127 @@ static void uds_handle_core_cmd(uint32_t ticket, const char *line, size_t len)
 
     llog(LOG_DEBUG, "uds-cmd",
          "CMD_REQ argv0='%s' argc=%d is_payload=%d ticket=%u",
-         argv[0] ? argv[0] : "-", argc, is_payload, ticket);
+         argv[0] ? argv[0] : "-", argc, is_payload, ticket0);
 
     int rc = cmd_execute(reg, &ctx, argc, argv);
-    (void)rc;
 
-    /* 把命令结果作为 FT_CMD_RSP 发回 Rust 端
+    /* 把命令结果作为 FT_CMD_RSP 发回 Rust 端（含合并 job 的全部 ticket）
      * conn_lock 保护 fd_cmd 不被 reconnect 并发重建，
      * cmd_lock 保护 send 分片（uds_send_fragmented_locked 假设调用者持锁）。 */
     if (io.buf && io.len > 0) {
-        pthread_mutex_lock(&g.conn_lock);
-        int fd = g.fd_cmd;
-        pthread_mutex_unlock(&g.conn_lock);
-        if (fd >= 0) {
-            pthread_mutex_lock(&g.cmd_lock);
-            if (uds_send_fragmented_locked(fd, FT_CMD_RSP, ticket,
-                                            io.buf, io.len) != 0) {
-                llog(LOG_WARN, "uds", "failed to send CMD_RSP ticket=%u", ticket);
-            }
-            pthread_mutex_unlock(&g.cmd_lock);
+        uds_send_cmd_rsp_multi(tickets, n_tickets, io.buf, io.len);
+    } else {
+        /* 命令无文本输出也必须回 RSP（否则 Rust send_core_cmd_via_uds 空等至超时） */
+        if (rc == NSBC_OK) {
+            uds_send_cmd_rsp_multi(tickets, n_tickets,
+                                   "OK\n", strlen("OK\n"));
+        } else {
+            char eb[64];
+            int en = snprintf(eb, sizeof(eb), "ERR cmd failed rc=%d\n", rc);
+            size_t elen = (en > 0 && (size_t)en < sizeof(eb)) ?
+                          (size_t)en : sizeof(eb) - 1;
+            uds_send_cmd_rsp_multi(tickets, n_tickets, eb, elen);
         }
     }
     free(io.buf);
     free(work);
+}
+
+/* P1-10：CMD_REQ 固定 worker 池 + 有界队列（队列满回 EBUSY 并计数，reload 合并去重） */
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t  cv;
+    uds_cmd_job_t   jobs[UDS_CMD_QCAP];
+    int             head;           /* 队首下标（ring buffer） */
+    int             tail;           /* 队尾下标 */
+    int             count;          /* 当前排队任务数 */
+    pthread_t       threads[UDS_CMD_WORKERS];
+    int             n_threads;      /* 已启动的 worker 线程数 */
+    int             started;        /* 1 = worker 池已启动 */
+    int             stop;           /* 1 = 停机拒收新任务，worker 退出 */
+    _Atomic uint32_t dropped;       /* 队列满/停机拒收任务计数 */
+    _Atomic uint32_t coalesced;     /* 合并去重的重复 reload 计数 */
+} uds_cmd_pool_t;
+
+static uds_cmd_pool_t g_cmd_pool = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .cv   = PTHREAD_COND_INITIALIZER,
+};
+
+/* 向 CMD worker 池提交任务。
+ * 返回值 0：任务已入队或合并，payload 所有权移交池（调用方不可再 free）。
+ * 返回值 -1：队列满或池停止，已回 EBUSY 并计数，payload 所有权仍归调用方。 */
+static int uds_cmd_pool_submit(uint32_t ticket, char *payload, size_t len)
+{
+    if (!payload)
+        return -1;
+
+    char cmd_name[CMD_NAME_MAX] = {0};
+    const char *sp = memchr(payload, ' ', len);
+    size_t nlen = sp ? (size_t)(sp - payload) : len;
+    if (nlen >= sizeof(cmd_name))
+        nlen = sizeof(cmd_name) - 1;
+    memcpy(cmd_name, payload, nlen);
+    cmd_name[nlen] = '\0';
+    int is_reload = (nlen >= 7 && strcmp(cmd_name + nlen - 7, ".reload") == 0);
+
+    pthread_mutex_lock(&g_cmd_pool.lock);
+    if (!g_cmd_pool.stop && g_cmd_pool.started && is_reload) {
+        /* reload 合并去重（R#14 修复）：
+         * 仅当同命令名且 payload 内容完全一致时合并 ticket（先到请求的数据不会被后到不同快照
+         * 静默替换，却共享同一执行结果）；ticket 槽满则跳过合并落到下方普通 FIFO 入队，
+         * 绝不在任务尚未执行时提前给调用方回 "OK coalesced"。 */
+        for (int i = 0; i < g_cmd_pool.count; ++i) {
+            int idx = (g_cmd_pool.head + i) % UDS_CMD_QCAP;
+            uds_cmd_job_t *j = &g_cmd_pool.jobs[idx];
+            if (j->is_reload &&
+                strcmp(j->cmd_name, cmd_name) == 0 &&
+                j->n_tickets < UDS_JOB_MAX_TICKETS &&
+                j->len == len &&
+                (len == 0 || memcmp(j->payload, payload, len) == 0)) {
+                j->tickets[j->n_tickets++] = ticket;
+                pthread_mutex_unlock(&g_cmd_pool.lock);
+                free(payload); /* 内容与队列中已存快照相同，释放新副本 */
+                uint32_t cc = atomic_fetch_add_explicit(&g_cmd_pool.coalesced, 1,
+                                                       memory_order_relaxed) + 1;
+                llog(LOG_DEBUG, "uds",
+                     "P1-10 coalesced reload '%s' ticket=%u (coalesced=%u)",
+                     cmd_name, ticket, cc);
+                return 0;
+            }
+        }
+    }
+
+    if (g_cmd_pool.stop || !g_cmd_pool.started ||
+        g_cmd_pool.count >= UDS_CMD_QCAP) {
+        pthread_mutex_unlock(&g_cmd_pool.lock);
+        uint32_t drops = atomic_fetch_add_explicit(&g_cmd_pool.dropped, 1,
+                                                  memory_order_relaxed) + 1;
+        /* 限频 WARN：首次 + 每 64 次打一条，防 Web 重试风暴刷屏 */
+        if (drops <= 1 || (drops & 0x3Fu) == 0) {
+            llog(LOG_WARN, "uds",
+                 "P1-10 CMD_REQ worker queue full/busy (cap=%d) dropped=%u cmd='%s'",
+                 UDS_CMD_QCAP, drops, cmd_name);
+        }
+        uds_send_cmd_rsp_multi(&ticket, 1,
+                               "ERR EBUSY command worker queue full\n",
+                               strlen("ERR EBUSY command worker queue full\n"));
+        return -1;   /* payload 未移交，调用方统一 free */
+    }
+
+    uds_cmd_job_t *j = &g_cmd_pool.jobs[g_cmd_pool.tail];
+    memset(j, 0, sizeof(*j));
+    j->tickets[0] = ticket;
+    j->n_tickets  = 1;
+    j->payload    = payload;
+    j->len        = len;
+    j->is_reload  = is_reload;
+    snprintf(j->cmd_name, sizeof(j->cmd_name), "%s", cmd_name);
+    g_cmd_pool.tail = (g_cmd_pool.tail + 1) % UDS_CMD_QCAP;
+    g_cmd_pool.count++;
+    pthread_cond_signal(&g_cmd_pool.cv);
+    pthread_mutex_unlock(&g_cmd_pool.lock);
+    return 0;
 }
 
 /* 校验 magic + total_len + flags，然后按 frame_type 分发。
@@ -724,25 +896,10 @@ static void dispatch_frame(const uint8_t *frame, size_t len)
          * cmd_execute 可能耗时几十秒（extensions.reload 90K entries ≈ 43s）。
          * 绝不能在 poll thread 里同步执行 —— 会阻塞整个 poll loop，
          * 占满一颗核 + 让后续 CMD_REQ 排队。
-         * 方案：pthread_create detached 执行 —— poll thread 立即回去 poll。 */
-        _cmd_job_t *j = calloc(1, sizeof(*j));
-        if (!j) {
-            /* 分配失败：退回同步执行；full_payload 仍归本函数，末尾统一 free */
-            uds_handle_core_cmd(ticket, full_payload, full_len);
-            break;
-        }
-        j->ticket  = ticket;
-        j->payload = full_payload;       /* 所有权转移给 worker */
-        j->len     = full_len;
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, uds_handle_core_cmd_worker, j) == 0) {
-            pthread_detach(tid);
-            full_payload = NULL;   /* worker 接管，防止下面 free */
-        } else {
-            /* 线程创建失败：同步执行后释放 job；payload 仍归本函数统一 free */
-            uds_handle_core_cmd(ticket, full_payload, full_len);
-            free(j);
-        }
+         * P1-10 方案：固定 worker 池 + 有界队列（上限 64）—— poll thread 仅入队后立即回去 poll。
+         * 队列满回 EBUSY 并计 dropped；排队中同名 .reload 合并去重。 */
+        if (uds_cmd_pool_submit(ticket, full_payload, full_len) == 0)
+            full_payload = NULL;   /* worker 池接管，防止下面 free */
         break;
     }
     case FT_HELLO_ACK:
@@ -1036,27 +1193,40 @@ static int shard_flush_batch(uds_shard_t *s, int *out_fatal)
     }
 
     int sent_total = 0;
-    /* glibc 在 _GNU_SOURCE 下已声明 sendmmsg —— 直接调
-     * 返回 int：成功 = 发送的消息数 >=0，失败 = -1 */
-    sent_total = sendmmsg(g.fd_push, mh, sent, 0);
-    if (sent_total == -1) {
-        /* sendmmsg 系统调用失败 —— 回退逐帧 send（兼容内核版本 < 3.0） */
-        for (int i = 0; i < sent; i++) {
-            uint8_t *frm = frames + (size_t)i * NSBC_MAX_FRAME;
-            if (dgram_send_locked(g.fd_push, frm, iov[i].iov_len) != 0) {
-                *out_fatal = 1;
-                pthread_mutex_unlock(&s->send_lock);
-                return n;
+    /* glibc 在 _GNU_SOURCE 下已声明 sendmmsg；加 MSG_DONTWAIT 绝不持 send_lock 阻塞。
+     * 瞬时缓冲满（EAGAIN/ENOBUFS）只丢本批剩余并累计 dropped，不标记拆链；
+     * 真实错误（ECONNREFUSED 等）才置 *out_fatal 交 CMD 线程重连。 */
+    sent_total = sendmmsg(g.fd_push, mh, sent, MSG_DONTWAIT);
+    if (sent_total < 0) {
+        if (uds_is_transient_send_errno(errno)) {
+            __atomic_add_fetch(&s->dropped, (uint32_t)sent, __ATOMIC_RELAXED);
+        } else if (errno != ENOSYS && errno != EOPNOTSUPP) {
+            *out_fatal = 1;
+        } else {
+            /* 极老内核不支持 sendmmsg：退回逐帧非阻塞 send */
+            for (int i = 0; i < sent; i++) {
+                uint8_t *frm = frames + (size_t)i * NSBC_MAX_FRAME;
+                if (dgram_send_locked(g.fd_push, frm, iov[i].iov_len) != 0) {
+                    if (uds_is_transient_send_errno(errno))
+                        __atomic_add_fetch(&s->dropped, (uint32_t)(sent - i),
+                                           __ATOMIC_RELAXED);
+                    else
+                        *out_fatal = 1;
+                    break;
+                }
             }
         }
     } else {
-        /* sendmmsg 可能部分成功 —— 失败帧按单帧 send 补 */
+        /* sendmmsg 部分成功：尝试补发剩余未发帧，瞬时拥塞丢弃并计数 */
         for (int i = sent_total; i < sent; i++) {
             uint8_t *frm = frames + (size_t)i * NSBC_MAX_FRAME;
             if (dgram_send_locked(g.fd_push, frm, iov[i].iov_len) != 0) {
-                *out_fatal = 1;
-                pthread_mutex_unlock(&s->send_lock);
-                return n;
+                if (uds_is_transient_send_errno(errno))
+                    __atomic_add_fetch(&s->dropped, (uint32_t)(sent - i),
+                                       __ATOMIC_RELAXED);
+                else
+                    *out_fatal = 1;
+                break;
             }
         }
     }
@@ -1086,9 +1256,11 @@ static void *shard_consumer_thread(void *arg)
         shard_flush_batch(s, &fatal);
         if (fatal) {
             /* send 永久失败 —— 标记 fd 断了，交给 CMD 线程做 reconnect */
+            pthread_mutex_lock(&g.cmd_lock);
             pthread_mutex_lock(&g.conn_lock);
             mark_broken_locked();
             pthread_mutex_unlock(&g.conn_lock);
+            pthread_mutex_unlock(&g.cmd_lock);
         }
     }
 
@@ -1131,9 +1303,11 @@ static void *cmd_poll_thread(void *ud)
 
         /* ---- 未连接：重连两个 datagram ---- */
         if (g.fd_push < 0 || g.fd_cmd < 0) {
+            pthread_mutex_lock(&g.cmd_lock);
             pthread_mutex_lock(&g.conn_lock);
             int rc = uds_reconnect_both();
             pthread_mutex_unlock(&g.conn_lock);
+            pthread_mutex_unlock(&g.cmd_lock);
             if (rc != 0) {
                 if (g.backoff_ms > UDS_RECONNECT_MAX_MS)
                     g.backoff_ms = UDS_RECONNECT_MAX_MS;
@@ -1166,9 +1340,11 @@ static void *cmd_poll_thread(void *ud)
         if (g.stop_flag) break;
         if (pr < 0) {
             if (errno == EINTR) continue;
+            pthread_mutex_lock(&g.cmd_lock);
             pthread_mutex_lock(&g.conn_lock);
             mark_broken_locked();
             pthread_mutex_unlock(&g.conn_lock);
+            pthread_mutex_unlock(&g.cmd_lock);
             missed_rx = 0;
             continue;
         }
@@ -1177,9 +1353,11 @@ static void *cmd_poll_thread(void *ud)
         /* fd_cmd 可读 —— 收 RSP / HELLO_ACK / HEARTBEAT */
         if (fdc >= 0 && (pfd[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             if (recv_cmd_once() != 0) {
+                pthread_mutex_lock(&g.cmd_lock);
                 pthread_mutex_lock(&g.conn_lock);
                 mark_broken_locked();
                 pthread_mutex_unlock(&g.conn_lock);
+                pthread_mutex_unlock(&g.cmd_lock);
                 llog(LOG_INFO, "uds", "datagram path reset by peer, reconnecting");
                 missed_rx = 0;
                 continue;
@@ -1215,18 +1393,22 @@ static void *cmd_poll_thread(void *ud)
                          "no cmd frame for %dms (last_recv=%llu), forcing reconnect",
                          missed_rx * CMD_POLL_TIMEOUT_MS,
                          (unsigned long long)g.last_recv_ms);
+                    pthread_mutex_lock(&g.cmd_lock);
                     pthread_mutex_lock(&g.conn_lock);
                     mark_broken_locked();
                     pthread_mutex_unlock(&g.conn_lock);
+                    pthread_mutex_unlock(&g.cmd_lock);
                     missed_rx = 0;
                 }
             }
         }
     }
 
+    pthread_mutex_lock(&g.cmd_lock);
     pthread_mutex_lock(&g.conn_lock);
     mark_broken_locked();
     pthread_mutex_unlock(&g.conn_lock);
+    pthread_mutex_unlock(&g.cmd_lock);
     return NULL;
 }
 
@@ -1290,17 +1472,25 @@ int uds_request(const char *cmd_json, int timeout_ms,
     if (!cmd_json || !resp || resp_cap == 0)
         return NSBC_INVAL;
     resp[0] = '\0';
-    if (!g.started || g.fd_cmd < 0)
+    size_t plen = strlen(cmd_json);
+    if (plen == 0 || !g.started)
         return NSBC_ERR;
     if (timeout_ms <= 0 || timeout_ms > UDS_REQ_TIMEOUT_MS)
         timeout_ms = UDS_REQ_TIMEOUT_MS;
 
-    /* 1. 找空闲槽（trylock 语义：短临界区，不等待其它请求线程） */
+    uint32_t ticket = __sync_add_and_fetch(&g.ticket_seq, 1);
+
+    /* 1. 找空闲槽并在同一把 slot->mtx 临界区内初始化 ticket/done/resp_len：
+     * 修复旧代码先解锁标 in_use=1、再锁外写 ticket/done 的竞态窗口（RSP 线程
+     * 可能在窗口内按旧 ticket 匹配并写入半成品状态）。 */
     uds_reqslot_t *slot = NULL;
     for (int i = 0; i < UDS_REQ_SLOTS && !slot; ++i) {
         pthread_mutex_lock(&g.slots[i].mtx);
         if (!g.slots[i].in_use) {
             g.slots[i].in_use = 1;
+            g.slots[i].ticket = ticket;
+            g.slots[i].done = 0;
+            g.slots[i].resp_len = 0;
             slot = &g.slots[i];
         }
         pthread_mutex_unlock(&g.slots[i].mtx);
@@ -1310,22 +1500,15 @@ int uds_request(const char *cmd_json, int timeout_ms,
         return NSBC_ERR;
     }
 
-    uint32_t ticket = __sync_add_and_fetch(&g.ticket_seq, 1);
-    slot->ticket = ticket;
-    slot->done = 0;
-    slot->resp_len = 0;
-
-    size_t plen = strlen(cmd_json);
-    if (plen == 0) {
-        pthread_mutex_lock(&slot->mtx); slot->in_use = 0; pthread_mutex_unlock(&slot->mtx);
-        return NSBC_ERR;
-    }
-
-    /* 2. 发送：cmd_lock 保护 fd_cmd 分片发送 */
+    /* 2. 发送：先 cmd_lock 后 conn_lock，非阻塞分片发送，与 close/reconnect 互斥 */
     pthread_mutex_lock(&g.cmd_lock);
+    pthread_mutex_lock(&g.conn_lock);
     int sfailed = (g.fd_cmd < 0 ||
                    uds_send_fragmented_locked(g.fd_cmd, FT_CMD_REQ, ticket,
                                                cmd_json, plen) != 0);
+    if (sfailed && g.fd_cmd >= 0 && !uds_is_transient_send_errno(errno))
+        mark_broken_locked();
+    pthread_mutex_unlock(&g.conn_lock);
     pthread_mutex_unlock(&g.cmd_lock);
 
     int rc = NSBC_ERR;
@@ -1378,6 +1561,14 @@ static int r_uds_ring(char *b, size_t cap, void *ud)
     return snprintf(b, cap, "nsbc_uds_ring_dropped %u\n", total);
 }
 
+/* P1-10：CMD_REQ worker 池队列满/停机拒收计数 render */
+static int r_uds_cmd_pool_dropped(char *b, size_t cap, void *ud)
+{
+    (void)ud;
+    uint32_t d = atomic_load_explicit(&g_cmd_pool.dropped, memory_order_relaxed);
+    return snprintf(b, cap, "nsbc_uds_cmd_pool_dropped %u\n", d);
+}
+
 /* 核亲和性尝试（软设置，失败不阻塞） */
 static void try_set_cpu_affinity(pthread_t t, int cpu)
 {
@@ -1399,9 +1590,15 @@ static int detect_ncpu(void)
     return (int)n;
 }
 
+static int g_cmd_locks_inited = 0;
+
 int uds_client_init(const char *sock_path)
 {
     const char *p = sock_path ? sock_path : uds_default_sock_path();
+    g_cmd_locks_inited = 0;
+    g.stop_flag = 0;
+    g.started = 0;
+    g.cmd_started = 0;
     uds_derive_paths(p, g.path_push, sizeof(g.path_push),
                          g.path_cmd,  sizeof(g.path_cmd));
 
@@ -1437,6 +1634,8 @@ int uds_client_init(const char *sock_path)
         if (shard_init(&g.shards[i], ring_per_shard, i) != 0) {
             llog(LOG_ERR, "uds", "shard %d init failed", i);
             for (int j = 0; j < i; j++) shard_destroy(&g.shards[j]);
+            /* 清零 n_shards，防后续 uds_client_shutdown 对已销毁 shard 二次销毁 */
+            g.n_shards = 0;
             return NSBC_ERR;
         }
     }
@@ -1445,11 +1644,14 @@ int uds_client_init(const char *sock_path)
     /* CMD 通道锁 + wake pipe */
     pthread_mutex_init(&g.conn_lock, NULL);
     pthread_mutex_init(&g.cmd_lock, NULL);
+    g_cmd_locks_inited = 1;
     int wfd[2];
     if (pipe2(wfd, O_CLOEXEC | O_NONBLOCK) != 0) {
         pthread_mutex_destroy(&g.conn_lock);
         pthread_mutex_destroy(&g.cmd_lock);
+        g_cmd_locks_inited = 0;
         for (int i = 0; i < g.n_shards; i++) shard_destroy(&g.shards[i]);
+        g.n_shards = 0;
         return NSBC_ERR;
     }
     g.wake_cmd_rd = wfd[0];
@@ -1466,7 +1668,104 @@ int uds_client_init(const char *sock_path)
     metric_source_register("nsbc_uds_ring_dropped",
                            "UDS ring buffer overflow drops (oldest evicted)",
                            r_uds_ring, NULL);
+    metric_source_register("nsbc_uds_cmd_pool_dropped",
+                           "UDS CMD_REQ worker pool queue full rejections",
+                           r_uds_cmd_pool_dropped, NULL);
     return NSBC_OK;
+}
+
+/* P1-10 CMD worker 主循环：取队列中的任务执行并归还内存，停机时直接退出由 stop 统一回收残留 */
+static void *uds_cmd_worker_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_cmd_pool.lock);
+        while (g_cmd_pool.count == 0 && !g_cmd_pool.stop)
+            pthread_cond_wait(&g_cmd_pool.cv, &g_cmd_pool.lock);
+        if (g_cmd_pool.stop) {
+            pthread_mutex_unlock(&g_cmd_pool.lock);
+            return NULL;
+        }
+        uds_cmd_job_t job = g_cmd_pool.jobs[g_cmd_pool.head];
+        g_cmd_pool.jobs[g_cmd_pool.head].payload = NULL;
+        g_cmd_pool.head = (g_cmd_pool.head + 1) % UDS_CMD_QCAP;
+        g_cmd_pool.count--;
+        pthread_mutex_unlock(&g_cmd_pool.lock);
+
+        uds_handle_core_cmd(job.tickets, job.n_tickets,
+                            job.payload, job.len);
+        free(job.payload);
+    }
+}
+
+static int uds_cmd_pool_start(void)
+{
+    pthread_mutex_lock(&g_cmd_pool.lock);
+    if (g_cmd_pool.started) {
+        pthread_mutex_unlock(&g_cmd_pool.lock);
+        return NSBC_OK;
+    }
+    g_cmd_pool.stop = 0;
+    g_cmd_pool.head = 0;
+    g_cmd_pool.tail = 0;
+    g_cmd_pool.count = 0;
+    g_cmd_pool.n_threads = 0;
+    pthread_mutex_unlock(&g_cmd_pool.lock);
+
+    for (int i = 0; i < UDS_CMD_WORKERS; ++i) {
+        int rc = pthread_create(&g_cmd_pool.threads[i], NULL,
+                                uds_cmd_worker_main, NULL);
+        if (rc != 0) {
+            llog(LOG_ERR, "uds",
+                 "P1-10 cmd worker pthread_create[%d] failed rc=%d", i, rc);
+            pthread_mutex_lock(&g_cmd_pool.lock);
+            g_cmd_pool.stop = 1;
+            pthread_cond_broadcast(&g_cmd_pool.cv);
+            pthread_mutex_unlock(&g_cmd_pool.lock);
+            for (int j = 0; j < i; ++j)
+                pthread_join(g_cmd_pool.threads[j], NULL);
+            pthread_mutex_lock(&g_cmd_pool.lock);
+            memset(g_cmd_pool.threads, 0, sizeof(g_cmd_pool.threads));
+            g_cmd_pool.n_threads = 0;
+            g_cmd_pool.started = 0;
+            pthread_mutex_unlock(&g_cmd_pool.lock);
+            return NSBC_ERR;
+        }
+        g_cmd_pool.n_threads = i + 1;
+    }
+
+    pthread_mutex_lock(&g_cmd_pool.lock);
+    g_cmd_pool.started = 1;
+    pthread_mutex_unlock(&g_cmd_pool.lock);
+    return NSBC_OK;
+}
+
+static void uds_cmd_pool_stop(void)
+{
+    pthread_mutex_lock(&g_cmd_pool.lock);
+    int n = g_cmd_pool.n_threads;
+    g_cmd_pool.stop = 1;
+    pthread_cond_broadcast(&g_cmd_pool.cv);
+    pthread_mutex_unlock(&g_cmd_pool.lock);
+
+    for (int i = 0; i < n; ++i)
+        pthread_join(g_cmd_pool.threads[i], NULL);
+
+    /* worker 全部 join 完毕后释放队列残留（深拷贝 payload） */
+    pthread_mutex_lock(&g_cmd_pool.lock);
+    while (g_cmd_pool.count > 0) {
+        uds_cmd_job_t *j = &g_cmd_pool.jobs[g_cmd_pool.head];
+        free(j->payload);
+        memset(j, 0, sizeof(*j));
+        g_cmd_pool.head = (g_cmd_pool.head + 1) % UDS_CMD_QCAP;
+        g_cmd_pool.count--;
+    }
+    memset(g_cmd_pool.threads, 0, sizeof(g_cmd_pool.threads));
+    g_cmd_pool.head = 0;
+    g_cmd_pool.tail = 0;
+    g_cmd_pool.n_threads = 0;
+    g_cmd_pool.started = 0;
+    pthread_mutex_unlock(&g_cmd_pool.lock);
 }
 
 int uds_client_start(void)
@@ -1495,10 +1794,24 @@ int uds_client_start(void)
         try_set_cpu_affinity(g.shards[i].thread, i % detect_ncpu());
     }
 
+    /* P1-10：先启动固定 CMD 命令 worker 池，再启动 CMD poll 线程（保证收到 CMD_REQ 时池已就绪） */
+    if (uds_cmd_pool_start() != NSBC_OK) {
+        g.stop_flag = 1;
+        char c = 1;
+        if (g.wake_cmd_wr >= 0) write(g.wake_cmd_wr, &c, 1);
+        for (int j = 0; j < g.n_shards; j++) {
+            shard_wake(&g.shards[j]);
+            pthread_join(g.shards[j].thread, NULL);
+            g.shards[j].running = 0;
+        }
+        return NSBC_ERR;
+    }
+
     /* 再启动 CMD poll 线程 */
     g.cmd_started = 1;
     int rc = pthread_create(&g.cmd_thread, NULL, cmd_poll_thread, NULL);
     if (rc != 0) {
+        uds_cmd_pool_stop();
         g.cmd_started = 0;
         g.stop_flag = 1;
         char c = 1;
@@ -1522,7 +1835,10 @@ int uds_client_start(void)
 
 void uds_client_stop(void)
 {
-    if (!g.started) return;
+    if (!g.started) {
+        uds_cmd_pool_stop();
+        return;
+    }
     g.stop_flag = 1;
 
     /* 唤醒 CMD 线程 */
@@ -1532,6 +1848,8 @@ void uds_client_stop(void)
         pthread_join(g.cmd_thread, NULL);
         g.cmd_started = 0;
     }
+    /* CMD poll 线程已停不再入队后，再停 CMD worker 池并 join */
+    uds_cmd_pool_stop();
 
     /* 唤醒所有 shard consumer 线程 */
     for (int i = 0; i < g.n_shards; i++) {
@@ -1549,6 +1867,8 @@ void uds_client_stop(void)
 void uds_client_shutdown(void)
 {
     uds_client_stop();
+    if (!g_cmd_locks_inited)
+        return; /* 未初始化或已 shutdown：幂等返回，绝不重复 close(0)/destroy 锁 */
     frag_reset();  /* 清理分片重组 buffer */
 
     /* 销毁 shards */
@@ -1556,11 +1876,14 @@ void uds_client_shutdown(void)
         shard_destroy(&g.shards[i]);
     g.n_shards = 0;
 
-    /* 先关闭 socket（需要 conn_lock），再销毁互斥量 —— 顺序不能反 */
+    /* 先关闭 socket（先 cmd_lock 后 conn_lock，与所有 send 路径一致），再销毁互斥量 */
+    g_cmd_locks_inited = 0;
+    pthread_mutex_lock(&g.cmd_lock);
     pthread_mutex_lock(&g.conn_lock);
     if (g.fd_push >= 0) { close(g.fd_push); g.fd_push = -1; }
     if (g.fd_cmd  >= 0) { close(g.fd_cmd);  g.fd_cmd  = -1; }
     pthread_mutex_unlock(&g.conn_lock);
+    pthread_mutex_unlock(&g.cmd_lock);
 
     pthread_mutex_destroy(&g.conn_lock);
     pthread_mutex_destroy(&g.cmd_lock);

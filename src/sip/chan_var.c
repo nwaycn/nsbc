@@ -1,7 +1,8 @@
 /* 通道变量引擎（REQ-CHAN-VAR-001，P0）
  *
  * 设计铁律：
- *   - 全部从 mem_arena 分配（SIGNAL 域），不进 glibc malloc；
+ *   - entry 用堆分配随 unset/destroy 释放（调用方传入的 sig_arena 是全局共享池，
+ *     不能随单呼叫回收，放 arena 会跨呼叫泄漏）；
  *   - 写时 mutex（P0 简化，P1 RCU 升级）；
  *   - 键白名单杜绝 '\r'/'\n' 帧注入 + nsbc_ 只读保护；
  *   - leg 前缀 "0:" / "1:" 内部存储，对外 API 用 leg=-1/0/1 传。
@@ -12,6 +13,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- djb2 ---- */
@@ -109,21 +111,29 @@ int chan_var_create(mem_arena_t *arena, chan_var_t **out)
 void chan_var_destroy(chan_var_t *v)
 {
     if (!v) return;
+    pthread_mutex_lock(&v->lock);
+    for (uint32_t b = 0; b < CV_BUCKETS; ++b) {
+        chan_var_entry_t *e = v->buckets[b];
+        while (e) {
+            chan_var_entry_t *nx = e->next;
+            free(e);
+            e = nx;
+        }
+        v->buckets[b] = NULL;
+    }
+    v->count = 0;
+    pthread_mutex_unlock(&v->lock);
     pthread_mutex_destroy(&v->lock);
-    /* entries 全在 arena，arena 随 call_session 一起销毁，这里不单独 free */
     free(v);
 }
 
 /* ---- 读写 ---- */
 
-/* arena 分配 entry；key/val 直接拷贝（不额外 malloc） */
-static chan_var_entry_t *cv_entry_alloc(chan_var_t *v, const char *key,
-                                        const char *val)
+/* 堆分配 entry；key/val 存定长数组，无二次分配 */
+static chan_var_entry_t *cv_entry_alloc(const char *key, const char *val)
 {
-    chan_var_entry_t *e = (chan_var_entry_t *)mem_arena_alloc(
-        v->arena, sizeof(*e));
+    chan_var_entry_t *e = (chan_var_entry_t *)calloc(1, sizeof(*e));
     if (!e) return NULL;
-    memset(e, 0, sizeof(*e));
     /* key/val 直接存定长数组，零二次分配 */
     snprintf(e->key, sizeof(e->key), "%s", key);
     snprintf(e->val, sizeof(e->val), "%s", val ? val : "");
@@ -155,7 +165,7 @@ int chan_var_set(chan_var_t *v, int leg, const char *key, const char *value)
             return NSBC_OK;
         }
     }
-    chan_var_entry_t *ne = cv_entry_alloc(v, fkey, value);
+    chan_var_entry_t *ne = cv_entry_alloc(fkey, value);
     if (!ne) {
         pthread_mutex_unlock(&v->lock);
         return NSBC_NOMEM;
@@ -210,9 +220,8 @@ int chan_var_unset(chan_var_t *v, int leg, const char *key)
             if (prev) prev->next = e->next;
             else v->buckets[b] = e->next;
             v->count--;
-            /* entry 留在 arena 不回收（RCU 宽限期内仍有引用）——
-             * P0 简化设计：arena 整体销毁时统一回收，单 entry 不 free。
-             * 对单会话几百条变量不是问题。 */
+            /* 所有读写均持 v->lock，无锁外读者，摘链后即可安全释放 */
+            free(e);
             pthread_mutex_unlock(&v->lock);
             return NSBC_OK;
         }
@@ -225,94 +234,86 @@ int chan_var_unset(chan_var_t *v, int leg, const char *key)
  *
  * 支持嵌套解析："${a:-${b:-foo}}"
  * 关键技巧：在一次遍历里识别 ${...} 边界，递归解析默认值部分。 */
-static int cv_subst_recursive(chan_var_t *v, int leg, const char *expr,
-                              size_t expr_len, char *out, size_t out_cap);
+#define CV_SUBST_MAX_DEPTH 16
+
+static int cv_subst_rec(chan_var_t *v, int leg, const char *expr,
+                        size_t expr_len, char *out, size_t out_cap,
+                        int depth);
 
 int chan_var_substitute(chan_var_t *v, int leg, const char *expr,
                         char *out, size_t out_cap)
 {
     if (!v || !expr || !out || out_cap == 0) return NSBC_INVAL;
-    return cv_subst_recursive(v, leg, expr, strlen(expr), out, out_cap);
+    return cv_subst_rec(v, leg, expr, strlen(expr), out, out_cap, 0);
 }
 
-static int cv_subst_recursive(chan_var_t *v, int leg, const char *expr,
-                              size_t expr_len, char *out, size_t out_cap)
+static void cv_append(char *out, size_t out_cap, size_t *pos,
+                      const char *src, size_t n)
+{
+    if (*pos >= out_cap - 1) return;
+    size_t left = out_cap - 1 - *pos;
+    if (n > left) n = left;
+    if (n > 0) {
+        memcpy(out + *pos, src, n);
+        *pos += n;
+    }
+}
+
+static int cv_subst_rec(chan_var_t *v, int leg, const char *expr,
+                        size_t expr_len, char *out, size_t out_cap,
+                        int depth)
 {
     size_t pos = 0;     /* 写指针 */
+    size_t lit_pos = 0; /* 待拷贝字面起点（只在替换成功一个变量后推进） */
     size_t i = 0;       /* 读指针 */
 
-    while (i < expr_len) {
-        /* 找下一个 "${"  */
-        const char *var_start = NULL;
-        size_t var_end = 0;
+    out[0] = '\0';
+    if (depth > CV_SUBST_MAX_DEPTH) {
+        /* 超过嵌套上限：按原样字面输出，不再递归 */
+        cv_append(out, out_cap, &pos, expr, expr_len);
+        out[pos] = '\0';
+        return NSBC_OK;
+    }
 
-        while (i < expr_len - 1) {
-            if (expr[i] == '$' && expr[i + 1] == '{') {
-                var_start = expr + i + 2;
-                /* 找配对 '}' —— 注意内部嵌套可能有 }，需要深度跟踪 */
-                int depth = 1;
-                size_t j = i + 2;
-                while (j < expr_len && depth > 0) {
-                    if (expr[j] == '$' && j + 1 < expr_len && expr[j + 1] == '{')
-                        depth++;
-                    else if (expr[j] == '}')
-                        depth--;
-                    j++;
-                }
-                if (depth == 0) {
-                    var_end = j - 1;   /* 指向匹配的 '}' */
-                    break;
-                } else {
-                    /* 未闭合，按字面处理这组 ${ */
-                    var_start = NULL;
-                    i++;
-                }
+    while (i + 1 < expr_len) {
+        if (expr[i] != '$' || expr[i + 1] != '{') {
+            ++i;
+            continue;
+        }
+
+        /* 找配对 '}' —— 注意内部嵌套 ${...} 需要深度跟踪 */
+        int brace_depth = 1;
+        size_t j = i + 2;
+        while (j < expr_len && brace_depth > 0) {
+            if (expr[j] == '$' && j + 1 < expr_len && expr[j + 1] == '{') {
+                brace_depth++;
+                j += 2;
+            } else if (expr[j] == '}') {
+                brace_depth--;
+                if (brace_depth == 0) break;
+                j++;
             } else {
-                i++;
+                j++;
             }
+        }
+        if (brace_depth != 0) {
+            /* 未闭合的 ${ 按字面保留，继续向后找下一个 ${ */
+            ++i;
+            continue;
         }
 
-        if (var_start == NULL) {
-            /* 无剩余 ${...}：直接拷贝剩余字面 */
-            size_t remain = expr_len - i;
-            if (remain >= out_cap - pos) {
-                size_t left = out_cap - pos - 1;
-                if (left > 0) memcpy(out + pos, expr + i, left);
-                pos += left;
-                break;
-            }
-            memcpy(out + pos, expr + i, remain);
-            pos += remain;
-            out[pos] = '\0';
-            return NSBC_OK;
-        }
-
-        /* 先拷贝 var_start 之前的字面 */
-        (void)((size_t)var_start); /* lit_len 残留 */
-        /* 简化计算：i 就是 ${ 前一字符位置 */
-        size_t prefix_len = var_start - 2 - expr;  /* "a${var}" → 拷贝 "a" */
-        if (prefix_len > 0) {
-            if (prefix_len >= out_cap - pos) {
-                size_t left = out_cap - pos - 1;
-                memcpy(out + pos, expr, left);
-                pos += left;
-                out[pos] = '\0';
-                return NSBC_OK;
-            }
-            memcpy(out + pos, expr, prefix_len);
-            pos += prefix_len;
-        }
+        /* 找到完整 ${...}：先拷贝上一次替换后到本次 '${' 之间的字面 [lit_pos, i) */
+        cv_append(out, out_cap, &pos, expr + lit_pos, i - lit_pos);
 
         /* 解析 var 名和可选默认值 */
-        const char *var_body = var_start;
-        size_t body_len = var_end - (size_t)(var_start - expr);
+        const char *var_body = expr + i + 2;
+        size_t body_len = j - (i + 2);   /* j 指向匹配的 '}' */
         const char *default_val = NULL;
         size_t default_len = 0;
 
         /* 切分 ${name}  vs ${name:-default} */
         for (size_t k = 0; k + 1 < body_len; ++k) {
             if (var_body[k] == ':' && var_body[k + 1] == '-') {
-                /* 注意 ${var:- 也是合法（默认空串）—— body_len > k+2 */
                 default_val = var_body + k + 2;
                 default_len = body_len - k - 2;
                 body_len = k;  /* 截到 ':' 之前 */
@@ -320,32 +321,34 @@ static int cv_subst_recursive(chan_var_t *v, int leg, const char *expr,
             }
         }
 
-        /* 拿变量值 */
+        /* var_body 是 expr 内部切片（非 NUL 结尾），拷入栈缓冲补 '\0' */
+        char vname[CV_KEY_MAX];
+        size_t vnlen = body_len < sizeof(vname) - 1 ? body_len : sizeof(vname) - 1;
+        if (vnlen > 0) memcpy(vname, var_body, vnlen);
+        vname[vnlen] = '\0';
+
         char vbuf[CV_VAL_MAX];
-        int rc = chan_var_get(v, leg, var_body, vbuf, sizeof(vbuf));
+        int rc = chan_var_get(v, leg, vname, vbuf, sizeof(vbuf));
         if (rc != NSBC_OK) {
             /* 不存在，用默认值（递归求值，支持嵌套） */
-            if (default_val) {
+            if (default_val && default_len > 0) {
                 char def_buf[CV_VAL_MAX];
-                int drc = cv_subst_recursive(v, leg, default_val, default_len,
-                                             def_buf, sizeof(def_buf));
-                if (drc != NSBC_OK) def_buf[0] = '\0';
-                size_t dlen = strlen(def_buf);
-                if (pos + dlen >= out_cap - 1) dlen = out_cap - pos - 1;
-                if (dlen > 0) memcpy(out + pos, def_buf, dlen);
-                pos += dlen;
+                if (cv_subst_rec(v, leg, default_val, default_len,
+                                 def_buf, sizeof(def_buf), depth + 1) == NSBC_OK)
+                    cv_append(out, out_cap, &pos, def_buf, strlen(def_buf));
             }
         } else {
-            size_t vlen = strlen(vbuf);
-            if (pos + vlen >= out_cap - 1) vlen = out_cap - pos - 1;
-            if (vlen > 0) memcpy(out + pos, vbuf, vlen);
-            pos += vlen;
+            cv_append(out, out_cap, &pos, vbuf, strlen(vbuf));
         }
 
-        /* 推进到 var_end 之后（跳过 '}'） */
-        i = var_end + 1;
+        /* 推进到匹配的 '}' 之后（跳过 '}'），字面起点同步更新 */
+        i = j + 1;
+        lit_pos = i;
     }
 
+    /* 拷贝尾部剩余字面 [lit_pos, expr_len) */
+    if (lit_pos < expr_len)
+        cv_append(out, out_cap, &pos, expr + lit_pos, expr_len - lit_pos);
     out[pos] = '\0';
     return NSBC_OK;
 }

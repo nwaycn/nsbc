@@ -3,11 +3,15 @@
 
 #include "sip_common.h"
 
-/* 找 '<'，跳过引号串内部 */
+/* 找 '<'，跳过引号串内部（含 \" 与 \\ 转义对） */
 static const char *find_lt(const char *p, const char *end)
 {
     int q = 0;
     while (p < end) {
+        if (q && *p == '\\' && p + 1 < end) {
+            p += 2;   /* 跳过引号内转义字符，如 \" 不当作闭合引号 */
+            continue;
+        }
         if (*p == '"')
             q = !q;
         else if (*p == '<' && !q)
@@ -49,8 +53,8 @@ nsbc_rc_t sip_hdr_parse_addr(sip_hdr_t *h)
             return NSBC_ERR;
         a->display.p = p;
         a->display.len = (size_t)(sip_rtrim(p, lt) - p);
-        uri_b = lt + 1;
-        uri_e = gt;
+        uri_b = sip_skip_lws_run(lt + 1, gt);
+        uri_e = sip_rtrim(uri_b, gt);
         prm_b = gt + 1;
     } else {
         const char *semi = end;
@@ -60,10 +64,10 @@ nsbc_rc_t sip_hdr_parse_addr(sip_hdr_t *h)
                 break;
             }
         uri_b = p;
-        uri_e = semi;
+        uri_e = sip_rtrim(p, semi);
         prm_b = semi;
     }
-    if (uri_e == uri_b)
+    if (uri_e <= uri_b)
         return NSBC_ERR;
 
     sip_tok_t ut;
@@ -81,7 +85,7 @@ nsbc_rc_t sip_hdr_parse_addr(sip_hdr_t *h)
         if (sip_parse_params(prm, SIP_HDR_MAX_PRM, prm_b, end, &nprm) != NSBC_OK)
             return NSBC_ERR;
         const sip_param_t *t = sip_param_find(prm, nprm, "tag");
-        if (t)
+        if (t && t->val.len > 0)
             a->tag = t->val;
     }
 

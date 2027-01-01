@@ -16,32 +16,659 @@
 #include "conference.h"
 #include "conf_engine.h"
 #include "nsbc_id.h"
+#include "nsbc_common.h"
+#include "reactor.h"
 #include "sip_profile.h"
+#include "sip_txn.h"
 #include "uDS_client.h"
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 
+/* 防御性 extern 声明（b2bua.h 同步新增同签名声明，重复 extern 合法） */
+extern void b2b_call_ref(b2b_call_t *c);
+
+/* originate 超时与轮询默认常量（P2-8 集中管理，可通过 b2b.* 配置覆盖） */
+#define B2B_ORIG_DEFAULT_TIMEOUT_MS      60000   /* bridge A 腿等 answer 默认超时 */
+#define B2B_ORIG_RELAY_WAIT_DEFAULT_MS   2000    /* originate 后置媒体动作等 relay 默认毫秒 */
+#define B2B_ORIG_RELAY_POLL_US           50000UL /* originate 等 relay 轮询间隔（微秒） */
+
 /* ==================================================================
- * originate 后置 app —— 事件驱动执行（TimerThread）
+ * bridge 顺序外呼事件驱动协调器（bridge supervisor，P0-1）
  *
- * 为什么要异步：cmd_originate 在 SIP 收包 reactor 线程上同步执行，
- * 原实现在这里 while + usleep 忙等 B 腿 answer（最长 60s），把收包线程
- * 冻死 → INVITE 客户端事务 Timer B(32s) 超时 → 即使 B 腿早已回 200 OK
- * 也处理不了（现场：originate user/1004 &echo 一直"正在创建连接"）。
+ * 原实现发完 A 腿 INVITE 后在 b2b_originate 里 while + usleep 忙等 A 腿
+ * answer（最长 60s），既会冻死调用线程（reactor 上调用直接死锁超时），
+ * 又全程裸指针引用 c 存在对端挂机/失败触发 call_destroy 后的 UAF。
  *
- * 现在：B 腿 200 OK 在 b2bua.c cli_tu（持 call 锁）只挂 post_app_node，
- * 到期由 TimerThread 调 b2b__originate_post_app 执行实际动作。
- * b2b_hold_call / b2b_terminate 自身加锁，所以本函数不能在持 call 锁时调用。
+ * 现在：b2b_originate 发出 A 腿 INVITE 并 arm noanswer timer 成功后立即
+ * 挂 bridge_wait_item（持有 1 个 b2b_call_ref）到协调链表并返回 NSBC_OK。
+ * supervisor 是唯一 free(item) / 释放 item 引用（b2b_call_put）的线程；
+ * 发现 A 腿接通后经 reactor_call 投递 bw_start_b_task 到 SIP 主 reactor
+ * 串行执行 B 腿构造 + INVITE；A 腿失败/提前挂断/超时则销毁呼叫并释放协调项。
  * ==================================================================*/
+typedef struct bridge_wait_item {
+    struct bridge_wait_item *next;
+    b2b_call_t *c;              /* 持有 1 个 call_ref（b2b_call_ref），只有 supervisor 线程释放 */
+    b2b_core_t *co;
+    char bridge_url[512];
+    nsbc_sa_t bridge_dst;
+    b2b_resolve_meta_t bridge_meta;
+    int timeout_ms;
+    uint64_t deadline_ms;       /* nsbc_now_ms() + timeout_ms，创建时算好 */
+    uint64_t start_ms;
+    uint64_t not_before_ms;     /* reactor 投递失败重挂重试的最早时间（退避防空转） */
+    int b_start_retry;          /* B 腿启动任务投递 reactor 失败已重试次数 */
+    char caller[128];           /* 深拷贝主叫号（orig_caller_id 或 from_user） */
+    char cname[128];            /* 深拷贝显示名（orig_caller_id_name，可空串） */
+} bridge_wait_item_t;
+
+struct bw_step_arg {
+    bridge_wait_item_t *it;
+    int step_rc;
+    int ran;
+};
+
+static pthread_mutex_t g_bw_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_bw_stop_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_bw_cond = PTHREAD_COND_INITIALIZER;
+static bridge_wait_item_t *g_bw_head = NULL;
+static pthread_t g_bw_th;
+static int g_bw_started = 0;
+static int g_bw_stop = 0;
+static b2b_core_t *g_bw_co = NULL;
+
+/* pthread_cond_timedwait 使用 CLOCK_REALTIME 绝对时间；nsbc_now_ms 为单调时钟，
+ * 两者不混用，等待超时时以当前 realtime + 相对毫秒构造 abstime。 */
+static void bw_timespec_after_ms(struct timespec *ts, long ms)
+{
+    clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+/* bridge supervisor 拆线清理：先按腿当前状态发 BYE/CANCEL（报文同步送入发送通道），
+ * 再销毁本地呼叫释放资源。避免裸 call_destroy 不发信令造成对端鬼话单/空号；
+ * 仅对 UAC 腿发 BYE/CANCEL，不对 UAC leg0 调 respond_a。 */
+static void bw_teardown_call(b2b_call_t *c)
+{
+    if (!c) return;
+    call_lock(c);
+    if (c->dead) {
+        call_unlock(c);
+        return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        b2b_leg_t *l = &c->leg[i];
+        if (l->state == LEG_CONFIRMED)
+            b2b__send_bye_leg(c, i);
+        else if ((l->state == LEG_CALLING || l->state == LEG_EARLY) &&
+                 (l->inv_txn || (l->reinv && l->out_txn)))
+            b2b__send_cancel_req(c, i);
+    }
+    call_unlock(c);
+    b2b__call_destroy(c);
+}
+
+/* 原子取出事务槽并 detach + 释放槽位引用（force_terminate 不调 TU，无自死锁） */
+static void bw_detach_txn_slot(sip_txn_t **slot)
+{
+    sip_txn_t *old = __atomic_exchange_n(slot, NULL, __ATOMIC_ACQ_REL);
+    if (!old) return;
+    txn_set_ud(old, NULL);
+    txn_force_terminate(old);
+    txn_unref(old);
+}
+
+/* 在 SIP 主 reactor 线程执行（reactor_call 同步投递）：
+ * 构造 B 腿字段、SDP 接线、arm noanswer timer、发送 B 腿 INVITE。 */
+static int bw_start_b_task(void *arg)
+{
+    struct bw_step_arg *t = (struct bw_step_arg *)arg;
+    bridge_wait_item_t *it = t->it;
+    b2b_call_t *c = it->c;
+    b2b_core_t *co = it->co;
+    b2b_leg_t *a = &c->leg[0];
+    b2b_leg_t *b = &c->leg[1];
+
+    t->ran = 1;
+    t->step_rc = NSBC_ERR;
+
+    call_lock(c);
+    if (c->dead || a->state != LEG_CONFIRMED) {
+        int already_dead = c->dead;
+        call_unlock(c);
+        t->step_rc = NSBC_NOENT;
+        if (!already_dead)
+            bw_teardown_call(c);
+        return NSBC_OK;
+    }
+
+    /* ---- B 腿（bridge_url）—— 复用 A 腿 From 头 ---- */
+    b->state = LEG_CALLING;
+
+    /* ★ 优先用 bridge_resolve_meta（cmd_originate 已解析过），否则从 A 腿抄 */
+    if (it->bridge_meta.proto != 0) {
+        b->proto = it->bridge_meta.proto;
+        b->reliable = it->bridge_meta.reliable;
+        b->nat_detected = it->bridge_meta.nat_detected;
+        if (it->bridge_meta.ext_rtp_ip[0])
+            snprintf(b->ext_rtp_ip, sizeof(b->ext_rtp_ip), "%s",
+                     it->bridge_meta.ext_rtp_ip);
+        if (it->bridge_meta.service_route[0])
+            snprintf(b->service_route, sizeof(b->service_route), "%s",
+                     it->bridge_meta.service_route);
+        llog(LOG_INFO, "b2b", "bridge B leg meta: proto=%d reliable=%d",
+             (int)b->proto, b->reliable);
+    } else {
+        b->proto = a->proto;   /* legacy fallback：用 A 腿 proto */
+        b->reliable = a->reliable;
+        b->nat_detected = a->nat_detected;
+        b->ext_rtp_ip[0] = '\0';
+        b->service_route[0] = '\0';
+        llog(LOG_INFO, "b2b", "bridge B leg proto from A leg: %d", (int)b->proto);
+    }
+
+    b->dst = it->bridge_dst;
+    if (nsbc_sa_port(&b->dst) == 0)
+        nsbc_sa_set_port(&b->dst, 5060);
+    nsbc_rand_token(b->loc_tag, sizeof(b->loc_tag), 16);
+    /* B 腿 From 头复用 A 腿（相同主叫号/显示名，新 tag） */
+    if (it->cname[0]) {
+        snprintf(b->from, sizeof(b->from), "\"%s\" <sip:%s@%s>;tag=%s",
+                 it->cname, it->caller, co->cfg.local_host, b->loc_tag);
+    } else {
+        snprintf(b->from, sizeof(b->from), "\"%s\" <sip:%s@%s>;tag=%s",
+                 it->caller, it->caller, co->cfg.local_host, b->loc_tag);
+    }
+    snprintf(b->to, sizeof(b->to), "%s", it->bridge_url);
+    snprintf(b->ruri, sizeof(b->ruri), "%s", it->bridge_url);
+    snprintf(b->target, sizeof(b->target), "%s", it->bridge_url);
+    nsbc_callid_make(b->callid, sizeof(b->callid), co->cfg.local_host);
+    b->cseq = 1;
+    b->dlg = dlg_uac_new(co->cfg.dlg, b->callid, strlen(b->callid),
+                         b->loc_tag, strlen(b->loc_tag), b->target,
+                         b->cseq, SIP_M_INVITE);
+    if (b->dlg) b->dlg->ud = c;
+    b2b__tbl_link(co, c, 1);
+
+    /* ★★★ bridge 模式 SDP 关键修复（REQ-ORIGINATE-003）★★★
+     *
+     * bridge 模式里：
+     *   1. A 腿（leg[0]）是 UAC 发 INVITE —— 没带 offer → leg[0].offer_len=0
+     *      但 A 腿收到 200 OK answer → leg[0].answer 有 SDP
+     *   2. B 腿（leg[1]）是我们再发起的 INVITE —— 必须带 SDP offer
+     *      FreeSWITCH 语义：B 腿 offer = A 腿 answer（二次 offer/answer 交换）
+     *   3. b2b__maybe_start_media 检查 leg[0].offer_len 和 leg[1].answer_len 非零才桥接
+     *
+     * 所以：把 leg[0].answer 同时填到 leg[0].offer 和 leg[1].offer
+     *       → B 腿 INVITE 带 offer → leg[1] 收到 200 OK → leg[1].answer 有 SDP
+     *       → b2b__maybe_start_media 触发 → 媒体桥接成功
+     */
+    if (a->answer_len && a->answer_len <= B2B_SDP_MAX) {
+        /* B 腿 INVITE 必须带 SDP offer */
+        memcpy(b->offer, a->answer, a->answer_len);
+        b->offer_len = a->answer_len;
+        /* A 腿 offer 也要有值（b2b__maybe_start_media 检查）—— 同一份 answer */
+        if (a->offer_len == 0) {
+            memcpy(a->offer, a->answer, a->answer_len);
+            a->offer_len = a->answer_len;
+        }
+        llog(LOG_DEBUG, "b2b", "bridge SDP wired: B-offer len=%zu, A-offer len=%zu",
+             b->offer_len, a->offer_len);
+    } else {
+        llog(LOG_WARN, "b2b", "bridge A leg has no SDP answer — B leg INVITE will lack offer");
+    }
+    call_unlock(c);
+
+    /* 以下 I/O / 时间轮操作在锁外执行（与原代码一致不持 call_lock） */
+    if (__atomic_load_n(&c->dead, __ATOMIC_ACQUIRE)) {
+        t->step_rc = NSBC_NOENT;
+        return NSBC_OK;
+    }
+
+    /* B 腿重新 arm timer（bridge 模式下第二次外呼，用 timeout_ms 覆盖） */
+    if (b2b__arm_noanswer_timer(c) != NSBC_OK) {
+        bw_teardown_call(c); /* 拆除已接通的 A 腿（发 BYE）再销毁，防鬼话单 */
+        t->step_rc = NSBC_ERR;
+        return NSBC_OK;
+    }
+    b2b__leg_txn_store(&b->inv_txn, b2b__send_invite_b(c, 1, b->offer, b->offer_len, 0, NULL));
+    if (!b->inv_txn) {
+        llog(LOG_WARN, "b2b", "bridge B leg INVITE send failed");
+        bw_teardown_call(c);
+        t->step_rc = NSBC_ERR;
+        return NSBC_OK;
+    }
+    if (__atomic_load_n(&c->dead, __ATOMIC_ACQUIRE)) {
+        /* 发送期间并发 call_destroy 已跑过：CANCEL 刚发出的 B INVITE 并立即 detach，
+         * 防止遗留 ud=c 的游离事务/幽灵 B 腿（call_destroy 已完成不再重复拆）。 */
+        b2b__send_cancel_req(c, 1);
+        bw_detach_txn_slot(&b->inv_txn);
+        t->step_rc = NSBC_NOENT;
+        return NSBC_OK;
+    }
+
+    llog(LOG_INFO, "b2b", "bridge B leg INVITE sent callid=%s", b->callid);
+    t->step_rc = NSBC_OK;
+    return NSBC_OK;
+}
+
+/* supervisor 处理单个已摘链节点（节点已从 g_bw_head 摘下，只有本线程持有，
+ * 函数结束时统一释放 item 及其持有的 call_ref） */
+static void bridge_wait_process_one(bridge_wait_item_t *it)
+{
+    b2b_call_t *c = it->c;
+    b2b_core_t *co = it->co;
+    int dead;
+    leg_state_t a_state;
+
+    call_lock(c);
+    dead = c->dead;
+    a_state = c->leg[0].state;
+    call_unlock(c);
+
+    if (co->stopping || dead ||
+        a_state == LEG_TERMINATED || a_state == LEG_TERMINATING) {
+        if (!dead) {
+            llog(LOG_INFO, "b2b",
+                 "bridge A leg ended before B start state=%d stopping=%d callid=%s",
+                 (int)a_state, co->stopping ? 1 : 0, c->leg[0].callid);
+            bw_teardown_call(c);
+        }
+        b2b_call_put(c);
+        free(it);
+        return;
+    }
+
+    if (a_state == LEG_CONFIRMED) {
+        struct bw_step_arg ta;
+        nsbc_ctx_t *ctx = nsbc_get_ctx();
+        reactor_t *re = (ctx && ctx->re) ? (reactor_t *)ctx->re : NULL;
+
+        memset(&ta, 0, sizeof(ta));
+        ta.it = it;
+        ta.step_rc = NSBC_ERR;
+
+        /* B 腿状态变更/发 INVITE 统一在 SIP 主 reactor 线程串行执行 */
+        if (re && !co->stopping && !reactor_stopping(re))
+            (void)reactor_call(re, bw_start_b_task, &ta);
+
+        if (!ta.ran) {
+            /* reactor 队列满/未启动（NSBC_NOSPC/AGAIN）：严禁在 supervisor 线程内联跑
+             * 腿构造与发 INVITE（违背 reactor 串行约定），退避 50ms 后重新入链重试。 */
+            if (!co->stopping && re && !reactor_stopping(re) &&
+                it->b_start_retry < 100) {
+                it->b_start_retry++;
+                it->not_before_ms = nsbc_now_ms() + 50;
+                pthread_mutex_lock(&g_bw_lock);
+                if (g_bw_stop || co->stopping) {
+                    pthread_mutex_unlock(&g_bw_lock);
+                    bw_teardown_call(c);
+                    b2b_call_put(c);
+                    free(it);
+                    return;
+                }
+                it->next = g_bw_head;
+                g_bw_head = it;
+                pthread_mutex_unlock(&g_bw_lock);
+                return;   /* it 及其 call_ref 仍归协调链表所有 */
+            }
+            llog(LOG_WARN, "b2b",
+                 "bridge B leg start aborted (reactor unavailable/stopping) callid=%s",
+                 c->leg[0].callid);
+            bw_teardown_call(c);
+            b2b_call_put(c);
+            free(it);
+            return;
+        }
+
+        if (ta.step_rc == NSBC_OK) {
+            llog(LOG_INFO, "b2b", "bridge A leg answered in %llums, callid=%s",
+                 (unsigned long long)(nsbc_now_ms() - it->start_ms),
+                 c->leg[0].callid);
+        } else if (ta.step_rc != NSBC_NOENT) {
+            llog(LOG_WARN, "b2b", "bridge B leg start failed rc=%d callid=%s",
+                 ta.step_rc, c->leg[0].callid);
+        }
+
+        b2b_call_put(c);
+        free(it);
+        return;
+    }
+
+    /* 其余状态（LEG_CALLING / LEG_EARLY / LEG_IDLE）：A 腿还在响铃，检查超时 */
+    if (nsbc_now_ms() >= it->deadline_ms) {
+        llog(LOG_WARN, "b2b", "bridge A leg timeout waited=%llums state=%d callid=%s",
+             (unsigned long long)(nsbc_now_ms() - it->start_ms),
+             (int)a_state, c->leg[0].callid);
+        /* 先对仍在振铃的 A 腿发 CANCEL 再销毁本地状态，避免对端后续接成空号 */
+        bw_teardown_call(c);
+        b2b_call_put(c);
+        free(it);
+        return;
+    }
+
+    /* 摘链后状态尚未推进（极端竞态）：挂回链表头部继续等待 */
+    pthread_mutex_lock(&g_bw_lock);
+    if (g_bw_stop) {
+        pthread_mutex_unlock(&g_bw_lock);
+        b2b_call_put(c);
+        free(it);
+        return;
+    }
+    it->next = g_bw_head;
+    g_bw_head = it;
+    pthread_mutex_unlock(&g_bw_lock);
+}
+
+static void *bridge_supervisor_main(void *arg)
+{
+    (void)arg;
+
+    for (;;) {
+        bridge_wait_item_t *picked = NULL;
+
+        pthread_mutex_lock(&g_bw_lock);
+        if (g_bw_stop) {
+            bridge_wait_item_t *head = g_bw_head;
+            g_bw_head = NULL;
+            g_bw_started = 0;
+            g_bw_co = NULL;
+            pthread_cond_broadcast(&g_bw_cond);
+            pthread_mutex_unlock(&g_bw_lock);
+
+            while (head) {
+                bridge_wait_item_t *nx = head->next;
+                /* 先正常拆线（BYE/CANCEL + 清理定时器/哈希），再释放 item 引用，
+                 * 避免 b2b_core_destroy 随后销毁 slab 时留下已 arm 定时器/哈希节点 */
+                bw_teardown_call(head->c);
+                b2b_call_put(head->c);
+                free(head);
+                head = nx;
+            }
+            return NULL;
+        }
+
+        /* 只挑满足「终态 / 已确认 / 超时 / 停机」条件的节点摘下处理；
+         * 未满足条件的普通节点留在原链表不动，避免空转。
+         * 此处只读 int 状态做粗筛（item->c 由 item 的 call_ref 保底存活），
+         * 摘下解锁后 bridge_wait_process_one 会持 call_lock 重新确认。 */
+        uint64_t now = nsbc_now_ms();
+        for (bridge_wait_item_t **pp = &g_bw_head; *pp; pp = &(*pp)->next) {
+            bridge_wait_item_t *it = *pp;
+            if (it->not_before_ms && now < it->not_before_ms)
+                continue;
+            leg_state_t st = __atomic_load_n(&it->c->leg[0].state, __ATOMIC_ACQUIRE);
+            int dead = __atomic_load_n(&it->c->dead, __ATOMIC_ACQUIRE);
+            if (it->co->stopping || dead ||
+                st == LEG_CONFIRMED || st == LEG_TERMINATED ||
+                st == LEG_TERMINATING || now >= it->deadline_ms) {
+                *pp = it->next;
+                it->next = NULL;
+                picked = it;
+                break;
+            }
+        }
+
+        if (!picked) {
+            struct timespec abstime;
+            /* 有在途协调项时每 20ms 轮询一次状态，空闲时 200ms 兜底检测停机 */
+            bw_timespec_after_ms(&abstime, g_bw_head ? 20 : 200);
+            (void)pthread_cond_timedwait(&g_bw_cond, &g_bw_lock, &abstime);
+        }
+        pthread_mutex_unlock(&g_bw_lock);
+
+        if (picked)
+            bridge_wait_process_one(picked);
+    }
+}
+
+static int bridge_supervisor_ensure_started(b2b_core_t *co)
+{
+    int rc;
+
+    pthread_mutex_lock(&g_bw_lock);
+    if (g_bw_started) {
+        if (g_bw_stop) {
+            pthread_mutex_unlock(&g_bw_lock);
+            return NSBC_SHUTDOWN;
+        }
+        if (g_bw_co != co)
+            g_bw_co = co;   /* 单例复用；每个协调项自带 it->co */
+        pthread_mutex_unlock(&g_bw_lock);
+        return NSBC_OK;
+    }
+
+    g_bw_co = co;
+    g_bw_stop = 0;
+    rc = pthread_create(&g_bw_th, NULL, bridge_supervisor_main, NULL);
+    if (rc != 0) {
+        g_bw_co = NULL;
+        memset(&g_bw_th, 0, sizeof(g_bw_th));
+        pthread_mutex_unlock(&g_bw_lock);
+        llog(LOG_WARN, "b2b", "bridge supervisor pthread_create failed rc=%d", rc);
+        return NSBC_ERR;
+    }
+    g_bw_started = 1;
+    pthread_mutex_unlock(&g_bw_lock);
+    return NSBC_OK;
+}
+
+/* 停机入口（供 b2b_core_destroy 调用，必须先于 b2b slab 销毁执行）：
+ * 置 g_bw_stop 并 broadcast 唤醒 supervisor，join 等待其清空链表并释放所有
+ * call_ref 后返回。g_bw_stop_lock 串行化并发/重复调用，保证幂等不重复 join。 */
+void b2b__originate_supervisor_stop(void)
+{
+    pthread_t th;
+    int need_join = 0;
+
+    pthread_mutex_lock(&g_bw_stop_lock);
+    pthread_mutex_lock(&g_bw_lock);
+    if (g_bw_started) {
+        g_bw_stop = 1;
+        th = g_bw_th;
+        need_join = 1;
+        pthread_cond_broadcast(&g_bw_cond);
+    }
+    pthread_mutex_unlock(&g_bw_lock);
+
+    if (need_join)
+        pthread_join(th, NULL);
+
+    pthread_mutex_lock(&g_bw_lock);
+    if (!g_bw_started)
+        memset(&g_bw_th, 0, sizeof(g_bw_th));
+    pthread_mutex_unlock(&g_bw_lock);
+    pthread_mutex_unlock(&g_bw_stop_lock);
+}
+
+/* ==================================================================
+ * originate 后置 app —— 事件驱动执行（TimerThread 非阻塞分步调度）
+ *
+ * B 腿 200 OK 在 b2bua.c cli_tu 挂 post_app_node，到期回调不在时间轮上睡眠：
+ * relay 未就绪时改为每 50ms 重挂一次性定时器重试，彻底消除 TimerThread 上
+ * 最长 2s 的 usleep 冻结全局事务时间轮（SIP 重传/Timer B/F 停摆）。
+ *
+ * 生命周期：入口用 tbl_find_ref 按 callid 取真实存活引用（不裸用入参指针）；
+ * 任务持有 b2b_call_ref 直到动作完成或呼叫已 dead，呼叫中途销毁不会归还 slab。
+ * b2b_hold_call / b2b_terminate 自身加锁，调用时不能持 call_lock。
+ * ==================================================================*/
+typedef struct post_app_task {
+    tw_node_t node;
+    b2b_call_t *c;          /* 持有 1 个 call ref，任务终结时释放 */
+    int app;
+    int allow_rearm;        /* 1=时间轮任务可重挂续试；0=同步单次执行不重挂 */
+    long waited_ms;
+    long wait_ms;
+} post_app_task_t;
+
+static void post_app_step_cb(uint64_t now_ms, void *arg);
+
+/* 执行一步后置动作；返回 1=任务结束（调用方释放任务与 ref），0=已重挂定时器续试 */
+static int post_app_step_run(post_app_task_t *pa, uint64_t now_ms)
+{
+    b2b_call_t *c = pa->c;
+    b2b_core_t *co = c->core;
+    b2b_leg_t *b = &c->leg[1];
+    int app = pa->app;
+    char room[sizeof(c->post_conf_room)];
+    char ext[sizeof(c->post_conf_ext)];
+    char backend[sizeof(c->post_ai_backend)];
+    char to_uri[sizeof(c->post_to_uri)];
+    char callid[DLG_CALLID_MAX];
+    char ans[B2B_SDP_MAX];
+    size_t ans_len = 0;
+    ans[0] = '\0';
+    int role;
+
+    call_lock(c);
+    if (c->dead) {
+        call_unlock(c);
+        return 1;
+    }
+    snprintf(room, sizeof(room), "%s", c->post_conf_room);
+    snprintf(ext, sizeof(ext), "%s", c->post_conf_ext);
+    snprintf(backend, sizeof(backend), "%s", c->post_ai_backend);
+    snprintf(to_uri, sizeof(to_uri), "%s", c->post_to_uri);
+    snprintf(callid, sizeof(callid), "%s", c->leg[1].callid);
+    role = c->post_conf_role;
+    if (app == B2B_APP_CONFERENCE) {
+        ans_len = (b->answer_len <= sizeof(ans)) ? b->answer_len : 0;
+        if (ans_len) memcpy(ans, b->answer, ans_len);
+    }
+    call_unlock(c);
+
+    if (app == B2B_APP_PARK) {
+        int hrc = b2b_hold_call(c, -1, 1, NULL, 0);
+        llog(LOG_INFO, "b2b", "originate &park applied rc=%d callid=%s",
+             hrc, callid);
+    } else if (app == B2B_APP_HANGUP) {
+        llog(LOG_INFO, "b2b", "originate &hangup terminating callid=%s", callid);
+        b2b_terminate(c, 0);
+    } else if (app == B2B_APP_CONFERENCE) {
+        /* 外呼入会：relay 未就绪则按 50ms 步进重挂时间轮，绝不睡眠阻塞 TimerThread */
+        nsbc_ctx_t *ctx = nsbc_get_ctx();
+        bridge_mgr_t *m = (ctx && ctx->bridge)
+                          ? (bridge_mgr_t *)ctx->bridge : NULL;
+        rtp_relay_t *relay = NULL;
+        nsbc_sa_t peer_unused[2];
+        char err[128] = "";
+        int lrc = m ? bridge_lookup_relay(m, c, &relay, peer_unused) : NSBC_NOENT;
+        int arc = NSBC_ERR;
+
+        if (m && (lrc != NSBC_OK || !relay) &&
+            pa->allow_rearm && !co->stopping && pa->waited_ms < pa->wait_ms) {
+            pa->waited_ms += 50;
+            if (tw_add(co->cfg.tw, &pa->node, now_ms + 50,
+                       post_app_step_cb, pa) == NSBC_OK)
+                return 0;   /* pa 与 call ref 移交下一次时间轮回调 */
+        }
+        if (!m || lrc != NSBC_OK || !relay) {
+            snprintf(err, sizeof(err), "relay not ready");
+        } else if (!room[0]) {
+            snprintf(err, sizeof(err), "conf_room missing");
+        } else {
+            arc = conf_engine_attach(m, c, NULL, room,
+                                     ext[0] ? ext : NULL,
+                                     NULL,
+                                     ans, ans_len, 1,
+                                     err, sizeof(err));
+            if (arc == NSBC_OK && role)
+                (void)conf_room_set_moderator(conf_global(), NULL, room, c);
+        }
+        if (arc != NSBC_OK) {
+            char extra[256];
+            snprintf(extra, sizeof(extra),
+                     "\"ok\":false,\"cause\":\"%s\"",
+                     err[0] ? err : "attach-failed");
+            conf_event_emit("CONF_DIAL_RESULT", NULL, room, to_uri, extra);
+            llog(LOG_WARN, "b2b",
+                 "originate &conference attach failed: %s callid=%s",
+                 err, callid);
+            b2b_terminate(c, 0);
+            return 1;
+        }
+        {
+            char extra[192];
+            snprintf(extra, sizeof(extra),
+                     "\"ok\":true,\"role\":\"%s\"",
+                     role ? "moderator" : "guest");
+            conf_event_emit("CONF_DIAL_RESULT", NULL, room, to_uri, extra);
+        }
+        llog(LOG_INFO, "b2b",
+             "originate &conference attached room=%s ext=%s callid=%s",
+             room, ext[0] ? ext : "-", callid);
+    } else if (app == B2B_APP_AI) {
+        /* 外呼转 AI：失败挂断，避免被叫听到死寂 */
+        int arc = ai_attach_call(c, backend[0] ? backend : NULL);
+        if (arc != NSBC_OK) {
+            llog(LOG_WARN, "b2b",
+                 "originate &ai attach failed rc=%d (mod_ai_dialog 未加载?) callid=%s",
+                 arc, callid);
+            b2b_terminate(c, 0);
+            return 1;
+        }
+        llog(LOG_INFO, "b2b", "originate &ai applied backend='%s' callid=%s",
+             backend, callid);
+    } else { /* B2B_APP_ECHO */
+        nsbc_ctx_t *ctx = nsbc_get_ctx();
+        if (ctx && ctx->bridge) {
+            bridge_mgr_t *m = (bridge_mgr_t *)ctx->bridge;
+            rtp_relay_t *relay = NULL;
+            nsbc_sa_t peer_unused[2];
+            /* relay 未就绪按 50ms 步进重挂时间轮（b2b.relay_wait_ms 预算内） */
+            int lrc = bridge_lookup_relay(m, c, &relay, peer_unused);
+            if ((lrc != NSBC_OK || !relay) &&
+                pa->allow_rearm && !co->stopping && pa->waited_ms < pa->wait_ms) {
+                pa->waited_ms += 50;
+                if (tw_add(co->cfg.tw, &pa->node, now_ms + 50,
+                           post_app_step_cb, pa) == NSBC_OK)
+                    return 0;
+            }
+            if (lrc == NSBC_OK && relay) {
+                rtp_relay_set_echo(relay, 1);
+                llog(LOG_INFO, "b2b",
+                     "originate &echo loopback ON callid=%s", callid);
+            } else {
+                llog(LOG_WARN, "b2b",
+                     "originate &echo bridge_lookup_relay failed rc=%d "
+                     "(relay not yet built or bypass mode), callid=%s",
+                     lrc, callid);
+            }
+        } else {
+            llog(LOG_WARN, "b2b",
+                 "originate &echo no bridge_mgr (media bridge not loaded) callid=%s",
+                 callid);
+        }
+        /* echo 模式：保持呼叫在线，不 park/hangup */
+    }
+    return 1;
+}
+
+static void post_app_step_cb(uint64_t now_ms, void *arg)
+{
+    post_app_task_t *pa = (post_app_task_t *)arg;
+    if (!pa) return;
+    if (post_app_step_run(pa, now_ms)) {
+        b2b_call_put(pa->c);
+        free(pa);
+    }
+}
+
+/* 同步入口兼容（不在 tw 回调内使用）：非阻塞单次执行，不做 relay 轮询等待 */
 void b2b__originate_post_app(b2b_call_t *c)
 {
     if (!c)
         return;
-    b2b_core_t *co = c->core;
-    b2b_leg_t *b = &c->leg[1];
     int app;
 
     pthread_mutex_lock(&c->lock);
@@ -55,134 +682,76 @@ void b2b__originate_post_app(b2b_call_t *c)
     if (app == B2B_APP_NONE)
         return;
 
-    if (app == B2B_APP_PARK) {
-        int hrc = b2b_hold_call(c, -1, 1, NULL, 0);
-        llog(LOG_INFO, "b2b", "originate &park applied rc=%d callid=%s",
-             hrc, b->callid);
-    } else if (app == B2B_APP_HANGUP) {
-        llog(LOG_INFO, "b2b", "originate &hangup terminating callid=%s", b->callid);
-        b2b_terminate(c, 0);
-    } else if (app == B2B_APP_CONFERENCE) {
-        /* 外呼入会：等 relay 建好后把该腿直接接入会议（单腿，不桥接）。
-         * 失败必须挂断这通外呼，并释放房间的 dial 并发计数。 */
-        nsbc_ctx_t *ctx = nsbc_get_ctx();
-        bridge_mgr_t *m = (ctx && ctx->bridge)
-                          ? (bridge_mgr_t *)ctx->bridge : NULL;
-        rtp_relay_t *relay = NULL;
-        nsbc_sa_t peer_unused[2];
-        char err[128] = "";
-        int lrc = NSBC_NOENT, arc = NSBC_ERR;
-        long wait_ms = 2000;
-
-        if (ctx)
-            cfg_get_int(ctx->cfg, "b2b.relay_wait_ms", &wait_ms, NULL);
-        if (wait_ms < 100)
-            wait_ms = 2000;
-        for (long w = 0; m && !co->stopping && w < wait_ms; w += 50) {
-            lrc = bridge_lookup_relay(m, c, &relay, peer_unused);
-            if (lrc == NSBC_OK && relay)
-                break;
-            usleep(50000);
-        }
-        if (!m || lrc != NSBC_OK || !relay) {
-            snprintf(err, sizeof(err), "relay not ready");
-        } else if (!c->post_conf_room[0]) {
-            snprintf(err, sizeof(err), "conf_room missing");
-        } else {
-            arc = conf_engine_attach(m, c, NULL, c->post_conf_room,
-                                     c->post_conf_ext[0] ? c->post_conf_ext : NULL,
-                                     NULL,
-                                     b->answer, b->answer_len, 1,
-                                     err, sizeof(err));
-            if (arc == NSBC_OK && c->post_conf_role)
-                (void)conf_room_set_moderator(conf_global(), NULL,
-                                              c->post_conf_room, c);
-        }
-        if (arc != NSBC_OK) {
-            char extra[256];
-            snprintf(extra, sizeof(extra),
-                     "\"ok\":false,\"cause\":\"%s\"",
-                     err[0] ? err : "attach-failed");
-            conf_event_emit("CONF_DIAL_RESULT", NULL, c->post_conf_room,
-                            c->post_to_uri, extra);
-            llog(LOG_WARN, "b2b",
-                 "originate &conference attach failed: %s callid=%s",
-                 err, b->callid);
-            b2b_terminate(c, 0);
-            return;
-        }
-        {
-            char extra[192];
-            snprintf(extra, sizeof(extra),
-                     "\"ok\":true,\"role\":\"%s\"",
-                     c->post_conf_role ? "moderator" : "guest");
-            conf_event_emit("CONF_DIAL_RESULT", NULL, c->post_conf_room,
-                            c->post_to_uri, extra);
-        }
-        llog(LOG_INFO, "b2b",
-             "originate &conference attached room=%s ext=%s callid=%s",
-             c->post_conf_room,
-             c->post_conf_ext[0] ? c->post_conf_ext : "-", b->callid);
-    } else if (app == B2B_APP_AI) {
-        /* 外呼转 AI：被叫已接通（leg[1]），把 AI 会话挂到这通呼叫上。
-         * ai_dialog 是动态模块，走 ai_backend_registry 的 wrapper 调用；
-         * 单腿场景 AI 注入方向由 ai_dialog 内部按 tx_leg=0 处理。
-         * attach 失败（模块未加载/会话创建失败）→ 挂断，避免被叫听到死寂。 */
-        int arc = ai_attach_call(c, c->post_ai_backend[0] ? c->post_ai_backend : NULL);
-        if (arc != NSBC_OK) {
-            llog(LOG_WARN, "b2b",
-                 "originate &ai attach failed rc=%d (mod_ai_dialog 未加载?) callid=%s",
-                 arc, b->callid);
-            b2b_terminate(c, 0);
-            return;
-        }
-        llog(LOG_INFO, "b2b", "originate &ai applied backend='%s' callid=%s",
-             c->post_ai_backend, b->callid);
-    } else { /* B2B_APP_ECHO */
-        nsbc_ctx_t *ctx = nsbc_get_ctx();
-        if (ctx && ctx->bridge) {
-            bridge_mgr_t *m = (bridge_mgr_t *)ctx->bridge;
-            rtp_relay_t *relay = NULL;
-            nsbc_sa_t peer_unused[2];
-            /* REQ-ORIGINATE-003 race 修复：WebRTC/DTLS 呼叫 LEG_CONFIRMED
-             * 到了但 relay 还没建好（async setup），加重试循环。
-             * 每 50ms 一次，总等待 b2b.relay_wait_ms（默认 2000ms）。 */
-            int lrc = NSBC_NOENT;
-            {
-                long relay_wait_ms = 2000, poll_us = 50000;
-                if (ctx) cfg_get_int(ctx->cfg, "b2b.relay_wait_ms", &relay_wait_ms, NULL);
-                if (relay_wait_ms < 100) relay_wait_ms = 2000;
-                int max_retry = (int)(relay_wait_ms * 1000 / poll_us);
-                for (int retry = 0; retry < max_retry; retry++) {
-                    lrc = bridge_lookup_relay(m, c, &relay, peer_unused);
-                    if (lrc == NSBC_OK && relay) break;
-                    if (co->stopping) break;
-                    usleep(poll_us);
-                }
-            }
-            if (lrc == NSBC_OK && relay) {
-                rtp_relay_set_echo(relay, 1);
-                llog(LOG_INFO, "b2b",
-                     "originate &echo loopback ON callid=%s", b->callid);
-            } else {
-                llog(LOG_WARN, "b2b",
-                     "originate &echo bridge_lookup_relay failed rc=%d "
-                     "(relay not yet built or bypass mode), callid=%s",
-                     lrc, b->callid);
-            }
-        } else {
-            llog(LOG_WARN, "b2b",
-                 "originate &echo no bridge_mgr (media bridge not loaded) callid=%s",
-                 b->callid);
-        }
-        /* echo 模式：保持呼叫在线，不 park/hangup */
-    }
+    post_app_task_t pa;
+    memset(&pa, 0, sizeof(pa));
+    tw_node_init(&pa.node);
+    pa.c = c;               /* 同步调用栈内借用，不增减 ref */
+    pa.app = app;
+    pa.allow_rearm = 0;
+    pa.wait_ms = B2B_ORIG_RELAY_WAIT_DEFAULT_MS;
+    (void)post_app_step_run(&pa, nsbc_now_ms());
 }
 
 void b2b__originate_post_app_cb(uint64_t now_ms, void *arg)
 {
-    (void)now_ms;
-    b2b__originate_post_app((b2b_call_t *)arg);
+    b2b_call_t *hint = (b2b_call_t *)arg;
+    if (!hint) return;
+
+    /* post_app_node 由 b2bua.c 以裸 c 入轮且 call_destroy 只做 tw_del（无 call_ref）：
+     * 节点一旦被 TimerThread 摘轮，tw_del 无法拦截回调。slab 内存运行期不 unmap，
+     * 这里只定长拷出 callid/core 作键，再用 tbl_find_ref 在 shard 锁内找到存活 call
+     * 并取得真实引用，杜绝直接对可能已释放/复用的 c 加锁或读写。 */
+    b2b_core_t *co = hint->core;
+    char cid1[DLG_CALLID_MAX], cid0[DLG_CALLID_MAX];
+    memcpy(cid1, hint->leg[1].callid, sizeof(cid1));
+    memcpy(cid0, hint->leg[0].callid, sizeof(cid0));
+    cid1[sizeof(cid1) - 1] = '\0';
+    cid0[sizeof(cid0) - 1] = '\0';
+    size_t cid1_len = strnlen(cid1, sizeof(cid1));
+    size_t cid0_len = strnlen(cid0, sizeof(cid0));
+    if (!co || (cid1_len == 0 && cid0_len == 0))
+        return;
+
+    b2b_call_t *c = NULL;
+    if (cid1_len > 0)
+        c = b2b__tbl_find_ref(co, cid1, cid1_len, NULL);
+    if (!c && cid0_len > 0)
+        c = b2b__tbl_find_ref(co, cid0, cid0_len, NULL);
+    if (!c || !co->cfg.tw) {
+        if (c) b2b_call_put(c);
+        return;
+    }
+
+    nsbc_ctx_t *ctx = nsbc_get_ctx();
+    long wait_ms = B2B_ORIG_RELAY_WAIT_DEFAULT_MS;
+    if (ctx)
+        cfg_get_int(ctx->cfg, "b2b.relay_wait_ms", &wait_ms, NULL);
+    if (wait_ms < 100)
+        wait_ms = B2B_ORIG_RELAY_WAIT_DEFAULT_MS;
+
+    call_lock(c);
+    if (c->dead || c->post_app == B2B_APP_NONE) {
+        call_unlock(c);
+        b2b_call_put(c);
+        return;
+    }
+    int app = c->post_app;
+    c->post_app = B2B_APP_NONE;   /* 只消费一次，防止并发/重入重复执行 */
+    call_unlock(c);
+
+    post_app_task_t *pa = (post_app_task_t *)calloc(1, sizeof(*pa));
+    if (!pa) {
+        b2b_call_put(c);
+        return;
+    }
+    tw_node_init(&pa->node);
+    pa->c = c;   /* 接管 tbl_find_ref 的引用，任务结束时 b2b_call_put */
+    pa->app = app;
+    pa->allow_rearm = 1;
+    pa->wait_ms = wait_ms;
+
+    /* 立即做第一次非阻塞尝试（未就绪则由 post_app_step_cb 重挂 50ms 后续跑） */
+    post_app_step_cb(now_ms, pa);
 }
 
 int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
@@ -744,8 +1313,8 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
         }
 
         if (b2b__arm_noanswer_timer(c) != NSBC_OK) {
-            /* P2-19：无 ring 超时保护不能继续，走既有建立失败清理路径 */
-            b2b__call_destroy(c);
+            /* B INVITE 已发出但 ring 定时器挂轮失败：先 CANCEL B 再销毁，防空号 */
+            bw_teardown_call(c);
             return NSBC_ERR;
         }
         {
@@ -761,8 +1330,8 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
 
         /* ★ REQ-ORIGINATE-003 后置 app 改成事件驱动：这里只发 INVITE 并返回。
          * B 腿 200 OK 到达时（b2bua.c cli_tu，持 call 锁）挂 post_app_node，
-         * 由 TimerThread 调 b2b__originate_post_app 执行 park/hangup/echo/
-         * conference/ai（内部自行加锁）。
+         * 到期由 b2b__originate_post_app_cb 非阻塞分步执行 park/hangup/echo/
+         * conference/ai（不在时间轮回调内睡眠）。
          * 绝对禁止在此忙等 answer：cmd_originate 跑在 SIP 收包 reactor 线程，
          * 忙等会冻结收包 → INVITE 客户端事务 Timer B(32s) 超时 → B 腿早已
          * 200 OK 也处理不了（现场现象：originate &echo 永远"正在创建连接"）。 */
@@ -774,11 +1343,13 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
     /* ==================================================================
      * 模式 2：bridge 顺序外呼 —— leg[0] 先呼主 dest，等 answer 后 leg[1] 呼 bridge_url
      * ==================================================================*/
+    /* ★ P0-1 事件驱动改造：A 腿 INVITE 发出后立即返回 NSBC_OK（立即回客户端
+     * A 腿 Call-ID），后续 B 腿 INVITE + SDP 接线交给后台 bridge supervisor，
+     * 由 A 腿状态事件驱动（接通/失败/超时），绝不在本线程等待 answer。 */
     llog(LOG_INFO, "b2b", "originate bridge mode: dest=%s bridge=%s",
          o->to_uri, o->bridge_url);
 
     b2b_leg_t *a = &c->leg[0];
-    b2b_leg_t *b = &c->leg[1];
 
     /* ---- A 腿（主 dest） ---- */
     a->state = LEG_CALLING;
@@ -843,122 +1414,68 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
      * state 是 leg_state_t（整数），原子读写（x86）。
      * 停机：b2b_core_destroy 置 co->stopping，循环每 20ms 检测一次立即退出，
      * 避免 shutdown 时在此挂住最长 timeout_ms（默认 60s）。 */
-    int wait_ms = (o->timeout_ms > 0) ? o->timeout_ms : 60000;
-    int waited = 0;
-    while (waited < wait_ms) {
-        if (co->stopping) {
-            llog(LOG_INFO, "b2b", "bridge A leg wait aborted: core stopping");
-            b2b__call_destroy(c);
+    /* ★ P0-1 事件驱动替代说明：上面原忙等循环与同步 B 腿构造已移除——忙等会冻死
+     * 调用线程（SIP reactor 上调用时收不到 200 OK 直接死锁等超时），且等待期间
+     * 裸指针 c/b 无 call_ref 存在对端挂机 UAF。现在 A 腿 INVITE 发送成功后立即
+     * 创建 bridge_wait_item（持 b2b_call_ref）挂入 supervisor 链表并返回 NSBC_OK：
+     *   - A 腿 LEG_CONFIRMED：supervisor 通过 reactor_call 在 SIP 主 reactor 执行
+     *     bw_start_b_task（B 腿构造 + SDP 接线 + 二次 arm_noanswer_timer + INVITE）；
+     *   - A 腿失败 / 被 CANCEL / BYE（TERMINATING/TERMINATED 或 dead）：supervisor
+     *     调 b2b__call_destroy 释放呼叫与全局并发槽，不泄漏；
+     *   - A 腿超过 timeout_ms（默认 B2B_ORIG_DEFAULT_TIMEOUT_MS）未接通：supervisor
+     *     超时兜底调 b2b__call_destroy 清理；
+     *   - 停机：b2b_core_destroy 调 b2b__originate_supervisor_stop() join 本线程，
+     *     统一释放所有残留协调项的 call_ref。 */
+    {
+        bridge_wait_item_t *it = (bridge_wait_item_t *)calloc(1, sizeof(*it));
+        if (!it) {
+            llog(LOG_ERR, "b2b", "bridge wait item alloc failed callid=%s", a->callid);
+            bw_teardown_call(c);
+            return NSBC_NOSPC;
+        }
+        it->c = c;
+        it->co = co;
+        b2b_call_ref(c);   /* 引用由 supervisor 释放 */
+        snprintf(it->bridge_url, sizeof(it->bridge_url), "%s",
+                 o->bridge_url ? o->bridge_url : "");
+        it->bridge_dst = o->bridge_dst;
+        it->bridge_meta = o->bridge_resolve_meta;
+        it->timeout_ms = (o->timeout_ms > 0) ? o->timeout_ms
+                                             : B2B_ORIG_DEFAULT_TIMEOUT_MS;
+        it->start_ms = nsbc_now_ms();
+        it->deadline_ms = it->start_ms + (uint64_t)it->timeout_ms;
+        snprintf(it->caller, sizeof(it->caller), "%s", caller ? caller : "");
+        snprintf(it->cname, sizeof(it->cname), "%s", cname ? cname : "");
+
+        if (bridge_supervisor_ensure_started(co) != NSBC_OK) {
+            llog(LOG_WARN, "b2b", "bridge supervisor start failed callid=%s", a->callid);
+            b2b_call_put(c);
+            free(it);
+            bw_teardown_call(c);
             return NSBC_ERR;
         }
-        if (a->state == LEG_CONFIRMED) break;
-        if (a->state == LEG_TERMINATED || a->state == LEG_TERMINATING) {
-            llog(LOG_INFO, "b2b", "bridge A leg failed state=%d waited=%dms",
-                 a->state, waited);
-            b2b__call_destroy(c);
-            return (a->state == LEG_TERMINATED) ? NSBC_ERR : NSBC_TIMEOUT;
+
+        /* 入链前打印（入链后 it 的所有权归 supervisor，可能立即被摘走释放） */
+        llog(LOG_INFO, "b2b",
+             "bridge A leg INVITE dispatched (event-driven), callid=%s timeout_ms=%d",
+             a->callid, it->timeout_ms);
+
+        pthread_mutex_lock(&g_bw_lock);
+        if (!g_bw_started || g_bw_stop || co->stopping) {
+            pthread_mutex_unlock(&g_bw_lock);
+            llog(LOG_WARN, "b2b",
+                 "bridge supervisor not accepting items (stopping) callid=%s", a->callid);
+            b2b_call_put(c);   /* 释放 it 刚持有的 ref（保留创建引用给 teardown 释放） */
+            free(it);
+            bw_teardown_call(c);
+            return NSBC_ERR;
         }
-        usleep(20000); waited += 20;
-    }
-    if (a->state != LEG_CONFIRMED) {
-        llog(LOG_WARN, "b2b", "bridge A leg timeout waited=%dms state=%d",
-             waited, a->state);
-        b2b__call_destroy(c);
-        return NSBC_TIMEOUT;
-    }
-    llog(LOG_INFO, "b2b", "bridge A leg answered in %dms, callid=%s",
-         waited, a->callid);
-
-    /* ---- B 腿（bridge_url）—— 复用 A 腿 From 头 ---- */
-    b->state = LEG_CALLING;
-
-    /* ★ 优先用 bridge_resolve_meta（cmd_originate 已解析过），否则从 A 腿抄 */
-    if (o->bridge_resolve_meta.proto != 0) {
-        b->proto = o->bridge_resolve_meta.proto;
-        b->reliable = o->bridge_resolve_meta.reliable;
-        b->nat_detected = o->bridge_resolve_meta.nat_detected;
-        if (o->bridge_resolve_meta.ext_rtp_ip[0])
-            snprintf(b->ext_rtp_ip, sizeof(b->ext_rtp_ip), "%s",
-                     o->bridge_resolve_meta.ext_rtp_ip);
-        if (o->bridge_resolve_meta.service_route[0])
-            snprintf(b->service_route, sizeof(b->service_route), "%s",
-                     o->bridge_resolve_meta.service_route);
-        llog(LOG_INFO, "b2b", "bridge B leg meta: proto=%d reliable=%d",
-             (int)b->proto, b->reliable);
-    } else {
-        b->proto = a->proto;   /* legacy fallback：用 A 腿 proto */
-        b->reliable = a->reliable;
-        b->nat_detected = a->nat_detected;
-        b->ext_rtp_ip[0] = '\0';
-        b->service_route[0] = '\0';
-        llog(LOG_INFO, "b2b", "bridge B leg proto from A leg: %d", (int)b->proto);
+        it->next = g_bw_head;
+        g_bw_head = it;
+        pthread_cond_signal(&g_bw_cond);
+        pthread_mutex_unlock(&g_bw_lock);
     }
 
-    b->dst = o->bridge_dst;
-    if (nsbc_sa_port(&b->dst) == 0)
-        nsbc_sa_set_port(&b->dst, 5060);
-    nsbc_rand_token(b->loc_tag, sizeof(b->loc_tag), 16);
-    /* B 腿 From 头复用 A 腿（相同主叫号/显示名，新 tag） */
-    if (cname) {
-        snprintf(b->from, sizeof(b->from), "\"%s\" <sip:%s@%s>;tag=%s",
-                 cname, caller ? caller : "", co->cfg.local_host, b->loc_tag);
-    } else {
-        snprintf(b->from, sizeof(b->from), "\"%s\" <sip:%s@%s>;tag=%s",
-                 caller ? caller : "", caller ? caller : "",
-                 co->cfg.local_host, b->loc_tag);
-    }
-    snprintf(b->to, sizeof(b->to), "%s", o->bridge_url);
-    snprintf(b->ruri, sizeof(b->ruri), "%s", o->bridge_url);
-    snprintf(b->target, sizeof(b->target), "%s", o->bridge_url);
-    nsbc_callid_make(b->callid, sizeof(b->callid), co->cfg.local_host);
-    b->cseq = 1;
-    b->dlg = dlg_uac_new(co->cfg.dlg, b->callid, strlen(b->callid),
-                         b->loc_tag, strlen(b->loc_tag), b->target,
-                         b->cseq, SIP_M_INVITE);
-    if (b->dlg) b->dlg->ud = c;
-    b2b__tbl_link(co, c, 1);
-
-    /* ★★★ bridge 模式 SDP 关键修复（REQ-ORIGINATE-003）★★★
-     *
-     * bridge 模式里：
-     *   1. A 腿（leg[0]）是 UAC 发 INVITE —— 没带 offer → leg[0].offer_len=0
-     *      但 A 腿收到 200 OK answer → leg[0].answer 有 SDP
-     *   2. B 腿（leg[1]）是我们再发起的 INVITE —— 必须带 SDP offer
-     *      FreeSWITCH 语义：B 腿 offer = A 腿 answer（二次 offer/answer 交换）
-     *   3. b2b__maybe_start_media 检查 leg[0].offer_len 和 leg[1].answer_len 非零才桥接
-     *
-     * 所以：把 leg[0].answer 同时填到 leg[0].offer 和 leg[1].offer
-     *       → B 腿 INVITE 带 offer → leg[1] 收到 200 OK → leg[1].answer 有 SDP
-     *       → b2b__maybe_start_media 触发 → 媒体桥接成功
-     */
-    if (a->answer_len && a->answer_len <= B2B_SDP_MAX) {
-        /* B 腿 INVITE 必须带 SDP offer */
-        memcpy(b->offer, a->answer, a->answer_len);
-        b->offer_len = a->answer_len;
-        /* A 腿 offer 也要有值（b2b__maybe_start_media 检查）—— 同一份 answer */
-        if (a->offer_len == 0) {
-            memcpy(a->offer, a->answer, a->answer_len);
-            a->offer_len = a->answer_len;
-        }
-        llog(LOG_DEBUG, "b2b", "bridge SDP wired: B-offer len=%zu, A-offer len=%zu",
-             b->offer_len, a->offer_len);
-    } else {
-        llog(LOG_WARN, "b2b", "bridge A leg has no SDP answer — B leg INVITE will lack offer");
-    }
-
-    /* B 腿重新 arm timer（bridge 模式下第二次外呼，用 timeout_ms 覆盖） */
-    if (b2b__arm_noanswer_timer(c) != NSBC_OK) {
-        b2b__call_destroy(c); /* P2-19：同 INVITE 发送失败清理路径 */
-        return NSBC_ERR;
-    }
-    b2b__leg_txn_store(&b->inv_txn, b2b__send_invite_b(c, 1, b->offer, b->offer_len, 0, NULL));
-    if (!b->inv_txn) {
-        llog(LOG_WARN, "b2b", "bridge B leg INVITE send failed");
-        b2b__call_destroy(c);
-        return NSBC_ERR;
-    }
-
-    llog(LOG_INFO, "b2b", "bridge B leg INVITE sent callid=%s", b->callid);
     if (out)
         *out = c;
     return NSBC_OK;

@@ -483,13 +483,13 @@ $(BUILD)/src/mod/security/security.o: src/mod/security/sec_internal.h
 $(BUILD)/src/mod/security/sec_%.o: src/mod/security/sec_internal.h
 $(BUILD)/tests/unit/t_security_split: src/mod/security/sec_internal.h
 
-$(BUILD)/tests/unit/%: tests/unit/%.c $(OBJS) $(HDRS)
+$(BUILD)/tests/unit/%: tests/unit/%.c tests/unit/test_support.c $(OBJS) $(HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -I src/core $(LDFLAGS) -o $@ $< $(OBJS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I src/core $(LDFLAGS) -o $@ $< tests/unit/test_support.c $(OBJS) $(LDLIBS)
 
 check: $(TEST_BINS) $(TARGET)
 	@fail=0; for t in $(TEST_BINS); do \
-	  echo "== $$t"; $$t || fail=1; \
+	  echo "== $$t"; timeout 60 stdbuf -oL -eL $$t || fail=1; \
 	done; if [ $$fail -ne 0 ]; then echo "UNIT TESTS FAILED"; exit 1; fi
 	@echo "ALL UNIT TESTS PASSED"
 

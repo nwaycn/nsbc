@@ -8,6 +8,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdint.h>
+#include <pthread.h>
 
 /* nonce 明文结构：<expiry_ms-hex16>.<rand16hex>
  * 签名：md5(expiry "." rand "." secret) 取前 16 hex
@@ -73,6 +75,153 @@ static int ct_memeq(const char *a, const char *b, size_t n)
     for (size_t i = 0; i < n; ++i)
         diff |= (unsigned char)(a[i] ^ b[i]);
     return diff == 0;
+}
+
+/* ★ P2-12：response 摘要常量时间比较（兼容 hex 大小写）。
+ * 长度差异本身公开（MD5 hex 固定 32 字符），长度不等直接判失败；
+ * 等长先转小写到栈上缓冲，再用已有 ct_memeq 逐字节 XOR 累加，
+ * 消除 strcasecmp 遇到首个不同字符即提前返回的时序侧信道。 */
+static int digest_resp_eq_ct(const char *expect, const char *resp)
+{
+    char lresp[65];
+    size_t elen = strlen(expect);
+    size_t rlen = strlen(resp);
+    if (elen != rlen || rlen == 0 || rlen >= sizeof(lresp))
+        return 0;
+    for (size_t i = 0; i < rlen; ++i) {
+        char ch = resp[i];
+        lresp[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+    }
+    lresp[rlen] = '\0';
+    return ct_memeq(expect, lresp, elen);
+}
+
+/* ★ P1-13 / P2-12 摘要：按 (nonce, cnonce) 维度记录单调递增的 nc 防重放窗口。
+ * 固定大小静态表（16 分片 × 512 槽 = 8192 条），每分片独立互斥锁，运行时零 malloc。
+ * 每槽约 152B，8192 槽约 1.25MB BSS 静态内存，REGISTER 高频验证只承担微秒级锁内比较。
+ * 严格约束：本表只在密码摘要 HMAC 验证通过之后读写，伪造包绝不能推进 last_nc。 */
+#define DIGEST_NC_SHARDS        16
+#define DIGEST_NC_SLOTS         512   /* 2 的幂，方便位掩码取模 */
+#define DIGEST_NC_PROBE_MAX     16    /* 分片内线性探测上限（固定 O(1) 最坏开销） */
+#define DIGEST_CNONCE_MAX       64    /* cnonce 最大允许字节数（防异常超长输入） */
+
+typedef struct {
+    char     nonce[SIP_NONCE_LEN];            /* 64B；digest_make_nonce 固定 50 字符 */
+    char     cnonce[DIGEST_CNONCE_MAX + 1];   /* 65B，含 NUL */
+    uint64_t last_nc;                        /* 已接受的 (nonce,cnonce) 最大 nc 值 */
+    uint64_t last_seen_ms;                   /* 最近一次更新时间（诊断/观测用） */
+    int      used;                           /* 只从 0→1，绝不回清 0（保证开放寻址无空洞） */
+} digest_nc_slot_t;
+
+typedef struct {
+    pthread_mutex_t lock;
+    digest_nc_slot_t slots[DIGEST_NC_SLOTS];
+    unsigned next_evict;                     /* 保留字段：满簇已改为窗口内 LRU 替换，不再使用 */
+} digest_nc_shard_t;
+
+#define DIGEST_NC_SHARD_INIT { .lock = PTHREAD_MUTEX_INITIALIZER }
+static digest_nc_shard_t g_nc_shards[DIGEST_NC_SHARDS] = {
+    DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT,
+    DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT,
+    DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT,
+    DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT, DIGEST_NC_SHARD_INIT
+};
+
+/* FNV-1a 32 位哈希：混入 nonce 与 cnonce（加分隔符避免拼接歧义） */
+static uint32_t digest_nc_hash(const char *nonce, const char *cnonce)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)nonce; *p; ++p) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    h ^= 0xffu;
+    h *= 16777619u;
+    for (const unsigned char *p = (const unsigned char *)cnonce; *p; ++p) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* 摘要密码校验已通过后才调用：原子地检查并推进 (nonce, cnonce) 的 last_nc。
+ * 返回 1 = nc 严格递增（或首见）已记录，放行；返回 0 = 重放/乱序旧 nc，拒绝。
+ * 锁内只做定长字符串比较与拷贝，不跨任何 I/O；调用方此时仍未持有其他锁。 */
+static int digest_nc_replay_check(const char *nonce, const char *cnonce,
+                                  uint64_t nc_val, uint64_t now_ms)
+{
+    size_t nlen = strlen(nonce);
+    size_t clen = strlen(cnonce);
+    if (nlen == 0 || nlen >= SIP_NONCE_LEN ||
+        clen == 0 || clen > DIGEST_CNONCE_MAX)
+        return 0;
+
+    uint32_t h = digest_nc_hash(nonce, cnonce);
+    unsigned shard_idx = h & (DIGEST_NC_SHARDS - 1);
+    /* 槽起始下标取哈希高段位移位后的位，避免与分片低 4 位强相关导致聚集 */
+    unsigned base_slot = (h >> 4) & (DIGEST_NC_SLOTS - 1);
+    digest_nc_shard_t *sh = &g_nc_shards[shard_idx];
+
+    int found = 0;
+    int free_idx = -1;
+    pthread_mutex_lock(&sh->lock);
+    for (unsigned i = 0; i < DIGEST_NC_PROBE_MAX; ++i) {
+        unsigned idx = (base_slot + i) & (DIGEST_NC_SLOTS - 1);
+        digest_nc_slot_t *sl = &sh->slots[idx];
+        if (!sl->used) {
+            /* used 只增不减、从不产生空洞，遇空槽即可确认键不在表中 */
+            free_idx = (int)idx;
+            break;
+        }
+        if (strcmp(sl->nonce, nonce) == 0 && strcmp(sl->cnonce, cnonce) == 0) {
+            found = 1;
+            free_idx = (int)idx;
+            break;
+        }
+    }
+
+    if (found) {
+        digest_nc_slot_t *sl = &sh->slots[free_idx];
+        if (nc_val <= sl->last_nc) {
+            /* 已有记录且 nc 未严格大于 last_nc → 重放或迟到旧包，保持 last_nc 不变 */
+            pthread_mutex_unlock(&sh->lock);
+            return 0;
+        }
+        sl->last_nc = nc_val;
+        sl->last_seen_ms = now_ms;
+        pthread_mutex_unlock(&sh->lock);
+        return 1;
+    }
+
+    /* 表中无记录：优先写探测路径上的空槽；若 16 个连续槽全满，则仅在探测窗口内
+     * 选 last_seen_ms 最小（最久未使用）的槽原地覆盖。
+     * 保证新键落在 [base_slot, base_slot+15] 窗口内、下次线性探测必可达，
+     * 且不覆盖窗口外其它哈希簇的键；used 始终保持 1，不产生空洞。 */
+    unsigned slot_idx;
+    if (free_idx >= 0) {
+        slot_idx = (unsigned)free_idx;
+    } else {
+        unsigned best_i = 0;
+        uint64_t oldest_ms = sh->slots[base_slot].last_seen_ms;
+        for (unsigned i = 1; i < DIGEST_NC_PROBE_MAX; ++i) {
+            unsigned idx = (base_slot + i) & (DIGEST_NC_SLOTS - 1);
+            if (sh->slots[idx].last_seen_ms < oldest_ms) {
+                oldest_ms = sh->slots[idx].last_seen_ms;
+                best_i = i;
+            }
+        }
+        slot_idx = (base_slot + best_i) & (DIGEST_NC_SLOTS - 1);
+    }
+    digest_nc_slot_t *sl = &sh->slots[slot_idx];
+    memcpy(sl->nonce, nonce, nlen);
+    sl->nonce[nlen] = '\0';
+    memcpy(sl->cnonce, cnonce, clen);
+    sl->cnonce[clen] = '\0';
+    sl->last_nc = nc_val;
+    sl->last_seen_ms = now_ms;
+    sl->used = 1;
+    pthread_mutex_unlock(&sh->lock);
+    return 1;
 }
 
 int digest_make_nonce(const digest_cfg_t *d, uint64_t now_ms, char *out,
@@ -233,10 +382,29 @@ dig_auth_rc_t digest_verify(const digest_cfg_t *d, const sip_msg_t *m,
     llog(LOG_DEBUG, "dig", "verify: ha1=%s ha2=%s client_resp=%s",
          ha1_mask, ha2, resp);
     char expect[33];
+    uint64_t nc_val = 0;
     if (qop[0]) {
         if (strcasecmp(qop, "auth") || !nc[0] || !cnonce[0])
             return DIG_AUTH_BAD_FORMAT;
-        /* H(HA1:nonce:nc:cnonce:qop:HA2) */
+        /* ★ RFC 2617 nc 严格格式校验（8LHEX，兼容 1~8 位 hex 写法）：
+         * 逐字符限定 0-9a-fA-F，拒绝前导空白/'+'/'-'/'0x'，长度限定 1~8；
+         * cnonce 非空且长度上限 64 字节，防异常超长输入。 */
+        size_t nclen = strlen(nc);
+        if (nclen < 1 || nclen > 8 ||
+            strlen(cnonce) == 0 || strlen(cnonce) > DIGEST_CNONCE_MAX)
+            return DIG_AUTH_BAD_FORMAT;
+        for (size_t i = 0; i < nclen; ++i) {
+            char ch = nc[i];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                  (ch >= 'A' && ch <= 'F')))
+                return DIG_AUTH_BAD_FORMAT;
+        }
+        char *nc_end = NULL;
+        unsigned long long ncv = strtoull(nc, &nc_end, 16);
+        if (!nc_end || *nc_end != '\0' || ncv == 0)
+            return DIG_AUTH_BAD_FORMAT;
+        nc_val = (uint64_t)ncv;
+        /* H(HA1:nonce:nc:cnonce:qop:HA2) —— 摘要仍用客户端原始 nc 字符串计算 */
         nsbc_md5_t c;
         nsbc_md5_init(&c);
         char sep = ':';
@@ -255,12 +423,32 @@ dig_auth_rc_t digest_verify(const digest_cfg_t *d, const sip_msg_t *m,
         }
         expect[32] = '\0';
     } else {
-        /* 兼容无 qop 旧终端：H(HA1:nonce:HA2) */
+        /* 兼容无 qop 旧终端：H(HA1:nonce:HA2)
+         * 注：RFC 2069 无 nc 字段，无法用 nc 做防重放窗口；为兼容老设备保持原兼容逻辑，
+         * 防重放依赖 nonce 时效（ttl）与 nonce 随机签名。 */
         nsbc_md5_hex_n(expect, 5, ha1, ":", nonce, ":", ha2);
     }
-    llog(LOG_DEBUG, "dig", "verify: server_expect=%s match=%d", expect, strcasecmp(expect, resp) == 0);
-    return strcasecmp(expect, resp) == 0 ? DIG_AUTH_OK
-                                         : DIG_AUTH_MISMATCH;
+    /* ★ P2-12：常量时间比较摘要；P1-13：只有摘要匹配通过后才有权推进 last_nc */
+    int digest_match = digest_resp_eq_ct(expect, resp);
+    llog(LOG_DEBUG, "dig", "verify: server_expect=%s match=%d", expect, digest_match);
+    if (!digest_match)
+        return DIG_AUTH_MISMATCH;
+
+    if (qop[0]) {
+        if (!digest_nc_replay_check(nonce, cnonce, nc_val, now_ms)) {
+            /* ★ 重放/乱序旧 nc 返回 DIG_AUTH_STALE_NONCE（而非 MISMATCH）：
+             * 已读 registrar.c:1150 确认：STALE_NONCE 分支回 401 + stale=true + 新 nonce，
+             * 且不调用 b2b_guard_notify(AUTH_FAIL)、不计 fail2ban；客户端按 RFC 2617 收到
+             * stale=true 后用新 nonce + nc=00000001 自动重试即可自愈。
+             * 反之若返回 MISMATCH，registrar 会回 403 并上报 b2b_guard_notify(AUTH_FAIL)，
+             * 正常用户遭遇乱序/重传或被恶意重放时反而会被累计封禁 IP，且 403 无法自动换新 nonce。 */
+            llog(LOG_WARN, "dig",
+                 "key=digest_replay user=%s nc=%s cnonce=%s reason=nc_not_increasing",
+                 user, nc, cnonce);
+            return DIG_AUTH_STALE_NONCE;
+        }
+    }
+    return DIG_AUTH_OK;
 }
 
 void digest_make_ha1(const char *user, const char *realm, const char *pass,
@@ -390,45 +578,31 @@ int digest_parse_challenge(const char *hdr_value, digest_challenge_t *out)
         /* realm 或 nonce 缺失 → 格式无效 */
         return NSBC_INVAL;
     }
-    /* qop 如果是 auth,auth-int 形式，优先选 auth（auth-int 要求 entity-body
-     * hashing，我们不带 body 所以不支持） */
+    /* qop 若是 auth,auth-int 列表仅支持 RFC 2617 的 auth（auth-int 需 hash body）。
+     * 修复原“找不到 auth 退选第一个 token（如 auth-int）”导致摘要必错、对端反复
+     * 401/407 的挑战循环：只接受完整 auth token，否则明确返回 NSBC_NOTSUP 交
+     * 调用方走指数退避，绝不生成非 auth 的 qop 参数。 */
     if (out->qop[0]) {
-        if (strchr(out->qop, ',')) {
-            /* 遍历 qop 列表找 "auth"；找不到取第一个 */
-            char list[64];
-            int nl = snprintf(list, sizeof(list), "%s", out->qop);
-            if (nl < 0 || (size_t)nl >= sizeof(list)) {
-                /* 长到溢出 → 只取第一个 token（逗号之前）并正确写终止符 */
-                size_t i = 0;
-                for (; i < sizeof(list) - 1 && out->qop[i]
-                         && out->qop[i] != ','; ++i)
-                    list[i] = out->qop[i];
-                list[i] = '\0';
-            }
-            char *tok = list;
-            char *best = NULL;
-            while (tok) {
-                char *comma = strchr(tok, ',');
-                if (comma) *comma = '\0';
-                while (*tok == ' ') ++tok;
-                if (*tok) {
-                    if (strcasecmp(tok, "auth") == 0) {
-                        best = tok;
-                        break;
-                    } else if (!best) {
-                        best = tok;
-                    }
-                }
-                tok = comma ? comma + 1 : NULL;
-            }
-            if (best) {
-                int nq = snprintf(out->qop, sizeof(out->qop), "%s", best);
-                if (nq < 0 || (size_t)nq >= sizeof(out->qop)) {
-                    /* best 超长（极端）：直接置空让 caller 按无 qop 处理 */
-                    out->qop[0] = '\0';
+        char list[64];
+        int nl = snprintf(list, sizeof(list), "%s", out->qop);
+        int found_auth = 0;
+        if (nl >= 0 && (size_t)nl < sizeof(list)) {
+            const char *p = list;
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+                const char *ks = p;
+                while (*p && *p != ',') ++p;
+                const char *ke = p;
+                while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
+                if ((size_t)(ke - ks) == 4 && strncasecmp(ks, "auth", 4) == 0) {
+                    found_auth = 1;
+                    break;
                 }
             }
         }
+        if (!found_auth)
+            return NSBC_NOTSUP;
+        memcpy(out->qop, "auth", 5);
     }
     if (!out->algorithm[0]) {
         strncpy(out->algorithm, "MD5", sizeof(out->algorithm) - 1);

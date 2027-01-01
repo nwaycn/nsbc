@@ -49,7 +49,7 @@ int endpoint_registry_register(const endpoint_ops_t *ops)
     /* 找空槽 */
     for (int i = 0; i < ENDPOINT_MAX; ++i) {
         if (g_slots[i].ops == NULL && __atomic_load_n(&g_slots[i].unloading, __ATOMIC_RELAXED) == 0) {
-            g_slots[i].ops = ops;
+            __atomic_store_n(&g_slots[i].ops, ops, __ATOMIC_RELEASE);
             __atomic_store_n(&g_slots[i].refcnt, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_slots[i].unloading, 0, __ATOMIC_RELAXED);
             pthread_mutex_unlock(&g_lock);
@@ -66,16 +66,21 @@ int endpoint_registry_register(const endpoint_ops_t *ops)
 const endpoint_ops_t *endpoint_registry_find_inc(const char *name, int *out_slot)
 {
     if (!name || !name[0]) return NULL;
+    /* 持 g_lock 完成「检查未卸载 + refcnt++」，与 unload_wait 置 unloading 互斥，
+     * 消除先检查后加引用的 TOCTOU 窗口。 */
+    pthread_mutex_lock(&g_lock);
     for (int i = 0; i < ENDPOINT_MAX; ++i) {
-        if (__atomic_load_n(&g_slots[i].unloading, __ATOMIC_ACQUIRE)) continue;
-        const endpoint_ops_t *op = __atomic_load_n(&g_slots[i].ops, __ATOMIC_ACQUIRE);
-        if (!op) continue;
-        if (strcmp(op->name, name) == 0) {
-            __atomic_fetch_add(&g_slots[i].refcnt, 1, __ATOMIC_ACQ_REL);
+        ep_slot_t *s = &g_slots[i];
+        if (s->unloading || !s->ops) continue;
+        if (strcmp(s->ops->name, name) == 0) {
+            const endpoint_ops_t *op = s->ops;
+            __atomic_fetch_add(&s->refcnt, 1, __ATOMIC_ACQ_REL);
+            pthread_mutex_unlock(&g_lock);
             if (out_slot) *out_slot = i;
             return op;
         }
     }
+    pthread_mutex_unlock(&g_lock);
     return NULL;
 }
 
@@ -99,6 +104,13 @@ void endpoint_registry_dec(int slot)
 }
 
 /* === 卸载等待 === */
+static uint64_t ep_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
 int endpoint_registry_unload_wait(const char *name, int timeout_ms)
 {
     if (!name || !name[0]) return NSBC_INVAL;
@@ -106,41 +118,53 @@ int endpoint_registry_unload_wait(const char *name, int timeout_ms)
     pthread_mutex_lock(&g_lock);
     int slot = -1;
     for (int i = 0; i < ENDPOINT_MAX; ++i) {
-        if (g_slots[i].ops && strcmp(g_slots[i].ops->name, name) == 0) {
+        if (g_slots[i].ops && !g_slots[i].unloading &&
+            strcmp(g_slots[i].ops->name, name) == 0) {
             slot = i;
             break;
         }
     }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_lock);
+        return NSBC_NOENT;
+    }
+
+    /* 1. 持锁置 unloading=true：与 find_inc/try_accept 的锁内 refcnt++ 互斥 */
+    __atomic_store_n(&g_slots[slot].unloading, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_lock);
 
-    if (slot < 0) return NSBC_NOENT;
-
-    /* 1. 先置 unloading=true（阻止新调用进来） */
-    __atomic_store_n(&g_slots[slot].unloading, 1, __ATOMIC_RELEASE);
-
-    /* 2. 自旋等待 refcnt→0 */
-    int spins = 0;
-    int deadline_us = timeout_ms > 0 ? timeout_ms * 1000 : 0;
+    /* 2. 等待 refcnt→0（按单调时钟计算真实超时） */
+    uint64_t start_ms = ep_mono_ms();
     while (__atomic_load_n(&g_slots[slot].refcnt, __ATOMIC_ACQUIRE) > 0) {
-        if (deadline_us > 0 && spins > deadline_us / 1000) {
-            /* 超时：fail-safe 留着泄漏但不 crash（白皮书 §十四 10.4 规则） */
+        if (timeout_ms > 0 && ep_mono_ms() - start_ms >= (uint64_t)timeout_ms) {
+            /* 超时回滚 unloading=0，避免槽位永久卡死/污染复用 */
+            pthread_mutex_lock(&g_lock);
+            if (g_slots[slot].ops)
+                __atomic_store_n(&g_slots[slot].unloading, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_lock);
             log_err("endpoint_reg",
-                    "unload '%s' timeout (refcnt=%d) — keeping slot but unloading=true",
+                    "unload '%s' timeout (refcnt=%d) — rollback unloading=false",
                     name, __atomic_load_n(&g_slots[slot].refcnt, __ATOMIC_ACQUIRE));
             return NSBC_BUSY;
         }
-        sched_yield();
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000 * 1000 }; /* 1ms */
         nanosleep(&ts, NULL);
-        ++spins;
     }
 
-    /* 3. 安全清空 ops 指针（解锁 + 原子 store） */
+    /* 3. 持锁复核 refcnt 仍为 0 后清空 ops；复位 unloading 使空槽可复用 */
     pthread_mutex_lock(&g_lock);
-    g_slots[slot].ops = NULL;
+    if (g_slots[slot].ops &&
+        __atomic_load_n(&g_slots[slot].refcnt, __ATOMIC_ACQUIRE) == 0) {
+        __atomic_store_n(&g_slots[slot].ops, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_slots[slot].unloading, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_lock);
+        log_info("endpoint_reg", "unloaded '%s' slot=%d (clean)", name, slot);
+        return NSBC_OK;
+    }
+    if (g_slots[slot].ops)
+        __atomic_store_n(&g_slots[slot].unloading, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_lock);
-    log_info("endpoint_reg", "unloaded '%s' slot=%d (clean)", name, slot);
-    return NSBC_OK;
+    return NSBC_BUSY;
 }
 
 /* === 显式 unregister（等 refcnt→0 + 清空条目） === */
@@ -178,37 +202,36 @@ const endpoint_ops_t *endpoint_registry_find_by_slot(int slot, int *out_unloadin
  *
  * 遍历所有 ENDPOINT_MAX 槽，跳过 unloading 条目，对每个已注册 endpoint 调 accept。
  * 第一个 accept 返回 NSBC_OK 或 NSBC_PERM_DENIED 的就接管。
- * 接管成功后 atomic refcnt++，用完调用方必须 endpoint_registry_dec。
+ * 调用 accept 前先持槽位 refcnt，未接管则释放该临时引用，防止卸载在 accept 期间清空 ops。
  * accept 内部创建的 endpoint 私有 ctx 通过 out_ctx 返回（调用方后续传给 handle_invite）。 */
 const endpoint_ops_t *endpoint_registry_try_accept(sip_msg_t *m, int *out_slot, void **out_ctx)
 {
     if (!m) return NULL;
 
-    /* Phase 7 性能审计：运行期不持锁！
-     *
-     * endpoint_registry_register/unregister 只在 sig_init / sig_stop 调（单线程串行），
-     * 运行期 ops 数组是 immutable。try_accept 直接 __atomic_load_n 取 ops 指针
-     * 遍历即可，零锁零竞争。accept 回调本身是 endpoint 私有逻辑（可能是 NULL 判断），
-     * 无阻塞。refcnt++ 用 __atomic_fetch_add 是 lock-free。
-     *
-     * 临界：如果未来允许运行期 unregister（modmgr_unload endpoint），
-     * 那时需要 RCU 读侧宣告 sat_rmb_seqcst() 或把 try_accept 放回锁里。
-     * 当前 endpoint 卸载只能在 fini（停机期），所以安全。*/
-
     for (int i = 0; i < ENDPOINT_MAX; ++i) {
-        if (__atomic_load_n(&g_slots[i].unloading, __ATOMIC_ACQUIRE)) continue;
-        const endpoint_ops_t *op = __atomic_load_n(&g_slots[i].ops, __ATOMIC_ACQUIRE);
-        if (!op || !op->accept) continue;
+        /* 空槽无锁快速跳过：纯原子读不修改 g_lock 缓存行、不触发跨核锁争抢，
+         * 仅非空候选槽进锁内与 unload_wait 的 unloading 标记互斥完成 refcnt++。 */
+        if (!__atomic_load_n(&g_slots[i].ops, __ATOMIC_ACQUIRE))
+            continue;
+        const endpoint_ops_t *op = NULL;
+        pthread_mutex_lock(&g_lock);
+        if (!g_slots[i].unloading && g_slots[i].ops && g_slots[i].ops->accept) {
+            op = g_slots[i].ops;
+            __atomic_fetch_add(&g_slots[i].refcnt, 1, __ATOMIC_ACQ_REL);
+        }
+        pthread_mutex_unlock(&g_lock);
+        if (!op) continue;
 
+        /* 在引用已持有时调外部 accept（锁外调用，避免 accept 重入注册表死锁） */
         void *ep_ctx = NULL;
         int rc = op->accept(m, &ep_ctx);
         if (rc == NSBC_OK || rc == NSBC_PERM_DENIED) {
-            /* 命中 — lock-free refcnt++，返回 */
-            __atomic_fetch_add(&g_slots[i].refcnt, 1, __ATOMIC_ACQ_REL);
+            /* 命中 — 引用已持有，调用方负责 endpoint_registry_dec(i) */
             if (out_slot) *out_slot = i;
             if (out_ctx)  *out_ctx  = ep_ctx;
             return op;
         }
+        endpoint_registry_dec(i);
     }
 
     return NULL;

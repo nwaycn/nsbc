@@ -16,7 +16,7 @@
 /* RFC3261 §17 四事务状态机；定时器全部在分层时间轮上（每对象两个
  * 内嵌节点：重传节点 + 绝对超时节点）。 */
 
-#define TXN_SHARDS 64
+#define TXN_SHARDS 512  /* 2 的幂：分片掩码统一由 nsbc_hash_shard 取 (TXN_SHARDS - 1) */
 #define TXN_BUCKETS 64
 #define BRANCH_MAX 96
 /* P1-2：事务对象存活魔数。b2bua 的 leg 里保存的是事务裸指针，
@@ -45,7 +45,7 @@ struct sip_txn {
 
     /* ★ P1-4 ZERO-MALLOC：topo strip 零额外分配
      * req_stripped / resp_stripped 在 txn 首发调用者那里预分配好
-     * （跟 req/resp 同 arena，一次 malloc 带 out 缓冲区），
+     * （各自独立 mem_arena_alloc 的块，与 req/resp 同一 pkt_arena 池但不同块），
      * topo_egress_strip_raw 内部零 malloc，重发直接复用 —— 整个 txn 生命周期
      * 对 topo strip 路径 0 malloc/free。strip_done 标记表示已做过且结果有效。*/
     char  *req_stripped;
@@ -128,8 +128,13 @@ static long t_unref(sip_txn_t *t)
             mem_arena_free(m->cfg.pkt_arena, t->req);
         if (t->resp)
             mem_arena_free(m->cfg.pkt_arena, t->resp);
-        /* ★ P1-4 ZERO-MALLOC: req_stripped / resp_stripped 和 req/resp 同 arena，
-         * arena_free 上一步已释放；这里不再 free。*/
+        /* req_stripped / resp_stripped 也是各自独立 mem_arena_alloc 的块，
+         * mem_arena_free 只释放单块，必须分别释放否则每事务泄漏 len+512 字节 */
+        if (t->req_stripped)
+            mem_arena_free(m->cfg.pkt_arena, t->req_stripped);
+        if (t->resp_stripped)
+            mem_arena_free(m->cfg.pkt_arena, t->resp_stripped);
+        t->req = t->resp = t->req_stripped = t->resp_stripped = NULL;
         t->magic = 0; /* P1-2：归还 slab 前失效，外部裸指针可据此跳过 */
         mem_obj_release(t);
         __atomic_sub_fetch(&m->active, 1, __ATOMIC_RELAXED);
@@ -224,31 +229,42 @@ static void t_send(sip_txn_t *t, const char *buf, size_t len)
 static void arm(sip_txn_t *t, tw_node_t *n, uint32_t ms, tw_cb_fn cb,
                 uint64_t now);
 
+/* 持分片锁调用：仅在本次把 dead 从 0 置 1 并摘出 hash 时返回 1，
+ * hash 引用由调用方在解锁后 unref 一次。严禁用 t->dead 现值判 unref，
+ * 否则并发 txn_force_terminate 已摘表时会对同一 hash 引用二次 unref。 */
+static int t_unlink_locked(sip_txn_t *t, txn_shard_t *s, uint64_t hash)
+{
+    if (t->dead)
+        return 0;
+    t->dead = 1;
+    nsbc_hnode_t **pp = bucket_for_hash(s, hash);
+    while (*pp) {
+        if (*pp == &t->link) {
+            *pp = t->link.next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    return 1;
+}
+
 static void t_remove_hash(sip_txn_t *t)
 {
     txn_mgr_t *m = t->mgr;
     uint64_t hash = txn_hash(t->branch, t->blen, t->method, t->kind);
     txn_shard_t *s = shard_for_hash(m, hash);
+    int unlinked;
     pthread_mutex_lock(&s->lock);
-    if (!t->dead) {
-        t->dead = 1;
-        nsbc_hnode_t **pp = bucket_for_hash(s, hash);
-        while (*pp) {
-            if (*pp == &t->link) {
-                *pp = t->link.next;
-                break;
-            }
-            pp = &(*pp)->next;
-        }
+    unlinked = t_unlink_locked(t, s, hash);
+    if (unlinked) {
         if (tw_del(m->cfg.tw, &t->tm_retr))
             t_unref(t);
         if (tw_del(m->cfg.tw, &t->tm_dead))
             t_unref(t);
-        pthread_mutex_unlock(&s->lock);
-        t_unref(t); /* hash 引用 */
-    } else {
-        pthread_mutex_unlock(&s->lock);
     }
+    pthread_mutex_unlock(&s->lock);
+    if (unlinked)
+        t_unref(t); /* hash 引用 */
 }
 
 static void cb_retr(uint64_t now, void *arg);
@@ -262,17 +278,18 @@ static void arm(sip_txn_t *t, tw_node_t *n, uint32_t ms, tw_cb_fn cb,
      * "静默丢失 timer arm"——竞态场景下的最小化损害。 */
     if (!t || !t->mgr || !t->mgr->cfg.tw)
         return;
+    if (__atomic_load_n(&t->dead, __ATOMIC_RELAXED))
+        return; /* 已摘表销毁的事务不再重挂新定时器 */
+    /* 先 t_ref 再 tw_add：消除"节点已入轮但尚未加在轮引用"窗口；
+     * tw_add 失败则对称 unref 刚加的引用，不制造悬空引用也不漏引用。 */
+    t_ref(t); /* 在轮 = +1；cb 结束若未重挂则对应 unref */
     if (tw_add(t->mgr->cfg.tw, n, now + ms, cb, t) != NSBC_OK) {
-        /* tw_add 失败（expire<=now / n->queued 重复挂轮 / 超 L2 跨度）时
-         * 绝不能仍 t_ref —— 那会制造永不配对的引用（refs 永不归零 →
-         * 对象永不还 slab）。丢失定时器只影响该 txn 的重传/超时兜底，
-         * 由 WARN 暴露，可观测。 */
+        t_unref(t);
         llog(LOG_WARN, "txn",
              "arm: tw_add FAILED kind=%d state=%d ms=%u — timer lost",
              t->kind, t->state, ms);
         return;
     }
-    t_ref(t); /* 在轮 = +1；cb 结束若未重挂则对应 unref */
 }
 
 static void cb_retr(uint64_t now, void *arg)
@@ -280,12 +297,14 @@ static void cb_retr(uint64_t now, void *arg)
     sip_txn_t *t = (sip_txn_t *)arg;
     txn_mgr_t *m;
     if (!t) return;
-    /* 回调期间保活：先补一个引用，再消费在轮引用；
-     * 否则最后引用可能在 switch 前归零，后续全是 UAF */
-    t_ref(t);
-    t_unref(t);
     m = t->mgr;
+    uint64_t hash = txn_hash(t->branch, t->blen, t->method, t->kind);
+    txn_shard_t *s = shard_for_hash(m, hash);
     uint32_t next = 0;
+    /* 在轮引用（arm 时 +1）本身作为回调期间保活引用持有至函数末尾 out 释放，
+     * 不再做无意义的 t_ref/t_unref 对消。读 t->resp / 重挂定时器均持 s->lock，
+     * 防止与 txn_send_response 替换并 mem_arena_free 旧 resp 并发造成 UAF。 */
+    pthread_mutex_lock(&s->lock);
     switch (t->state) {
     case TXN_ICT_CALLING:
         t_send(t, t->req, t->req_len);
@@ -314,12 +333,12 @@ static void cb_retr(uint64_t now, void *arg)
         next = t->interval;
         break;
     default:
-        goto out;
+        break;
     }
     if (next)
         arm(t, &t->tm_retr, next, cb_retr, now);
-out:
-    t_unref(t);   /* 释放回调入口补的保活引用 */
+    pthread_mutex_unlock(&s->lock);
+    t_unref(t);   /* 释放在轮引用 */
 }
 
 static void cb_dead(uint64_t now, void *arg)
@@ -327,9 +346,6 @@ static void cb_dead(uint64_t now, void *arg)
     sip_txn_t *t = (sip_txn_t *)arg;
     txn_mgr_t *m;
     if (!t) return;
-    /* 同 cb_retr：先补保活引用再消费在轮引用 */
-    t_ref(t);
-    t_unref(t);
     m = t->mgr;
     (void)now;
     switch (t->state) {
@@ -363,7 +379,7 @@ static void cb_dead(uint64_t now, void *arg)
         /* early return 场景（ACL deny / profile deny / 号码不存在等）。
          * 没有 server_respond 被调，所以没人 arm Timer H/J，
          * 我们在 TXN_NEW 时 arm 的 Timer P/F 就是最后的兜底。 */
-        llog(LOG_INFO, "txn",
+        llog(LOG_DEBUG, "txn",
              "cb_dead: terminating orphan txn state=%d kind=%d refs=%ld",
              t->state, t->kind, t->refs);
         __atomic_add_fetch(&m->tmo, 1, __ATOMIC_RELAXED);
@@ -385,7 +401,7 @@ static void cb_dead(uint64_t now, void *arg)
     default:
         break;
     }
-    t_unref(t);   /* 释放回调入口补的保活引用 */
+    t_unref(t);   /* 释放在轮引用 */
 }
 
 /* OBS 自埋点（REQ-OBS-001）：事务计数器 render，ud=txn_mgr；
@@ -454,6 +470,10 @@ void txn_mgr_destroy(txn_mgr_t *m)
                     mem_arena_free(m->cfg.pkt_arena, t->req);
                 if (t->resp)
                     mem_arena_free(m->cfg.pkt_arena, t->resp);
+                if (t->req_stripped)
+                    mem_arena_free(m->cfg.pkt_arena, t->req_stripped);
+                if (t->resp_stripped)
+                    mem_arena_free(m->cfg.pkt_arena, t->resp_stripped);
                 mem_obj_release(t);
             }
         }
@@ -524,6 +544,7 @@ sip_txn_t *txn_client_new(txn_mgr_t *m, txn_kind_t kind,
     t->req = copy_buf(m, buf, len);
     if (!t->req) {
         t->magic = 0;
+        __atomic_sub_fetch(&m->active, 1, __ATOMIC_RELAXED);
         mem_obj_release(t);
         return NULL;
     }
@@ -672,24 +693,17 @@ static void client_on_response(txn_mgr_t *m, sip_txn_t *t,
         if (t->tu)
             t->tu(t, msg, TXN_EV_FINAL, t->ud);
         pthread_mutex_lock(&s->lock);
+        int ict_unlinked = 0;
         if (!t->reliable) {
             arm(t, &t->tm_dead,
                 m->cfg.timer_d_ms ? m->cfg.timer_d_ms : 32000, cb_dead,
                 now);
         } else {
-            t->dead = 1; /* TCP 无 D：立即摘 hash（在锁内安全） */
-            nsbc_hnode_t **pp = bucket_for_hash(s, hash);
-            while (*pp) {
-                if (*pp == &t->link) {
-                    *pp = t->link.next;
-                    break;
-                }
-                pp = &(*pp)->next;
-            }
+            ict_unlinked = t_unlink_locked(t, s, hash); /* TCP 无 D：立即摘 hash */
         }
         pthread_mutex_unlock(&s->lock);
-        if (t->dead && t->reliable)
-            t_unref(t);
+        if (ict_unlinked)
+            t_unref(t); /* hash 引用（仅本次摘链成功时释放） */
         break;
     case TXN_NICT_TRYING:
         if (provisional) {
@@ -719,22 +733,15 @@ static void client_on_response(txn_mgr_t *m, sip_txn_t *t,
         if (t->tu)
             t->tu(t, msg, TXN_EV_FINAL, t->ud);
         pthread_mutex_lock(&s->lock);
-        if (!t->reliable)
+        int nict_unlinked = 0;
+        if (!t->reliable) {
             arm(t, &t->tm_dead, m->cfg.t4_ms, cb_dead, now); /* K */
-        else {
-            t->dead = 1;
-            nsbc_hnode_t **pp = bucket_for_hash(s, hash);
-            while (*pp) {
-                if (*pp == &t->link) {
-                    *pp = t->link.next;
-                    break;
-                }
-                pp = &(*pp)->next;
-            }
+        } else {
+            nict_unlinked = t_unlink_locked(t, s, hash);
         }
         pthread_mutex_unlock(&s->lock);
-        if (t->dead && t->reliable)
-            t_unref(t);
+        if (nict_unlinked)
+            t_unref(t); /* hash 引用 */
         break;
     default:
         /* COMPLETED/TERMINATED 后的重传。RFC 3261 §17.1.1.2 ICT Accepted 态
@@ -773,6 +780,7 @@ int txn_client_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
         memcpy(branch, vh->u.via.branch.p, blen);
     } else {
         /* fallback: 从 buf 手动拷贝 branch */
+        memset(branch, 0, sizeof(branch));
         const char *p = msg->buf;
         const char *end = msg->buf + msg->buflen;
         while (p && end && p < end - 4) {
@@ -785,7 +793,7 @@ int txn_client_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
                     if (strncasecmp(q, "branch=", 7) == 0) {
                         q += 7;
                         size_t i = 0;
-                        while (q[i] && q[i] != ';' && q[i] != '\r' && q[i] != '\n' && q[i] != ' ' && i < blen) {
+                        while (q + i < end && q[i] && q[i] != ';' && q[i] != '\r' && q[i] != '\n' && q[i] != ' ' && i < blen) {
                             branch[i] = q[i];
                             i++;
                         }
@@ -840,6 +848,8 @@ static sip_txn_t *server_create_locked(txn_mgr_t *m, sip_msg_t *msg,
     if (!t->req) {
         llog(LOG_WARN, "txn", "server_create: copy_buf FAILED pkt_arena=%p buflen=%zu",
              m->cfg.pkt_arena, msg->buflen);
+        t->magic = 0;
+        __atomic_sub_fetch(&m->active, 1, __ATOMIC_RELAXED);
         mem_obj_release(t);
         return NULL;
     }
@@ -870,6 +880,7 @@ int txn_server_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
             memcpy(branch, b.p, blen);
         } else {
             /* fallback: 从 buf 手动拷贝 branch */
+            memset(branch, 0, sizeof(branch));
             const char *p = msg->buf;
             const char *end = msg->buf + msg->buflen;
             while (p && end && p < end - 4) {
@@ -882,7 +893,7 @@ int txn_server_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
                         if (strncasecmp(q, "branch=", 7) == 0) {
                             q += 7;
                             size_t i = 0;
-                            while (q[i] && q[i] != ';' && q[i] != '\r' &&
+                            while (q + i < end && q[i] && q[i] != ';' && q[i] != '\r' &&
                                    q[i] != '\n' && q[i] != ' ' && i < blen) {
                                 branch[i] = q[i];
                                 i++;
@@ -956,23 +967,15 @@ int txn_server_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
             if (m->cfg.server_tu)
                 m->cfg.server_tu(t, msg, TXN_EV_ACK, m->cfg.server_ud);
             pthread_mutex_lock(&s->lock);
+            int ack_unlinked = 0;
             if (!t->reliable)
                 arm(t, &t->tm_dead, m->cfg.t4_ms, cb_dead, now_ms); /* I */
-            else {
-                t->dead = 1;
-                nsbc_hnode_t **pp = bucket_for_hash(s, hash);
-                while (*pp) {
-                    if (*pp == &t->link) {
-                        *pp = t->link.next;
-                        break;
-                    }
-                    pp = &(*pp)->next;
-                }
-            }
+            else
+                ack_unlinked = t_unlink_locked(t, s, hash);
             __atomic_add_fetch(&m->rin, 1, __ATOMIC_RELAXED);
             pthread_mutex_unlock(&s->lock);
-            if (t->dead && t->reliable)
-                t_unref(t);
+            if (ack_unlinked)
+                t_unref(t); /* hash 引用（仅本次摘链时释放） */
         } else {
             /* PROCEEDING 中收到 ACK（对非 2xx 的 ACK 不应到 IST） */
             pthread_mutex_unlock(&s->lock);
@@ -1012,30 +1015,38 @@ int txn_server_input(txn_mgr_t *m, sip_msg_t *msg, const nsbc_sa_t *src,
 
 int txn_ist_absorb_ack(sip_txn_t *t, uint64_t now_ms)
 {
-    (void)now_ms;
+    if (!t || t->magic != TXN_MAGIC) return 0;
+    txn_ref(t); /* 防调用方只持 leg 裸指针时并发摘表释放 */
     txn_mgr_t *m = t->mgr;
     txn_shard_t *s = shard_for(m, t->branch, t->blen, t->method, t->kind);
+    uint64_t hash = txn_hash(t->branch, t->blen, t->method, t->kind);
     pthread_mutex_lock(&s->lock);
-    if (t->kind != TXN_IST || t->state != TXN_IST_COMPLETED) {
+    if (t->dead || t->kind != TXN_IST || t->state != TXN_IST_COMPLETED) {
+        int st = t->state;
         pthread_mutex_unlock(&s->lock);
         llog(LOG_WARN, "txn",
              "absorb_ack: skip (kind=%d want=IST state=%d want=COMPLETED)",
-             t->kind, t->state);
+             t->kind, st);
+        txn_unref(t);
         return 0;
     }
     t->state = TXN_IST_CONFIRMED;
     int g_del = tw_del(m->cfg.tw, &t->tm_retr);
     int h_del = tw_del(m->cfg.tw, &t->tm_dead);
-    llog(LOG_INFO, "txn",
+    llog(LOG_DEBUG, "txn",
          "absorb_ack: OK, disarm Timer G=%d H=%d branch=%.*s",
          g_del, h_del, (int)t->blen, t->branch);
+    int unlinked = t->reliable ? t_unlink_locked(t, s, hash) : 0;
+    pthread_mutex_unlock(&s->lock);
     if (g_del)
         t_unref(t); /* G */
     if (h_del)
         t_unref(t); /* H */
-    pthread_mutex_unlock(&s->lock);
+    if (unlinked)
+        t_unref(t); /* hash（可靠传输 Timer I=0 立即摘表） */
     if (!t->reliable)
         arm(t, &t->tm_dead, m->cfg.t4_ms, cb_dead, now_ms); /* I */
+    txn_unref(t);
     return 1;
 }
 
@@ -1046,7 +1057,8 @@ int txn_ist_absorb_ack(sip_txn_t *t, uint64_t now_ms)
  * 否则 32 秒后 Timer H 触发 TXN_EV_TIMEOUT → 发送 BYE 挂断。 */
 void txn_ist_force_disarm_h(sip_txn_t *t)
 {
-    if (!t) return;
+    if (!t || t->magic != TXN_MAGIC) return;
+    txn_ref(t);
     txn_mgr_t *m = t->mgr;
     txn_shard_t *s = shard_for(m, t->branch, t->blen, t->method, t->kind);
     pthread_mutex_lock(&s->lock);
@@ -1054,21 +1066,39 @@ void txn_ist_force_disarm_h(sip_txn_t *t)
     int h_del = tw_del(m->cfg.tw, &t->tm_dead);
     if (t->kind == TXN_IST && t->state == TXN_IST_COMPLETED)
         t->state = TXN_IST_CONFIRMED;
-    /* 在锁内 capture 所有日志字段（t_unref 可能释放内存，之后不可访问） */
     int st = t->state;
+    /* 若已无定时器覆盖（CONFIRMED 态 G/H 均被摘，或原本就已摘）且事务
+     * 还在 hash 中：可靠传输立即摘表，非可靠传输挂 Timer I 兜底回收，
+     * 避免只删定时器不摘表也不挂 Timer I 导致 IST 永久滞留 slab。 */
+    int need_remove = (!t->reliable && st == TXN_IST_CONFIRMED) ? 0 :
+                      (t->reliable && !t->dead && st == TXN_IST_CONFIRMED);
     size_t bl = t->blen;
-    const char *br = t->branch;
+    char br[BRANCH_MAX];
+    size_t cbl = bl < sizeof(br) - 1 ? bl : sizeof(br) - 1;
+    memcpy(br, t->branch, cbl);
+    br[cbl] = '\0';
     pthread_mutex_unlock(&s->lock);
-    llog(LOG_WARN, "txn",
+    llog(LOG_DEBUG, "txn",
          "ist_force_disarm_h: disarm G=%d H=%d state=%d branch=%.*s",
-         g_del, h_del, st, (int)bl, br);
+         g_del, h_del, st, (int)cbl, br);
     if (g_del) t_unref(t);
     if (h_del) t_unref(t);
+    if (need_remove)
+        t_remove_hash(t);
+    else if (st == TXN_IST_CONFIRMED && !t->reliable)
+        arm(t, &t->tm_dead, m->cfg.t4_ms, cb_dead, nsbc_now_ms());
+    txn_unref(t);
 }
 
 int txn_send_response(sip_txn_t *t, const char *buf, size_t len,
                       uint64_t now_ms)
 {
+    if (!t || !t->mgr || !buf || len == 0)
+        return NSBC_INVAL;
+    /* 服务端发响应接口只服务 IST（INVITE 服务端）与 NIST（非 INVITE 服务端，
+     * 如 REGISTER）；客户端事务 ICT/NICT 混入会把响应错发给对端并破坏其状态机。 */
+    if (t->kind != TXN_IST && t->kind != TXN_NIST)
+        return NSBC_INVAL;
     txn_mgr_t *m = t->mgr;
     /* 解析状态码："SIP/2.0 NNN ..." */
     int status = 0;
@@ -1080,12 +1110,17 @@ int txn_send_response(sip_txn_t *t, const char *buf, size_t len,
     uint64_t hash = txn_hash(t->branch, t->blen, t->method, t->kind);
     txn_shard_t *s = shard_for_hash(m, hash);
     pthread_mutex_lock(&s->lock);
+    if (t->dead) {
+        /* 已摘表事务不再回响应/重改状态机，防止重复释放 hash 引用 */
+        pthread_mutex_unlock(&s->lock);
+        return NSBC_ERR;
+    }
     char *nb = copy_buf(m, buf, len);
     if (nb) {
         if (t->resp) {
             mem_arena_free(m->cfg.pkt_arena, t->resp);
-            /* ★ P1-4 ZERO-MALLOC: resp 换新 → 旧的 stripped 输出 buffer 也作废
-             * （和 resp 同 arena，arena_free 已释放；stripped 新分配在下面）*/
+            if (t->resp_stripped)
+                mem_arena_free(m->cfg.pkt_arena, t->resp_stripped);
             t->resp_stripped = NULL;
             t->resp_stripped_len = 0;
             t->resp_stripped_cap = 0;
@@ -1120,6 +1155,7 @@ int txn_send_response(sip_txn_t *t, const char *buf, size_t len,
         }
         /* 1xx：留 PROCEEDING，兜底 Timer P 继续 tick；重传由请求重放触发 */
     } else { /* NIST */
+        int nist_unlinked = 0;
         if (status < 200) {
             t->state = TXN_NIST_PROCEEDING;
         } else if (t->state != TXN_NIST_COMPLETED) {
@@ -1135,21 +1171,15 @@ int txn_send_response(sip_txn_t *t, const char *buf, size_t len,
                  * 用 cfg.t1_ms 让配置驱动——默认 t1=500ms → 32s，合理。 */
                 arm(t, &t->tm_dead, 64u * m->cfg.t1_ms, cb_dead, now_ms); /* J: 64×T1 */
             } else {
-                t->dead = 1;
-                nsbc_hnode_t **pp = bucket_for_hash(s, hash);
-                while (*pp) {
-                    if (*pp == &t->link) {
-                        *pp = t->link.next;
-                        break;
-                    }
-                    pp = &(*pp)->next;
-                }
+                nist_unlinked = t_unlink_locked(t, s, hash);
             }
         }
+        pthread_mutex_unlock(&s->lock);
+        if (nist_unlinked)
+            t_unref(t); /* TCP 终态摘表：hash 引用 */
+        return NSBC_OK;
     }
     pthread_mutex_unlock(&s->lock);
-    if (t->dead)
-        t_unref(t); /* TCP 终态摘表 */
     return NSBC_OK;
 }
 
@@ -1207,21 +1237,36 @@ void txn_force_terminate(sip_txn_t *t)
     /* P1-2：magic 校验——调用方（detach_txn）可能持有已回收事务的裸指针 */
     if (!t || t->magic != TXN_MAGIC || t->dead)
         return;
+    txn_ref(t);
     /* 跳过 cb_dead 的 TU 回调（call 已销毁，不需要再通知），
-     * 直接置 TERMINATED + t_remove_hash 做：tw_del Timer G/H/B/F/J/K + 摘链 + unref
-     *
-     * 重要：非 INVITE server transaction（NIST）如 REGISTER/SUBSCRIBE 发完最终响应
-     * 后，客户端不会再发 ACK 回来（那是 INVITE 专属），所以没必要等 Timer J
-     * 默认的 32 秒再销毁——立即释放 slab 槽，避免高并发下 txn slab 被 NIST 撑爆。
-     * 参考 RFC 3261 §17.2.2：NIST 发送最终响应后若无重传探测需要，可直接 teardown。 */
-    switch (t->kind) {
-    case TXN_ICT:  t->state = TXN_ICT_TERMINATED;  break;
-    case TXN_IST:  t->state = TXN_IST_TERMINATED;  break;
-    case TXN_NIST: t->state = TXN_NIST_TERMINATED; break;
-    case TXN_NICT: t->state = TXN_NICT_TERMINATED; break;
-    default: break;
+     * 在分片锁内原子完成置 TERMINATED + 摘表 + 定时器解除 + hash 引用释放，
+     * 避免无锁写 t->state 与状态机并发交错。
+     * NIST 发送最终响应后客户端不会发 ACK，立即释放 slab 槽避免高并发撑爆。 */
+    txn_mgr_t *m = t->mgr;
+    uint64_t hash = txn_hash(t->branch, t->blen, t->method, t->kind);
+    txn_shard_t *s = shard_for_hash(m, hash);
+    int unlinked = 0;
+    pthread_mutex_lock(&s->lock);
+    if (!t->dead) {
+        switch (t->kind) {
+        case TXN_ICT:  t->state = TXN_ICT_TERMINATED;  break;
+        case TXN_IST:  t->state = TXN_IST_TERMINATED;  break;
+        case TXN_NIST: t->state = TXN_NIST_TERMINATED; break;
+        case TXN_NICT: t->state = TXN_NICT_TERMINATED; break;
+        default: break;
+        }
+        unlinked = t_unlink_locked(t, s, hash);
+        if (unlinked) {
+            if (tw_del(m->cfg.tw, &t->tm_retr))
+                t_unref(t);
+            if (tw_del(m->cfg.tw, &t->tm_dead))
+                t_unref(t);
+        }
     }
-    t_remove_hash(t);
+    pthread_mutex_unlock(&s->lock);
+    if (unlinked)
+        t_unref(t); /* hash 引用 */
+    txn_unref(t);
 }
 
 uint64_t txn_mgr_active(txn_mgr_t *m)

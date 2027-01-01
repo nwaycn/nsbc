@@ -17,6 +17,7 @@
  * 旧表的 destroy 在 uniq 之后。
  */
 #include "nsbc_common.h"
+#include "cdr_event.h"
 #include <pthread.h>
 
 #ifdef __cplusplus
@@ -90,8 +91,13 @@ int  rate_delete(billing_t *b, const char *prefix, int64_t rate_plan_id);
 /* 全量 reload 前清空指定维度（0=全局条目；<0=所有费率组条目；>0=该费率组） */
 void rate_clear_plan(billing_t *b, int64_t plan_id);
 int  rate_lookup(billing_t *b, const char *called, rate_entry_t *out);
-/* 报价：按 billsec 计算费用（cycles × unit_price_uc；unit_price_uc=0 历史行回退分钟价） */
+/* 报价：按 billsec 计算费用（cycles × unit_price_uc + 接通费 connect_fee_uc；
+ * unit_price_uc=0 历史行回退分钟价；billsec=0 时费用与接通费均为 0） */
 int  rate_quote(const rate_entry_t *r, uint32_t billsec, rate_quote_t *q);
+/* 多阶梯报价：按各档绝对区间 [tier_min_sec, tier_max_sec) 与 billsec 分段求和，
+ * 段内按该档 bill_inc_s 进位，首段用 min_bill_s 兜底，接通费仅在 billsec>0 时加一次。 */
+int  rate_quote_stair(const rate_entry_t *tiers, int n_tiers, uint32_t billsec,
+                      rate_quote_t *q);
 
 /* === 阶梯/多维费率 ===
  *
@@ -260,11 +266,12 @@ int  bill_resv_quote(billing_t *b, const char *key, const char *call_id,
  *         触发时收集同账户所有活跃 call_id
  *         L4v3 收缩减小 reserved → available 增大 → 门闩复位自动生效
  *   不变式：balance 永远只在 reserve/settle 里变。L4v2+L4v3 只动 reserved。
- * kill_list_out: 输出需 kill 的 call_id 数组（由调用者分配，最多 256 条）
+ * kill_list_out: 输出需 kill 的 call_id 数组（由调用者分配，最多 256 条，
+ *                 每槽宽 CDR_CALLID_MAX；未塞入的通话由后续 tick 继续收集）
  * kill_list_sz:  输出实际条目数
- * 外层（billing.c）释放 billing 锁后调 b2b_terminate_callid —— 锁序安全 */
+ * 外层（billing.c）释放 billing 锁后投递后台异步拆线 —— 锁序安全 */ 
 int  billing_tick_internal(billing_t *b,
-                           char kill_list_out[][40], int *kill_list_sz);
+                           char kill_list_out[][CDR_CALLID_MAX], int *kill_list_sz);
 
 /* billing_tick — billing.c 模块对外入口。
  * main.c ticker_main 周期性调用（内部 3s 节流 + cfg 读 enabled）。*/

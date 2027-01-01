@@ -42,6 +42,7 @@
 #include "security.h"      /* security_blacklist_reload_json */
 #include "app_ctx.h"       /* nsbc_get_ctx() — reload 后打印 trunk 数 */
 #include "log.h"
+#include "oam_internal.h"
 
 #include <cjson/cJSON.h>
 #include <stdio.h>
@@ -151,7 +152,9 @@ static int cfg_pull_all_once(char *out_err, size_t err_sz)
         return NSBC_ERR;
     }
 
-    /* 3. 各模块单独 reload（允许部分失败——某模块表空或解析错不影响其他） */
+    /* 3. 各模块单独 reload（允许部分失败——某模块表空或解析错不影响其他）
+     * uds_request 已在锁外完成，仅在本地表替换段持管理锁与 OAM *.reload 串行（递归锁可重入）。 */
+    obs_control_admin_lock();
     int any_loaded = 0;
 
     /* --- extensions (纯 array, 脱敏 HA1-only) --- */
@@ -222,6 +225,7 @@ static int cfg_pull_all_once(char *out_err, size_t err_sz)
         }
     }
 
+    obs_control_admin_unlock();
     cJSON_Delete(root);
     return any_loaded ? NSBC_OK : NSBC_ERR;
 }

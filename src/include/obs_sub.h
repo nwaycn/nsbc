@@ -11,6 +11,7 @@
  * 分层：oam（3）。
  */
 #include "nsbc_common.h"
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,9 +37,10 @@ typedef enum {
 
 typedef struct obs_sub_hub obs_sub_hub_t;
 
-/* 发送回调（obs_control 装配：非阻塞写；EAGAIN 由订阅者环缓存）。
- * 返回非 0 视为连接失效，hub 自动摘除订阅者。 */
-typedef int (*obs_send_fn)(void *conn, const void *data, size_t len);
+/* 发送回调（obs_control 装配：非阻塞写；未发部分由订阅者环+偏移缓存续发）。
+ * 返回实际写入字节数（>=0，0 表示 EAGAIN 暂未写入）；返回 <0 表示连接硬错误，
+ * hub 自动摘除订阅者。 */
+typedef ssize_t (*obs_send_fn)(void *conn, const void *data, size_t len);
 
 obs_sub_hub_t *obs_sub_create(obs_send_fn send);
 void           obs_sub_destroy(obs_sub_hub_t *h);

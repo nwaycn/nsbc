@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 /* 模块内共享全局与内部原语短名映射（仅限 src/mod/security/ 编译单元内） */
 #define g_cfg                     g_sec_cfg
@@ -66,6 +68,395 @@
 pthread_mutex_t g_ban_lock = PTHREAD_MUTEX_INITIALIZER;
 ban_ent_t *g_ban_tab[BAN_HASH_BUCKETS];
 int g_ban_count;
+static ban_ent_t *ban_find_locked(const char *ip);
+
+/* === P1-1：热路径无锁封禁快照表（开放寻址 + 每槽 seqlock） ===
+ * 定位：仅作「候选命中索引」。未命中直接放行（零锁、零 clock_gettime、零字符串转换）；
+ * 候选命中再持 g_ban_lock 到权威 g_ban_tab 复核，彻底杜绝缓存滞后引起的误封/误放。
+ * 所有 fast 表写者都在 g_ban_lock 内执行（读者完全无锁并发读）。
+ * seq 约定：0=从未占用（真空槽，probe 遇到即早停）；非 0 偶数=稳定可读；奇数=写中。
+ * 删除绝不把非 0 seq 清回 0（避免开放寻址空洞导致后续 probe 提前 break 漏查），
+ * 而是写 family=0xFF 墓碑；插入时优先复用墓碑槽，保持探测链紧凑。 */
+#define BAN_FAST_SLOTS      8192u
+#define BAN_FAST_MASK       (BAN_FAST_SLOTS - 1u)
+#define BAN_FAST_TOMBSTONE  0xffu
+#define BAN_FAST_SYNC_MS    UINT64_C(500)   /* 兜底对账周期（捕获 sec_oam.c 直接改 g_ban_tab） */
+
+typedef struct ban_fast_slot {
+    uint32_t seq;                       /* 偏移 0，4 字节对齐 */
+    uint8_t  family;                    /* AF_INET / AF_INET6 / 0xFF(墓碑) */
+    uint8_t  rsv[3];                    /* 对齐填充 */
+    uint64_t ban_until;                 /* 8 字节对齐 */
+    uint32_t ban_reason;
+    uint32_t gen;                       /* 对账代次（仅持锁写者读写，读者不读） */
+    uint8_t  addr[16];                  /* 规范二进制 key：v4 取前 4 字节其余为 0，v6 存 16 字节 */
+    char     ip_str[INET6_ADDRSTRLEN];  /* g_ban_tab 原始 key（命中复核 ban_find_locked 用） */
+} ban_fast_slot_t;
+
+static ban_fast_slot_t g_ban_fast[BAN_FAST_SLOTS] __attribute__((aligned(64)));
+static uint32_t g_ban_fast_gen = 1u;                     /* 仅 g_ban_lock 内访问 */
+static int      g_ban_fast_synced_count = 0;             /* 原子读写：上次全量对账时的 g_ban_count */
+static uint64_t g_ban_fast_last_sync_ms = 0;             /* 原子读写：上次全量对账时间(ms) */
+
+/* 从 nsbc_sa_t 提取规范二进制地址（v4-mapped 统一还原为 IPv4）。
+ * 返回 AF_INET / AF_INET6；AF_UNSPEC（WS 桥隐藏地址等）或未知族返回 0。 */
+static int sa_to_bin_ip(const nsbc_sa_t *sa, uint8_t addr[16])
+{
+    memset(addr, 0, 16);
+    if (!sa) return 0;
+    const struct sockaddr *s = (const struct sockaddr *)&sa->ss;
+    if (s->sa_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)s;
+        memcpy(addr, &s4->sin_addr, 4);
+        return AF_INET;
+    }
+    if (s->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)s;
+        if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+            memcpy(addr, &s6->sin6_addr.s6_addr[12], 4);
+            return AF_INET;
+        }
+        memcpy(addr, s6->sin6_addr.s6_addr, 16);
+        return AF_INET6;
+    }
+    return 0;
+}
+
+/* 字符串 IP → 同一规范二进制地址（仅用于低频写者同步 / 字符串接口适配） */
+static int str_to_bin_ip(const char *ip_str, uint8_t addr[16])
+{
+    memset(addr, 0, 16);
+    if (!ip_str || !ip_str[0]) return 0;
+    struct in_addr a4;
+    if (inet_pton(AF_INET, ip_str, &a4) == 1) {
+        memcpy(addr, &a4, 4);
+        return AF_INET;
+    }
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, ip_str, &a6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            memcpy(addr, &a6.s6_addr[12], 4);
+            return AF_INET;
+        }
+        memcpy(addr, a6.s6_addr, 16);
+        return AF_INET6;
+    }
+    return 0;
+}
+
+static uint32_t bin_ip4_hbo(const uint8_t a[16])
+{
+    return ((uint32_t)a[0] << 24) | ((uint32_t)a[1] << 16) |
+           ((uint32_t)a[2] << 8) | (uint32_t)a[3];
+}
+
+/* 与 ban_is_private_ip 网段逐一对应（纯整数判断，零 inet_pton） */
+static int is_private_v4_fast(uint32_t ip_hbo)
+{
+    uint32_t o1 = (ip_hbo >> 24) & 0xffu;
+    uint32_t o2 = (ip_hbo >> 16) & 0xffu;
+    if (o1 == 127u) return 1;                           /* 127.0.0.0/8 loopback */
+    if (o1 == 10u) return 1;                            /* 10.0.0.0/8 */
+    if (o1 == 172u && (o2 & 0xf0u) == 0x10u) return 1;  /* 172.16.0.0/12 */
+    if (o1 == 192u && o2 == 168u) return 1;             /* 192.168.0.0/16 */
+    if (o1 == 169u && o2 == 254u) return 1;             /* 169.254.0.0/16 */
+    if (o1 == 100u && (o2 & 0xc0u) == 0x40u) return 1;  /* 100.64.0.0/10 CGNAT */
+    if (o1 == 0u) return 1;                             /* 0.0.0.0/8 this network */
+    return 0;
+}
+
+static int is_private_v6_fast(const uint8_t a[16])
+{
+    static const uint8_t v6_loop[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+    static const uint8_t v6_zero[16] = {0};
+    if (memcmp(a, v6_loop, 16) == 0) return 1;              /* ::1 */
+    if (memcmp(a, v6_zero, 16) == 0) return 1;              /* :: */
+    if ((a[0] & 0xfeu) == 0xfcu) return 1;                  /* fc00::/7 */
+    if (a[0] == 0xfeu && (a[1] & 0xc0u) == 0x80u) return 1; /* fe80::/10 */
+    return 0;
+}
+
+/* 直接用二进制地址查 CIDR 快索引（与 ip_in_deny_cidr / ip_in_allowlist 同一索引）
+ * 锁内纯内存二分：与写端 g_bl_rwlock wrlock 互斥，防索引 ptrs 指向的规则被原地改写 */
+static int bin_in_cidr_index(const bl_fast_index_t *idx, int family, const uint8_t addr[16])
+{
+    int hit = 0;
+    pthread_rwlock_rdlock(&g_bl_rwlock);
+    if (family == AF_INET) {
+        hit = bl_index_find_v4(idx, bin_ip4_hbo(addr));
+    } else if (family == AF_INET6) {
+        uint32_t ip_host[4];
+        for (int i = 0; i < 4; ++i)
+            ip_host[i] = ((uint32_t)addr[i * 4] << 24) | ((uint32_t)addr[i * 4 + 1] << 16) |
+                         ((uint32_t)addr[i * 4 + 2] << 8) | (uint32_t)addr[i * 4 + 3];
+        hit = bl_index_find_v6(idx, ip_host);
+    }
+    pthread_rwlock_unlock(&g_bl_rwlock);
+    return hit;
+}
+
+/* 仅在确定丢弃（打日志/首次丢弃记录）时格式化为字符串，热路径不调用 */
+static void bin_to_ip_str(int family, const uint8_t addr[16], char out[INET6_ADDRSTRLEN])
+{
+    out[0] = '\0';
+    if (family == AF_INET)
+        inet_ntop(AF_INET, addr, out, INET6_ADDRSTRLEN);
+    else if (family == AF_INET6)
+        inet_ntop(AF_INET6, addr, out, INET6_ADDRSTRLEN);
+}
+
+static uint64_t ban_fast_hash(int family, const uint8_t addr[16])
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    h ^= (uint8_t)family;
+    h *= UINT64_C(1099511628211);
+    size_t n = (family == AF_INET) ? 4u : 16u;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= addr[i];
+        h *= UINT64_C(1099511628211);
+    }
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    return h;
+}
+
+/* seqlock 写开/关：调用者必须已持 g_ban_lock（写者互斥，故读 seq 必为偶数） */
+static void ban_fast_seq_begin(ban_fast_slot_t *s, uint32_t *odd_out)
+{
+    uint32_t s0 = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
+    uint32_t odd = (s0 & 1u) ? (s0 + 2u) : (s0 + 1u);
+    if (odd == 0u) odd = 1u;
+    __atomic_store_n(&s->seq, odd, __ATOMIC_SEQ_CST);   /* 全屏障：后续数据写不提前 */
+    *odd_out = odd;
+}
+
+static void ban_fast_seq_end(ban_fast_slot_t *s, uint32_t odd)
+{
+    uint32_t even = odd + 1u;
+    if (even == 0u) even = 2u;   /* 保证 seq 一旦非零就永不为 0 */
+    __atomic_store_n(&s->seq, even, __ATOMIC_RELEASE);
+}
+
+static void ban_fast_tombstone_locked(ban_fast_slot_t *s)
+{
+    uint32_t odd;
+    ban_fast_seq_begin(s, &odd);
+    s->family = (uint8_t)BAN_FAST_TOMBSTONE;
+    s->ban_until = 0;
+    ban_fast_seq_end(s, odd);
+}
+
+static void ban_fast_put_locked(int family, const uint8_t addr[16],
+                                uint64_t ban_until, uint32_t reason,
+                                const char *ip_str, uint32_t gen)
+{
+    if (family != AF_INET && family != AF_INET6) return;
+    uint32_t start = (uint32_t)(ban_fast_hash(family, addr) & BAN_FAST_MASK);
+    int first_tomb = -1;
+    int target = -1;
+
+    for (uint32_t i = 0; i < BAN_FAST_SLOTS; ++i) {
+        uint32_t idx = (start + i) & BAN_FAST_MASK;
+        ban_fast_slot_t *s = &g_ban_fast[idx];
+        uint32_t s1 = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0) {   /* 真空槽：同键必不存在，落位到首个墓碑或本槽 */
+            target = (first_tomb >= 0) ? first_tomb : (int)idx;
+            break;
+        }
+        if (s1 & 1u) continue;
+        int fam = s->family;
+        uint8_t a[16];
+        memcpy(a, s->addr, 16);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
+        if (s1 != s2) continue;
+        if (fam == (int)BAN_FAST_TOMBSTONE) {
+            if (first_tomb < 0) first_tomb = (int)idx;
+        } else if (fam == family && memcmp(a, addr, 16) == 0) {
+            target = (int)idx;   /* 同键原地更新，不产生重复键 */
+            break;
+        }
+    }
+    if (target < 0) target = first_tomb;
+    if (target < 0) return;      /* 极端全满无墓碑：放弃缓存不影响正确性 */
+
+    ban_fast_slot_t *t = &g_ban_fast[target];
+    uint32_t odd;
+    ban_fast_seq_begin(t, &odd);
+    memcpy(t->addr, addr, 16);
+    t->family = (uint8_t)family;
+    t->ban_until = ban_until;
+    t->ban_reason = reason;
+    t->gen = gen;
+    snprintf(t->ip_str, sizeof(t->ip_str), "%s", ip_str ? ip_str : "");
+    ban_fast_seq_end(t, odd);
+}
+
+static void ban_fast_put_ent_locked(const ban_ent_t *e)
+{
+    if (!e || e->ban_until == 0) return;
+    uint8_t addr[16];
+    int fam = str_to_bin_ip(e->ip, addr);
+    if (fam != AF_INET && fam != AF_INET6) return;
+    ban_fast_put_locked(fam, addr, e->ban_until, (uint32_t)e->ban_reason,
+                        e->ip, g_ban_fast_gen);
+}
+
+void sec__ban_entry_sync_fast_locked(const ban_ent_t *e)
+{
+    ban_fast_put_ent_locked(e);
+}
+
+/* 全量对账：调用者持 g_ban_lock。
+ * 先从权威表写入全部存活封禁并标记 gen，再把未命中的旧活跃槽标墓碑。
+ * 全程不制造 seq=0 空洞，读者通过 seqlock 读到的每槽内容始终自洽。 */
+static void ban_fast_reconcile_locked(uint64_t now_ms)
+{
+    uint32_t gen = ++g_ban_fast_gen;
+    if (gen == 0u) gen = ++g_ban_fast_gen;
+
+    for (int b = 0; b < BAN_HASH_BUCKETS; ++b) {
+        for (ban_ent_t *e = g_ban_tab[b]; e; e = e->next) {
+            if (e->ban_until <= now_ms) continue;   /* 只缓存封禁中条目，观察期计数不占槽 */
+            uint8_t addr[16];
+            int fam = str_to_bin_ip(e->ip, addr);
+            if (fam != AF_INET && fam != AF_INET6) continue;
+            ban_fast_put_locked(fam, addr, e->ban_until, (uint32_t)e->ban_reason,
+                                e->ip, gen);
+        }
+    }
+
+    for (uint32_t i = 0; i < BAN_FAST_SLOTS; ++i) {
+        ban_fast_slot_t *s = &g_ban_fast[i];
+        uint32_t s1 = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0) continue;   /* 真空槽保持 seq=0，probe 可继续早停 */
+        if (s->family != (uint8_t)BAN_FAST_TOMBSTONE && s->gen != gen)
+            ban_fast_tombstone_locked(s);
+    }
+
+    __atomic_store_n(&g_ban_fast_synced_count, g_ban_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ban_fast_last_sync_ms, now_ms, __ATOMIC_RELAXED);
+}
+
+/* 捕获 sec_oam.c 直接改 g_ban_tab 的兜底：
+ * 全局 CAS 时间门闸 + trylock 非阻塞——同一窗口内全机至多一个线程尝试对账，
+ * 其余线程只做一次只读原子 load 即返回（无 cacheline 争抢、零阻塞）。 */
+static uint64_t g_ban_fast_next_try_ms = 0;   /* 原子读写 */
+
+static void ban_fast_maybe_reconcile(int force)
+{
+    uint64_t gate_ms = force ? UINT64_C(50) : BAN_FAST_SYNC_MS;
+    uint64_t now = nsbc_now_ms();
+    uint64_t next_try = __atomic_load_n(&g_ban_fast_next_try_ms, __ATOMIC_RELAXED);
+    if (now < next_try)
+        return;
+    if (!__atomic_compare_exchange_n(&g_ban_fast_next_try_ms, &next_try,
+                                     now + gate_ms, 0,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;   /* 其他线程已抢到本窗口对账资格 */
+
+    if (pthread_mutex_trylock(&g_ban_lock) != 0)
+        return;   /* 写者持锁中：本窗口直接放弃（50ms/500ms 后再试，绝不排队自旋） */
+
+    now = nsbc_now_ms();
+    int cnt = __atomic_load_n(&g_ban_count, __ATOMIC_RELAXED);
+    int synced = __atomic_load_n(&g_ban_fast_synced_count, __ATOMIC_RELAXED);
+    uint64_t last = __atomic_load_n(&g_ban_fast_last_sync_ms, __ATOMIC_RELAXED);
+    if (cnt != synced || now - last >= BAN_FAST_SYNC_MS)
+        ban_fast_reconcile_locked(now);
+    pthread_mutex_unlock(&g_ban_lock);
+}
+
+/* 无锁 probe：返回命中槽下标（>=0），未命中返回 -1。
+ * 不做时间调用、不取锁；s1==0 真空槽早停的正确性由「seq 永不回 0」保证。 */
+static int ban_fast_probe(int family, const uint8_t addr[16], char ip_out[INET6_ADDRSTRLEN])
+{
+    uint32_t start = (uint32_t)(ban_fast_hash(family, addr) & BAN_FAST_MASK);
+    for (uint32_t i = 0; i < BAN_FAST_SLOTS; ++i) {
+        uint32_t idx = (start + i) & BAN_FAST_MASK;
+        ban_fast_slot_t *s = &g_ban_fast[idx];
+        uint32_t s1 = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0) break;
+        if (s1 & 1u) continue;   /* 写中：跳过本槽，宁可本包漏判也不误判 */
+
+        uint8_t fam = s->family;
+        uint8_t a[16];
+        char ips[INET6_ADDRSTRLEN];
+        memcpy(a, s->addr, 16);
+        memcpy(ips, s->ip_str, sizeof(ips));
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
+        if (s1 != s2) continue;  /* 读期间被改写：丢弃本次快照 */
+
+        if (fam != (uint8_t)BAN_FAST_TOMBSTONE && fam == (uint8_t)family &&
+            memcmp(a, addr, 16) == 0) {
+            if (ip_out) {
+                memcpy(ip_out, ips, sizeof(ips));
+                ip_out[INET6_ADDRSTRLEN - 1] = '\0';
+            }
+            return (int)idx;
+        }
+    }
+    return -1;
+}
+
+/* 二进制地址封禁查询（reactor 热路径主入口）：
+ * - 未命中 fast 快照 → 立即返回 0，全程零锁、零 clock_gettime、零字符串转换；
+ * - 候选命中 → 持 g_ban_lock 查权威 g_ban_tab 复核 ban_until/ban_reason（精确无 stale 误封），
+ *   并刷新 e->last_act（仅作满表 LRU 驱逐参考，原代码中不影响 ban_until 绝对过期时间）。 */
+static int ban_is_banned_bin(int family, const uint8_t addr[16], int allow_reasons)
+{
+    int ban_n = __atomic_load_n(&g_ban_count, __ATOMIC_RELAXED);
+    if (ban_n == 0)
+        return 0;
+
+    char slot_ip[INET6_ADDRSTRLEN];
+    int slot_idx = ban_fast_probe(family, addr, slot_ip);
+    if (slot_idx < 0) {
+        static _Thread_local unsigned recon_tick = 0;
+        unsigned t = ++recon_tick;
+        if (ban_n != __atomic_load_n(&g_ban_fast_synced_count, __ATOMIC_RELAXED)) {
+            if ((t & 0x3fu) == 0u)
+                ban_fast_maybe_reconcile(1);
+        } else if ((t & 0x3ffu) == 0u) {
+            ban_fast_maybe_reconcile(0);
+        }
+        return 0;
+    }
+
+    uint64_t now = nsbc_now_ms();
+    int hit = 0;
+    pthread_mutex_lock(&g_ban_lock);
+    if (ban_n != __atomic_load_n(&g_ban_fast_synced_count, __ATOMIC_RELAXED)) {
+        /* 已持锁：顺手做一次全量对账并刷新候选槽号 */
+        ban_fast_reconcile_locked(now);
+        slot_idx = ban_fast_probe(family, addr, slot_ip);
+    }
+
+    ban_ent_t *e = ban_find_locked(slot_ip);
+    if (e) {
+        e->last_act = now;
+        if (e->ban_until > now) {
+            if (allow_reasons == 0)
+                hit = 1;
+            else if (e->ban_reason != 0 && (e->ban_reason & allow_reasons) != 0)
+                hit = 1;
+        }
+    }
+
+    if (slot_idx >= 0 && (!e || e->ban_until <= now)) {
+        /* 权威表中已解封或已过期：将对应 fast 槽标墓碑自清（当前持写锁，槽内容未被其他写者改动） */
+        ban_fast_slot_t *s = &g_ban_fast[slot_idx];
+        uint8_t a[16];
+        memcpy(a, s->addr, 16);
+        if (s->family == (uint8_t)family && memcmp(a, addr, 16) == 0)
+            ban_fast_tombstone_locked(s);
+    }
+    pthread_mutex_unlock(&g_ban_lock);
+    return hit;
+}
 
 /* FNV-1a 32 位（项目惯例，与 cachedb 同款） */
 unsigned ban_hash(const char *s)
@@ -102,6 +493,7 @@ static int ban_evict_locked(uint64_t now)
                 *pp = e->next;
                 free(e);
                 --g_ban_count;
+                __atomic_store_n(&g_ban_fast_synced_count, g_ban_count, __ATOMIC_RELAXED);
                 ++freed;
             } else {
                 pp = &e->next;
@@ -126,6 +518,7 @@ static int ban_evict_locked(uint64_t now)
         *pp = oldest->next;
         free(oldest);
         --g_ban_count;
+        __atomic_store_n(&g_ban_fast_synced_count, g_ban_count, __ATOMIC_RELAXED);
     }
     return 1;
 }
@@ -166,6 +559,7 @@ int ban_note_fail(const char *ip)
         e->next = g_ban_tab[b];
         g_ban_tab[b] = e;
         ++g_ban_count;
+        __atomic_store_n(&g_ban_fast_synced_count, g_ban_count, __ATOMIC_RELAXED);
     }
     e->last_act = now;
     if (e->ban_until > now) { pthread_mutex_unlock(&g_ban_lock); return 0; }
@@ -184,6 +578,7 @@ int ban_note_fail(const char *ip)
         e->strikes++;
         e->ban_until = now + (uint64_t)ban_duration_for_strikes(g_cfg.ban_duration_s, e->strikes, (uint32_t)g_cfg.ban_duration_max_s) * 1000;
         e->ban_reason |= BAN_REASON_AUTH_FAIL;
+        ban_fast_put_ent_locked(e);
         banned_now = 1;
     }
     pthread_mutex_unlock(&g_ban_lock);
@@ -216,6 +611,7 @@ int ban_note_reg_req(const char *ip)
         e->next = g_ban_tab[b];
         g_ban_tab[b] = e;
         ++g_ban_count;
+        __atomic_store_n(&g_ban_fast_synced_count, g_ban_count, __ATOMIC_RELAXED);
     }
     e->last_act = now;
     if (e->ban_until > now) { pthread_mutex_unlock(&g_ban_lock); return 0; }
@@ -232,6 +628,7 @@ int ban_note_reg_req(const char *ip)
         e->strikes++;
         e->ban_until = now + (uint64_t)ban_duration_for_strikes(g_cfg.ban_duration_s, e->strikes, (uint32_t)g_cfg.ban_duration_max_s) * 1000;
         e->ban_reason |= BAN_REASON_REG_REQ;
+        ban_fast_put_ent_locked(e);
         banned_now = 1;
     }
     pthread_mutex_unlock(&g_ban_lock);
@@ -322,8 +719,7 @@ int ban_is_private_ip(const char *ip_str)
  * 解析 IPv4 地址会匹配失败。先试 AF_INET，不行再 AF_INET6。 */
 int ip_in_allowlist(const char *ip_str)
 {
-    if (!ip_str || !ip_str[0] || g_allow_cidr_n == 0) return 0;
-    /* ★ REQ-PERF-CIDR-001：快索引查找，彻底去 rwlock！ */
+    if (!ip_str || !ip_str[0] || __atomic_load_n(&g_allow_cidr_n, __ATOMIC_RELAXED) == 0) return 0;
     uint32_t ip_host[4]; int is_v4 = 0;
     struct sockaddr_in6 sa6 = {0};
     sa6.sin6_family = AF_INET6;
@@ -347,9 +743,12 @@ int ip_in_allowlist(const char *ip_str)
     } else {
         return 0;
     }
-    return is_v4
-        ? bl_index_find_v4(&g_allow_index, ip_host[0])
-        : bl_index_find_v6(&g_allow_index, ip_host);
+    int hit;
+    pthread_rwlock_rdlock(&g_bl_rwlock);
+    hit = is_v4 ? bl_index_find_v4(&g_allow_index, ip_host[0])
+                : bl_index_find_v6(&g_allow_index, ip_host);
+    pthread_rwlock_unlock(&g_bl_rwlock);
+    return hit;
 }
 
 /* ★ 把单个 IP / CIDR 追加进 GeoIP allowlist（trunk 对端永久放行）。
@@ -402,8 +801,7 @@ int security_allow_add(const char *cidr_or_ip, const char *comment)
 
 int ip_in_deny_cidr(const char *ip_str)
 {
-    if (!ip_str || !ip_str[0] || g_deny_cidr_n == 0) return 0;
-    /* ★ REQ-PERF-CIDR-001：快索引查找，彻底去 rwlock！ */
+    if (!ip_str || !ip_str[0] || __atomic_load_n(&g_deny_cidr_n, __ATOMIC_RELAXED) == 0) return 0;
     uint32_t ip_host[4]; int is_v4 = 0;
     struct sockaddr_in6 sa6 = {0};
     sa6.sin6_family = AF_INET6;
@@ -427,9 +825,12 @@ int ip_in_deny_cidr(const char *ip_str)
     } else {
         return 0;
     }
-    return is_v4
-        ? bl_index_find_v4(&g_deny_index, ip_host[0])
-        : bl_index_find_v6(&g_deny_index, ip_host);
+    int hit;
+    pthread_rwlock_rdlock(&g_bl_rwlock);
+    hit = is_v4 ? bl_index_find_v4(&g_deny_index, ip_host[0])
+                : bl_index_find_v6(&g_deny_index, ip_host);
+    pthread_rwlock_unlock(&g_bl_rwlock);
+    return hit;
 }
 
 /* 主动 INVITE flood 检测：per-IP 窗口内新 INVITE 到达次数。
@@ -463,6 +864,7 @@ int ban_note_inv_count(const char *ip)
         e->next = g_ban_tab[b];
         g_ban_tab[b] = e;
         ++g_ban_count;
+        __atomic_store_n(&g_ban_fast_synced_count, g_ban_count, __ATOMIC_RELAXED);
     }
     e->last_act = now;
     if (e->ban_until > now) { pthread_mutex_unlock(&g_ban_lock); return 0; }
@@ -479,6 +881,7 @@ int ban_note_inv_count(const char *ip)
         e->strikes++;
         e->ban_until = now + (uint64_t)ban_duration_for_strikes(g_cfg.ban_duration_s, e->strikes, (uint32_t)g_cfg.ban_duration_max_s) * 1000;
         e->ban_reason |= BAN_REASON_INV_FLOOD;
+        ban_fast_put_ent_locked(e);
         banned_now = 1;
     }
     pthread_mutex_unlock(&g_ban_lock);
@@ -528,15 +931,13 @@ void ban_note_success(const char *ip)
  * 管理员手动配 blacklist 里的内网 IP 仍能通过 bl_ip_match 生效。
  *
  * @param allow_reasons  允许匹配的 ban_reason 位掩码：
- *   传 BAN_REASON_AUTH_FAIL|BAN_REASON_REG_REQ → reactor 层前置检查（REGISTER 也 block）
+ *   传 BAN_REASON_AUTH_FAIL → reactor 层前置检查（parse 前只丢认证爆破）
  *   传 BAN_REASON_ALL（= 0x0F 所有位）→ INVITE 入口检查（全 block）
  *   传 0 → 兼容旧语义（所有 ban 原因都 block）
  *
- * 设计意图（CGNAT 关键修复）：
- *   运营商级 NAT 把多个用户汇聚到同一出口 IP，其中一人发 INVITE flood →
- *   不能把同 IP 的正常 REGISTER 也封死。所以 INVITE flood 的 ban 只在
- *   b2bua INVITE 入口生效；reactor 层前置检查只 block REGISTER auth fail /
- *   REGISTER ratelimit 这类真正针对注册的威胁。 */
+ * 设计意图（CGNAT / 伪造源误伤隔离）：
+ *   INVITE flood 与纯 REGISTER 频率 ban 不在 reactor socket 层全协议丢包，
+ *   分别延后在 b2bua INVITE 入口 / sec_reg_cb REGISTER 分支精确拦截。 */
 /* 内部版本：调用方已完成私网判定，跳过重复的 inet_pton（P1-1 热路径优化）。
  * ban_is_banned 仅在此之上加私网前置检查，语义完全一致。 */
 static int ban_is_banned_nopriv(const char *ip, int allow_reasons)
@@ -544,6 +945,16 @@ static int ban_is_banned_nopriv(const char *ip, int allow_reasons)
     /* 表空时零成本返回：不取 clock、不碰全局锁。仅作提示，竞争下漏判一包可接受。 */
     if (__atomic_load_n(&g_ban_count, __ATOMIC_RELAXED) == 0)
         return 0;
+    if (!ip || !ip[0]) return 0;
+
+    /* P1-1：字符串接口（ban_is_banned）解析一次二进制 key 后走无锁 fast 快照，
+     * 未命中直接返回，不再对未封禁 IP 争抢 g_ban_lock / 写 last_act。 */
+    uint8_t addr[16];
+    int fam = str_to_bin_ip(ip, addr);
+    if (fam == AF_INET || fam == AF_INET6)
+        return ban_is_banned_bin(fam, addr, allow_reasons);
+
+    /* 非标准 IP 字面量 key 兜底：保留原锁内精确字符串查询（含原 ban_reason 分支语义） */
     uint64_t now = nsbc_now_ms();
     int hit = 0;
     pthread_mutex_lock(&g_ban_lock);
@@ -621,25 +1032,41 @@ int security_is_blocked(const nsbc_sa_t *src)
      * 在 deny 空、无 block 开关、ban 表空时，有 allow 项与否结论都是放行。
      * 若把 g_allow_cidr_n!=0 当慢路径条件，trunk 对端预置 allowlist 后
      * 每个 SIP 包都会走 inet_ntop + CIDR 索引 + ban hash，热路径白白变慢。 */
-    if (g_deny_cidr_n == 0 &&
-        !g_cfg.block_on_register && !g_cfg.block_on_invite &&
-        __atomic_load_n(&g_ban_count, __ATOMIC_RELAXED) == 0)
+
+    /* 纯二进制解析（入口一次，热路径零 inet_ntop/inet_pton）：
+     * v4-mapped IPv6 统一归一为 AF_INET；AF_UNSPEC（WS 桥等）原 sa_to_ip_str 得空串放行，保持一致。 */
+    uint8_t addr[16];
+    int family = sa_to_bin_ip(src, addr);
+    if (family == 0)
         return 0;
+
+    int deny_n  = __atomic_load_n(&g_deny_cidr_n, __ATOMIC_RELAXED);
+    int allow_n = __atomic_load_n(&g_allow_cidr_n, __ATOMIC_RELAXED);
+    int ban_n   = __atomic_load_n(&g_ban_count, __ATOMIC_RELAXED);
+    /* security_check_ip 仅查 g_cfg.blacklist_cidrs，且受 block_on_* 开关门控；
+     * 静态黑名单列表为空时该检查必返回 0（精确原子判空，无需额外维护跨 TU 计数器）。 */
+    int bl_on   = (g_cfg.block_on_register || g_cfg.block_on_invite) &&
+                  (__atomic_load_n(&g_cfg.blacklist_cidrs[0], __ATOMIC_RELAXED) != '\0');
+
+    /* P1-1 修订：block_on_* 只是命中后的处置开关，不再作为跳过字符串慢路径的前置条件。
+     * deny CIDR 空 + ban 表空 + 静态黑名单为空（或未启用）→ 结论必为放行（allowlist 命中也只是放行）。 */
+    if (deny_n == 0 && ban_n == 0 && !bl_on)
+        return 0;
+
     /* Key must be the PURE IP (no port): nsbc_sa_fmt() appends ":port",
      * which never matches the ban table (keyed by pure IP from
      * registrar/guard paths) nor parses as an address for CIDR matching.
      * sa_to_ip_str() is the same formatter the ban producers use. */
-    char ip[INET6_ADDRSTRLEN] = {0};
-    sa_to_ip_str(src, ip, sizeof(ip));
-    if (!ip[0]) return 0;
 
     /* === Layer 0: GeoIP deny CIDR（最高优先级，先于一切）===
      * 命中 → 直接 silent drop，不进入后续任何逻辑 */
-    if (ip_in_deny_cidr(ip)) {
-        static unsigned dcnt = 0;
+    if (deny_n > 0 && bin_in_cidr_index(&g_deny_index, family, addr)) {
+        static __thread unsigned dcnt = 0;
+        char ip[INET6_ADDRSTRLEN];
+        bin_to_ip_str(family, addr, ip);
         if (dcnt++ % 1024 == 0)
-            log_notice("security",
-                       "security_is_blocked ip=%s via deny CIDR (GeoIP)", ip);
+            log_debug("security",
+                      "security_is_blocked ip=%s via deny CIDR (GeoIP)", ip);
         bl_log_first_drop(ip, "deny CIDR (GeoIP)");
         return 1;
     }
@@ -647,36 +1074,49 @@ int security_is_blocked(const nsbc_sa_t *src)
     /* === Layer 0: GeoIP allowlist（可信来源跳过整个 auto-ban 路径）===
      * 命中 → 放行 + 跳过 ban_is_banned（allowlist 里的 IP 不应该被动态封禁）
      * 这是用户诉求的核心修复：GeoIP allowlist 在 auto-ban 之前检查 */
-    if (ip_in_allowlist(ip)) return 0;
+    if (allow_n > 0 && bin_in_cidr_index(&g_allow_index, family, addr)) return 0;
 
     /* 0. 私网跳过 —— auto-ban producer 端已经 skip，这里再加一层入口 skip
      *    双保险：动态 ban 表 + 静态 CIDR 黑名单都不应该封私网段
      *    （管理员不太可能把整个 10.0.0.0/8 配成黑名单，那会封掉内网所有设备）。 */
-    if (ban_is_private_ip(ip)) return 0;
-    /* 1. 动态封禁表（auto-ban）—— CGNAT 关键修复：
-     *    只 block BAN_REASON_AUTH_FAIL / BAN_REASON_REG_REQ / BAN_REASON_INV_REQ
-     *    排除 BAN_REASON_INV_FLOOD（INVITE 主动频率）—— 运营商 NAT 把多个用户汇
-     *    聚到同一出口 IP，其中一人发 INVITE flood 不能把同 IP 的正常 REGISTER
-     *    也封死。INVITE flood ban 延后到 b2bua INVITE 入口再 block。 */
-    if (ban_is_banned_nopriv(ip, BAN_REASON_AUTH_FAIL | BAN_REASON_REG_REQ | BAN_REASON_INV_REQ)) {
-        static unsigned dbg = 0;
+    if (family == AF_INET) {
+        if (is_private_v4_fast(bin_ip4_hbo(addr))) return 0;
+    } else {
+        if (is_private_v6_fast(addr)) return 0;
+    }
+
+    /* 1. 动态封禁表（auto-ban）—— CGNAT / NAT 误伤关键隔离：
+     *    reactor parse 前 socket 层只丢 AUTH_FAIL（认证爆破）与 MANUAL（运维显式封禁）。
+     *    BAN_REASON_REG_REQ（REGISTER 频率）UDP 源地址可伪造：若在此全协议丢包，
+     *    伪造 20 个 REG 即可让受害者 NAT 的 200 OK/BYE/INVITE 全被丢 1 小时。
+     *    REG_REQ 频率封禁仍在 sec_reg_cb 的 REGISTER 分支精确拦截（不受影响）。
+     *    查询改走无锁 seqlock 快照（候选命中再锁内按 reason 掩码权威复核）。 */
+    if (ban_n > 0 &&
+        ban_is_banned_bin(family, addr, BAN_REASON_AUTH_FAIL | BAN_REASON_INV_REQ | BAN_REASON_MANUAL)) {
+        static __thread unsigned dbg = 0;
+        char ip[INET6_ADDRSTRLEN];
+        bin_to_ip_str(family, addr, ip);
         if (dbg++ % 1024 == 0)
-            log_notice("security",
-                       "security_is_blocked ip=%s via ban_is_banned (auth_fail|reg_req|inv_req)",
-                       ip);
+            log_debug("security",
+                      "security_is_blocked ip=%s via ban_is_banned (auth_fail|inv_req|manual)",
+                      ip);
         bl_log_first_drop(ip, "ban_is_banned (auto-ban)");
         return 1;
     }
+
     /* 2. 静态 CIDR 黑名单（仅 block_on_register/invite 启用时） */
-    if ((g_cfg.block_on_register || g_cfg.block_on_invite) &&
-        security_check_ip(ip, &g_cfg)) {
-        static unsigned dbg2 = 0;
-        if (dbg2++ % 1024 == 0)
-            log_notice("security",
-                       "security_is_blocked ip=%s via security_check_ip CIDR (block_on_reg=%d block_on_inv=%d)",
-                       ip, g_cfg.block_on_register, g_cfg.block_on_invite);
-        bl_log_first_drop(ip, "security_check_ip CIDR");
-        return 1;
+    if (bl_on) {
+        char ip[INET6_ADDRSTRLEN];
+        bin_to_ip_str(family, addr, ip);
+        if (security_check_ip(ip, &g_cfg)) {
+            static __thread unsigned dbg2 = 0;
+            if (dbg2++ % 1024 == 0)
+                log_debug("security",
+                          "security_is_blocked ip=%s via security_check_ip CIDR (block_on_reg=%d block_on_inv=%d)",
+                          ip, g_cfg.block_on_register, g_cfg.block_on_invite);
+            bl_log_first_drop(ip, "security_check_ip CIDR");
+            return 1;
+        }
     }
     return 0;
 }
@@ -749,9 +1189,34 @@ int security_geoip_load_file(const char *path, int kind, char *out_err, size_t e
         return -1;
     }
 
-    FILE *f = fopen(path, "r");
+#define GEOIP_MAX_FILE_BYTES (64u * 1024u * 1024u)   /* 64MB 上限，远超正常 GeoIP CIDR 列表 */
+    /* open(O_NONBLOCK) + fstat 防 TOCTOU 与 FIFO 打开阻塞，拒绝字符设备(/dev/zero)等非普通文件 */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (out_err) snprintf(out_err, err_sz, "open(%s): %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        if (out_err) snprintf(out_err, err_sz, "fstat(%s): %s", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (out_err) snprintf(out_err, err_sz, "not a regular file: %s", path);
+        close(fd);
+        return -1;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)GEOIP_MAX_FILE_BYTES) {
+        if (out_err) snprintf(out_err, err_sz, "file too large (%lld bytes, max %u): %s",
+                              (long long)st.st_size, (unsigned)GEOIP_MAX_FILE_BYTES, path);
+        close(fd);
+        return -1;
+    }
+    FILE *f = fdopen(fd, "r");
     if (!f) {
-        if (out_err) snprintf(out_err, err_sz, "fopen(%s): %s", path, strerror(errno));
+        if (out_err) snprintf(out_err, err_sz, "fdopen(%s): %s", path, strerror(errno));
+        close(fd);
         return -1;
     }
 
@@ -763,12 +1228,30 @@ int security_geoip_load_file(const char *path, int kind, char *out_err, size_t e
         return -1;
     }
     int count = 0, skipped = 0;
+    size_t bytes_read = 0;
+    size_t max_lines = (size_t)BL_CIDR_MAX * 32u;   /* 防海量空行/注释行拖长管理线程 */
+    size_t line_no = 0;
     char line[256];
-    while (fgets(line, sizeof(line), f)) {
+    while (line_no < max_lines && bytes_read < GEOIP_MAX_FILE_BYTES &&
+           fgets(line, sizeof(line), f)) {
+        ++line_no;
+        size_t got = strnlen(line, sizeof(line));
+        bytes_read += got;
+        int complete = (got > 0 && line[got - 1] == '\n') || feof(f);
+        if (!complete) {
+            /* 超长行：丢弃至行尾并计入字节预算，避免截断片段被当成合法 CIDR */
+            int ch;
+            while ((ch = fgetc(f)) != EOF) {
+                if (++bytes_read >= GEOIP_MAX_FILE_BYTES) break;
+                if (ch == '\n') break;
+            }
+            skipped++;
+            continue;
+        }
         /* strip leading/trailing whitespace */
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
-        size_t plen = strlen(p);
+        size_t plen = strnlen(p, sizeof(line) - (size_t)(p - line));
         while (plen > 0 && (p[plen-1] == '\n' || p[plen-1] == '\r' ||
                             p[plen-1] == ' ' || p[plen-1] == '\t')) p[--plen] = '\0';
         if (plen == 0 || p[0] == '#') continue;
@@ -783,6 +1266,7 @@ int security_geoip_load_file(const char *path, int kind, char *out_err, size_t e
             continue;
         }
         bl_cidr_t *r = &tmp[count];
+        memset(r, 0, sizeof(*r));
         r->family = fam;
         memcpy(r->net, net, sizeof(net));
         r->prefix = prefix;
@@ -791,7 +1275,13 @@ int security_geoip_load_file(const char *path, int kind, char *out_err, size_t e
         snprintf(r->comment, sizeof(r->comment), "geoip");
         count++;
     }
+    int read_err = ferror(f);
     fclose(f);
+    if (read_err) {
+        free(tmp);
+        if (out_err) snprintf(out_err, err_sz, "read error on %s", path);
+        return -1;
+    }
 
     if (count == 0) {
         free(tmp);
@@ -849,5 +1339,7 @@ void ban_clear_all(void)
         g_ban_tab[b] = NULL;
     }
     g_ban_count = 0;
+    /* 同步失效 fast 快照（标记墓碑并清零 synced_count），锁内完成 */
+    ban_fast_reconcile_locked(nsbc_now_ms());
     pthread_mutex_unlock(&g_ban_lock);
 }

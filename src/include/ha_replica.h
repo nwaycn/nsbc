@@ -65,6 +65,11 @@ void repl_set_ops(ha_repl_t *r,
 /* FULL resync 期间：跳过 gap 判定，接受任意 seq（避免 CLEAR 帧 seq 跳变触发 false gap） */
 void repl_set_accept_any_seq(ha_repl_t *r, int v);
 
+/* 角色同步：设置 r->active（1=本端 ACTIVE 允许 publish、拒绝 ingest；0=STANDBY 反之）。
+ * 切为 ACTIVE 时若 pub_seq < applied_seq 则将 pub_seq 接续到 applied_seq 并重置 ack/ring_used，
+ * 避免新主从 seq=1 重新发布导致对端把 seq<=applied_seq 当重复包全部丢弃。 */
+void repl_set_active(ha_repl_t *r, int active);
+
 /* 主端：发布变更（填 seq/入环/回调 send）。返回发布 seq，<0 错误码。
  * 环满（备端长期 ACK 落后）返回 NOSPC——调用方转全量/告警，不阻塞。 */
 int64_t repl_publish(ha_repl_t *r, repl_type_t type, uint16_t ver,

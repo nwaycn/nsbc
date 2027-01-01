@@ -33,6 +33,10 @@ extern bridge_mgr_t *sig_bridge_instance(void);
 #include <ctype.h>
 #include <errno.h>      /* ffmpeg fork/waitpid 诊断 */
 #include <sys/wait.h>   /* waitpid — ffmpeg 后处理 */
+#include <fcntl.h>      /* open /dev/null（子进程） */
+#include <signal.h>     /* kill/SIGKILL（超时收尸） */
+#include <time.h>       /* clock_gettime / nanosleep */
+extern char **environ;
 #define REC_BUCKET_BITS 10
 #define REC_BUCKET_CNT  (1 << REC_BUCKET_BITS)
 
@@ -49,9 +53,10 @@ static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rec_bucket *g_reg[REC_BUCKET_CNT]; /* 全局 per-callid:leg 注册表 */
 static void *g_rec_bridge_hook = NULL;
 static struct nsbc_ctx *g_ctx = NULL;
+static int g_rec_stopping = 0;   /* __atomic：fini 置 1 拒新启动/新投递 */
 
 /* forward declarations（文件后半段定义，前半段要用）*/
-static void reg_del(const char *callid, int leg);
+static struct rec_bucket *reg_take(const char *callid, int leg);
 
 /* === fmt → 文件后缀映射 === */
 static const char *rec_fmt_ext(rec_fmt_t fmt)
@@ -76,62 +81,144 @@ static const char *rec_fmt_ext(rec_fmt_t fmt)
  * mp4 当前只 mux 音频轨（AAC）。视频轨需后续实时 hook 补：
  *   检测 bridge 里的 video_ssrc → 把收到的 H.264/H.265 帧也喂入 ffmpeg stdin
  *   → ffmpeg 同时编码 video + audio → 输出完整 mp4。 */
+static char g_ff_bin[PATH_MAX];  /* worker 线程内预解析一次，fork 后子进程不再查 PATH */
+static volatile int g_ff_stop = 0;  /* __atomic：fini 置 1 立即中止在跑 ffmpeg */
+
+static const char *ff_find_binary(void)
+{
+    if (g_ff_bin[0]) return g_ff_bin;
+    const char *path = getenv("PATH");
+    char cand[PATH_MAX];
+    if (path) {
+        const char *p = path;
+        while (*p) {
+            const char *colon = strchr(p, ':');
+            size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+            if (dlen > 0 && dlen < sizeof(cand) - 10) {
+                int n = snprintf(cand, sizeof(cand), "%.*s/ffmpeg",
+                                 (int)dlen, p);
+                if (n > 0 && (size_t)n < sizeof(cand) && access(cand, X_OK) == 0) {
+                    snprintf(g_ff_bin, sizeof(g_ff_bin), "%.*s", (int)sizeof(g_ff_bin) - 1, cand);
+                    return g_ff_bin;
+                }
+            }
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
+    static const char *fallbacks[] = { "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/bin/ffmpeg" };
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); ++i) {
+        if (access(fallbacks[i], X_OK) == 0) {
+            snprintf(g_ff_bin, sizeof(g_ff_bin), "%.*s", (int)sizeof(g_ff_bin) - 1, fallbacks[i]);
+            return g_ff_bin;
+        }
+    }
+    return "ffmpeg";  /* execve 找不到即 _exit(127)，不阻塞 */
+}
+
+/* 有界等待子进程退出：只在 recording 专属后处理 worker 线程内调用（严禁在
+ * reactor / ctx->tw ticker 线程调用本函数——后者任何等待都不行）。
+ * 轮询 WNOHANG + 10ms 短 nanosleep；超 deadline 或收到停止信号则 SIGKILL 并无阻塞收尸。 */
+static int ff_wait_child(pid_t pid, uint64_t budget_ms)
+{
+    struct timespec ts0;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    uint64_t deadline = (uint64_t)ts0.tv_sec * 1000ULL +
+                        (uint64_t)ts0.tv_nsec / 1000000ULL + budget_ms;
+    int killed = 0;
+    for (;;) {
+        int status = 0;
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            if (killed) return NSBC_ERR;
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return NSBC_OK;
+            return WIFEXITED(status) && WEXITSTATUS(status) == 127 ? -127 : NSBC_ERR;
+        }
+        if (w < 0 && errno != EINTR) return NSBC_ERR;
+
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        uint64_t now = (uint64_t)ts0.tv_sec * 1000ULL +
+                       (uint64_t)ts0.tv_nsec / 1000000ULL;
+        if (!killed) {
+            if (now >= deadline || __atomic_load_n(&g_ff_stop, __ATOMIC_ACQUIRE)) {
+                kill(pid, SIGKILL);  /* 超时/卸载：直接 SIGKILL */
+                killed = 1;
+                /* SIGKILL 后短预算内确认收尸防僵尸 */
+                deadline = now + 3000ULL;
+            }
+        } else if (now >= deadline) {
+            /* 极端 D 状态不可中断：不再卡死 fini/ worker，交由 init 兜底收尸 */
+            llog(LOG_ERR, "rec", "ff_wait_child: child pid=%d unreapable after SIGKILL", (int)pid);
+            return NSBC_ERR;
+        }
+        struct timespec req = { 0, 10 * 1000 * 1000 };
+        nanosleep(&req, NULL);  /* 10ms 短睡，只在后处理 worker 线程 */
+    }
+}
+
+/* 子进程段公共收尾：只做 async-signal-safe 系统调用（dup2/close/execve/_exit），
+ * 不碰 snprintf/strtok/malloc/execvp（避免继承自其他线程 malloc 锁死锁）。 */
+static void ff_child_exec(char *const argv[]) __attribute__((noreturn));
+static void ff_child_exec(char *const argv[])
+{
+    int dn = open("/dev/null", O_RDONLY);
+    if (dn >= 0) {
+        if (dn != STDIN_FILENO) { dup2(dn, STDIN_FILENO); close(dn); }
+    }
+    for (int fd = 3; fd < 1024; ++fd) close(fd);
+    execve(g_ff_bin, argv, environ);
+    _exit(127);
+}
+
+/* 线程上下文：仅由下方专属后处理 worker 线程串行调用（调用方已全部改异步投递） */
 static int ffmpeg_convert(const char *wav_path, const char *out_path, rec_fmt_t fmt)
 {
     if (!wav_path || !out_path) return NSBC_INVAL;
 
-    const char *audio_codec;
     const char *extra_args = "";
     switch (fmt) {
-        case REC_FMT_OGG_OPUS: audio_codec = "libopus"; extra_args = "-c:a libopus -b:a 64k"; break;
-        case REC_FMT_MP3:      audio_codec = "libmp3lame"; extra_args = "-c:a libmp3lame -b:a 128k"; break;
-        case REC_FMT_MP4_AAC:  audio_codec = "aac"; extra_args = "-c:a aac -b:a 128k -movflags +faststart"; break;
+        case REC_FMT_OGG_OPUS: extra_args = "-c:a libopus -b:a 64k"; break;
+        case REC_FMT_MP3:      extra_args = "-c:a libmp3lame -b:a 128k"; break;
+        case REC_FMT_MP4_AAC:  extra_args = "-c:a aac -b:a 128k -movflags +faststart"; break;
         case REC_FMT_WAV_PCM:
         default: return NSBC_OK;  /* 不需要转 */
     }
-    (void)audio_codec;  /* extra_args 已包含 -c:a */
 
-    /* fork + exec ffmpeg -y -i wav -c:a ... out_path */
+    /* fork 前在父（worker）线程内完成 argv 拼装、拆分与 ffmpeg 路径解析 */
+    const char *bin = ff_find_binary();
+    char extra_copy[256], argv0[PATH_MAX];
+    snprintf(argv0, sizeof(argv0), "%.*s", (int)sizeof(argv0) - 1, bin);
+    snprintf(extra_copy, sizeof(extra_copy), "%.*s", (int)sizeof(extra_copy) - 1, extra_args);
+
+    char *argv[24]; int ai = 0;
+    argv[ai++] = argv0;
+    argv[ai++] = (char *)"-y";       /* 覆盖输出文件 */
+    argv[ai++] = (char *)"-i";
+    argv[ai++] = (char *)wav_path;
+    char *tok = extra_copy;
+    while (*tok && ai < 20) {
+        while (*tok == ' ' || *tok == '\t') ++tok;
+        if (!*tok) break;
+        argv[ai++] = tok;
+        while (*tok && *tok != ' ' && *tok != '\t') ++tok;
+        if (*tok) { *tok = '\0'; ++tok; }
+    }
+    argv[ai++] = (char *)out_path;
+    argv[ai] = NULL;
+
     pid_t pid = fork();
     if (pid < 0) {
         llog(LOG_WARN, "rec", "ffmpeg_convert: fork failed errno=%d", errno);
         return NSBC_ERR;
     }
-    if (pid == 0) {
-        /* 子进程：exec ffmpeg。argv 全部 const char*，cast 到 char* 给 execv */
-        char *argv[12]; int ai = 0;
-        argv[ai++] = (char *)"ffmpeg";
-        argv[ai++] = (char *)"-y";       /* 覆盖输出文件 */
-        argv[ai++] = (char *)"-i";
-        argv[ai++] = (char *)wav_path;
-        /* extra_args 带 -c:a 和码率 */
-        char extra_copy[256];
-        snprintf(extra_copy, sizeof(extra_copy), "%s", extra_args);
-        /* 按空格拆分 extra_args */
-        char *tok = strtok(extra_copy, " ");
-        while (tok && ai < 10) {
-            argv[ai++] = tok;
-            tok = strtok(NULL, " ");
-        }
-        argv[ai++] = (char *)out_path;
-        argv[ai] = NULL;
-        execvp("ffmpeg", argv);
-        /* execvp 失败 → 子进程 exit(127) */
-        _exit(127);
-    }
-    /* 父进程 wait */
-    int status = 0;
-    pid_t w = waitpid(pid, &status, 0);
-    if (w < 0) {
-        llog(LOG_WARN, "rec", "ffmpeg_convert: waitpid failed errno=%d", errno);
-        return NSBC_ERR;
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (pid == 0) ff_child_exec(argv);
+
+    int wrc = ff_wait_child(pid, 60000ULL);  /* 音频转码上限 60s */
+    if (wrc != NSBC_OK) {
         llog(LOG_WARN, "rec",
-             "ffmpeg_convert: ffmpeg failed exit=%d wav=%s → %s fmt=%d",
-             WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-             wav_path, out_path, fmt);
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+             "ffmpeg_convert: failed/timeout wrc=%d wav=%s → %s fmt=%d",
+             wrc, wav_path, out_path, fmt);
+        if (wrc == -127) {
             llog(LOG_ERR, "rec",
                  "ffmpeg_convert: ffmpeg not found in PATH (exit 127) — install ffmpeg or check PATH");
         }
@@ -191,6 +278,7 @@ static double rec_fps_clamp(uint64_t frames, double dur)
     return fps;
 }
 
+/* 线程上下文：仅由 recording 专属后处理 worker 线程串行调用（不在 reactor/ticker） */
 static int ffmpeg_convert_av(const char *wav_path,
                              const char *h264_a, const char *h264_b,
                              double fps_a, double fps_b,
@@ -200,154 +288,249 @@ static int ffmpeg_convert_av(const char *wav_path,
     if (!h264_a && !h264_b) return NSBC_INVAL;
 
     int dual = (h264_a && h264_a[0] && h264_b && h264_b[0]) ? 1 : 0;
-    /* 单视频时用对应那条腿的 fps（h264_a 优先） */
-    double fps_v = (h264_a && h264_a[0]) ? fps_a : fps_b;
+    /* 单视频时用对应那条腿的 fps（h264_a 优先）；钳制防极端值格式化截断/强转溢出 */
+    double fa = (fps_a >= 1.0 && fps_a <= 240.0) ? fps_a : 25.0;
+    double fb = (fps_b >= 1.0 && fps_b <= 240.0) ? fps_b : 25.0;
+    double fps_v = (h264_a && h264_a[0]) ? fa : fb;
+
+    /* fork 前在父（worker）线程内拼好所有字符串和 argv，子进程零格式化/零 malloc */
+    const char *bin = ff_find_binary();
+    char argv0[PATH_MAX], filt[256], gstr[16], kstr[16];
+    snprintf(argv0, sizeof(argv0), "%.*s", (int)sizeof(argv0) - 1, bin);
+    char *argv[40]; int ai = 0;
+
+    if (dual) {
+        /* 双视频 hstack：setpts 按真实 fps 重排 PTS（修画面提前静止），强制每秒关键帧防 SVC 花屏 */
+        snprintf(filt, sizeof(filt),
+                 "[1:v]setpts=N/(%.3f*TB),scale=-2:720[a];"
+                 "[2:v]setpts=N/(%.3f*TB),scale=-2:720[b];"
+                 "[a][b]hstack=inputs=2[vout]",
+                 fa,
+                 fb);
+        int keyint_a = (int)fa;
+        int keyint_b = (int)fb;
+        int keyint = keyint_a > keyint_b ? keyint_a : keyint_b;
+        snprintf(gstr, sizeof(gstr), "%d", keyint);
+        snprintf(kstr, sizeof(kstr), "%d", keyint);
+        argv[ai++] = argv0;
+        argv[ai++] = (char *)"-y";
+        argv[ai++] = (char *)"-i";
+        argv[ai++] = (char *)wav_path;
+        argv[ai++] = (char *)"-i";
+        argv[ai++] = (char *)h264_a;
+        argv[ai++] = (char *)"-i";
+        argv[ai++] = (char *)h264_b;
+        argv[ai++] = (char *)"-filter_complex";
+        argv[ai++] = filt;
+        argv[ai++] = (char *)"-map";
+        argv[ai++] = (char *)"0:a";
+        argv[ai++] = (char *)"-map";
+        argv[ai++] = (char *)"[vout]";
+        argv[ai++] = (char *)"-c:v";
+        argv[ai++] = (char *)"libx264";
+        argv[ai++] = (char *)"-preset";
+        argv[ai++] = (char *)"veryfast";
+        argv[ai++] = (char *)"-crf";
+        argv[ai++] = (char *)"23";
+        argv[ai++] = (char *)"-g";
+        argv[ai++] = gstr;
+        argv[ai++] = (char *)"-keyint_min";
+        argv[ai++] = kstr;
+    } else {
+        /* 单视频路径（libx264 重编码）：copy 无法重排 PTS 会同样 25s 冻结 */
+        const char *h264 = (h264_a && h264_a[0]) ? h264_a : h264_b;
+        snprintf(filt, sizeof(filt), "setpts=N/(%.3f*TB)",
+                 fps_v > 0 ? fps_v : 25.0);
+        int keyint_s = (int)fps_v;
+        snprintf(gstr, sizeof(gstr), "%d", keyint_s);
+        snprintf(kstr, sizeof(kstr), "%d", keyint_s);
+        argv[ai++] = argv0;
+        argv[ai++] = (char *)"-y";
+        argv[ai++] = (char *)"-i";
+        argv[ai++] = (char *)wav_path;
+        argv[ai++] = (char *)"-i";
+        argv[ai++] = (char *)h264;
+        argv[ai++] = (char *)"-map";
+        argv[ai++] = (char *)"0:a";
+        argv[ai++] = (char *)"-map";
+        argv[ai++] = (char *)"1:v";
+        argv[ai++] = (char *)"-vf";
+        argv[ai++] = filt;
+        argv[ai++] = (char *)"-c:v";
+        argv[ai++] = (char *)"libx264";
+        argv[ai++] = (char *)"-preset";
+        argv[ai++] = (char *)"veryfast";
+        argv[ai++] = (char *)"-crf";
+        argv[ai++] = (char *)"23";
+        argv[ai++] = (char *)"-g";
+        argv[ai++] = gstr;
+        argv[ai++] = (char *)"-keyint_min";
+        argv[ai++] = kstr;
+    }
+    argv[ai++] = (char *)"-c:a";
+    argv[ai++] = (char *)"aac";
+    argv[ai++] = (char *)"-b:a";
+    argv[ai++] = (char *)"128k";
+    argv[ai++] = (char *)"-movflags";
+    argv[ai++] = (char *)"+faststart";
+    argv[ai++] = (char *)out_path;
+    argv[ai] = NULL;
 
     pid_t pid = fork();
     if (pid < 0) {
         llog(LOG_WARN, "rec", "ffmpeg_convert_av: fork failed errno=%d", errno);
         return NSBC_ERR;
     }
-    if (pid == 0) {
-        if (dual) {
-            /* ======== 双视频 hstack 左右并排（libx264 重编码）========
-             * h264_a 输入 index=1（A leg 放左），h264_b 输入 index=2（B leg 放右）
-             * filter_complex: 两路缩放到相同高度 720p，然后 hstack 左右拼接
-             * scale=-2:720 — 宽度按比例缩放但对齐偶数（libx264 要求）
-             * ★ P0 时间轴修复（2026-11-12 现场实验实锤）：
-             *   raw .h264 的 demux 帧率由浏览器 SPS VUI 决定（实测 60fps），
-             *   `-framerate` 输入选项会被它覆盖（实测无效）→ 1511 帧被压进
-             *   25.2s，合成视频 25s 后两腿全冻结（音频 50.8s）。
-             *   setpts=N/(fps*TB) 按帧序号重排 PTS：帧 i 的 PTS 恒为 i/fps，
-             *   完全无视 SPS 标称帧率 —— 实验验证 1510 帧 → 60.4s ✓。
-             *   fps = 帧数/音频时长（wav_duration_sec + rec_video_frames）。
-             * ★ P0：argv 数组按实项数配额（原 [24] 实写 27 项 = 子进程栈溢出）。 */
-            char filt[256];
-            snprintf(filt, sizeof(filt),
-                     "[1:v]setpts=N/(%.3f*TB),scale=-2:720[a];"
-                     "[2:v]setpts=N/(%.3f*TB),scale=-2:720[b];"
-                     "[a][b]hstack=inputs=2[vout]",
-                     fps_a > 0 ? fps_a : 25.0,
-                     fps_b > 0 ? fps_b : 25.0);
-            /* ★ P0：Chrome SVC WebRTC 正常只发初始 IDR，后续依赖 RTCP PLI 请求
-             *   新关键帧（nsbcd 未实现 PLI）→ sidecar 里只有 1 个 IDR 覆盖全程。
-             *   任何 P 帧丢弃都会导致后续解码链断裂 → 花屏到底。
-             *   解决：libx264 重编码时强制关键帧间隔 = 输出 fps
-             *   （每秒一个关键帧），重编码层面兜底花屏恢复。
-             *   取两路 fps 较大值作输出关键帧间隔，防止较低 fps 一侧
-             *   关键帧间隔过长。 */
-            int keyint_a = (int)(fps_a > 0 ? fps_a : 25.0);
-            int keyint_b = (int)(fps_b > 0 ? fps_b : 25.0);
-            int keyint = keyint_a > keyint_b ? keyint_a : keyint_b;
-            char gstr[16], kstr[16];
-            snprintf(gstr, sizeof(gstr), "%d", keyint);
-            snprintf(kstr, sizeof(kstr), "%d", keyint);
-            char *argv[36]; int ai = 0;
-            argv[ai++] = (char *)"ffmpeg";
-            argv[ai++] = (char *)"-y";
-            argv[ai++] = (char *)"-i";
-            argv[ai++] = (char *)wav_path;
-            argv[ai++] = (char *)"-i";
-            argv[ai++] = (char *)h264_a;
-            argv[ai++] = (char *)"-i";
-            argv[ai++] = (char *)h264_b;
-            argv[ai++] = (char *)"-filter_complex";
-            argv[ai++] = filt;
-            argv[ai++] = (char *)"-map";
-            argv[ai++] = (char *)"0:a";
-            argv[ai++] = (char *)"-map";
-            argv[ai++] = (char *)"[vout]";
-            argv[ai++] = (char *)"-c:v";
-            argv[ai++] = (char *)"libx264";
-            argv[ai++] = (char *)"-preset";
-            argv[ai++] = (char *)"veryfast";
-            argv[ai++] = (char *)"-crf";
-            argv[ai++] = (char *)"23";
-            argv[ai++] = (char *)"-g";
-            argv[ai++] = gstr;
-            argv[ai++] = (char *)"-keyint_min";
-            argv[ai++] = kstr;
-            argv[ai++] = (char *)"-c:a";
-            argv[ai++] = (char *)"aac";
-            argv[ai++] = (char *)"-b:a";
-            argv[ai++] = (char *)"128k";
-            argv[ai++] = (char *)"-movflags";
-            argv[ai++] = (char *)"+faststart";
-            argv[ai++] = (char *)out_path;
-            argv[ai] = NULL;
-            execvp("ffmpeg", argv);
-            _exit(127);
-        } else {
-            /* ======== 单视频路径（libx264 重编码）========
-             * ★ 原 copy 直存有同样的 25s 冻结问题（SPS VUI demux 帧率压缩
-             *   时间轴），copy 无法重排 PTS → 必须重编码走 setpts（与 dual 同方案）。 */
-            const char *h264 = (h264_a && h264_a[0]) ? h264_a : h264_b;
-            char filt[96];
-            snprintf(filt, sizeof(filt), "setpts=N/(%.3f*TB)",
-                     fps_v > 0 ? fps_v : 25.0);
-            /* ★ 同 dual 路径强制关键帧（Chrome SVC 只发初始 IDR 兜底） */
-            int keyint_s = (int)(fps_v > 0 ? fps_v : 25.0);
-            char gstr[16], kstr[16];
-            snprintf(gstr, sizeof(gstr), "%d", keyint_s);
-            snprintf(kstr, sizeof(kstr), "%d", keyint_s);
-            char *argv[32]; int ai = 0;
-            argv[ai++] = (char *)"ffmpeg";
-            argv[ai++] = (char *)"-y";
-            argv[ai++] = (char *)"-i";
-            argv[ai++] = (char *)wav_path;
-            argv[ai++] = (char *)"-i";
-            argv[ai++] = (char *)h264;
-            argv[ai++] = (char *)"-map";
-            argv[ai++] = (char *)"0:a";
-            argv[ai++] = (char *)"-map";
-            argv[ai++] = (char *)"1:v";
-            argv[ai++] = (char *)"-vf";
-            argv[ai++] = filt;
-            argv[ai++] = (char *)"-c:v";
-            argv[ai++] = (char *)"libx264";
-            argv[ai++] = (char *)"-preset";
-            argv[ai++] = (char *)"veryfast";
-            argv[ai++] = (char *)"-crf";
-            argv[ai++] = (char *)"23";
-            argv[ai++] = (char *)"-g";
-            argv[ai++] = gstr;
-            argv[ai++] = (char *)"-keyint_min";
-            argv[ai++] = kstr;
-            argv[ai++] = (char *)"-c:a";
-            argv[ai++] = (char *)"aac";
-            argv[ai++] = (char *)"-b:a";
-            argv[ai++] = (char *)"128k";
-            argv[ai++] = (char *)"-movflags";
-            argv[ai++] = (char *)"+faststart";
-            argv[ai++] = (char *)out_path;
-            argv[ai] = NULL;
-            execvp("ffmpeg", argv);
-            _exit(127);
-        }
-    }
-    int status = 0;
-    pid_t w = waitpid(pid, &status, 0);
-    if (w < 0) {
-        llog(LOG_WARN, "rec", "ffmpeg_convert_av: waitpid failed errno=%d", errno);
-        return NSBC_ERR;
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        llog(LOG_WARN, "rec", "ffmpeg_convert_av: ffmpeg failed exit=%d mode=%s fps_a=%.2f fps_b=%.2f wav=%s h264_a=%s h264_b=%s → %s",
-             WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-             dual ? "dual_hstack" : "single_copy",
-             fps_a, fps_b,
-             wav_path, h264_a ? h264_a : "-", h264_b ? h264_b : "-", out_path);
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+    if (pid == 0) ff_child_exec(argv);
+
+    int wrc = ff_wait_child(pid, 120000ULL);  /* AV 转码上限 120s */
+    if (wrc != NSBC_OK) {
+        llog(LOG_WARN, "rec", "ffmpeg_convert_av: failed/timeout wrc=%d mode=%s wav=%s out=%s",
+             wrc, dual ? "dual_hstack" : "single_v", wav_path, out_path);
+        if (wrc == -127) {
             llog(LOG_ERR, "rec",
                  "ffmpeg_convert_av: ffmpeg not found in PATH (exit 127) — install ffmpeg or check PATH");
         }
         return NSBC_ERR;
     }
-    llog(LOG_INFO, "rec", "ffmpeg_convert_av OK mode=%s fps_a=%.2f fps_b=%.2f wav=%s h264_a=%s h264_b=%s → %s",
-         dual ? "dual_hstack" : "single_copy",
-         fps_a, fps_b,
-         wav_path, h264_a ? h264_a : "-", h264_b ? h264_b : "-", out_path);
+    llog(LOG_INFO, "rec", "ffmpeg_convert_av OK mode=%s wav=%s → %s",
+         dual ? "dual_hstack" : "single_v", wav_path, out_path);
     return NSBC_OK;
+}
+
+/* ---------- ffmpeg 后处理异步队列（有界、非阻塞投递、worker 线程执行） ----------
+ * 通话结束路径（含 call_destroy / dp_action）可能运行在 SIP reactor 或 ctx->tw 全局
+ * ticker 线程上，绝不能在这些线程 fork 后等 ffmpeg 数秒到永久。投递到专属 worker，
+ * 队列满或卸载中直接失败保留 WAV，绝不丢录音。fini 先停 worker 再允许模块卸载，
+ * 避免 dlclose 后线程仍在执行本 .so 代码。 */
+#define FF_JOB_QUEUE_MAX 64
+
+typedef struct rec_ff_job {
+    int       is_av;
+    int       unlink_wav;   /* 仅纯音频 app_record 转码成功才删中间 WAV */
+    rec_fmt_t fmt;
+    double    fps_a, fps_b;
+    char      wav[512];
+    char      out[512];
+    char      h264_a[REC_PATH_MAX];
+    char      h264_b[REC_PATH_MAX];
+    struct rec_ff_job *next;
+} rec_ff_job_t;
+
+static pthread_mutex_t g_ff_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_ff_cond = PTHREAD_COND_INITIALIZER;
+static rec_ff_job_t   *g_ff_head = NULL, *g_ff_tail = NULL;
+static int             g_ff_count = 0;
+static int             g_ff_th_started = 0;
+static pthread_t       g_ff_th;
+
+static void *ff_worker_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_ff_lock);
+        while (!g_ff_head && !__atomic_load_n(&g_ff_stop, __ATOMIC_ACQUIRE))
+            pthread_cond_wait(&g_ff_cond, &g_ff_lock);
+        rec_ff_job_t *j = g_ff_head;
+        if (j) {
+            g_ff_head = j->next;
+            if (!g_ff_head) g_ff_tail = NULL;
+            g_ff_count--;
+        }
+        pthread_mutex_unlock(&g_ff_lock);
+
+        if (!j) {
+            if (__atomic_load_n(&g_ff_stop, __ATOMIC_ACQUIRE)) break;
+            continue;
+        }
+        if (!__atomic_load_n(&g_ff_stop, __ATOMIC_ACQUIRE)) {
+            int r;
+            if (j->is_av)
+                r = ffmpeg_convert_av(j->wav,
+                                      j->h264_a[0] ? j->h264_a : NULL,
+                                      j->h264_b[0] ? j->h264_b : NULL,
+                                      j->fps_a, j->fps_b, j->out);
+            else
+                r = ffmpeg_convert(j->wav, j->out, j->fmt);
+            if (r == NSBC_OK && j->unlink_wav) unlink(j->wav);
+        }
+        free(j);
+    }
+
+    pthread_mutex_lock(&g_ff_lock);
+    rec_ff_job_t *rest = g_ff_head;
+    g_ff_head = g_ff_tail = NULL;
+    g_ff_count = 0;
+    pthread_mutex_unlock(&g_ff_lock);
+    while (rest) { rec_ff_job_t *nx = rest->next; free(rest); rest = nx; }
+    return NULL;
+}
+
+static int ff_queue_start(void)
+{
+    __atomic_store_n(&g_ff_stop, 0, __ATOMIC_RELEASE);
+    if (pthread_create(&g_ff_th, NULL, ff_worker_main, NULL) != 0) {
+        llog(LOG_WARN, "rec", "ffmpeg postprocess worker create failed — keep WAV only");
+        return NSBC_ERR;
+    }
+    g_ff_th_started = 1;
+    return NSBC_OK;
+}
+
+static void ff_queue_stop(void)
+{
+    __atomic_store_n(&g_ff_stop, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_ff_lock);
+    pthread_cond_broadcast(&g_ff_cond);
+    pthread_mutex_unlock(&g_ff_lock);
+    if (g_ff_th_started) {
+        pthread_join(g_ff_th, NULL);
+        g_ff_th_started = 0;
+    }
+}
+
+static int ff_enqueue_job(rec_ff_job_t *j)
+{
+    if (!j) return NSBC_INVAL;
+    pthread_mutex_lock(&g_ff_lock);
+    if (!g_ff_th_started || __atomic_load_n(&g_ff_stop, __ATOMIC_ACQUIRE) ||
+        g_ff_count >= FF_JOB_QUEUE_MAX) {
+        pthread_mutex_unlock(&g_ff_lock);
+        free(j);
+        return NSBC_NOSPC;
+    }
+    j->next = NULL;
+    if (g_ff_tail) g_ff_tail->next = j; else g_ff_head = j;
+    g_ff_tail = j;
+    g_ff_count++;
+    pthread_cond_signal(&g_ff_cond);
+    pthread_mutex_unlock(&g_ff_lock);
+    return NSBC_OK;
+}
+
+static int ff_enqueue_convert(const char *wav_path, const char *out_path,
+                              rec_fmt_t fmt, int unlink_wav)
+{
+    rec_ff_job_t *j = (rec_ff_job_t *)calloc(1, sizeof(*j));
+    if (!j) return NSBC_NOMEM;
+    j->is_av = 0; j->fmt = fmt; j->unlink_wav = unlink_wav;
+    snprintf(j->wav, sizeof(j->wav), "%.*s", (int)sizeof(j->wav) - 1, wav_path);
+    snprintf(j->out, sizeof(j->out), "%.*s", (int)sizeof(j->out) - 1, out_path);
+    return ff_enqueue_job(j);
+}
+
+static int ff_enqueue_av(const char *wav_path, const char *h264_a, const char *h264_b,
+                         double fps_a, double fps_b, const char *out_path)
+{
+    rec_ff_job_t *j = (rec_ff_job_t *)calloc(1, sizeof(*j));
+    if (!j) return NSBC_NOMEM;
+    j->is_av = 1; j->unlink_wav = 0;
+    snprintf(j->wav, sizeof(j->wav), "%.*s", (int)sizeof(j->wav) - 1, wav_path);
+    if (h264_a) snprintf(j->h264_a, sizeof(j->h264_a), "%.*s", (int)sizeof(j->h264_a) - 1, h264_a);
+    if (h264_b) snprintf(j->h264_b, sizeof(j->h264_b), "%.*s", (int)sizeof(j->h264_b) - 1, h264_b);
+    j->fps_a = fps_a; j->fps_b = fps_b;
+    snprintf(j->out, sizeof(j->out), "%.*s", (int)sizeof(j->out) - 1, out_path);
+    return ff_enqueue_job(j);
 }
 
 /* 复合 key：callid:leg（分腿独立录制，P0 之前单 key 会撞分腿 open） */
@@ -363,23 +546,34 @@ static inline uint32_t callid_hash(const char *s)
     return h & (REC_BUCKET_CNT - 1);
 }
 
-static void reg_put(const char *callid, int leg, rec_sess_t *s,
-                    const char *tpl, const char *caller, const char *callee)
+/* 注册到 g_reg：成功返回 NSBC_OK；同 key 已存在或分配失败返回错误（不插入重复节点、
+ * 不静默失败），调用方据此决定回收 sess 与不写 call->rec，保证账实一致。 */
+static int reg_put(const char *callid, int leg, rec_sess_t *s,
+                   const char *tpl, const char *caller, const char *callee)
 {
     char key[REC_CALLID_MAX + 8];
     make_key(key, sizeof(key), callid, leg);
-    pthread_mutex_lock(&g_reg_lock);
-    uint32_t b = callid_hash(key);
     struct rec_bucket *node = calloc(1, sizeof(*node));
-    if (!node) { pthread_mutex_unlock(&g_reg_lock); return; }
+    if (!node) return NSBC_NOMEM;
     snprintf(node->callid, sizeof(node->callid), "%s", key);
     node->sess = s;
     if (tpl && tpl[0])     snprintf(node->tpl, sizeof(node->tpl), "%s", tpl);
     if (caller && caller[0]) snprintf(node->caller, sizeof(node->caller), "%s", caller);
     if (callee && callee[0]) snprintf(node->callee, sizeof(node->callee), "%s", callee);
+
+    pthread_mutex_lock(&g_reg_lock);
+    uint32_t b = callid_hash(key);
+    for (struct rec_bucket *n = g_reg[b]; n; n = n->next) {
+        if (strcmp(n->callid, key) == 0) {
+            pthread_mutex_unlock(&g_reg_lock);
+            free(node);
+            return NSBC_ERR;  /* 同 key 已有会话 → 拒绝重复入表 */
+        }
+    }
     node->next = g_reg[b];
     g_reg[b] = node;
     pthread_mutex_unlock(&g_reg_lock);
+    return NSBC_OK;
 }
 
 /* 返回完整 bucket（含 sess + tpl/caller/callee），stop 路径用 */
@@ -479,6 +673,7 @@ static app_rc_t app_record_exec(app_ctx_t *c, const char *data, void *ud)
         chan_var_set(c->vars, leg, "rec_fmt", fmt_override);
 
     if (action == 1) {
+        if (__atomic_load_n(&g_rec_stopping, __ATOMIC_RELAXED)) return APP_RC_FAILED;
         rec_sess_t *sess = NULL;
         char caller[64], callee[64];
         snprintf(caller, sizeof(caller), "%s", call->leg[0].from[0] ? call->leg[0].from : "");
@@ -509,7 +704,13 @@ static app_rc_t app_record_exec(app_ctx_t *c, const char *data, void *ud)
                  call->leg[0].callid, leg, rc);
             return APP_RC_FAILED;
         }
-        reg_put(call->leg[0].callid, leg, sess, base, caller, callee);
+        if (reg_put(call->leg[0].callid, leg, sess, base, caller, callee) != NSBC_OK) {
+            /* 入表失败（如同 leg 已在录）：关掉刚开的 sess，保持 g_reg 与 call->rec 一致 */
+            rec_stop(sess, NULL, 0, NULL);
+            llog(LOG_WARN, "rec", "app_record start rejected (already registered) callid=%s leg=%d",
+                 call->leg[0].callid, leg);
+            return APP_RC_FAILED;
+        }
         __atomic_store_n((void **)&call->rec[leg], sess, __ATOMIC_RELEASE);
         llog(LOG_INFO, "rec", "app_record START callid=%s leg=%d sess=%p",
              call->leg[0].callid, leg, (void *)sess);
@@ -526,27 +727,27 @@ static app_rc_t app_record_exec(app_ctx_t *c, const char *data, void *ud)
             }
         }
     } else {
-        rec_sess_t *sess = recording_find_by_callid(call->leg[0].callid, leg);
-        if (sess) {
-            char final_path[512]; uint64_t bytes = 0;
-            /* M1: rec_stop 会 free sess —— 视频路径必须先取出来 */
+        /* reg_take 原子摘除：与并发 dp stop / fini 只有一个赢家能 rec_stop 这个 sess */
+        struct rec_bucket *bn = reg_take(call->leg[0].callid, leg);
+        if (bn != NULL) {
+            rec_sess_t *sess = bn->sess;
+            free(bn);
+            char final_path[512] = {0}; uint64_t bytes = 0;
+            /* rec_stop 前读取视频路径与帧数 */
             char video_path[REC_PATH_MAX] = {0};
             uint64_t vframes = rec_video_frames(sess);
             const char *vp = rec_video_path(sess);
             if (vp && vp[0])
                 snprintf(video_path, sizeof(video_path), "%s", vp);
-            reg_del(call->leg[0].callid, leg);
-            /* ★ R2 P0 fix: 先 atomic_exchange(NULL) 再 rec_stop(free)。
-             * 如果 feed 还在跑，exchange 让 call->rec[leg] 立刻变 NULL，
-             * 后续 feed 从 call->rec[leg] 取 sess 会拿到 NULL → 跳过。
-             * 已经在跑的 feed 因 closing=1 快路径 skip，不会碰 sess。 */
-            (void)__atomic_exchange_n((void **)&call->rec[leg], NULL, __ATOMIC_RELEASE);
+            /* CAS 清理：只清仍指向本 sess 的槽，不误清新会话刚写入的指针 */
+            void *expected = (void *)sess;
+            (void)__atomic_compare_exchange_n((void **)&call->rec[leg], &expected, NULL,
+                                              0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
             rec_stop(sess, final_path, sizeof(final_path), &bytes);
             llog(LOG_INFO, "rec", "app_record STOP callid=%s leg=%d path=%s bytes=%llu",
                  call->leg[0].callid, leg, final_path, (unsigned long long)bytes);
 
-            /* ★ per-rule / global 录音格式：非 wav → ffmpeg 后处理转码。
-             * 优先级：chan_var rec_fmt（per-rule "format=mp4"）> 全局 recording.format */
+            /* per-rule / global 录音格式：非 wav → 投递异步 ffmpeg 后处理 */
             rec_fmt_t fmt = REC_FMT_WAV_PCM;
             {
                 char fv[16] = "";
@@ -565,24 +766,19 @@ static app_rc_t app_record_exec(app_ctx_t *c, const char *data, void *ud)
                 }
             }
             if (video_path[0] && final_path[0]) {
-                /* M1: 有视频轨 → 无视 fmt 配置，直接 wav+h264 → mp4
-                 * （-c:v copy -c:a aac — H.264 直存不转码，M2 再做 VP8 转码） */
                 char out_path[512];
                 snprintf(out_path, sizeof(out_path), "%s", final_path);
                 char *dot = strrchr(out_path, '.');
                 if (dot) snprintf(dot, sizeof(out_path) - (size_t)(dot - out_path), ".mp4");
                 double dur = wav_duration_sec(final_path);
                 double fps = rec_fps_clamp(vframes, dur);
-                llog(LOG_INFO, "rec", "app_record AV-MUX leg=%d dur=%.1fs frames=%llu fps=%.2f",
-                     leg, dur, (unsigned long long)vframes, fps);
-                if (ffmpeg_convert_av(final_path, video_path, NULL, fps, fps, out_path) == NSBC_OK) {
-                    /* 调试期保留中间文件（同 stop 路径说明） */
+                if (ff_enqueue_av(final_path, video_path, NULL, fps, fps, out_path) == NSBC_OK) {
                     llog(LOG_INFO, "rec",
-                         "app_record AV-MUX callid=%s leg=%d → mp4 (intermediates kept: %s, %s)",
-                         call->leg[0].callid, leg, final_path, video_path);
+                         "app_record AV-MUX queued callid=%s leg=%d → %s (WAV kept)",
+                         call->leg[0].callid, leg, out_path);
                 } else {
                     llog(LOG_WARN, "rec",
-                         "app_record AV-MUX failed callid=%s leg=%d — keeping WAV+H264",
+                         "app_record AV-MUX enqueue failed callid=%s leg=%d — keeping WAV+H264",
                          call->leg[0].callid, leg);
                 }
             } else if (fmt != REC_FMT_WAV_PCM && final_path[0]) {
@@ -592,12 +788,12 @@ static app_rc_t app_record_exec(app_ctx_t *c, const char *data, void *ud)
                 char *dot = strrchr(out_path, '.');
                 if (dot) snprintf(dot, sizeof(out_path) - (size_t)(dot - out_path),
                                   ".%s", target_ext);
-                if (ffmpeg_convert(final_path, out_path, fmt) == NSBC_OK) {
-                    llog(LOG_INFO, "rec", "app_record CONVERT callid=%s leg=%d → .%s",
+                /* 转码成功后由 worker 删除中间 WAV；未成功/未入队则保留原 WAV */
+                if (ff_enqueue_convert(final_path, out_path, fmt, 1) == NSBC_OK) {
+                    llog(LOG_INFO, "rec", "app_record CONVERT queued callid=%s leg=%d → .%s",
                          call->leg[0].callid, leg, target_ext);
-                    unlink(final_path);  /* 删中间 WAV */
                 } else {
-                    llog(LOG_WARN, "rec", "app_record CONVERT failed callid=%s leg=%d — keeping WAV",
+                    llog(LOG_WARN, "rec", "app_record CONVERT enqueue failed callid=%s leg=%d — keeping WAV",
                          call->leg[0].callid, leg);
                 }
             }
@@ -620,23 +816,27 @@ static app_rc_t app_record_session_exec(app_ctx_t *c, const char *data, void *ud
 
 /* bridge_add_rec_feed_hook 返回的 hook 节点指针（fini 时传 bridge_remove_rec_feed_hook）*/
 
-static void reg_del(const char *callid, int leg)
+/* 原子摘除并返回 bucket（节点与 sess 都归调用方独占处置）。
+ * 并发 stop 只有一个调用方能 take 到节点，杜绝双 rec_stop 双重释放。 */
+static struct rec_bucket *reg_take(const char *callid, int leg)
 {
     char key[REC_CALLID_MAX + 8];
     make_key(key, sizeof(key), callid, leg);
-    pthread_mutex_lock(&g_reg_lock);
     uint32_t b = callid_hash(key);
+    struct rec_bucket *ret = NULL;
+    pthread_mutex_lock(&g_reg_lock);
     struct rec_bucket **pp = &g_reg[b];
     while (*pp) {
         if (strcmp((*pp)->callid, key) == 0) {
-            struct rec_bucket *dead = *pp;
-            *pp = dead->next;
-            free(dead);
+            ret = *pp;
+            *pp = ret->next;
+            ret->next = NULL;
             break;
         }
         pp = &(*pp)->next;
     }
     pthread_mutex_unlock(&g_reg_lock);
+    return ret;
 }
 
 /* strip base_dir 前缀 → rec_path_out 永远是录音根下的相对路径
@@ -675,34 +875,43 @@ int recording_apply_dp_action(rec_mgr_t *mgr, uint8_t rec_action,
     if (rec_action == 0) return NSBC_OK;
 
     if (rec_action == 1) { /* start — 分腿独立录制 + 透传路径模板 */
+        if (__atomic_load_n(&g_rec_stopping, __ATOMIC_RELAXED)) return NSBC_ERR;
+        int started = 0, last_rc = NSBC_OK;
         for (int leg = 0; leg < 2; ++leg) {
-            if (reg_get(callid, leg) != NULL) continue;
+            if (reg_get(callid, leg) != NULL) { started++; continue; }
             rec_open_t req = { 0 };
-            snprintf(req.callid, sizeof(req.callid), "%s", callid);
-            snprintf(req.reason, sizeof(req.reason), "%s",
-                     reason ? reason : "dialplan");
+            snprintf(req.callid, sizeof(req.callid), "%.*s", (int)sizeof(req.callid) - 1, callid);
+            snprintf(req.reason, sizeof(req.reason), "%.*s",
+                     (int)sizeof(req.reason) - 1, reason ? reason : "dialplan");
             req.mode = REC_MODE_SINGLE;
             req.leg_mask = (leg == 0) ? 1 : 2;
             req.video = 1;  /* M1+: 两条腿都挂 video sess */
             /* REQ-REC-007：路径模板变量透传 */
             if (rec_path_template && rec_path_template[0])
-                snprintf(req.rec_path_template, sizeof(req.rec_path_template), "%s", rec_path_template);
+                snprintf(req.rec_path_template, sizeof(req.rec_path_template), "%.*s",
+                         (int)sizeof(req.rec_path_template) - 1, rec_path_template);
             if (caller && caller[0])
-                snprintf(req.caller, sizeof(req.caller), "%s", caller);
+                snprintf(req.caller, sizeof(req.caller), "%.*s", (int)sizeof(req.caller) - 1, caller);
             if (callee && callee[0])
-                snprintf(req.callee, sizeof(req.callee), "%s", callee);
+                snprintf(req.callee, sizeof(req.callee), "%.*s", (int)sizeof(req.callee) - 1, callee);
 
             rec_sess_t *s = NULL;
             int rc = rec_open(mgr, &req, &s);
             if (rc != NSBC_OK) {
+                last_rc = rc;
                 llog(LOG_WARN, "rec", "recording_apply start leg=%d rc=%d callid=%s", leg, rc, callid);
+            } else if (reg_put(callid, leg, s, rec_path_template, caller, callee) != NSBC_OK) {
+                /* 与并发 start 撞车：刚开的 sess 未入表，立即关掉，不写残废指针 */
+                rec_stop(s, NULL, 0, NULL);
+                last_rc = NSBC_ERR;
+                llog(LOG_WARN, "rec", "recording_apply start dup rejected leg=%d callid=%s", leg, callid);
             } else {
-                reg_put(callid, leg, s, rec_path_template, caller, callee);
+                started++;
                 llog(LOG_INFO, "rec", "recording START leg=%d (%s) callid=%s reason=%s",
                          leg, leg == 0 ? "A" : "B", callid, req.reason);
             }
         }
-        return NSBC_OK;
+        return started > 0 ? NSBC_OK : last_rc;
     }
 
     if (rec_action == 2) { /* stop — 双腿停 → 合并成 stereo mix → 删 mono 中间文件 */
@@ -734,39 +943,53 @@ int recording_apply_dp_action(rec_mgr_t *mgr, uint8_t rec_action,
              callid, live_fmt, rec_fmt_ext(live_fmt),
              (rec_fmt && rec_fmt[0]) ? rec_fmt : "(global)");
 
-        /* REQ-REC-007：先从 bucket 拿模板/caller/callee（rec_stop 会 free sess）
-         * 入参可能为 NULL（hangup/call_destroy 兜底路径没传）—— fallback 用 bucket 缓存 */
+        /* REQ-REC-007：模板/caller/callee 从本次 reg_take 独占拿到的 bucket 内取
+         * （不再先无锁读后删节点：并发 stop 只有一个赢家能 take 到节点） */
         char sess_tpl[128] = {0}, sess_caller[64] = {0}, sess_callee[64] = {0};
-        pthread_mutex_lock(&g_reg_lock);
-        struct rec_bucket *b0 = reg_get_bucket(callid, 0);
-        if (b0) {
-            snprintf(sess_tpl, sizeof(sess_tpl), "%s", b0->tpl);
-            snprintf(sess_caller, sizeof(sess_caller), "%s", b0->caller);
-            snprintf(sess_callee, sizeof(sess_callee), "%s", b0->callee);
-        }
-        pthread_mutex_unlock(&g_reg_lock);
 
-        /* M1+: 两条腿视频路径在 rec_stop(free) 前取出 */
+        /* M1+: 两条腿视频路径在 rec_stop 前取出（此时本线程独占该 sess 的关闭权） */
         char video_paths[2][REC_PATH_MAX] = {{0}};
         uint64_t video_frames[2] = {0, 0};
         for (int leg = 0; leg < 2; ++leg) {
-            rec_sess_t *s = reg_get(callid, leg);
-            if (s == NULL) continue;
+            struct rec_bucket *bn = reg_take(callid, leg);
+            if (bn == NULL) continue;
+            if (!sess_tpl[0] && bn->tpl[0])
+                snprintf(sess_tpl, sizeof(sess_tpl), "%s", bn->tpl);
+            if (!sess_caller[0] && bn->caller[0])
+                snprintf(sess_caller, sizeof(sess_caller), "%s", bn->caller);
+            if (!sess_callee[0] && bn->callee[0])
+                snprintf(sess_callee, sizeof(sess_callee), "%s", bn->callee);
+            rec_sess_t *s = bn->sess;
+            free(bn);
+
             const char *vp = rec_video_path(s);
             video_frames[leg] = rec_video_frames(s);
             if (vp && vp[0])
                 snprintf(video_paths[leg], sizeof(video_paths[leg]), "%s", vp);
-            char final_path[REC_PATH_MAX];
+            char final_path[REC_PATH_MAX] = {0};
             uint64_t bytes = 0;
             int rc = rec_stop(s, final_path, sizeof(final_path), &bytes);
-            reg_del(callid, leg);
-            if (rc != NSBC_OK) rc_all = rc;
-            if (final_path[0]) {
+            if (rc != NSBC_OK && rc != NSBC_NOENT) rc_all = rc;
+            if (rc == NSBC_OK && final_path[0]) {
                 if (leg == 0) snprintf(a_path, sizeof(a_path), "%s", final_path);
                 else          snprintf(b_path, sizeof(b_path), "%s", final_path);
             }
             llog(LOG_INFO, "rec", "recording STOP leg=%d callid=%s rc=%d path=%s bytes=%llu",
                      leg, callid, rc, final_path, (unsigned long long)bytes);
+        }
+
+        /* 兜底手动 uuid_record（b2b_record_start 直写 call->rec、未入 g_reg）：
+         * 这些会话此前挂断无人 rec_stop（漏停且 WAV 头长度不更新），统一关闭落盘 */
+        {
+            char extra_path[REC_PATH_MAX] = {0};
+            int n_extra = rec_stop_extra_by_callid(mgr, callid,
+                                                   extra_path, sizeof(extra_path));
+            if (n_extra > 0 && extra_path[0]) {
+                if (!a_path[0])
+                    snprintf(a_path, sizeof(a_path), "%s", extra_path);
+                else if (!b_path[0] && strcmp(a_path, extra_path) != 0)
+                    snprintf(b_path, sizeof(b_path), "%s", extra_path);
+            }
         }
 
         /* 模板参数 fallback：入参有就用入参，没有就用 bucket 里 start 时缓存的 */
@@ -826,28 +1049,18 @@ int recording_apply_dp_action(rec_mgr_t *mgr, uint8_t rec_action,
                          callid, dur,
                          (unsigned long long)video_frames[0],
                          (unsigned long long)video_frames[1], fps_a, fps_b);
-                    int rc_av = ffmpeg_convert_av(mix_path,
-                                                  video_paths[0][0] ? video_paths[0] : NULL,
-                                                  video_paths[1][0] ? video_paths[1] : NULL,
-                                                  fps_a, fps_b,
-                                                  final_path);
-                    if (rc_av == NSBC_OK) {
-                        /* ★ 调试期保留中间文件（mix WAV + 两条腿 .h264）：
-                         * 录音问题定位全靠中间产物对照（2026-11-12 两轮取证
-                         * 均因中间文件被删而受阻）。功能调稳后恢复删除。 */
-                        llog(LOG_INFO, "rec",
-                             "recording AV-MUX callid=%s → mp4 (intermediates kept: %s, %s, %s)",
-                             callid, mix_path,
-                             video_paths[0][0] ? video_paths[0] : "-",
-                             video_paths[1][0] ? video_paths[1] : "-");
-                        if (rec_path_out && path_cap > 0)
-                            snprintf(rec_path_out, path_cap, "%s", strip_base_dir(final_path, bd));
-                    } else {
-                        llog(LOG_WARN, "rec",
-                             "recording AV-MUX failed callid=%s — keeping WAV+H264", callid);
-                        if (rec_path_out && path_cap > 0)
-                            snprintf(rec_path_out, path_cap, "%s", strip_base_dir(mix_path, bd));
-                    }
+                    /* 异步投递 AV-MUX（绝不阻塞 ticker/reactor 等 ffmpeg）；
+                     * CDR rec_path 指向此刻已存在且可播的 mix WAV（中间产物保留） */
+                    int erc = ff_enqueue_av(mix_path,
+                                            video_paths[0][0] ? video_paths[0] : NULL,
+                                            video_paths[1][0] ? video_paths[1] : NULL,
+                                            fps_a, fps_b,
+                                            final_path);
+                    llog(LOG_INFO, "rec",
+                         "recording AV-MUX %s callid=%s target=%s (rec_path uses WAV)",
+                         erc == NSBC_OK ? "queued" : "dropped(queue full)", callid, final_path);
+                    if (rec_path_out && path_cap > 0)
+                        snprintf(rec_path_out, path_cap, "%s", strip_base_dir(mix_path, bd));
                 } else if (live_fmt != REC_FMT_WAV_PCM) {
                     const char *target_ext = rec_fmt_ext(live_fmt);
                     char final_path[REC_PATH_MAX];
@@ -856,15 +1069,11 @@ int recording_apply_dp_action(rec_mgr_t *mgr, uint8_t rec_action,
                     char *dot = strrchr(final_path, '.');
                     if (dot) snprintf(dot, sizeof(final_path) - (dot - final_path), ".%s", target_ext);
 
-                    if (ffmpeg_convert(mix_path, final_path, live_fmt) == NSBC_OK) {
-                        llog(LOG_INFO, "rec", "recording CONVERT callid=%s → .%s (mix kept)", callid, target_ext);
-                        if (rec_path_out && path_cap > 0)
-                            snprintf(rec_path_out, path_cap, "%s", strip_base_dir(final_path, bd));
-                    } else {
-                        llog(LOG_WARN, "rec", "recording CONVERT failed callid=%s — keeping WAV", callid);
-                        if (rec_path_out && path_cap > 0)
-                            snprintf(rec_path_out, path_cap, "%s", strip_base_dir(mix_path, bd));
-                    }
+                    int erc = ff_enqueue_convert(mix_path, final_path, live_fmt, 0);
+                    llog(LOG_INFO, "rec", "recording CONVERT %s callid=%s → .%s (rec_path uses WAV)",
+                         erc == NSBC_OK ? "queued" : "dropped(queue full)", callid, target_ext);
+                    if (rec_path_out && path_cap > 0)
+                        snprintf(rec_path_out, path_cap, "%s", strip_base_dir(mix_path, bd));
                 } else {
                     if (rec_path_out && path_cap > 0)
                         snprintf(rec_path_out, path_cap, "%s", strip_base_dir(mix_path, bd));
@@ -902,21 +1111,14 @@ int recording_apply_dp_action(rec_mgr_t *mgr, uint8_t rec_action,
                     a_path[0] ? video_frames[0] : video_frames[1], dur_mono);
                 double fps_other = rec_fps_clamp(
                     a_path[0] ? video_frames[1] : video_frames[0], dur_mono);
-                int rc_av = ffmpeg_convert_av(audio, h264_same, h264_other,
-                                              fps_same, fps_other,
-                                              final_path);
-                if (rc_av == NSBC_OK) {
-                    /* 调试期保留中间文件（同上） */
-                    llog(LOG_INFO, "rec",
-                         "recording AV-MUX mono callid=%s → mp4 (intermediates kept)", callid);
-                    if (rec_path_out && path_cap > 0)
-                        snprintf(rec_path_out, path_cap, "%s", strip_base_dir(final_path, bd));
-                } else {
-                    llog(LOG_WARN, "rec",
-                         "recording AV-MUX mono failed callid=%s — keeping WAV+H264", callid);
-                    if (rec_path_out && path_cap > 0)
-                        snprintf(rec_path_out, path_cap, "%s", strip_base_dir(audio, bd));
-                }
+                int erc = ff_enqueue_av(audio, h264_same, h264_other,
+                                        fps_same, fps_other,
+                                        final_path);
+                llog(LOG_INFO, "rec",
+                     "recording AV-MUX mono %s callid=%s target=%s (rec_path uses WAV)",
+                     erc == NSBC_OK ? "queued" : "dropped(queue full)", callid, final_path);
+                if (rec_path_out && path_cap > 0)
+                    snprintf(rec_path_out, path_cap, "%s", strip_base_dir(audio, bd));
             } else if (live_fmt != REC_FMT_WAV_PCM) {
                 const char *target_ext = rec_fmt_ext(live_fmt);
                 char final_path[REC_PATH_MAX];
@@ -924,16 +1126,12 @@ int recording_apply_dp_action(rec_mgr_t *mgr, uint8_t rec_action,
                 char *dot = strrchr(final_path, '.');
                 if (dot) snprintf(dot, sizeof(final_path) - (dot - final_path), ".%s", target_ext);
 
-                if (ffmpeg_convert(audio, final_path, live_fmt) == NSBC_OK) {
-                    llog(LOG_INFO, "rec", "recording CONVERT mono callid=%s → .%s", callid, target_ext);
-                    unlink(audio);
-                    if (rec_path_out && path_cap > 0)
-                        snprintf(rec_path_out, path_cap, "%s", strip_base_dir(final_path, bd));
-                } else {
-                    llog(LOG_WARN, "rec", "recording CONVERT mono failed callid=%s — keeping WAV", callid);
-                    if (rec_path_out && path_cap > 0)
-                        snprintf(rec_path_out, path_cap, "%s", strip_base_dir(audio, bd));
-                }
+                /* 保留源 WAV 不删除：CDR rec_path 指向 WAV，后台转码只额外产出目标格式 */
+                int erc = ff_enqueue_convert(audio, final_path, live_fmt, 0);
+                llog(LOG_INFO, "rec", "recording CONVERT mono %s callid=%s → .%s (rec_path uses WAV)",
+                     erc == NSBC_OK ? "queued" : "dropped(queue full)", callid, target_ext);
+                if (rec_path_out && path_cap > 0)
+                    snprintf(rec_path_out, path_cap, "%s", strip_base_dir(audio, bd));
             } else {
                 if (rec_path_out && path_cap > 0)
                     snprintf(rec_path_out, path_cap, "%s", strip_base_dir(audio, bd));
@@ -972,6 +1170,7 @@ int recording_feed_frame(const char *callid, int leg, const media_frame_t *frm)
 
 static int recording_init(struct nsbc_ctx *ctx)
 {
+    __atomic_store_n(&g_rec_stopping, 0, __ATOMIC_RELEASE);
     llog(LOG_ERR, "rec", "★★★ recording_init ENTER ctx=%p (DEBUG FOR REC FEED HOOK) ★★★", (void *)ctx);
     if (ctx == NULL) return NSBC_INVAL;
 
@@ -1040,6 +1239,9 @@ static int recording_init(struct nsbc_ctx *ctx)
     }
     ctx->rec_mgr = mgr;
 
+    /* 启动 ffmpeg 后处理专属 worker（转码全部异步，不在 ticker/reactor 等待） */
+    (void)ff_queue_start();
+
     /* M1: 启动全局 rec_writer 线程（视频 .h264 异步写盘；音频仍走同步 buffered fwrite） */
     rc = rec_video_writer_start();
     if (rc != NSBC_OK)
@@ -1089,7 +1291,8 @@ static int recording_init(struct nsbc_ctx *ctx)
 
 static void recording_fini(struct nsbc_ctx *ctx)
 {
-    /* Phase 0: 先清理自注册（rec_mgr_destroy 之前，因为 bridge hook 回调还需要 rec_mgr）*/
+    /* 1. 先置拒新标志，再停生产来源（bridge hook 摘除会等在途回调退出）与 apps */
+    __atomic_store_n(&g_rec_stopping, 1, __ATOMIC_RELEASE);
     if (g_rec_bridge_hook && ctx) {
         bridge_mgr_t *br = sig_bridge_instance();
         if (br) {
@@ -1105,18 +1308,29 @@ static void recording_fini(struct nsbc_ctx *ctx)
         llog(LOG_INFO, "rec", "Phase 0: apps unregistered");
     }
 
-    /* 兜底：所有未 stop 的 sess 强制 stop（掉电恢复前 flush 落盘） */
+    /* 2. 停并 join ffmpeg 后处理 worker（在模块 dlclose 前确保线程已退出） */
+    ff_queue_stop();
+
+    /* 3. 摘锁清理 g_reg：先在锁内逐桶摘链，再在锁外 rec_stop + free bucket
+     *    —— 绝不持 g_reg_lock 调用会阻塞 drain 的 rec_stop（防锁重入/长锁） */
     if (ctx) {
         for (size_t b = 0; b < REC_BUCKET_CNT; ++b) {
-            struct rec_bucket *n = g_reg[b];
-            while (n) {
-                struct rec_bucket *next = n->next;
-                rec_stop(n->sess, NULL, 0, NULL);
-                free(n);
-                n = next;
-            }
+            pthread_mutex_lock(&g_reg_lock);
+            struct rec_bucket *list = g_reg[b];
             g_reg[b] = NULL;
+            pthread_mutex_unlock(&g_reg_lock);
+            while (list) {
+                struct rec_bucket *next = list->next;
+                rec_stop(list->sess, NULL, 0, NULL);
+                free(list);
+                list = next;
+            }
         }
+
+        /* 4. 再关掉未入 g_reg 的手工 uuid_record 会话，避免 mgr destroy 后悬空 s->mgr */
+        if (ctx->rec_mgr)
+            rec_stop_all_for_mgr((rec_mgr_t *)ctx->rec_mgr);
+
         /* M1: 所有 sess 已 rec_stop（pending drain 完）→ 现在才能停 writer 线程。
          * 顺序反了会导致 rec_stop 等 pending=0 永远等不到 → 卡死 fini。 */
         rec_video_writer_stop();

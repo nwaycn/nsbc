@@ -59,8 +59,11 @@ static void hello_sleep_ms(hello_state_t *s, long ms)
     ts.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&s->mtx);
-    /* pthread_cond_timedwait 会在被 stop 置位时提前返回 */
-    pthread_cond_timedwait(&s->cv, &s->mtx, &ts);
+    /* pthread_cond_timedwait 会在被 stop 置位时提前返回；循环抵御伪唤醒（cv 已设为 MONOTONIC 时钟域） */
+    while (!s->stop) {
+        if (pthread_cond_timedwait(&s->cv, &s->mtx, &ts) != 0)
+            break;
+    }
     pthread_mutex_unlock(&s->mtx);
 }
 
@@ -121,7 +124,18 @@ static int hello_init(struct nsbc_ctx *ctx)
     }
     s->interval_ms = interval;
     pthread_mutex_init(&s->mtx, NULL);
-    pthread_cond_init(&s->cv, NULL);
+    /* cond 时钟域统一为 CLOCK_MONOTONIC，与 hello_sleep_ms 计算的 abstime 一致，
+     * 避免 MONOTONIC 时间传给默认 REALTIME condvar 导致立即超时忙转。 */
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0) {
+        pthread_condattr_destroy(&ca);
+        pthread_mutex_destroy(&s->mtx);
+        free(s);
+        return NSBC_ERR;
+    }
+    pthread_cond_init(&s->cv, &ca);
+    pthread_condattr_destroy(&ca);
 
     g_hello = s;
 

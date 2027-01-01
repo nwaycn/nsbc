@@ -54,6 +54,7 @@
 #define OR_MAX_TRUNKS    64
 #define OR_DEFAULT_EXPIRES   3600
 #define OR_INITIAL_BACKOFF_MS  5000
+#define OR_AUTH_MAX_BACKOFF_MS (120 * 1000)  /* 带认证仍 401/407 退避上限 2min，防认证风暴 */
 #define OR_MAX_BACKOFF_MS  (30 * 60 * 1000)
 #define OR_CONTACT_PORT    5060
 
@@ -67,6 +68,22 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static outreg_trunk_t g_trunks[OR_MAX_TRUNKS];
 static size_t         g_trunk_cnt = 0;
 static outreg_stat_t  g_stat = {0};
+static int            g_stopping = 0;   /* 原子：卸载/停机标志，回调入口与锁内均检查 */
+static int            g_inflight = 0;   /* 原子：正在执行 outreg 回调的数量 */
+
+static inline void outreg_cb_enter(void) { __atomic_add_fetch(&g_inflight, 1, __ATOMIC_SEQ_CST); }
+static inline void outreg_cb_exit(void)  { __atomic_sub_fetch(&g_inflight, 1, __ATOMIC_SEQ_CST); }
+static inline int  outreg_is_stopping(void) { return __atomic_load_n(&g_stopping, __ATOMIC_SEQ_CST); }
+
+/* 调用方持有 reg_txn 那一份 ref：先断 TU 回调再终止并从时间轮/哈希摘除，最后放引用 */
+static void outreg_terminate_txn(sip_txn_t *tx)
+{
+    if (!tx) return;
+    txn_set_tu(tx, NULL);
+    txn_set_ud(tx, NULL);
+    txn_force_terminate(tx);
+    txn_unref(tx);
+}
 
 /* ---- static forward declarations（GCC 4.8 -Werror 要求先声明后调用） ---- */
 static void disarm_ping_timer(outreg_trunk_t *t);
@@ -74,11 +91,15 @@ static void push_registration_to_web(outreg_trunk_t *t, const trunk_t *tr);
 static void set_health(outreg_trunk_t *t, uint8_t new_state);
 static int  arm_timer(outreg_trunk_t *t, uint32_t expire_ms);
 static int  disarm_timer(outreg_trunk_t *t);
+static void enter_retry_wait(const char *call_id, int status, const char *reason);
+static void on_timer_fire(uint64_t now_ms_arg, void *ud);
+static void on_ping_fire(uint64_t now_ms_arg, void *ud);
 
 /* 由 signaling sig_start 末尾调用（level 4，transport 已就绪）。
  * 绑定后立即触发所有 trunk 的首注 REGISTER（init 时 g_tr=NULL 无法发送）。 */
 void outreg_bind_transport(sip_transport_t *tr, const char *local_host)
 {
+    if (outreg_is_stopping()) return;
     g_tr = tr;
     g_local_host[0] = '\0';
     if (local_host && local_host[0]) {
@@ -103,41 +124,74 @@ void outreg_bind_transport(sip_transport_t *tr, const char *local_host)
  * TU 回调把响应（2xx/3xx/401/407/超时）胶水到 outreg_on_register_response。 */
 static void outreg_tu_cb(sip_txn_t *txn, const sip_msg_t *m, txn_event_t ev, void *ud)
 {
-    (void)txn;
-    outreg_trunk_t *t = (outreg_trunk_t *)ud;
-    if (t == NULL) return;
+    (void)ud;   /* ud 可能是 compact 前的旧槽位地址，绝不再直接解引用 ud->name/call_id */
+    if (!txn) return;
+    /* 1xx provisional 等中间事件绝不能摘 reg_txn 或放归属引用，否则后续最终响应被误判为 stale */
+    if (ev != TXN_EV_TIMEOUT && ev != TXN_EV_TRANSPORT_ERR &&
+        ev != TXN_EV_FINAL && ev != TXN_EV_TERMINATED)
+        return;
+    outreg_cb_enter();
+    if (outreg_is_stopping()) {
+        outreg_cb_exit();
+        return;
+    }
+
+    /* 按精确 txn 指针找当前持有它的 trunk，锁内摘出 reg_txn 自有引用，锁外再放引用 */
+    sip_txn_t *drop_ref = NULL;
+    char cid[64] = "";
+    char tname[64] = "";
+    pthread_mutex_lock(&g_lock);
+    for (size_t i = 0; i < g_trunk_cnt; ++i) {
+        if (g_trunks[i].reg_txn == (void *)txn) {
+            drop_ref = txn;
+            g_trunks[i].reg_txn = NULL;
+            snprintf(cid, sizeof(cid), "%s", g_trunks[i].call_id);
+            snprintf(tname, sizeof(tname), "%s", g_trunks[i].name);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (ev == TXN_EV_TERMINATED || !drop_ref) {
+        if (drop_ref) txn_unref(drop_ref);
+        outreg_cb_exit();
+        return;   /* 过期/已被替换事务的回调不再触碰新 trunk 状态 */
+    }
+    /* 此处已交还本模块 ref；不再读写 txn 本体，只用栈上 cid/tname */
 
     if (ev == TXN_EV_TIMEOUT) {
-        log_warn("outreg", "REGISTER txn timeout trunk=%s", t->name);
-        outreg_on_register_response(t->call_id, 0, NULL);
-        return;
-    }
-
-    if (ev == TXN_EV_TRANSPORT_ERR) {
-        log_warn("outreg", "REGISTER txn transport_err trunk=%s", t->name);
-        outreg_on_register_response(t->call_id, -1, NULL);
-        return;
-    }
-
-    if (ev != TXN_EV_FINAL || m == NULL) return;
-
-    int status = m->status;
-    log_info("outreg", "REGISTER txn final trunk=%s status=%d", t->name, status);
-
-    if (status == 401 || status == 407) {
-        /* 把 WWW-Authenticate / Proxy-Authenticate 原始值传给 outreg_on_register_response
-         * —— 它内部已经用 digest_parse_challenge 解析。 */
-        const char *auth_raw = NULL;
-        sip_hdr_t *h = sip_hdr_get(m, SIP_H_WWW_AUTHENTICATE);
-        if (h == NULL) h = sip_hdr_get(m, SIP_H_PROXY_AUTHENTICATE);
-        if (h && h->value.p && h->value.len > 0) {
-            auth_raw = strndup(h->value.p, h->value.len);
+        log_warn("outreg", "REGISTER txn timeout trunk=%s", tname);
+        outreg_on_register_response(cid, 0, NULL);
+    } else if (ev == TXN_EV_TRANSPORT_ERR) {
+        log_warn("outreg", "REGISTER txn transport_err trunk=%s", tname);
+        outreg_on_register_response(cid, -1, NULL);
+    } else if (ev == TXN_EV_FINAL && m == NULL) {
+        log_warn("outreg", "REGISTER txn final without msg trunk=%s", tname);
+        outreg_on_register_response(cid, -1, NULL);
+    } else if (ev == TXN_EV_FINAL) {
+        int status = m->status;
+        log_debug("outreg", "REGISTER txn final trunk=%s status=%d", tname, status);
+        if (status == 401 || status == 407) {
+            char auth_buf[1024];
+            const char *auth_raw = NULL;
+            sip_hdr_t *h = sip_hdr_get(m, SIP_H_WWW_AUTHENTICATE);
+            if (h == NULL) h = sip_hdr_get(m, SIP_H_PROXY_AUTHENTICATE);
+            if (h && h->value.p && h->value.len > 0) {
+                size_t n = h->value.len < sizeof(auth_buf) - 1 ? h->value.len : sizeof(auth_buf) - 1;
+                memcpy(auth_buf, h->value.p, n);
+                auth_buf[n] = '\0';
+                auth_raw = auth_buf;
+            }
+            outreg_on_register_response(cid, status, auth_raw);
+        } else {
+            outreg_on_register_response(cid, status, NULL);
         }
-        outreg_on_register_response(t->call_id, status, auth_raw);
-        if (auth_raw) free((void *)auth_raw);
-    } else {
-        outreg_on_register_response(t->call_id, status, NULL);
     }
+
+    /* 事务在回调结束后可能转入 Timer K/I 静默回收并发 TXN_EV_TERMINATED，
+     * 提前摘掉 reg_txn 归属标记后，终止回调会因 !t->reg_txn 被安全忽略。 */
+    txn_unref(drop_ref);
+    outreg_cb_exit();
 }
 
 /* ---------- helpers ---------- */
@@ -313,6 +367,9 @@ static void apply_trunk_config(outreg_trunk_t *t, const trunk_t *tr, int is_new)
  *     里"trunk not found, stale response"日志丢弃（安全兜底，文档专家 2.6 预期行为）。 */
 int outreg_reload_from_route_table(const trunk_t *list, size_t count)
 {
+    if (outreg_is_stopping()) return NSBC_ERR;
+    sip_txn_t *term_txn[OR_MAX_TRUNKS];
+    int n_term = 0;
     pthread_mutex_lock(&g_lock);
 
     /* 1. 构造 old_set：used[i] 标记该旧 trunk 是否在新 list 中存在 */
@@ -349,6 +406,11 @@ int outreg_reload_from_route_table(const trunk_t *list, size_t count)
                 }
                 disarm_timer(existing);
                 disarm_ping_timer(existing);  /* P1-9：OR_DISABLED 停止健康探测 */
+                if (existing->reg_txn) {
+                    if (n_term < OR_MAX_TRUNKS)
+                        term_txn[n_term++] = (sip_txn_t *)existing->reg_txn;
+                    existing->reg_txn = NULL;
+                }
                 existing->state = OR_DISABLED;
                 apply_trunk_config(existing, tr, /*is_new=*/0);
                 /* P1-10 UDS push：OR_DISABLED → Web registrations UPSERT（expires=0） */
@@ -370,6 +432,8 @@ int outreg_reload_from_route_table(const trunk_t *list, size_t count)
             /* 全新 trunk → 创建 outreg_trunk_t → apply_trunk_config → 前置校验 → 标记 OR_IDLE/OR_INVALID */
             outreg_trunk_t *t = &g_trunks[g_trunk_cnt++];
             memset(t, 0, sizeof(*t));
+            tw_node_init(&t->timer);
+            tw_node_init(&t->ping_timer);
             snprintf(t->name, sizeof(t->name), "%s", tr->name);
             gen_call_id(t->call_id, sizeof(t->call_id),
                         g_local_host[0] ? g_local_host : "localhost");
@@ -430,6 +494,12 @@ int outreg_reload_from_route_table(const trunk_t *list, size_t count)
                 log_info("outreg", "reload removed trunk=%s → disarm, let REGISTER expire naturally (cfg_expire=%us)",
                          t->name, t->cfg_expire_sec);
                 disarm_timer(t);
+                disarm_ping_timer(t);
+                if (t->reg_txn) {
+                    if (n_term < OR_MAX_TRUNKS)
+                        term_txn[n_term++] = (sip_txn_t *)t->reg_txn;
+                    t->reg_txn = NULL;
+                }
                 t->state = OR_IDLE; /* 等过期 */
                 /* P1-10 UDS push：删除 trunk → Web registrations UPSERT（expires=0 立即过期）
                  * 注意：此时 route_table 已换表，rt_trunk_get 查不到 → tr=NULL 走 fallback */
@@ -439,39 +509,63 @@ int outreg_reload_from_route_table(const trunk_t *list, size_t count)
         }
         if (drop) continue; /* 跳过，不搬到 dst */
         if (dst != src) {
-            /* tw_node 内嵌在 trunk 结构里，且已被时间轮链表引用：
-             * 直接结构体拷贝会留下指向旧槽的悬空节点。这里先摘链，
-             * 拷贝后按原到期时间/回调重挂。 */
+            /* tw_node 内嵌在 trunk 结构里：先 tw_del 摘源槽与目标槽旧定时器（返回 queued==0），
+             * 再结构体拷贝，最后用正确回调与 dt 指针重挂——绝不 tw_node_init 活着的节点，
+             * 也不沿用 save_timer.arg 的旧槽地址。 */
             outreg_trunk_t *st = &g_trunks[src];
             outreg_trunk_t *dt = &g_trunks[dst];
-            tw_node_t save_timer, save_ping;
-            int had_timer = 0, had_ping = 0;
+            uint64_t exp_timer = st->timer.expire_ms;
+            uint64_t exp_ping = st->ping_timer.expire_ms;
+            int had_timer = st->timer.queued;
+            int had_ping = st->ping_timer.queued;
 
-            if (st->timer.queued && g_ctx && g_ctx->tw) {
-                save_timer = st->timer;
-                had_timer = 1;
-                tw_del(g_ctx->tw, &st->timer);
+            disarm_timer(dt);
+            disarm_ping_timer(dt);
+            if (dt->reg_txn) {
+                if (n_term < OR_MAX_TRUNKS)
+                    term_txn[n_term++] = (sip_txn_t *)dt->reg_txn;
+                dt->reg_txn = NULL;
             }
-            if (st->ping_timer.queued && g_ctx && g_ctx->tw) {
-                save_ping = st->ping_timer;
-                had_ping = 1;
-                tw_del(g_ctx->tw, &st->ping_timer);
-            }
+            disarm_timer(st);
+            disarm_ping_timer(st);
 
             *dt = *st;
+            dt->timer.queued = 0;
+            dt->ping_timer.queued = 0;
+            st->reg_txn = NULL;   /* 归属已随结构体搬到 dt */
 
-            if (had_timer) {
-                tw_node_init(&dt->timer);
-                (void)tw_add(g_ctx->tw, &dt->timer, save_timer.expire_ms,
-                             save_timer.cb, save_timer.arg);
-            }
-            if (had_ping) {
-                tw_node_init(&dt->ping_timer);
-                (void)tw_add(g_ctx->tw, &dt->ping_timer, save_ping.expire_ms,
-                             save_ping.cb, save_ping.arg);
+            if (g_ctx && g_ctx->tw) {
+                /* tw_add 拒绝 expire_ms <= now_ms：已到期待触发的节点钳到 50ms 后立即触发而非丢弃 */
+                uint64_t tw_now = nsbc_now_ms();
+                if (exp_timer <= tw_now) exp_timer = tw_now + 50;
+                if (exp_ping <= tw_now) exp_ping = tw_now + 50;
+                if (had_timer) {
+                    int arc = tw_add(g_ctx->tw, &dt->timer, exp_timer,
+                                     on_timer_fire, dt);
+                    if (arc != NSBC_OK)
+                        log_warn("outreg", "compact re-arm timer failed trunk=%s rc=%d", dt->name, arc);
+                }
+                if (had_ping) {
+                    int arc = tw_add(g_ctx->tw, &dt->ping_timer, exp_ping,
+                                     on_ping_fire, dt);
+                    if (arc != NSBC_OK)
+                        log_warn("outreg", "compact re-arm ping failed trunk=%s rc=%d", dt->name, arc);
+                }
             }
         }
         dst++;
+    }
+    /* 清理已腾出的尾部槽（源槽定时器均已摘链、reg_txn 已搬移或摘除） */
+    for (size_t z = dst; z < old_cnt; ++z) {
+        outreg_trunk_t *tail = &g_trunks[z];
+        if (tail->reg_txn) {
+            if (n_term < OR_MAX_TRUNKS)
+                term_txn[n_term++] = (sip_txn_t *)tail->reg_txn;
+            tail->reg_txn = NULL;
+        }
+        memset(tail, 0, sizeof(*tail));
+        tw_node_init(&tail->timer);
+        tw_node_init(&tail->ping_timer);
     }
     g_trunk_cnt = dst;
 
@@ -481,19 +575,30 @@ int outreg_reload_from_route_table(const trunk_t *list, size_t count)
 
     pthread_mutex_unlock(&g_lock);
 
+    /* 锁外统一终止被替换/下线 trunk 的在飞 NICT，避免旧事务继续重传或回调 */
+    for (int k = 0; k < n_term; ++k)
+        outreg_terminate_txn(term_txn[k]);
+
     /* 5. 锁外统一触发首注 OR Expires=0 注销（避免死锁）：
      *    - OR_IDLE → 首注 REGISTER（新 trunk 或 OR_DISABLED→enabled=1 恢复）
      *    - OR_DISABLED + unregistering=1 → Expires=0 REGISTER（enabled=0 注销）
      *    OR_INVALID 不触发任何动作。 */
-    for (size_t i = 0; i < g_trunk_cnt; ++i) {
+    char fire_names[OR_MAX_TRUNKS][64];
+    size_t n_fire = 0;
+    pthread_mutex_lock(&g_lock);
+    for (size_t i = 0; i < g_trunk_cnt && n_fire < OR_MAX_TRUNKS; ++i) {
         outreg_trunk_t *t = &g_trunks[i];
-        if (t->state == OR_IDLE && g_tr != NULL) {
-            log_info("outreg", "reload → send first REGISTER trunk=%s", t->name);
-            outreg_send_register(t->name, 0);
-        } else if (t->state == OR_DISABLED && t->unregistering) {
-            log_info("outreg", "reload → send Expires=0 unregister trunk=%s", t->name);
-            outreg_send_register(t->name, 0); /* send_register guard 允许 OR_DISABLED + unregistering */
+        if (!outreg_is_stopping() &&
+            ((t->state == OR_IDLE && g_tr != NULL) ||
+             (t->state == OR_DISABLED && t->unregistering))) {
+            snprintf(fire_names[n_fire], sizeof(fire_names[n_fire]), "%s", t->name);
+            n_fire++;
         }
+    }
+    pthread_mutex_unlock(&g_lock);
+    for (size_t k = 0; k < n_fire; ++k) {
+        log_info("outreg", "reload → trigger REGISTER trunk=%s", fire_names[k]);
+        outreg_send_register(fire_names[k], 0); /* guard 允许 OR_IDLE 首注与 OR_DISABLED+unregistering 注销 */
     }
 
     log_info("outreg", "reload done: %zu trunks active", g_trunk_cnt);
@@ -506,15 +611,42 @@ int outreg_reload_from_route_table(const trunk_t *list, size_t count)
  *   disarm → 指数退避 → arm retry timer → 打诊断日志 → push Web
  * 内部自己持/释 g_lock；调用方在锁外调用（避免重入死锁）。
  * reason 传入一个简短字符串用于日志（"status=403" "challenge_parse_fail" "no_credentials" 等）。 */
-static void enter_retry_wait(outreg_trunk_t *t, int status, const char *reason)
+/* 调用方持 g_lock：把推送所需字段拷贝到栈快照，出锁后再做 cJSON 组装与 UDS 入队 */
+static void outreg_snap_push_args(outreg_trunk_t *ts, trunk_t *trs, int *have_tr,
+                                  const outreg_trunk_t *t)
 {
-    if (t == NULL) return;
+    memcpy(ts, t, sizeof(*ts));
+    *have_tr = 0;
+    nsbc_ctx_t *cctx = g_ctx;
+    if (cctx) {
+        route_table_t *rt = __atomic_load_n(&cctx->rt, __ATOMIC_ACQUIRE);
+        if (rt) {
+            const trunk_t *tr = rt_trunk_get(rt, t->name);
+            if (tr) {
+                memcpy(trs, tr, sizeof(*trs));
+                *have_tr = 1;
+            }
+        }
+    }
+}
+
+static void enter_retry_wait(const char *call_id, int status, const char *reason)
+{
+    if (call_id == NULL) return;
 
     struct timespec _ts;
     clock_gettime(CLOCK_MONOTONIC, &_ts);
     uint64_t now_ms = (uint64_t)_ts.tv_sec * 1000 + (uint64_t)_ts.tv_nsec / 1000000;
 
     pthread_mutex_lock(&g_lock);
+    outreg_trunk_t *t = NULL;
+    for (size_t i = 0; i < g_trunk_cnt; ++i) {
+        if (strcmp(g_trunks[i].call_id, call_id) == 0) { t = &g_trunks[i]; break; }
+    }
+    if (t == NULL || outreg_is_stopping()) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     disarm_timer(t);
     disarm_ping_timer(t);
     t->state = OR_FAILED;
@@ -538,31 +670,100 @@ static void enter_retry_wait(outreg_trunk_t *t, int status, const char *reason)
     t->retry_backoff_ms = base;
     t->state = OR_RETRY_WAIT;
 
-    /* P1-10 UDS push：FAILED → Web registrations UPSERT（expires=0 立即过期） */
-    {
-        const trunk_t *tr = g_ctx && g_ctx->rt
-            ? rt_trunk_get((route_table_t *)g_ctx->rt, t->name) : NULL;
-        push_registration_to_web(t, tr);
-    }
     arm_timer(t, t->retry_backoff_ms);
 
+    outreg_trunk_t push_snap;
+    trunk_t tr_push;
+    int have_tr = 0;
+    outreg_snap_push_args(&push_snap, &tr_push, &have_tr, t);
     uint64_t since_first = (now_ms >= t->first_fail_ms) ? (now_ms - t->first_fail_ms) : 0;
+    unsigned fail_cnt = t->reg_fail_count;
+    uint32_t retry_ms = t->retry_backoff_ms;
+    pthread_mutex_unlock(&g_lock);
+
+    /* P1-10 UDS push 移出 g_lock：cJSON 分配与推送不再占用全局状态锁 */
+    push_registration_to_web(&push_snap, have_tr ? &tr_push : NULL);
     log_warn("outreg",
              "REGISTER failed trunk=%s status=%d reason=%s fail#=%u since_first=%llums retry_in=%ums",
-             t->name, status, reason ? reason : "?", t->reg_fail_count,
-             (unsigned long long)since_first, t->retry_backoff_ms);
+             push_snap.name, status, reason ? reason : "?", fail_cnt,
+             (unsigned long long)since_first, retry_ms);
+}
+
+/* 带 Authorization 后仍 401/407（非 stale nonce）→ 密码错误/被拒，递增退避防认证风暴 */
+static void enter_auth_backoff(const char *call_id, int status)
+{
+    if (!call_id) return;
+    uint64_t now_ms = nsbc_now_ms();
+    pthread_mutex_lock(&g_lock);
+    outreg_trunk_t *t = NULL;
+    for (size_t i = 0; i < g_trunk_cnt; ++i) {
+        if (strcmp(g_trunks[i].call_id, call_id) == 0) { t = &g_trunks[i]; break; }
+    }
+    if (!t || outreg_is_stopping()) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    disarm_timer(t);
+    disarm_ping_timer(t);
+
+    if (t->auth_fail_streak < 100) t->auth_fail_streak++;
+    if (t->first_fail_ms == 0) t->first_fail_ms = now_ms;
+    t->reg_fail_count++;
+
+    uint32_t base;
+    if (t->cfg_retry_sec == 0) {
+        base = OR_MAX_BACKOFF_MS;   /* 配置不重试：保持最长周期（30min） */
+    } else {
+        base = cfg_retry_initial_ms(t);
+        if (base < OR_INITIAL_BACKOFF_MS) base = OR_INITIAL_BACKOFF_MS;
+        uint32_t shift = t->auth_fail_streak > 1 ? t->auth_fail_streak - 1 : 0;
+        if (shift > 6) shift = 6;
+        uint64_t b = (uint64_t)base << shift;
+        base = b > OR_AUTH_MAX_BACKOFF_MS ? OR_AUTH_MAX_BACKOFF_MS : (uint32_t)b;
+    }
+    t->auth_backoff_ms = base;
+    t->retry_backoff_ms = base;
+    t->state = OR_RETRY_WAIT;
+
+    arm_timer(t, base);
+
+    outreg_trunk_t push_snap;
+    trunk_t tr_push;
+    int have_tr = 0;
+    outreg_snap_push_args(&push_snap, &tr_push, &have_tr, t);
+    unsigned streak = t->auth_fail_streak;
     pthread_mutex_unlock(&g_lock);
+
+    push_registration_to_web(&push_snap, have_tr ? &tr_push : NULL);
+    log_warn("outreg",
+             "REGISTER auth rejected after Authorization trunk=%s status=%d streak=%u retry_in=%ums (backoff)",
+             push_snap.name, status, streak, base);
 }
 
 static void on_timer_fire(uint64_t now_ms_arg, void *ud)
 {
-    outreg_trunk_t *t = (outreg_trunk_t *)ud;
     (void)now_ms_arg;
-    /* timer callback 在 tw 线程；g_lock 不在持锁上下文——trunk.name 只读，
-     * 直接打；不要读 state/count 等可变字段（避免 data race） */
-    log_info("outreg", "timer fire: retrying trunk=%s → outreg_send_register",
-             t && t->name[0] ? t->name : "(null)");
-    outreg_send_register(t->name, 1);
+    outreg_cb_enter();
+    if (outreg_is_stopping()) {
+        outreg_cb_exit();
+        return;
+    }
+    /* 锁内按槽位指针核对并拷出 name，避免 compact 后 ud 指向复用槽造成悬空读 */
+    char name[64] = "";
+    pthread_mutex_lock(&g_lock);
+    for (size_t i = 0; i < g_trunk_cnt; ++i) {
+        if (&g_trunks[i] == (outreg_trunk_t *)ud) {
+            snprintf(name, sizeof(name), "%s", g_trunks[i].name);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (name[0] && !outreg_is_stopping()) {
+        log_debug("outreg", "timer fire: retrying trunk=%s", name);
+        outreg_send_register(name, 1);
+    }
+    outreg_cb_exit();
 }
 
 static int arm_timer(outreg_trunk_t *t, uint32_t expire_ms)
@@ -573,28 +774,29 @@ static int arm_timer(outreg_trunk_t *t, uint32_t expire_ms)
                  t ? t->name : "(null)");
         return NSBC_ERR;
     }
+    if (!t || outreg_is_stopping()) return NSBC_ERR;
+    /* 先在时间轮摘除旧节点（fired 中未弹出的也能真实取消），绝不 tw_node_init 活着的节点 */
+    disarm_timer(t);
     /* tw_add 需要**绝对到期时间**（CLOCK_MONOTONIC ms），不是相对间隔 */
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t abs_expire = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000
                         + (uint64_t)expire_ms;
-    tw_node_init(&t->timer);
     int rc = tw_add(g_ctx->tw, &t->timer, abs_expire, on_timer_fire, t);
     if (rc != NSBC_OK) {
         log_warn("outreg", "arm_timer: tw_add failed rc=%d trunk=%s expire_ms=%u abs=%llu",
                  rc, t ? t->name : "(null)", expire_ms, (unsigned long long)abs_expire);
         return rc;
     }
-    log_info("outreg", "timer armed trunk=%s expire_ms=%u abs=%llu cb=on_timer_fire",
-             t ? t->name : "(null)", expire_ms, (unsigned long long)abs_expire);
+    log_debug("outreg", "timer armed trunk=%s expire_ms=%u abs=%llu cb=on_timer_fire",
+              t ? t->name : "(null)", expire_ms, (unsigned long long)abs_expire);
     return NSBC_OK;
 }
 
 static int disarm_timer(outreg_trunk_t *t)
 {
-    if (g_ctx == NULL || g_ctx->tw == NULL) return NSBC_OK;
-    tw_del(g_ctx->tw, &t->timer);
-    return NSBC_OK;
+    if (!t || g_ctx == NULL || g_ctx->tw == NULL) return 0;
+    return tw_del(g_ctx->tw, &t->timer);
 }
 
 /* ---------- OPTIONS 健康探测 timer（P1-9，独立于注册 timer）----------
@@ -607,20 +809,42 @@ static int disarm_timer(outreg_trunk_t *t)
 static void on_ping_fire(uint64_t now_ms_arg, void *ud)
 {
     (void)now_ms_arg;
-    outreg_trunk_t *t = (outreg_trunk_t *)ud;
-    /* 锁外发，调用完 arm 下一轮 */
-    int rc = outreg_send_options(t->name);
-    if (rc == NSBC_OK) {
-        /* 发成功 → arm 下一轮；发失败（OR_INVALID/cfg_ping_sec=0）不再 arm */
+    outreg_cb_enter();
+    if (outreg_is_stopping()) {
+        outreg_cb_exit();
+        return;
+    }
+    outreg_trunk_t *slot = (outreg_trunk_t *)ud;
+    char name[64] = "";
+    pthread_mutex_lock(&g_lock);
+    for (size_t i = 0; i < g_trunk_cnt; ++i) {
+        if (&g_trunks[i] == slot) {
+            snprintf(name, sizeof(name), "%s", g_trunks[i].name);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    int rc = name[0] ? outreg_send_options(name) : NSBC_ERR;
+    if (rc == NSBC_OK && !outreg_is_stopping()) {
+        /* 锁内按槽位指针重新核对后再续约；先 tw_del 再 tw_add，绝不对活着节点 tw_node_init */
         pthread_mutex_lock(&g_lock);
-        if (g_ctx && g_ctx->tw && t->cfg_ping_sec > 0
-            && (t->state == OR_REGISTERED || t->state == OR_REGISTERING)) {
-            tw_node_init(&t->ping_timer);
-            uint64_t abs = nsbc_now_ms() + (uint64_t)t->cfg_ping_sec * 1000ULL;
-            tw_add(g_ctx->tw, &t->ping_timer, abs, on_ping_fire, t);
+        for (size_t i = 0; i < g_trunk_cnt; ++i) {
+            outreg_trunk_t *t = &g_trunks[i];
+            if (t != slot) continue;
+            if (!outreg_is_stopping() && g_ctx && g_ctx->tw && t->cfg_ping_sec > 0
+                && (t->state == OR_REGISTERED || t->state == OR_REGISTERING)) {
+                disarm_ping_timer(t);
+                uint64_t abs = nsbc_now_ms() + (uint64_t)t->cfg_ping_sec * 1000ULL;
+                int arc = tw_add(g_ctx->tw, &t->ping_timer, abs, on_ping_fire, t);
+                if (arc != NSBC_OK)
+                    log_warn("outreg", "on_ping_fire re-arm failed trunk=%s rc=%d", t->name, arc);
+            }
+            break;
         }
         pthread_mutex_unlock(&g_lock);
     }
+    outreg_cb_exit();
 }
 
 /* arm_ping_timer —— 只在 state=OR_REGISTERED 时 arm
@@ -628,21 +852,22 @@ static void on_ping_fire(uint64_t now_ms_arg, void *ud)
 static void arm_ping_timer(outreg_trunk_t *t)
 {
     if (g_ctx == NULL || g_ctx->tw == NULL) return;
+    if (!t || outreg_is_stopping()) return;
     if (t->cfg_ping_sec == 0) return; /* 探测关闭 */
     if (t->state != OR_REGISTERED) return; /* 只探测已注册 trunk */
-    tw_node_init(&t->ping_timer);
+    disarm_ping_timer(t);
     uint64_t abs = nsbc_now_ms() + (uint64_t)t->cfg_ping_sec * 1000ULL;
     int rc = tw_add(g_ctx->tw, &t->ping_timer, abs, on_ping_fire, t);
     if (rc != NSBC_OK) {
         log_warn("outreg", "arm_ping_timer: tw_add failed rc=%d trunk=%s", rc, t->name);
         return;
     }
-    log_info("outreg", "PING armed trunk=%s cfg_ping=%us", t->name, t->cfg_ping_sec);
+    log_debug("outreg", "PING armed trunk=%s cfg_ping=%us", t->name, t->cfg_ping_sec);
 }
 
 static void disarm_ping_timer(outreg_trunk_t *t)
 {
-    if (g_ctx == NULL || g_ctx->tw == NULL) return;
+    if (!t || g_ctx == NULL || g_ctx->tw == NULL) return;
     tw_del(g_ctx->tw, &t->ping_timer);
 }
 
@@ -727,6 +952,8 @@ int outreg_build_auth_hdr(outreg_trunk_t *t,
 
 int outreg_send_register(const char *trunk_name, int is_retry)
 {
+    if (outreg_is_stopping()) return NSBC_ERR;
+    if (trunk_name == NULL || !trunk_name[0]) return NSBC_INVAL;
     outreg_trunk_t *t = find_trunk(trunk_name);
     if (t == NULL) {
         log_warn("outreg", "send_register: trunk '%s' not found in outreg array (trunk removed?)",
@@ -739,6 +966,15 @@ int outreg_send_register(const char *trunk_name, int is_retry)
     }
 
     pthread_mutex_lock(&g_lock);
+    /* 锁内再次核对 t 仍在当前数组范围内（find_trunk 解锁后可能 reload compact） */
+    int alive = 0;
+    for (size_t i = 0; i < g_trunk_cnt; ++i) {
+        if (&g_trunks[i] == t && strcmp(t->name, trunk_name) == 0) { alive = 1; break; }
+    }
+    if (!alive) {
+        pthread_mutex_unlock(&g_lock);
+        return NSBC_OK;
+    }
     /* OR_DISABLED 也允许（仅用于 unregistering=1 场景 → enabled=0 注销）
      * OR_INVALID / OR_REGISTERING 仍拒绝（REGISTERING 已有事务在路上） */
     if (!t->unregistering && t->state != OR_IDLE && t->state != OR_RETRY_WAIT
@@ -805,12 +1041,25 @@ int outreg_send_register(const char *trunk_name, int is_retry)
     outreg_build_auth_hdr(t, "REGISTER", ruri, OUTREG_HDR_AUTH,
                           t->auth_hdr, sizeof(t->auth_hdr));
     const char *auth_hdr = t->auth_hdr[0] ? t->auth_hdr : NULL;
+    t->sent_with_auth = (auth_hdr != NULL) ? 1 : 0;
+
+    /* 摘出上一次在飞 NICT（锁外终止），并拷出本次构建参数供锁外安全使用 */
+    sip_txn_t *old_txn = (sip_txn_t *)t->reg_txn;
+    t->reg_txn = NULL;
+    char cid_snap[64], tname_snap[64], contact_snap[256], auth_snap[768];
+    snprintf(cid_snap, sizeof(cid_snap), "%s", t->call_id);
+    snprintf(tname_snap, sizeof(tname_snap), "%s", t->name);
+    snprintf(contact_snap, sizeof(contact_snap), "%s", t->contact);
+    snprintf(auth_snap, sizeof(auth_snap), "%s", t->auth_hdr);
+    uint32_t cseq_snap = t->cseq;
 
     log_info("outreg", "REGISTERing trunk=%s cseq=%u callid=%s retry=%d expires=%u auth=%s",
              t->name, t->cseq, t->call_id, is_retry, want_expires,
              auth_hdr ? "yes" : "no");
 
     pthread_mutex_unlock(&g_lock);
+    outreg_terminate_txn(old_txn);
+    auth_hdr = auth_snap[0] ? auth_snap : NULL;
 
     /* From / To AOR：auth_user@对端域（tr->realm 优先，fallback tr->host）
      *
@@ -833,9 +1082,7 @@ int outreg_send_register(const char *trunk_name, int is_retry)
     /* transport + txn_mgr 检查 */
     if (g_tr == NULL || g_ctx->txn_mgr == NULL) {
         log_warn("outreg", "REGISTER skipped: sip_transport or txn_mgr not bound");
-        pthread_mutex_lock(&g_lock);
-        t->state = OR_FAILED;
-        pthread_mutex_unlock(&g_lock);
+        outreg_on_register_response(cid_snap, -1, NULL);
         return NSBC_NOTSUP;
     }
 
@@ -845,9 +1092,9 @@ int outreg_send_register(const char *trunk_name, int is_retry)
     char extra_block[2048];
     size_t eo = 0;
 
-    gen_from_tag(t->call_id, (long)t->cseq, tag, sizeof(tag));
+    gen_from_tag(cid_snap, (long)cseq_snap, tag, sizeof(tag));
     build_from_line(from, tag, from_line, sizeof(from_line));
-    gen_branch(t->call_id, (long)t->cseq, branch, sizeof(branch));
+    gen_branch(cid_snap, (long)cseq_snap, branch, sizeof(branch));
 
     if (auth_hdr && auth_hdr[0]) {
         int w = snprintf(extra_block + eo, sizeof(extra_block) - eo,
@@ -866,9 +1113,9 @@ int outreg_send_register(const char *trunk_name, int is_retry)
     spec.ruri         = ruri;
     spec.from         = from_line;
     spec.to           = to;
-    spec.contact      = t->contact;
-    spec.callid       = t->call_id;
-    spec.cseq         = (long)t->cseq;
+    spec.contact      = contact_snap;
+    spec.callid       = cid_snap;
+    spec.cseq         = (long)cseq_snap;
     spec.via_host     = local_host;
     spec.via_port     = OR_CONTACT_PORT;
     spec.transport    = "UDP";
@@ -878,10 +1125,8 @@ int outreg_send_register(const char *trunk_name, int is_retry)
 
     int rc = sip_build_request(buf, sizeof(buf), &spec);
     if (rc < 0) {
-        log_warn("outreg", "REGISTER build failed trunk=%s rc=%d", t->name, rc);
-        pthread_mutex_lock(&g_lock);
-        t->state = OR_FAILED;
-        pthread_mutex_unlock(&g_lock);
+        log_warn("outreg", "REGISTER build failed trunk=%s rc=%d", tname_snap, rc);
+        outreg_on_register_response(cid_snap, -1, NULL);
         return rc;
     }
     size_t buflen = (size_t)rc;
@@ -890,10 +1135,8 @@ int outreg_send_register(const char *trunk_name, int is_retry)
     nsbc_sa_clear(&dst);
     rc = nsbc_sa_from(&dst, tr->host, dst_port, 0);
     if (rc != NSBC_OK) {
-        log_warn("outreg", "REGISTER dst resolve failed trunk=%s", t->name);
-        pthread_mutex_lock(&g_lock);
-        t->state = OR_FAILED;
-        pthread_mutex_unlock(&g_lock);
+        log_warn("outreg", "REGISTER dst resolve failed trunk=%s", tname_snap);
+        outreg_on_register_response(cid_snap, -1, NULL);
         return rc;
     }
 
@@ -901,21 +1144,42 @@ int outreg_send_register(const char *trunk_name, int is_retry)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now_ms = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 
-    sip_txn_t *txn = txn_client_new((txn_mgr_t *)g_ctx->txn_mgr, TXN_NICT,
-                                    branch, strlen(branch), SIP_M_REGISTER,
-                                    &dst, 0 /* UDP=unreliable */,
-                                    buf, buflen,
-                                    outreg_tu_cb, t, now_ms);
-    if (txn == NULL) {
-        log_warn("outreg", "REGISTER txn create failed trunk=%s", t->name);
-        pthread_mutex_lock(&g_lock);
-        t->state = OR_FAILED;
+    /* 锁内创建 NICT 并立即挂上 reg_txn + 持 1 ref：保证任何响应回调进 g_lock 前 reg_txn 已就绪；
+     * 事务锁/时间轮锁永不反向获取 g_lock（tu/tw 回调均在释放各自锁后才调用），无 ABBA。 */
+    pthread_mutex_lock(&g_lock);
+    if (outreg_is_stopping() || !g_ctx || !g_ctx->txn_mgr) {
         pthread_mutex_unlock(&g_lock);
+        if (!outreg_is_stopping())
+            outreg_on_register_response(cid_snap, -1, NULL);
+        return NSBC_ERR;
+    }
+    outreg_trunk_t *tc = NULL;
+    for (size_t i = 0; i < g_trunk_cnt; ++i) {
+        if (strcmp(g_trunks[i].call_id, cid_snap) == 0) { tc = &g_trunks[i]; break; }
+    }
+    sip_txn_t *txn = NULL;
+    int want_send = (tc && tc->state == OR_REGISTERING) ? 1 : 0;
+    if (want_send) {
+        txn = txn_client_new((txn_mgr_t *)g_ctx->txn_mgr, TXN_NICT,
+                             branch, strlen(branch), SIP_M_REGISTER,
+                             &dst, 0 /* UDP=unreliable */,
+                             buf, buflen,
+                             outreg_tu_cb, tc, now_ms);
+        if (txn) {
+            txn_ref(txn);   /* reg_txn 归属引用 */
+            tc->reg_txn = txn;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (txn == NULL) {
+        log_warn("outreg", "REGISTER txn create failed trunk=%s", tname_snap);
+        if (want_send) outreg_on_register_response(cid_snap, -1, NULL);
         return NSBC_ERR;
     }
 
     /* txn NICT 自带 Timer F(64×T1≈32s) 超时驱动 TXN_EV_TIMEOUT，不需要自己 arm */
-    log_info("outreg", "REGISTER sent trunk=%s txn=%p", t->name, (void*)txn);
+    log_info("outreg", "REGISTER sent trunk=%s txn=%p", tname_snap, (void*)txn);
     return NSBC_OK;
 }
 
@@ -924,31 +1188,33 @@ int outreg_send_register(const char *trunk_name, int is_retry)
 int outreg_on_register_response(const char *call_id, int status,
                                 const char *auth_hdr)
 {
-    pthread_mutex_lock(&g_lock);
-    outreg_trunk_t *t = NULL;
-    for (size_t i = 0; i < g_trunk_cnt; ++i) {
-        if (strcmp(g_trunks[i].call_id, call_id ? call_id : "") == 0) {
-            t = &g_trunks[i]; break;
-        }
-    }
-    pthread_mutex_unlock(&g_lock);
-    if (t == NULL) {
-        /* 专家 2.6：reload 删除 trunk 后旧 REGISTER 响应回来 → 安全丢弃 */
-        log_info("outreg", "stale REGISTER response (trunk removed/replaced): call_id=%s status=%d",
-                 call_id ? call_id : "?", status);
-        return NSBC_OK;
-    }
+    if (outreg_is_stopping()) return NSBC_OK;
+    if (call_id == NULL || !call_id[0]) return NSBC_OK;
 
     if (status == 200) {
         /* 注销 200：清 unregistering → OR_IDLE，不 arm timer
          * 正常注册 200：停 30s 超时定时器 → state=REGISTERED → arm 续注 */
+        outreg_trunk_t push_snap;
+        trunk_t tr_push;
+        int have_tr = 0, need_push = 0;
         pthread_mutex_lock(&g_lock);
+        outreg_trunk_t *t = NULL;
+        for (size_t i = 0; i < g_trunk_cnt; ++i) {
+            if (strcmp(g_trunks[i].call_id, call_id) == 0) { t = &g_trunks[i]; break; }
+        }
+        if (!t || outreg_is_stopping()) {
+            pthread_mutex_unlock(&g_lock);
+            return NSBC_OK;
+        }
         if (t->unregistering) {
             t->unregistering = 0;
             disarm_timer(t);
             /* 200 OK 成功：清零所有失败诊断计数 */
             t->reg_fail_count = 0;
             t->first_fail_ms = 0;
+            t->auth_backoff_ms = 0;
+            t->auth_fail_streak = 0;
+            t->sent_with_auth = 0;
             if (t->state == OR_DISABLED) {
                 /* enabled=0 触发的注销：成功后保持 OR_DISABLED（等待 compact 删除） */
                 log_info("outreg", "unregistered trunk=%s (expires=0 200 OK, OR_DISABLED)", t->name);
@@ -959,9 +1225,12 @@ int outreg_on_register_response(const char *call_id, int status,
         } else {
             disarm_timer(t);
             t->state = OR_REGISTERED;
-            /* 200 OK 成功：清零所有失败诊断计数 */
+            /* 200 OK 成功：清零所有失败诊断与认证退避计数 */
             t->reg_fail_count = 0;
             t->first_fail_ms = 0;
+            t->auth_backoff_ms = 0;
+            t->auth_fail_streak = 0;
+            t->sent_with_auth = 0;
             /* 续注时间：服务端下发 expires 优先，否则 cfg_expire_sec，再兜底 3600 */
             uint32_t renew_src = t->expires ? t->expires
                                 : (t->cfg_expire_sec ? t->cfg_expire_sec : OR_DEFAULT_EXPIRES);
@@ -975,89 +1244,101 @@ int outreg_on_register_response(const char *call_id, int status,
             /* P1-9 OPTIONS 健康探测：state=REGISTERED 才 arm ping_timer
              * （cfg_ping_sec=0 / 已关闭 由 arm_ping_timer 内部 guard） */
             arm_ping_timer(t);
-            /* P1-10 UDS push：REGISTERED → Web registrations UPSERT */
-            {
-                const trunk_t *tr = g_ctx && g_ctx->rt
-                    ? rt_trunk_get((route_table_t *)g_ctx->rt, t->name) : NULL;
-                push_registration_to_web(t, tr);
-            }
+            outreg_snap_push_args(&push_snap, &tr_push, &have_tr, t);
+            need_push = 1;
         }
         pthread_mutex_unlock(&g_lock);
+        if (need_push)
+            push_registration_to_web(&push_snap, have_tr ? &tr_push : NULL);
         return NSBC_OK;
     }
 
     if (status == 401 || status == 407) {
-        /* Digest challenge → 解析 → 缓存 → state=CHALLENGED → 立刻重发带 Authorization */
-        log_info("outreg", "REGISTER challenged trunk=%s status=%d", t->name, status);
+        /* 区分首次无 Authorization 的 challenge（立即握手）与携带认证后仍被拒（递增退避） */
+        int had_auth = 0, ha1_set = 0, found = 0;
+        char tname[64] = "";
+        pthread_mutex_lock(&g_lock);
+        for (size_t i = 0; i < g_trunk_cnt; ++i) {
+            if (strcmp(g_trunks[i].call_id, call_id) == 0) {
+                had_auth = g_trunks[i].sent_with_auth;
+                ha1_set = g_trunks[i].ha1_set;
+                snprintf(tname, sizeof(tname), "%s", g_trunks[i].name);
+                found = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+        if (!found || outreg_is_stopping()) return NSBC_OK;
+
+        log_info("outreg", "REGISTER challenged trunk=%s status=%d had_auth=%d", tname, status, had_auth);
 
         digest_challenge_t ch;
         int rc = auth_hdr ? digest_parse_challenge(auth_hdr, &ch) : NSBC_INVAL;
         if (rc != NSBC_OK) {
             /* challenge 解析失败（畸形/丢失 auth_hdr）——走重试路径 */
-            log_warn("outreg", "trunk=%s challenge parse failed rc=%d → retry",
-                     t->name, rc);
-            enter_retry_wait(t, status, "challenge_parse_fail");
+            log_warn("outreg", "trunk=%s challenge parse failed rc=%d → retry", tname, rc);
+            enter_retry_wait(call_id, status, "challenge_parse_fail");
             return NSBC_OK;
         }
 
-        if (!t->ha1_set) {
+        if (!ha1_set) {
             /* ha1 缺失=配置问题，但也走重试（下次 reload 补密码后会自动恢复） */
             log_warn("outreg",
                      "trunk=%s challenged but no credentials (ha1 not set) → retry "
-                     "(reload trunk with password to recover)",
-                     t->name);
-            enter_retry_wait(t, status, "no_credentials");
+                     "(reload trunk with password to recover)", tname);
+            enter_retry_wait(call_id, status, "no_credentials");
+            return NSBC_OK;
+        }
+
+        if (had_auth && !ch.stale) {
+            /* 已带 Authorization 仍 401/407：密码错误/被拒，立即重发会刷认证风暴 → 递增退避 */
+            enter_auth_backoff(call_id, status);
             return NSBC_OK;
         }
 
         pthread_mutex_lock(&g_lock);
+        outreg_trunk_t *t = NULL;
+        for (size_t i = 0; i < g_trunk_cnt; ++i) {
+            if (strcmp(g_trunks[i].call_id, call_id) == 0) { t = &g_trunks[i]; break; }
+        }
+        if (!t || outreg_is_stopping()) {
+            pthread_mutex_unlock(&g_lock);
+            return NSBC_OK;
+        }
         disarm_timer(t);
 
-        /* 专家 2.1（修订）：两套独立 challenge 缓存，但 REGISTER 场景下
-         * 收到 407 时必须**同时存两套**——
-         *   p_* 套 → INVITE 407 两轮挑战用 Proxy-Authorization 头
-         *   ch_* 套 → REGISTER 重发时用 Authorization 头（send_register 永远用 OUTREG_HDR_AUTH）
-         * 如果对 REGISTER 回 407 只存 p_*，send_register 从 ch_* 读 nonce 为空
-         * → Authorization 头为空 → 重发 REGISTER 还是裸的 → 对端永远 407
-         *
-         * 401 场景不变：只存 ch_*（WWW-Authenticate → Authorization 头），
-         * p_* 保持不变（INVITE 已有的 Proxy-Authenticate 缓存不受干扰）。 */
+        /* 407 同时存 p_*（INVITE Proxy-Authorization）与 ch_*（REGISTER Authorization）；
+         * 401 只更新 ch_*，避免覆盖 INVITE 已缓存的 Proxy-Authenticate。 */
         if (status == 407) {
             snprintf(t->p_realm, sizeof(t->p_realm), "%s", ch.realm);
             snprintf(t->p_nonce, sizeof(t->p_nonce), "%s", ch.nonce);
             snprintf(t->p_opaque, sizeof(t->p_opaque), "%s", ch.opaque);
             snprintf(t->p_qop, sizeof(t->p_qop), "%s", ch.qop);
             if (ch.stale) t->p_nc_counter = 0;
-            /* 关键：REGISTER 重发要用 Authorization 头 → 同时存到 ch_* 套 */
             snprintf(t->ch_realm, sizeof(t->ch_realm), "%s", ch.realm);
             snprintf(t->ch_nonce, sizeof(t->ch_nonce), "%s", ch.nonce);
             snprintf(t->ch_opaque, sizeof(t->ch_opaque), "%s", ch.opaque);
             snprintf(t->ch_qop, sizeof(t->ch_qop), "%s", ch.qop);
             if (ch.stale) t->nc_counter = 0;
-            log_info("outreg", "407 challenge (Proxy+WWW both) cached trunk=%s realm=%s nonce_len=%zu qop=%s",
-                     t->name, t->p_realm, strlen(t->p_nonce), t->p_qop);
         } else {
-            /* 401 Unauthorized（WWW-Authenticate） → 只存 ch_* 套，不碰 p_* */
             snprintf(t->ch_realm, sizeof(t->ch_realm), "%s", ch.realm);
             snprintf(t->ch_nonce, sizeof(t->ch_nonce), "%s", ch.nonce);
             snprintf(t->ch_opaque, sizeof(t->ch_opaque), "%s", ch.opaque);
             snprintf(t->ch_qop, sizeof(t->ch_qop), "%s", ch.qop);
             if (ch.stale) t->nc_counter = 0;
-            log_info("outreg", "401 challenge (WWW) cached trunk=%s realm=%s nonce_len=%zu qop=%s",
-                     t->name, t->ch_realm, strlen(t->ch_nonce), t->ch_qop);
         }
         t->state = OR_CHALLENGED;
+        snprintf(tname, sizeof(tname), "%s", t->name);
         pthread_mutex_unlock(&g_lock);
 
         /* send_register 会检测到 challenge nonce + ha1_set 自动 build Authorization 头 */
-        outreg_send_register(t->name, 0);
+        outreg_send_register(tname, 0);
         return NSBC_OK;
     }
 
     /* 403 / 5xx / 6xx / 超时(status=0) / transport_err(status=-1)
-     * → FAILED → 指数退避 → RETRY_WAIT → arm retry timer
-     * 注意：401/407 challenge 不计入失败计数——那是正常 Digest 流程 */
-    enter_retry_wait(t, status, "server_rejected_or_timeout");
+     * → FAILED → 指数退避 → RETRY_WAIT → arm retry timer */
+    enter_retry_wait(call_id, status, "server_rejected_or_timeout");
     return NSBC_OK;
 }
 
@@ -1074,10 +1355,16 @@ static void outreg_on_register_response_via_b2b(
     const char *call_id, int status, const char *www_auth_hdr, void *ud)
 {
     (void)ud;
-    if (call_id == NULL || call_id[0] == '\0') return;
-    log_info("outreg", "Phase 0: resp_hook callid=%s status=%d www=%s",
-             call_id, status, www_auth_hdr ? www_auth_hdr : "(none)");
-    outreg_on_register_response(call_id, status, www_auth_hdr);
+    outreg_cb_enter();
+    if (outreg_is_stopping()) {
+        outreg_cb_exit();
+        return;
+    }
+    if (call_id != NULL && call_id[0] != '\0') {
+        log_debug("outreg", "Phase 0: resp_hook callid=%s status=%d", call_id, status);
+        outreg_on_register_response(call_id, status, www_auth_hdr);
+    }
+    outreg_cb_exit();
 }
 
 /* ---------- init / fini ---------- */
@@ -1089,16 +1376,25 @@ int outreg_init(nsbc_ctx_t *ctx)
 {
     if (ctx == NULL) return NSBC_INVAL;
 
+    __atomic_store_n(&g_stopping, 0, __ATOMIC_SEQ_CST);
     g_ctx = ctx;
 
     /* 1. route_table 自举：如果 ctx->rt 没被上层创建，outreg 自己 rt_create
      *    （route_table 也被 dialplan/b2b 用；谁先创建谁赢，后续模块共享） */
-    if (ctx->rt == NULL) {
-        int rc = rt_create(&g_self_rt);
-        if (rc != NSBC_OK) {
+    if (__atomic_load_n(&ctx->rt, __ATOMIC_ACQUIRE) == NULL) {
+        route_table_t *nrt = NULL;
+        int rc = rt_create(&nrt);
+        if (rc != NSBC_OK || !nrt) {
             log_warn("outreg", "rt_create failed → no route_table");
         } else {
-            ctx->rt = g_self_rt;
+            route_table_t *exp = NULL;
+            if (__atomic_compare_exchange_n(&ctx->rt, &exp, nrt, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                g_self_rt = nrt;
+            } else {
+                /* 竞争失败：ctx->rt 已被其他模块发布，销毁自建表避免泄漏与重复所有权 */
+                rt_destroy(nrt);
+            }
         }
     }
 
@@ -1108,6 +1404,11 @@ int outreg_init(nsbc_ctx_t *ctx)
     pthread_mutex_lock(&g_lock);
     g_trunk_cnt = 0;
     memset(g_trunks, 0, sizeof(g_trunks));
+    /* 初始上时间轮之前一次性初始化所有内嵌 timer 节点（此后绝不 tw_node_init） */
+    for (size_t i = 0; i < OR_MAX_TRUNKS; ++i) {
+        tw_node_init(&g_trunks[i].timer);
+        tw_node_init(&g_trunks[i].ping_timer);
+    }
 
     /* 3. 加载 trunk：cfg 键 "outbound.register_trunks" 逗号分隔 trunk 名。
      *    对每个 trunk：先 rt_trunk_get(ctx->rt, name)；找不到则从兜底 cfg 键
@@ -1124,9 +1425,10 @@ int outreg_init(nsbc_ctx_t *ctx)
                 while (*tok == ' ' || *tok == '\t') ++tok;
                 if (*tok) {
                     const trunk_t *tr = NULL;
-                    if (ctx->rt) tr = rt_trunk_get((route_table_t *)ctx->rt, tok);
+                    route_table_t *rt = __atomic_load_n(&ctx->rt, __ATOMIC_ACQUIRE);
+                    if (rt) tr = rt_trunk_get(rt, tok);
 
-                    if (tr == NULL && ctx->rt) {
+                    if (tr == NULL && rt) {
                         /* 兜底：从 cfg 读 "outbound.trunk.<name>.*" 自建 trunk_t */
                         trunk_t local;
                         memset(&local, 0, sizeof(local));
@@ -1155,8 +1457,8 @@ int outreg_init(nsbc_ctx_t *ctx)
                         cfg_get_str(ctx->cfg, key, &realm, NULL);
                         if (realm && realm[0])
                             snprintf(local.realm, sizeof(local.realm), "%s", realm);
-                        rt_trunk_add((route_table_t *)ctx->rt, &local);
-                        tr = rt_trunk_get((route_table_t *)ctx->rt, tok);
+                        rt_trunk_add(rt, &local);
+                        tr = rt_trunk_get(rt, tok);
                         if (tr)
                             log_info("outreg", "trunk=%s self-loaded host=%s:%u",
                                      tok, tr->host, tr->port);
@@ -1251,28 +1553,61 @@ void outreg_fini(nsbc_ctx_t *ctx)
 {
     (void)ctx;
 
-    /* Phase 0: 先卸载 hook（阻止新响应再进来），再清理内部状态 */
+    /* 1. 先原子置 stopping，所有 tw/txn/b2b 回调入口见 stopping=1 立即退出，不再触碰数组 */
+    __atomic_store_n(&g_stopping, 1, __ATOMIC_SEQ_CST);
+
+    /* 2. 卸载 b2b 响应 hook，阻止新响应再进来 */
     if (g_resp_hook_fn) {
         b2b_resp_hook_rm(g_resp_hook_fn, NULL);
         log_info("outreg", "Phase 0: b2b_resp_hook_rm done");
         g_resp_hook_fn = NULL;
     }
 
+    /* 3. 遍历全部槽位摘下所有 timer 与 ping_timer（含 fired 未弹出的节点），并摘出在飞 NICT */
+    sip_txn_t *term_txn[OR_MAX_TRUNKS * 2];
+    int n_term = 0;
     pthread_mutex_lock(&g_lock);
-    for (size_t i = 0; i < g_trunk_cnt; ++i) {
-        disarm_timer(&g_trunks[i]);
+    for (size_t i = 0; i < OR_MAX_TRUNKS; ++i) {
+        outreg_trunk_t *t = &g_trunks[i];
+        disarm_timer(t);
+        disarm_ping_timer(t);
+        if (t->reg_txn && n_term < (int)(sizeof(term_txn) / sizeof(term_txn[0]))) {
+            term_txn[n_term++] = (sip_txn_t *)t->reg_txn;
+            t->reg_txn = NULL;
+        }
     }
+    pthread_mutex_unlock(&g_lock);
+
+    /* 锁外终止并摘除 NICT 的时间轮/哈希节点（确保 fini 返回后不会再触发 NICT 定时器回调） */
+    for (int k = 0; k < n_term; ++k)
+        outreg_terminate_txn(term_txn[k]);
+
+    /* 4. 有界等待在飞回调计数归零（fini 属管理线程上下文，最长 2s） */
+    for (int i = 0; i < 400; ++i) {
+        if (__atomic_load_n(&g_inflight, __ATOMIC_SEQ_CST) <= 0) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 5 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    int drained = (__atomic_load_n(&g_inflight, __ATOMIC_SEQ_CST) <= 0);
+    if (!drained)
+        log_warn("outreg", "outreg_fini: inflight callbacks still running after 2s, skip memset for safety");
+
+    /* 5. 无在飞回调时才清零结构体与复位 timer 链；若有残留则仅截断索引，保留内存不撕裂 */
+    pthread_mutex_lock(&g_lock);
     g_trunk_cnt = 0;
-    memset(&g_trunks, 0, sizeof(g_trunks));
-    memset(&g_stat, 0, sizeof(g_stat));
-    g_ctx = NULL;
-    g_tr  = NULL;
+    if (drained) {
+        memset(g_trunks, 0, sizeof(g_trunks));
+        for (size_t i = 0; i < OR_MAX_TRUNKS; ++i) {
+            tw_node_init(&g_trunks[i].timer);
+            tw_node_init(&g_trunks[i].ping_timer);
+        }
+        memset(&g_stat, 0, sizeof(g_stat));
+        g_ctx = NULL;
+        g_tr  = NULL;
+    }
     if (g_self_rt) {
         /* route_table 所有权已提升到 main.c —— 统一在 modmgr_fini_all 之后
-         * destroy ctx->rt + drain stub_mods.c 的 g_rt_old[] 两代残留。
-         * outreg 只负责自举创建（当 ctx->rt 为 NULL 时），从不主动 destroy。
-         * reload 时 stub_mods.c 会把旧表存入 g_rt_old[] 两代保留，下下次
-         * reload 才 destroy；若进程退出时还没触发，main.c fini 统一 drain。 */
+         * destroy ctx->rt + drain stub_mods.c 的 g_rt_old[] 两代残留。 */
         g_self_rt = NULL;
     }
     pthread_mutex_unlock(&g_lock);
@@ -1284,6 +1619,7 @@ void outreg_fini(nsbc_ctx_t *ctx)
  * stop=0 则状态保持（对端应答前不影响续注计时器——通常不应发生，保留做 API 灵活性）。 */
 int outreg_unregister_all(int stop)
 {
+    if (outreg_is_stopping()) return NSBC_OK;
     if (g_ctx == NULL || g_tr == NULL) return NSBC_NOTSUP;
 
     pthread_mutex_lock(&g_lock);
@@ -1294,7 +1630,7 @@ int outreg_unregister_all(int stop)
             ? rt_trunk_get((route_table_t *)g_ctx->rt, t->name) : NULL;
         if (tr == NULL || tr->kind != TRUNK_REGISTER) continue;
 
-        if (stop) disarm_timer(t);
+        if (stop) { disarm_timer(t); disarm_ping_timer(t); }
         /* 不在 OR_REGISTERING 里发——与挂起 REGISTER 对同一个 call_id */
         if (t->state == OR_REGISTERING) {
             log_debug("outreg", "unreg skip trunk=%s (state=REGISTERING)", t->name);

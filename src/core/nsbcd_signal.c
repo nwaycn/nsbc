@@ -4,6 +4,7 @@
 #include "nsbcd_signal.h"
 #include "nsbc_atomic.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
@@ -14,9 +15,8 @@ static nsbc_atomic_t g_reload;
 
 static void sig_handler(int sig)
 {
+    int saved_errno = errno;
     unsigned char b = (unsigned char)sig;
-    int saved;
-    (void)saved;
     if (sig == SIGTERM || sig == SIGINT)
         __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
     else if (sig == SIGHUP)
@@ -25,6 +25,7 @@ static void sig_handler(int sig)
         ssize_t r = write(g_pipe[1], &b, 1);
         (void)r;
     }
+    errno = saved_errno;
 }
 
 static int install(int sig)
@@ -41,8 +42,12 @@ int nsbcd_signal_init(void)
     if (pipe2(g_pipe, O_NONBLOCK | O_CLOEXEC) < 0)
         return NSBC_ERR;
     if (install(SIGTERM) != NSBC_OK || install(SIGINT) != NSBC_OK ||
-        install(SIGHUP) != NSBC_OK)
+        install(SIGHUP) != NSBC_OK) {
+        close(g_pipe[0]);
+        close(g_pipe[1]);
+        g_pipe[0] = g_pipe[1] = -1;
         return NSBC_ERR;
+    }
     struct sigaction ign;
     ign.sa_handler = SIG_IGN;
     sigemptyset(&ign.sa_mask);
@@ -71,6 +76,11 @@ int nsbcd_signal_reload_pending(void)
 void nsbcd_signal_reload_clear(void)
 {
     __atomic_store_n(&g_reload, 0, __ATOMIC_RELEASE);
+}
+
+int nsbcd_signal_take_reload(void)
+{
+    return __atomic_exchange_n(&g_reload, 0, __ATOMIC_ACQ_REL) != 0;
 }
 
 /*

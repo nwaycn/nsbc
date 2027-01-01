@@ -11,8 +11,10 @@
 #include "log.h"
 #include "media_bridge.h"
 #include "sip_profile.h"
+#include "nsbc_common.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -65,24 +67,86 @@ int b2b__repl_apply(void *ud, const repl_rec_t *rec)
 
 /* CONFIRMED payload 扁平布局 b2b_repl_dlg_confirm_t 定义于 b2b_internal.h */
 
+/* END 墓碑布局与 b2bua.c call_destroy 发布的 repl_dialog_end_v1_t 完全一致 */
+typedef struct {
+    uint8_t  action;      /* 1=END */
+    char     callid_a[128];
+    char     callid_b[128];
+    uint8_t  leg0_state;
+    uint8_t  leg1_state;
+    uint8_t  a_final;
+    uint8_t  reserved[4];
+} b2b_repl_dlg_end_t;
+
+static int ha_rec_is_end_tomb(const repl_rec_t *rec)
+{
+    if (rec->type != REPL_DIALOG || rec->len < sizeof(b2b_repl_dlg_end_t))
+        return 0;
+    return rec->payload[0] == 1;
+}
+
+/* 判断 tomb 是否终结了 callid_a/callid_b 对应对话（长度上限按各自数组容量有界比较） */
+static int ha_end_matches_dlg(const repl_rec_t *rec, const char *cid_a,
+                              const char *cid_b)
+{
+    b2b_repl_dlg_end_t end;
+    memset(&end, 0, sizeof(end));
+    memcpy(&end, rec->payload, sizeof(end));
+    if (cid_a && cid_a[0] && end.callid_a[0] &&
+        strncmp(end.callid_a, cid_a, 80) == 0 && end.callid_a[79] == '\0')
+        return 1;
+    if (cid_b && cid_b[0] && end.callid_b[0] &&
+        strncmp(end.callid_b, cid_b, 80) == 0 && end.callid_b[79] == '\0')
+        return 1;
+    return 0;
+}
+
 static int b2b_repl_rebuild_from_buf(b2b_core_t *co)
 {
     if (!co) return NSBC_INVAL;
-    int rebuilt = 0, dup = 0, rebuilt_relay = 0;
+    int rebuilt = 0, dup = 0, rebuilt_relay = 0, skipped_lim = 0;
 
     pthread_mutex_lock(&co->ha_dlg_lock);
     uint64_t buf_head_at_rebuild = co->ha_dlg_head;
+    /* 循环缓冲必须按逻辑写入先后（旧→新）重放，不能按物理 slot 0..255 */
+    uint64_t count = buf_head_at_rebuild < (uint64_t)HA_REPL_DIALOG_BUF_MAX
+                   ? buf_head_at_rebuild : (uint64_t)HA_REPL_DIALOG_BUF_MAX;
+    uint64_t base = buf_head_at_rebuild - count;
 
-    for (int slot = 0; slot < HA_REPL_DIALOG_BUF_MAX; slot++) {
+    /* 预留：CONFIRMED 与 END 最小有效长度 */
+    const uint16_t conf_min_len =
+        (uint16_t)offsetof(b2b_repl_dlg_confirm_t, srtp_roc_send_a);
+    const uint16_t conf_elapsed_off =
+        (uint16_t)offsetof(b2b_repl_dlg_confirm_t, elapsed_ms);
+
+    for (uint64_t k = 0; k < count; k++) {
+        uint64_t slot = (base + k) % (uint64_t)HA_REPL_DIALOG_BUF_MAX;
         const repl_rec_t *rec = &co->ha_dlg_buf[slot];
-        if (rec->type != REPL_DIALOG) continue;
-        if (rec->len < sizeof(b2b_repl_dlg_confirm_t)) continue;
+        if (rec->type != REPL_DIALOG || rec->len < conf_min_len) continue;
 
         const uint8_t *p = (const uint8_t *)rec->payload;
-        if (p[0] != 0) continue;   /* action=1 END 跳过 */
+        if (p[0] != 0) continue;   /* 非 CONFIRMED（END 只作后续墓碑，不在此重建） */
 
-        const b2b_repl_dlg_confirm_t *dlg = (const b2b_repl_dlg_confirm_t *)p;
+        /* 拷贝到本地完整结构（对旧版本不含 roc/elapsed 尾部的载荷保持尾部为 0） */
+        b2b_repl_dlg_confirm_t dl;
+        memset(&dl, 0, sizeof(dl));
+        size_t cpy = rec->len < sizeof(dl) ? (size_t)rec->len : sizeof(dl);
+        memcpy(&dl, p, cpy);
+        const b2b_repl_dlg_confirm_t *dlg = &dl;
         if (dlg->callid_a[0] == '\0') continue;
+
+        /* A#4：若本 CONFIRMED 之后存在匹配 callid 的 END 墓碑，说明对话已终结，
+         * 跳过重建，杜绝 failover 复活幽灵呼叫（END 之后重新发布的 CONFIRMED 不受影响）。 */
+        int ended = 0;
+        for (uint64_t q = k + 1; q < count && !ended; q++) {
+            uint64_t sq = (base + q) % (uint64_t)HA_REPL_DIALOG_BUF_MAX;
+            const repl_rec_t *r2 = &co->ha_dlg_buf[sq];
+            if (!ha_rec_is_end_tomb(r2))
+                continue;
+            if (ha_end_matches_dlg(r2, dlg->callid_a, dlg->callid_b))
+                ended = 1;
+        }
+        if (ended) { dup++; continue; }
 
         /* 去重: b2b__tbl_find 按 callid_a / callid_b 先查 — 防止 FULL push 重发
          * 同一 dialog 被重复挂链（孤儿 link 后续 BYE 找不到 anchor） */
@@ -92,13 +156,20 @@ static int b2b_repl_rebuild_from_buf(b2b_core_t *co)
             existing = b2b__tbl_find(co, dlg->callid_b, strlen(dlg->callid_b), NULL);
         if (existing) { dup++; continue; }
 
+        /* A#5：HA 重建呼叫同样占用全局并发槽（call_destroy 会对称 concurrent_dec） */
+        if (!b2b__concurrent_try_inc(co)) {
+            skipped_lim++;
+            continue;
+        }
         b2b_call_t *c = mem_slab_alloc_direct(co->slab);
         if (c == NULL) {
+            b2b__concurrent_dec(co);
             llog(LOG_WARN, "b2b", "HA rebuild: slab alloc failed callid_a=%s", dlg->callid_a);
             continue;
         }
         memset(c, 0, sizeof(*c));
         pthread_mutex_init(&c->lock, NULL);
+        pthread_mutex_init(&c->tmr_lock, NULL);
         c->refcnt = 1;   /* P0-3：创建引用 */
         c->magic = B2B_CALL_MAGIC;
         c->core = co;    /* 归属核心，销毁/挂断路径必需 */
@@ -135,7 +206,13 @@ static int b2b_repl_rebuild_from_buf(b2b_core_t *co)
         c->hangup_by  = dlg->hangup_by;
         c->hold_legs  = dlg->hold_legs;
         c->a_final    = dlg->a_final;
-        c->start_ms   = dlg->start_ms;
+        /* CLOCK_MONOTONIC 为主机各自启动时钟，不可跨机直拷：
+         * 用发布端记录的已流逝毫秒 elapsed_ms 折算成本机单调时钟起点（兼容无该字段旧帧）。 */
+        uint64_t now_mono = nsbc_now_ms();
+        if (rec->len >= conf_elapsed_off && dlg->elapsed_ms <= now_mono)
+            c->start_ms = now_mono - dlg->elapsed_ms;
+        else
+            c->start_ms = now_mono;
 
         snprintf(c->orig_to,   sizeof(c->orig_to),   "%s", dlg->orig_to);
         snprintf(c->clip,      sizeof(c->clip),      "%s", dlg->clip);
@@ -147,6 +224,10 @@ static int b2b_repl_rebuild_from_buf(b2b_core_t *co)
             c->prof = sip_profile_find(dlg->prof_name);
             if (!c->prof && dlg->aor[0])
                 c->prof = sip_profile_find(dlg->aor);  /* fallback */
+        }
+        if (c->prof) {
+            __sync_add_and_fetch(&c->prof->active_calls, 1u);
+            c->prof_cnt_held = 1;
         }
 
         /* ★ v3: relay 完整重建 — ACTIVE 侧 bridge_lookup_relay 打平的 ports+peer+mode
@@ -267,8 +348,8 @@ static int b2b_repl_rebuild_from_buf(b2b_core_t *co)
     pthread_mutex_unlock(&co->ha_dlg_lock);
 
     llog(LOG_NOTICE, "b2b",
-         "HA rebuild_from_buf: rebuilt=%d dup=%d rebuilt_relay=%d buf_head=%llu",
-         rebuilt, dup, rebuilt_relay, (unsigned long long)buf_head_at_rebuild);
+         "HA rebuild_from_buf: rebuilt=%d dup=%d skipped_lim=%d rebuilt_relay=%d buf_head=%llu",
+         rebuilt, dup, skipped_lim, rebuilt_relay, (unsigned long long)buf_head_at_rebuild);
     return NSBC_OK;
 }
 

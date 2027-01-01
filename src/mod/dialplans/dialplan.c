@@ -4,17 +4,72 @@
 #include "module.h"
 #include "sip_profile.h"
 #include "log.h"
+#include "nsbc_common.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define DP_MAX_NUMBER 32
 
+/* 旧拨号表退休隔离链：无锁 ctx_snapshot 读者可能仍持有旧表指针，
+ * 至少保留 60s 宽限期后才在下一次 publish/fini 时于锁外释放。 */
+#define DP_RETIRE_GRACE_MS 60000ULL
+typedef struct dp_retired_node {
+    dp_table_t *tbl;
+    uint64_t retired_ms;
+    struct dp_retired_node *next;
+} dp_retired_node_t;
+
+static pthread_mutex_t g_dp_retire_lock = PTHREAD_MUTEX_INITIALIZER;
+static dp_retired_node_t *g_dp_retire_head = NULL;
+
+static void dp_retire_old_table(dp_table_t *t)
+{
+    dp_retired_node_t *to_free = NULL;
+    uint64_t now = nsbc_now_ms();
+
+    pthread_mutex_lock(&g_dp_retire_lock);
+    dp_retired_node_t **pp = &g_dp_retire_head;
+    while (*pp) {
+        dp_retired_node_t *n = *pp;
+        if (now >= n->retired_ms &&
+            now - n->retired_ms >= DP_RETIRE_GRACE_MS) {
+            *pp = n->next;
+            n->next = to_free;
+            to_free = n;
+        } else {
+            pp = &n->next;
+        }
+    }
+    if (t) {
+        dp_retired_node_t *rn =
+            (dp_retired_node_t *)malloc(sizeof(*rn));
+        if (rn) {
+            rn->tbl = t;
+            rn->retired_ms = now;
+            rn->next = g_dp_retire_head;
+            g_dp_retire_head = rn;
+        } else {
+            /* OOM 时宁可暂不释放也不立即 free 仍被读者引用的旧表 */
+            llog(LOG_WARN, "dp", "dp retire node OOM: defer old table free");
+        }
+    }
+    pthread_mutex_unlock(&g_dp_retire_lock);
+
+    while (to_free) {
+        dp_retired_node_t *nx = to_free->next;
+        dp_table_free(to_free->tbl);
+        free(to_free);
+        to_free = nx;
+    }
+}
+
 int dp_ctx_init(dp_ctx_t *ctx)
 {
     if (!ctx)
         return NSBC_INVAL;
-    ctx->active = NULL;
+    __atomic_store_n(&ctx->active, NULL, __ATOMIC_RELEASE);
     /* §7: 非阻塞 sleep 模块 init（幂等） */
     dp_sleep_init();
     return NSBC_OK;
@@ -25,7 +80,7 @@ void dp_ctx_fini(dp_ctx_t *ctx)
     if (!ctx)
         return;
     dp_table_t *t = __atomic_exchange_n(&ctx->active, NULL, __ATOMIC_ACQ_REL);
-    dp_table_free(t);
+    dp_retire_old_table(t);
 }
 
 int dp_table_init(dp_table_t *t, size_t cap)
@@ -111,8 +166,13 @@ static dp_layer_t dp_infer_layer_from_target(const char *target)
 static int substitute_groups(const char *in, char *out, size_t outsz,
                              const char groups[PM_MAX_GROUPS][PM_GROUP_SZ])
 {
+    if (!out || outsz == 0)
+        return -1;
+    out[0] = '\0';
+    if (!in)
+        return -1;
     size_t i = 0, o = 0;
-    while (in[i] && o < outsz) {
+    while (in[i]) {
         if (in[i] == '$') {
             if (in[i+1] == '{') {
                 /* ${N} — 花括号形式 */
@@ -130,13 +190,17 @@ static int substitute_groups(const char *in, char *out, size_t outsz,
                     } else if (idx >= 0 && idx < PM_MAX_GROUPS && !groups[idx][0] && groups[0][0]) {
                         /* ★ fallback: groups[N] 空 → 用 groups[0]（完整匹配） */
                         val = groups[0];
-                        llog(LOG_INFO, "dp", "  substitute_groups: ${%d} empty → fallback ${0}='%s'",
+                        llog(LOG_DEBUG, "dp", "  substitute_groups: ${%d} empty → fallback ${0}='%s'",
                              idx, val);
                     }
                     if (val) {
                         size_t vl = strlen(val);
-                        if (o + vl >= outsz) return -1;
+                        if (o + vl >= outsz) {
+                            out[0] = '\0';
+                            return -1;
+                        }
                         memcpy(out + o, val, vl); o += vl;
+                        out[o] = '\0';
                     }
                     i = j + 1;
                     continue;
@@ -156,23 +220,30 @@ static int substitute_groups(const char *in, char *out, size_t outsz,
                 } else if (idx >= 0 && idx < PM_MAX_GROUPS && !groups[idx][0] && groups[0][0]) {
                     /* ★ fallback */
                     val = groups[0];
-                    llog(LOG_INFO, "dp", "  substitute_groups: $%d empty → fallback $0='%s'",
+                    llog(LOG_DEBUG, "dp", "  substitute_groups: $%d empty → fallback $0='%s'",
                          idx, val);
                 }
                 if (val) {
                     size_t vl = strlen(val);
-                    if (o + vl >= outsz) return -1;
+                    if (o + vl >= outsz) {
+                        out[0] = '\0';
+                        return -1;
+                    }
                     memcpy(out + o, val, vl); o += vl;
+                    out[o] = '\0';
                 }
                 i += advance;
                 continue;
             }
         }
         /* 普通字符（包括不匹配的 $，原样输出） */
-        if (o + 1 >= outsz) return -1;  /* 溢出 */
+        if (o + 1 >= outsz) {
+            out[0] = '\0';
+            return -1;  /* 溢出 */
+        }
         out[o++] = in[i++];
+        out[o] = '\0';
     }
-    out[o] = '\0';
     return (int)o;
 }
 
@@ -185,7 +256,7 @@ static int rule_cmp(const void *a, const void *b)
     int r = strcmp(ra->profile_name, rb->profile_name);
     if (r != 0) return r < 0 ? -1 : 1;
     if (ra->prio != rb->prio) return ra->prio < rb->prio ? -1 : 1;
-    return ra->id < rb->id ? -1 : 1;
+    return ra->id < rb->id ? -1 : (ra->id > rb->id ? 1 : 0);
 }
 
 int dp_table_sort(dp_table_t *t)
@@ -202,11 +273,14 @@ int dp_ctx_publish(dp_ctx_t *ctx, dp_table_t *new_table, dp_table_t **old)
         return NSBC_INVAL;
     dp_table_t *prev =
         __atomic_exchange_n(&ctx->active, new_table, __ATOMIC_ACQ_REL);
-    /* PoC：单线程可立即回收；真实实现经 RCU 宽限期（synchronize_rcu）后释放 */
-    if (old)
+    /* old != NULL 时仅交还 prev（调用方自行延迟回收，如 stub_mods 退休链），本函数绝不再 free；
+     * old == NULL 时挂入本文件 60s 退休链，避免无锁 ctx_snapshot 读者 UAF。 */
+    if (old) {
         *old = prev;
-    else
-        dp_table_free(prev);
+        dp_retire_old_table(NULL); /* 顺手清扫本文件退休链中已到期的表 */
+    } else {
+        dp_retire_old_table(prev);
+    }
     return NSBC_OK;
 }
 
@@ -240,18 +314,18 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
     if (!call->profile_name || !call->profile_name[0])
         return NSBC_INVAL;  /* §15：调用方必须填来源 profile */
 
+    memset(res, 0, sizeof(*res));
     const dp_table_t *t = ctx_snapshot(ctx);
     if (!t || t->count == 0)
         return NSBC_ERR;
 
-    /* §19 debug: dump ctx + call */
-    llog(LOG_INFO, "dp", "execute: called='%s' profile='%s' src_ip='%s' perm=%d table_count=%zu",
+    /* §19 debug: dump ctx + call（热路径仅 DEBUG 输出） */
+    llog(LOG_DEBUG, "dp", "execute: called='%s' profile='%s' src_ip='%s' perm=%d table_count=%zu",
          call->called ? call->called : "(null)",
          call->profile_name ? call->profile_name : "(null)",
          call->src_ip ? call->src_ip : "(null)",
          call->perm, t->count);
 
-    memset(res, 0, sizeof(*res));
     int denied = 0;
     /* §15 第一优先级：CIDR reject 跟踪
      * cidr_reject_any=1 表示 profile 匹配的 rule 里至少有一条 CIDR 白名单拒绝了 src_ip。
@@ -268,27 +342,28 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
     for (size_t i = 0; i < t->count; ++i) {
         const dp_rule_t *r = &t->rules[i];
         if (!r->enabled) {
-            llog(LOG_INFO, "dp", "  rule[%zu] id=%u prof='%s' DISABLED", i, r->id, r->profile_name);
+            llog(LOG_DEBUG, "dp", "  rule[%zu] id=%u prof='%s' DISABLED", i, r->id, r->profile_name);
             continue;
         }
 
         /* 【一级】分区定位（profile_name 精确匹配） */
         if (strcmp(r->profile_name, call->profile_name) != 0) {
-            llog(LOG_INFO, "dp", "  rule[%zu] id=%u prof='%s' != call.prof='%s' → skip (in_partition=%d)",
+            llog(LOG_DEBUG, "dp", "  rule[%zu] id=%u prof='%s' != call.prof='%s' → skip (in_partition=%d)",
                  i, r->id, r->profile_name, call->profile_name, in_partition);
             if (in_partition) break;    /* 已扫描完目标分区，提前退出 */
             continue;                   /* 还没到目标分区，跳过 */
         }
         in_partition = 1;
-        llog(LOG_INFO, "dp", "  rule[%zu] id=%u prof='%s' ← in partition", i, r->id, r->profile_name);
+        llog(LOG_DEBUG, "dp", "  rule[%zu] id=%u prof='%s' ← in partition", i, r->id, r->profile_name);
 
         /* 【二级】规则级 IP CIDR 准入（§15 新增）
          * 第一优先级：CIDR reject 是最前置的安全闸门，profile 级路由和号码变换
-         * 之前必须过。cidr_reject_any 置位 → 全 rule reject 时直接 PERM_DENIED。*/
-        if (r->src_ip_cidr[0] && strcmp(r->src_ip_cidr, "0.0.0.0/0") != 0
-            && call->src_ip && call->src_ip[0]) {
-            if (sip_ip_in_cidr_list(r->src_ip_cidr, call->src_ip) != 1) {
-                llog(LOG_INFO, "dp", "  rule[%zu] id=%u CIDR '%s' rejects src_ip → skip",
+         * 之前必须过。cidr_reject_any 置位 → 全 rule reject 时直接 PERM_DENIED。
+         * 规则配置了非全网段 CIDR 而 src_ip 缺失时也 fail-closed 拒绝。*/
+        if (r->src_ip_cidr[0] && strcmp(r->src_ip_cidr, "0.0.0.0/0") != 0) {
+            if (!call->src_ip || !call->src_ip[0] ||
+                sip_ip_in_cidr_list(r->src_ip_cidr, call->src_ip) != 1) {
+                llog(LOG_DEBUG, "dp", "  rule[%zu] id=%u CIDR '%s' rejects src_ip → skip",
                      i, r->id, r->src_ip_cidr);
                 cidr_reject_any = 1;
                 continue;
@@ -299,7 +374,7 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
         char groups[PM_MAX_GROUPS][PM_GROUP_SZ];
         memset(groups, 0, sizeof(groups));
         int pm = pm_match_groups(&r->match, call->called, groups);
-        llog(LOG_INFO, "dp", "  rule[%zu] id=%u type=%d match='%s' vs called='%s' → pm=%d groups[0..2]='%s','%s','%s'",
+        llog(LOG_DEBUG, "dp", "  rule[%zu] id=%u type=%d match='%s' vs called='%s' → pm=%d groups[0..2]='%s','%s','%s'",
              i, r->id, r->match.type, r->match.pattern, call->called, pm,
              groups[0], groups[1], groups[2]);
         if (!pm) continue;
@@ -309,15 +384,18 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
 
         /* Advisor 2026-10-12n: 正则捕获组变量替换
          * 所有字符串字段先过 substitute_groups，再用于号码变换和 layer 推断 */
-        char target_sub[sizeof(res->target)];
-        char clip_sub[sizeof(res->clip)];
-        char addprefix_sub[sizeof(r->add_prefix)];
+        char target_sub[sizeof(res->target)] = {0};
+        char clip_sub[sizeof(res->clip)] = {0};
+        char addprefix_sub[sizeof(r->add_prefix)] = {0};
+        char dst_override_sub[sizeof(res->dst_number)] = {0};
 
-        substitute_groups(r->target, target_sub, sizeof(target_sub), groups);
-        substitute_groups(r->clip, clip_sub, sizeof(clip_sub), groups);
-        substitute_groups(r->add_prefix, addprefix_sub, sizeof(addprefix_sub), groups);
-        char dst_override_sub[sizeof(res->dst_number)];
-        substitute_groups(r->dst_override, dst_override_sub, sizeof(dst_override_sub), groups);
+        if (substitute_groups(r->target, target_sub, sizeof(target_sub), groups) < 0 ||
+            substitute_groups(r->clip, clip_sub, sizeof(clip_sub), groups) < 0 ||
+            substitute_groups(r->add_prefix, addprefix_sub, sizeof(addprefix_sub), groups) < 0 ||
+            substitute_groups(r->dst_override, dst_override_sub, sizeof(dst_override_sub), groups) < 0) {
+            llog(LOG_WARN, "dp", "  rule[%zu] id=%u substitute overflow → reject rule", i, r->id);
+            return NSBC_ERR;
+        }
 
         /* hdr_rw 所有字段也做替换（重要：sip_invite_from_uri / sip_invite_domain 等可能含变量） */
         substitute_groups(r->hdr_rw.sip_invite_from, res->hdr_rw.sip_invite_from, sizeof(res->hdr_rw.sip_invite_from), groups);
@@ -363,7 +441,7 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
             if (rl >= sizeof(route_part)) rl = sizeof(route_part) - 1;
             memcpy(route_part, target_sub, rl); route_part[rl] = '\0';
             snprintf(dn_part, sizeof(dn_part), "%s", sep + 1);
-            llog(LOG_INFO, "dp", "  target COMBINED: route='%s' dn='%s'", route_part, dn_part);
+            llog(LOG_DEBUG, "dp", "  target COMBINED: route='%s' dn='%s'", route_part, dn_part);
         } else {
             /* 旧逻辑：整体当 route（可能是纯号码） */
             snprintf(route_part, sizeof(route_part), "%s", target_sub);
@@ -393,14 +471,14 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
         int strip_add_effective = (r->strip > 0 || addprefix_sub[0]);
         if (strip_add_effective) {
             /* step 0：apply_number 结果已在 res->dst_number，保护不被覆盖 */
-            llog(LOG_INFO, "dp", "  rule[%zu] dst_number from apply_number(strip=%u add_prefix='%s') → '%s'",
+            llog(LOG_DEBUG, "dp", "  rule[%zu] dst_number from apply_number(strip=%u add_prefix='%s') → '%s'",
                  i, r->strip, addprefix_sub, res->dst_number);
         } else if (dst_override_sub[0]) {
             snprintf(res->dst_number, sizeof(res->dst_number), "%s", dst_override_sub);
-            llog(LOG_INFO, "dp", "  rule[%zu] dst_number from dst_override='%s'", i, dst_override_sub);
+            llog(LOG_DEBUG, "dp", "  rule[%zu] dst_number from dst_override='%s'", i, dst_override_sub);
         } else if (dn_part[0]) {
             snprintf(res->dst_number, sizeof(res->dst_number), "%s", dn_part);
-            llog(LOG_INFO, "dp", "  rule[%zu] dst_number from dn_part='%s' (legacy | combo)", i, dn_part);
+            llog(LOG_DEBUG, "dp", "  rule[%zu] dst_number from dn_part='%s' (legacy | combo)", i, dn_part);
         } else {
             int is_route_pfx =
                 (strncmp(route_part, "gateway:", 8) == 0) ||
@@ -417,7 +495,7 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
             int no_apply = (r->strip == 0 && addprefix_sub[0] == '\0');
             if (no_apply && !is_route_pfx && route_part[0]) {
                 snprintf(res->dst_number, sizeof(res->dst_number), "%s", route_part);
-                llog(LOG_INFO, "dp", "  rule[%zu] dst_number override from target='%s'", i, route_part);
+                llog(LOG_DEBUG, "dp", "  rule[%zu] dst_number override from target='%s'", i, route_part);
             }
         }
         res->rule_id = r->id;
@@ -440,10 +518,13 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
         if (clip_sub[0])
             snprintf(res->clip, sizeof(res->clip), "%s", clip_sub);
         /* FreeSWITCH 风格精细化主叫覆盖：origination_caller_id_number/name 也做变量替换 */
-        char oc_num[sizeof(res->orig_caller_id_num)];
-        char oc_name[sizeof(res->orig_caller_id_name)];
-        substitute_groups(r->orig_caller_id_num, oc_num, sizeof(oc_num), groups);
-        substitute_groups(r->orig_caller_id_name, oc_name, sizeof(oc_name), groups);
+        char oc_num[sizeof(res->orig_caller_id_num)] = {0};
+        char oc_name[sizeof(res->orig_caller_id_name)] = {0};
+        if (substitute_groups(r->orig_caller_id_num, oc_num, sizeof(oc_num), groups) < 0 ||
+            substitute_groups(r->orig_caller_id_name, oc_name, sizeof(oc_name), groups) < 0) {
+            llog(LOG_WARN, "dp", "  rule[%zu] id=%u caller-id substitute overflow → reject rule", i, r->id);
+            return NSBC_ERR;
+        }
         if (oc_num[0])
             snprintf(res->orig_caller_id_num, sizeof(res->orig_caller_id_num), "%s", oc_num);
         if (oc_name[0])
@@ -454,7 +535,7 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
         snprintf(res->profile_name, sizeof(res->profile_name),
                  "%s", r->profile_name);
 
-        llog(LOG_INFO, "dp", "  rule[%zu] HIT: id=%u layer=%d target='%s' dst_number='%s' clip='%s' groups[1]='%s'",
+        llog(LOG_DEBUG, "dp", "  rule[%zu] HIT: id=%u layer=%d target='%s' dst_number='%s' clip='%s' groups[1]='%s'",
              i, r->id, res->layer, target_sub, res->dst_number, clip_sub,
              groups[1][0] ? groups[1] : "(none)");
 
@@ -467,7 +548,7 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
          *  此时不能解引用 NULL b2b_call_t*）。号码变换 + 路由结果
          *  已在本函数上部填完（res->target/dst_number/layer），
          *  跳过 app 不影响 pre-check 的判断目的。 */
-        llog(LOG_INFO, "dp", "  app_chain_check: rule_id=%u app_chain_n=%zu call_key=%p",
+        llog(LOG_DEBUG, "dp", "  app_chain_check: rule_id=%u app_chain_n=%zu call_key=%p",
              r->id, r->app_chain_n, (void *)call->call_key);
         if (r->app_chain_n > 0 && call->call_key != NULL) {
             app_ctx_t actx;
@@ -483,13 +564,13 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
             actx.dp_profile = r->profile_name;
             app_rc_t arc = dp_execute_app_chain(dp_sleep_app_reg(), &actx, r, NULL);
             if (arc == APP_RC_PENDING)
-                llog(LOG_INFO, "dp", "  app_chain suspended (timer pending, will resume)");
+                llog(LOG_DEBUG, "dp", "  app_chain suspended (timer pending, will resume)");
             else if (arc == APP_RC_FAILED)
-                llog(LOG_WARN, "dp", "  app_chain FAILED at some app");
+                llog(LOG_DEBUG, "dp", "  app_chain FAILED at some app");
             else if (arc == APP_RC_HANGUP)
-                llog(LOG_WARN, "dp", "  app_chain HANGUP (call terminated)");
+                llog(LOG_DEBUG, "dp", "  app_chain HANGUP (call terminated)");
             else
-                llog(LOG_INFO, "dp", "  app_chain completed OK");
+                llog(LOG_DEBUG, "dp", "  app_chain completed OK");
         }
 
         return NSBC_OK;   /* 命中即返回 */
@@ -504,6 +585,8 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
 
 const dp_rule_t *dp_find_immediate(const dp_ctx_t *ctx, const char *digits)
 {
+    if (!digits)
+        return NULL;
     const dp_table_t *t = ctx_snapshot(ctx);
     if (!t)
         return NULL;

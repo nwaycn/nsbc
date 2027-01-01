@@ -85,7 +85,7 @@ typedef enum {
 typedef struct {
     call_event_t ev;
     call_state_t state;
-    call_session_t *session;
+    call_session_t *session;    /* 会话未终止时为当前会话借用指针；已终止时为 NULL（不返回已退休对象） */
 } call_msg_result_t;
 
 int call_worker_dispatch(call_worker_t *w, const void *wire, size_t len,
@@ -104,6 +104,7 @@ call_media_act_t call_session_media(call_session_t *cs, const uint8_t *buf,
                                     size_t len);
 
 /* ---- 查找与访问 ---- */
+/* 借用指针：仅返回当前在表会话；跨线程解引用期间须持 call_worker_read_lock 保护（RCU 宽限回收） */
 call_session_t *call_mgr_find(call_mgr_t *m, const char *callid, size_t len);
 call_state_t call_session_state(const call_session_t *cs);
 const char *call_session_callid(const call_session_t *cs);

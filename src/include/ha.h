@@ -34,10 +34,16 @@ int64_t ha_repl_publish(repl_type_t type, uint16_t ver,
  * 业务模块重建内存状态。
  *   apply: 重建回调 — 成功 NSBC_OK；失败 NSBC_INVAL/NOMEM 记 warn
  *   ud:    业务模块私有 ctx（registrar 传 reg_core_t* / b2bua 传 b2b_core_t*）
- * 返回值: 0=注册成功；<0=已满（MAX_SUBSCRIBERS=4）
- * 允许重复注册相同 apply（幂等）。业务模块只 include ha.h。 */
+ * 返回值: 0=注册成功；<0=已满（HA_REPL_APPLY_MAX=16）
+ * 相同 apply+ud 幂等去重。业务模块只 include ha.h。 */
 int ha_repl_subscribe_apply(int (*apply)(void *ud, const repl_rec_t *rec),
                             void *ud);
+
+/* 退订 apply（按 ud 匹配，清除所有匹配的订阅槽）：
+ * 返回前保证该 ud 所有在飞/已快照回调均已执行完毕退出，
+ * 返回后任何分发线程都不会再调用该 ud 的回调。
+ * 必须在释放 ud 指向的业务对象（co/r）之前调用。返回 NSBC_OK。 */
+int ha_repl_unsubscribe_apply(void *ud);
 
 /* 多路 apply 分发 proxy（ha_repl_transport ops.apply 调用本函数，内部遍历订阅链）。
  * 业务模块不要直接调此函数。签名匹配 repl_ops_t.apply — ud 参数忽略。 */
@@ -48,17 +54,22 @@ int ha_repl_apply_proxy(void *ud, const repl_rec_t *rec);
  * 通过本订阅链通知业务模块 — b2bua 在此重建对话锚点、registrar 可选重建其他状态。
  *   cb:   回调 — 业务模块定义，role 参数是目标角色
  *   ud:   业务模块私有 ctx（b2bua 传 b2b_core_t*）
- * 返回值: 0=注册成功；<0=已满（MAX_ROLE_SUBSCRIBERS=4）
- * 线程安全：业务 init 时 subscribe；role switch 发生在心跳线程 — init 时序保证 subscribe
- * 先于首次 role switch。proxy 内部简单数组遍历，无锁。 */
+ * 返回值: 0=注册成功；<0=已满（HA_ROLE_MAX=16）
+ * 线程安全：订阅/退订/分发均经互斥锁与在飞计数同步，回调在锁外执行。 */
 typedef void (*ha_role_switch_fn)(void *ud, ha_role_t role);
 int ha_repl_subscribe_role_switch(ha_role_switch_fn cb, void *ud);
+
+/* 退订角色切换回调（按 ud 清除全部匹配槽，等待在飞回调退出后返回）。
+ * 必须在释放 ud 指向的业务对象之前调用。返回 NSBC_OK。 */
+int ha_repl_unsubscribe_role_switch(void *ud);
 
 /* 角色切换 proxy（ha.c 心跳 transition 内部调）。遍历订阅链分发新 role。 */
 void ha_repl_role_switch_proxy(ha_role_t new_role);
 
 /* === HA P1 Hitless Upgrade 冻结控制面 ===
- * freeze_ms>0：ms 后自动解冻；0：永久直到 ha_unfreeze_input()
+ * freeze_ms>0：ms 后自动解冻（上限钳制到 600000ms 兜底）；
+ * 0：使用兜底安全上限 600000ms（10 分钟）后自动解冻，也可提前 ha_unfreeze_input()。
+ * 防止升级编排/子进程异常退出导致新呼被永久冻结。
  * is_frozen()=1 时 INVITE 入站备机丢弃（原有门控）+ 主机拒绝新呼（新增 P1 门控） */
 void ha_freeze_input(int freeze_ms);
 void ha_unfreeze_input(void);
@@ -74,9 +85,13 @@ int ha_hitless_upgrade(int force);
 /* === HA P1 Drain 活跃对话查询订阅（Hitless Upgrade DRAIN 阶段用）===
  * drain 阶段：FREEZE 后拒绝新呼，等 in-dialog BYE 让 active_count 降到 0 再 yield。
  * 业务模块（b2bua）在 init 时注册 — 返回当前活跃对话数（0=空，可以 yield）。
- * 返回值: 0=注册成功；<0=已满（MAX_DRAIN_SUBSCRIBERS=4） */
+ * 返回值: 0=注册成功；<0=已满（HA_DRAIN_MAX=16） */
 typedef int64_t (*ha_drain_count_fn)(void *ud);
 int ha_drain_subscribe(ha_drain_count_fn cb, void *ud);
+
+/* 退订 drain 回调（按 ud 清除全部匹配槽，等待在飞回调退出后返回）。
+ * 必须在释放 ud 指向的业务对象之前调用。返回 NSBC_OK。 */
+int ha_drain_unsubscribe(void *ud);
 
 /* DRAIN proxy — 遍历订阅链取最小活跃数（多个业务模块取 max）。
  * 返回 max 活跃数；无订阅时返回 0（安全退化，立即 yield）。 */

@@ -99,17 +99,18 @@ static int tb_take(tbucket_t *b, uint32_t key, int cps, uint64_t now)
     if (cps <= 0)
         return 1;
     pthread_mutex_lock(&b->lock);
-    if (b->key != key) {
-        b->key = key;
+    /* 哈希冲突共槽共享令牌额度，绝不在换 key 时重置满令牌（防交替哈希碰撞绕过限速） */
+    if (b->last_ms == 0) {
         b->tokens = (double)cps;
         b->last_ms = now;
     } else {
-        double add = (double)(now - b->last_ms) * cps / 1000.0;
+        double add = (now > b->last_ms) ? (double)(now - b->last_ms) * cps / 1000.0 : 0;
         b->tokens += add;
         if (b->tokens > cps)
             b->tokens = cps;
         b->last_ms = now;
     }
+    (void)key;
     int ok = b->tokens >= 1.0;
     if (ok)
         b->tokens -= 1.0;
@@ -193,6 +194,14 @@ static int global_take(reg_core_t *r, uint64_t now)
 /* 在 Contact 头原始值里取 ;expires= / +sip.instance= / reg-id= */
 static long param_num(const char *s, size_t len, const char *name)
 {
+    if (!s || len == 0) return -1;
+    /* 跳过 <sip:...> 内 URI 参数，只在 '>' 之后的 Contact 扩展参数里找 */
+    const char *gt = memchr(s, '>', len);
+    if (gt) {
+        size_t adv = (size_t)(gt - s) + 1;
+        s += adv;
+        len -= adv;
+    }
     size_t nl = strlen(name);
     for (size_t i = 0; i + nl < len; ++i) {
         if (s[i] != ';')
@@ -222,7 +231,15 @@ static long param_num(const char *s, size_t len, const char *name)
 static void param_str(const char *s, size_t len, const char *name,
                       char *out, size_t outsz)
 {
+    if (!out || outsz == 0) return;
     out[0] = '\0';
+    if (!s || len == 0) return;
+    const char *gt = memchr(s, '>', len);
+    if (gt) {
+        size_t adv = (size_t)(gt - s) + 1;
+        s += adv;
+        len -= adv;
+    }
     size_t nl = strlen(name);
     for (size_t i = 0; i + nl < len; ++i) {
         if (s[i] != ';')
@@ -249,9 +266,13 @@ static void param_str(const char *s, size_t len, const char *name,
     }
 }
 
-/* Contact 存储文本：头值原文去首尾空白（含尖括号与参数原样保留） */
+/* Contact 存储主键：统一规范化为 <URI>（不含 display-name 与 ;expires 等 Contact 参数），
+ * 保证存储、单 Contact 删除、注销快照和 200 OK 回显键完全一致。 */
 static void copy_addr(char *dst, size_t cap, const sip_hdr_t *h)
 {
+    if (!dst || cap < 4) return;
+    dst[0] = '\0';
+    if (!h || !h->value.p || h->value.len == 0) return;
     const char *p = h->value.p;
     size_t n = h->value.len;
     while (n && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
@@ -259,10 +280,43 @@ static void copy_addr(char *dst, size_t cap, const sip_hdr_t *h)
     while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' ||
                  p[n - 1] == '\r' || p[n - 1] == '\n'))
         --n;
-    if (n >= cap)
-        n = cap - 1;
-    memcpy(dst, p, n);
-    dst[n] = '\0';
+    if (n == 0) return;
+    const char *uri = p;
+    size_t ulen = n;
+    int wrap = 1;
+    if (p[0] == '<') {
+        const char *gt = memchr(p, '>', n);
+        if (gt && gt > p + 1) {
+            uri = p + 1;
+            ulen = (size_t)(gt - uri);
+        } else {
+            wrap = 0;   /* 异常无闭合尖括号：原样拷贝，不重复加 '<' */
+        }
+    } else {
+        /* 裸 URI：截到 URI 参数/空白之前 */
+        const char *end = p + n;
+        const char *stop = memchr(p, ';', n);
+        if (stop) end = stop;
+        const char *ws = memchr(p, ' ', n);
+        if (ws && ws < end) end = ws;
+        const char *ws2 = memchr(p, '\t', n);
+        if (ws2 && ws2 < end) end = ws2;
+        uri = p;
+        ulen = (size_t)(end - p);
+    }
+    if (ulen > 0) {
+        if (!wrap) {
+            if (ulen >= cap) ulen = cap - 1;
+            memcpy(dst, uri, ulen);
+            dst[ulen] = '\0';
+        } else {
+            if (ulen > cap - 3) ulen = cap - 3;
+            dst[0] = '<';
+            memcpy(dst + 1, uri, ulen);
+            dst[ulen + 1] = '>';
+            dst[ulen + 2] = '\0';
+        }
+    }
 }
 
 /* 从 aor 里提取 user 部分（@ 前面的短号/分机号）—— grep 'user=1006'
@@ -326,8 +380,10 @@ static inline int is_dup_binding(const loc_binding_t *probe,
              _u, probe->aor, b->callid);
         return 1;
     }
-    /* ④ instance 为空时的软判定：同 IP + 同 transport → 大概率断线重连 */
-    if (!b->instance[0] && probe->received_ip[0] && b->received_ip[0] &&
+    /* ④ instance 为空时的软判定：仅 WS/WSS 同 IP + 同 transport → 断线重连 */
+    if (!b->instance[0] &&
+        (b->transport_proto == SIP_TR_WS || b->transport_proto == SIP_TR_WSS) &&
+        probe->received_ip[0] && b->received_ip[0] &&
         strcmp(probe->received_ip, b->received_ip) == 0 &&
         probe->transport_proto == b->transport_proto) {
         char _u[64]; _aor_user(probe->aor, _u, sizeof(_u));
@@ -503,6 +559,39 @@ static int r_reg(char *b, size_t cap, void *ud)
  *       expire_ms == 0 → loc_remove（注销）
  * 只重建 loc_db 内存 —— 绝对不调 reg_push（防双写 DB）
  * 返回 NSBC_OK = 接受（ingest 推进 applied_seq）；非 OK → 计入 warn 但不跳序 */
+static uint64_t boot_epoch_ms(void);
+
+/* HA REPL_REG 线协议边界：线上 expire_ms 统一用 CLOCK_REALTIME epoch 毫秒，
+ * 本机 location_db 内始终存 CLOCK_MONOTONIC 毫秒（nsbc_now_ms），互转各只发生一次。 */
+static void reg_binding_to_wire(const loc_binding_t *src, loc_binding_t *dst)
+{
+    uint64_t mono_now = nsbc_now_ms();
+    uint64_t epoch_now = boot_epoch_ms();
+    *dst = *src;
+    dst->ws_conn = NULL;   /* 源机连接指针跨机无效，绝不上线 */
+    if (src->expire_ms == 0) {
+        dst->expire_ms = 0;
+    } else {
+        uint64_t rem = src->expire_ms > mono_now ? src->expire_ms - mono_now : 0;
+        dst->expire_ms = (epoch_now > 0) ? epoch_now + rem : 0;
+    }
+}
+
+static void reg_binding_from_wire(const loc_binding_t *wire, loc_binding_t *dst)
+{
+    uint64_t mono_now = nsbc_now_ms();
+    uint64_t epoch_now = boot_epoch_ms();
+    *dst = *wire;
+    dst->ws_conn = NULL;   /* 备机不能用主机 ws_conn 指针 */
+    if (wire->expire_ms == 0) {
+        dst->expire_ms = 0;
+    } else if (epoch_now > 0 && wire->expire_ms > epoch_now) {
+        dst->expire_ms = mono_now + (wire->expire_ms - epoch_now);
+    } else {
+        dst->expire_ms = mono_now;   /* 线上时刻已到 → 本机立即到期 */
+    }
+}
+
 static int reg_repl_apply(void *ud, const repl_rec_t *rec)
 {
     reg_core_t *r = ud;
@@ -522,14 +611,24 @@ static int reg_repl_apply(void *ud, const repl_rec_t *rec)
     if (rec->len < sizeof(loc_binding_t))
         return NSBC_PROTO;   /* payload 格式不匹配 */
     const loc_binding_t *b = (const loc_binding_t *)rec->payload;
-    if (b->aor[0] == '\0') return NSBC_PROTO;
+    if (b->aor[0] == '\0' ||
+        !memchr(b->aor, '\0', sizeof(b->aor)) ||
+        !memchr(b->contact, '\0', sizeof(b->contact)))
+        return NSBC_PROTO;
     uint64_t now = nsbc_now_ms();
-    if (b->expire_ms == 0 || b->expire_ms <= now) {
-        /* 注销 — expire_ms=0 表示主动 remove；<=now 表示过期 */
+    if (b->expire_ms == 0) {
+        /* 主动注销：contact 为 "*" 时 loc_remove 清整个 AoR */
         loc_remove(r->cfg.db, b->aor, b->contact[0] ? b->contact : NULL);
     } else {
-        /* 注册/刷新 — 只写内存，不调 reg_push（防双写） */
-        (void)loc_upsert(r->cfg.db, b, now);
+        loc_binding_t local;
+        reg_binding_from_wire(b, &local);
+        now = nsbc_now_ms();
+        if (local.expire_ms <= now) {
+            loc_remove(r->cfg.db, local.aor, local.contact[0] ? local.contact : NULL);
+        } else {
+            /* 注册/刷新 — 只写内存，不调 reg_push（防双写） */
+            (void)loc_upsert(r->cfg.db, &local, now);
+        }
     }
     return NSBC_OK;
 }
@@ -670,6 +769,9 @@ void reg_core_destroy(reg_core_t *r)
 {
     if (!r)
         return;
+    /* 释放 r 前先退订 HA apply 并等待在飞回调退出（未持 r 内部业务锁，无自死锁） */
+    ha_repl_unsubscribe_apply(r);
+    metric_source_unregister("nsbc_reg", r_reg, r);
     digest_free(&r->dig);
     for (int i = 0; i < TB_IP_N; ++i)
         pthread_mutex_destroy(&r->ip[i].lock);
@@ -802,6 +904,7 @@ int reg_on_register(sip_tr_proto_t proto, const nsbc_sa_t *src,
     struct timespec _t0;
     clock_gettime(CLOCK_MONOTONIC, &_t0);
     int _rc = NSBC_OK;  /* 所有 return 改成 goto reg_out，这里存返回值 */
+    char aor[LOC_AOR_MAX] = "";  /* 提前初始化：早期 goto reg_out 也安全可读 */
 
     /* src IP 字符串（fail2ban 日志用） */
     char src_ip[INET6_ADDRSTRLEN] = "-";
@@ -856,8 +959,12 @@ int reg_on_register(sip_tr_proto_t proto, const nsbc_sa_t *src,
         if (uah && uah->value.len > 0)
             snprintf(f_ua, sizeof(f_ua), "%.*s", (int)uah->value.len, uah->value.p);
         sip_hdr_t *frh = sip_hdr_get(m, SIP_H_FROM);
-        if (frh && sip_hdr_parse_addr(frh) == NSBC_OK && frh->u.addr.uri.user.p)
-            snprintf(f_from, sizeof(f_from), "%.*s", (int)frh->u.addr.uri.user.len, frh->u.addr.uri.user.p);
+        if (!frh || sip_hdr_parse_addr(frh) != NSBC_OK || !frh->u.addr.uri.user.p) {
+            /* From 缺失/畸形时不得留空 caller 绕过主叫围栏（fail-closed 400） */
+            respond(r, proto, src, m, 400, NULL, NULL, 0, txn);
+            _rc = NSBC_OK; goto reg_out;
+        }
+        snprintf(f_from, sizeof(f_from), "%.*s", (int)frh->u.addr.uri.user.len, frh->u.addr.uri.user.p);
         sip_hdr_t *toh_pre = sip_hdr_get(m, SIP_H_TO);
         if (toh_pre && sip_hdr_parse_addr(toh_pre) == NSBC_OK && toh_pre->u.addr.uri.user.p)
             snprintf(f_to, sizeof(f_to), "%.*s", (int)toh_pre->u.addr.uri.user.len, toh_pre->u.addr.uri.user.p);
@@ -900,7 +1007,6 @@ int reg_on_register(sip_tr_proto_t proto, const nsbc_sa_t *src,
         respond(r, proto, src, m, 400, NULL, NULL, 0, txn);
         _rc = NSBC_OK; goto reg_out;
     }
-    char aor[LOC_AOR_MAX];
     sip_uri_t *u = &toh->u.addr.uri;
     /* AoR host = To 头 URI 里的 host —— 这才是租户标识（a.com / b.com / nsbc.local）。
      * 多租户场景：1004@a.com 注册，AoR 就是 1004@a.com，HA1 也按 (1004, a.com) 存。
@@ -1155,6 +1261,18 @@ int reg_on_register(sip_tr_proto_t proto, const nsbc_sa_t *src,
         respond(r, proto, src, m, 401, extra, NULL, 0, txn);
         _rc = NSBC_OK; goto reg_out;
     }
+    /* 格式错误/不支持的认证头属客户端语法问题：回 401 重新 challenge，
+     * 不计入 fail2ban 防爆破，避免误配客户端或畸形包封禁 NAT 出口。 */
+    if (ar == DIG_AUTH_BAD_FORMAT || ar == DIG_AUTH_NOTSUP) {
+        char ch[512], extra[600];
+        digest_make_challenge(&dig, 0, ch, sizeof(ch));
+        snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n", ch);
+        llog(LOG_DEBUG, "reg",
+             "REGISTER → 401 (Authorization bad format/notsup rc=%d) aor=%s src_ip=%s",
+             ar, aor, src_ip);
+        respond(r, proto, src, m, 401, extra, NULL, 0, txn);
+        _rc = NSBC_OK; goto reg_out;
+    }
     if (ar != DIG_AUTH_OK) {
         __sync_fetch_and_add(&r->n_rej, 1);
         const char *reason = "auth_failed";
@@ -1182,6 +1300,37 @@ int reg_on_register(sip_tr_proto_t proto, const nsbc_sa_t *src,
         b2b_guard_notify(src_ip, B2B_GUARD_AUTH_FAIL);
         respond(r, proto, src, m, 403, NULL, NULL, 0, txn);
         _rc = NSBC_OK; goto reg_out;
+    }
+    /* P0 跨 AoR 注册劫持防护：digest_verify 用的是 Authorization.username 的 HA1，
+     * 必须校验它与 To AoR 的 user 严格一致（SIP user 大小写敏感）。
+     * force_register_ok 走上方 goto reg_auth_ok 跳过本检查，保持免密调试行为。 */
+    {
+        char auth_user[128] = "";
+        const char *up = NULL;
+        size_t ulen = 0;
+        /* auth_param_get 返回 1 表示找到（值已在 sip_auth 解析时去引号，与 digest_verify 同源）；
+         * 同时直接取原 slice 长度比对，避免超长 username 截断到 127 字节后假相等。 */
+        int found_auth = auth_param_get(&auth->u.auth, "username", auth_user, sizeof(auth_user));
+        for (int i = 0; i < auth->u.auth.nparams; ++i) {
+            const sip_param_t *p = &auth->u.auth.params[i];
+            if (p->name.p && p->name.len == 8 &&
+                strncasecmp(p->name.p, "username", 8) == 0) {
+                up = p->val.p;
+                ulen = p->val.len;
+                break;
+            }
+        }
+        if (!found_auth || !up || !u->user.p || u->user.len == 0 ||
+            u->user.len >= sizeof(auth_user) ||
+            ulen != u->user.len ||
+            memcmp(up, u->user.p, ulen) != 0) {
+            llog(LOG_WARN, "reg",
+                 "REGISTER → 403 aor/user mismatch: auth_user=%s aor=%s src_ip=%s",
+                 auth_user, aor, src_ip);
+            b2b_guard_notify(src_ip, B2B_GUARD_AUTH_FAIL);
+            respond(r, proto, src, m, 403, NULL, NULL, 0, txn);
+            _rc = NSBC_OK; goto reg_out;
+        }
     }
 reg_auth_ok:
     llog(LOG_DEBUG, "reg",
@@ -1270,32 +1419,40 @@ reg_auth_ok:
         }
     }
 
-    /* Contact: * 整 AoR 注销 */
+    /* Contact 遍历：ch0 保持指向 m->hdrs[] 内原始元素（sip_hdr_next 依赖数组下标偏移），
+     * 绝不替换为栈副本；不截断 value.len 以保留 ;expires=/+sip.instance/reg-id 参数。 */
     sip_hdr_t *ch0 = sip_hdr_get(m, SIP_H_CONTACT);
-    sip_hdr_t contact_tmp; /* 提前声明，避免 GCC 12 dangling-pointer */
-    llog(LOG_DEBUG, "reg", "loc_add: Contact hdr ptr=%p star=%d val_len=%zd",
-         (void*)ch0, ch0 ? (int)ch0->u.addr.star : 0,
-         ch0 ? ch0->value.len : 0);
-    if (ch0) {
-        /* 手动 parse Contact — 兼容"带尖括号"和"裸 sip: URI"两种形式
-         * RFC 3261 §20.10：Contact 值可以是 "sip:user@host" 或 "<sip:user@host>;param" */
-        const char *cv = ch0->value.p;
-        size_t cv_len = ch0->value.len;
-        size_t actual_len = cv_len;
-        /* 只有存在 '>' 尖括号时才截断；否则保持全 len（裸 sip: URI 形式） */
-        const char *gt = memchr(cv, '>', cv_len);
-        if (gt) actual_len = (size_t)(gt - cv) + 1; /* 包含 '>' */
-        contact_tmp = *ch0;
-        contact_tmp.value.len = actual_len;
-        sip_hdr_parse_addr(&contact_tmp);
-        ch0 = &contact_tmp; /* 用处理后的副本 */
+    if (ch0 && sip_hdr_parse_addr(ch0) == NSBC_OK) {
+        llog(LOG_DEBUG, "reg", "loc_add: Contact hdr ptr=%p star=%d val_len=%zd",
+             (void*)ch0, (int)ch0->u.addr.star, ch0->value.len);
     }
     if (ch0 && sip_hdr_parse_addr(ch0) == NSBC_OK && ch0->u.addr.star) {
         char _u[64]; _aor_user(aor, _u, sizeof(_u));
         llog(LOG_DEBUG, "reg",
-             "REGISTER-LOGOUT user=%s aor=%s (Contact:* Expires:0 → loc_remove all)",
+             "REGISTER-LOGOUT user=%s aor=%s (Contact:* → loc_remove all)",
              _u, aor);
+        /* 同步删除 Rust DB 与 STANDBY：先取当前绑定逐条 reg_push(0)，再发 AoR 全量 REMOVE 帧 */
+        loc_binding_t pre[64];
+        int np = loc_query(r->cfg.db, aor, pre, 64, now);
         loc_remove(r->cfg.db, aor, "*");
+        for (int i = 0; i < np; ++i) {
+            loc_binding_t snap = pre[i];
+            snap.expire_ms = 0;
+            reg_push(&snap, 0);
+        }
+        {
+            loc_binding_t star;
+            memset(&star, 0, sizeof(star));
+            snprintf(star.aor, sizeof(star.aor), "%s", aor);
+            snprintf(star.contact, sizeof(star.contact), "%s", "*");
+            loc_binding_t wire;
+            reg_binding_to_wire(&star, &wire);
+            int64_t hrc = ha_repl_publish(REPL_REG, 1, &wire, sizeof(wire));
+            if (hrc < 0 && hrc != NSBC_NOSPC)
+                llog(LOG_WARN, "reg",
+                     "repl_publish REG-* REMOVE failed rc=%lld aor=%s",
+                     (long long)hrc, aor);
+        }
         /* 注销响应也带 Service-Route + Path（RFC 3608/3327 覆盖所有 REGISTER 200 OK） */
         if (hdr_prefix[0]) {
             char full_extra[1024];
@@ -1321,6 +1478,8 @@ reg_auth_ok:
         if (h->type != SIP_H_CONTACT)
             continue;
         int prc = sip_hdr_parse_addr(h);
+        if (prc == NSBC_OK && h->u.addr.star)
+            continue;   /* Contact:* 已在上方单独处理，混发时忽略 */
         llog(LOG_DEBUG, "reg", "loc_add: parse_addr rc=%d star=%d val_len=%zd val=%.100s", prc,
              prc == NSBC_OK ? (int)h->u.addr.star : -1,
              h->value.len, h->value.p ? h->value.p : "(null)");
@@ -1362,20 +1521,22 @@ reg_auth_ok:
         if (exp == 0) {
             char ctext[LOC_CONTACT_MAX];
             copy_addr(ctext, sizeof(ctext), h);
-            loc_binding_t dummy; memset(&dummy, 0, sizeof(dummy));
-            snprintf(dummy.aor, sizeof(dummy.aor), "%s", aor);
-            snprintf(dummy.contact, sizeof(dummy.contact), "%s", ctext);
-            loc_remove(r->cfg.db, aor, ctext);
-            reg_push(&dummy, 0);   /* write-through: 注销快照（NAT 字段留空） */
+            int removed = ctext[0] ? loc_remove(r->cfg.db, aor, ctext) : 0;
+            if (removed > 0) {
+                loc_binding_t dummy; memset(&dummy, 0, sizeof(dummy));
+                snprintf(dummy.aor, sizeof(dummy.aor), "%s", aor);
+                snprintf(dummy.contact, sizeof(dummy.contact), "%s", ctext);
+                reg_push(&dummy, 0);   /* write-through: 注销快照（NAT 字段留空） */
 
-            /* === HA P1: ACTIVE → REPL_REG action=REMOVE ===
-             * loc_binding_t.expire_ms 为 0 时 STANDBY apply 侧应视为注销 */
-            {
-                int64_t rc = ha_repl_publish(REPL_REG, 1, &dummy, sizeof(dummy));
-                if (rc < 0 && rc != NSBC_NOSPC)
+                /* === HA P1: ACTIVE → REPL_REG action=REMOVE ===
+                 * loc_binding_t.expire_ms 为 0 时 STANDBY apply 侧应视为注销 */
+                loc_binding_t wire;
+                reg_binding_to_wire(&dummy, &wire);
+                int64_t hrc = ha_repl_publish(REPL_REG, 1, &wire, sizeof(wire));
+                if (hrc < 0 && hrc != NSBC_NOSPC)
                     llog(LOG_WARN, "reg",
                          "repl_publish REG-REMOVE failed rc=%lld aor=%s",
-                         (long long)rc, dummy.aor);
+                         (long long)hrc, dummy.aor);
             }
             /* ★ RFC 3261 §10.3.5/§10.2.4：200 OK 必须回显被移除的 Contact
              *   （带 expires=0）。2026-11-14 之前这里直接 continue，导致
@@ -1513,7 +1674,7 @@ reg_auth_ok:
                 static __thread char last_aor[128];
                 static __thread char last_pub[256];
                 static __thread uint64_t last_log_ms;
-                uint64_t now_ms = now * 1000ULL;
+                uint64_t now_ms = now;   /* now 已是 nsbc_now_ms() 毫秒 */
                 /* 先比较再更新缓存（snprintf 保证 '\0' 终止，避免先覆写导致 same 恒为 1） */
                 int same = (strcmp(last_aor, b.aor) == 0 && strcmp(last_pub, b.public_contact) == 0);
                 if (!same || now_ms - last_log_ms > 30000) {
@@ -1653,7 +1814,9 @@ reg_auth_ok:
          * loc_binding_t 是扁平无指针结构（所有固定数组），可直接 memcpy 为载荷。
          * payload_ver=1 —— 载荷结构版本，后续演进 bump 版本号 */
         {
-            int64_t rc = ha_repl_publish(REPL_REG, 1, &b, sizeof(b));
+            loc_binding_t wire;
+            reg_binding_to_wire(&b, &wire);
+            int64_t rc = ha_repl_publish(REPL_REG, 1, &wire, sizeof(wire));
             if (rc < 0 && rc != NSBC_NOSPC)
                 llog(LOG_WARN, "reg",
                      "repl_publish REG failed rc=%lld aor=%s contact=%s",
@@ -1741,7 +1904,7 @@ reg_auth_ok:
     {
         const char *_role_s =
             ha_role() == HA_ROLE_ACTIVE ? "ACTIVE" : "STANDBY";
-        llog(LOG_INFO, "reg",
+        llog(LOG_DEBUG, "reg",
              "REGISTER-200 user=%s aor=%s contacts_in_aor=%d expires_top=%ld "
              "role=%s nc_this_register=%d",
              _reg_user, aor, n, max_e, _role_s, nc);

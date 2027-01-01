@@ -23,9 +23,62 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <stddef.h>
 
 #define CDR_SPOOL_MAGIC   0x43445250u  /* "CDRP" */
-#define CDR_SPOOL_VER     1
+#define CDR_SPOOL_VER     2u           /* v2: call_id[CDR_CALLID_MAX(128)] */
+#define CDR_SPOOL_VER_V1  1u           /* 历史 v1: call_id[40]，读取时兼容转换 */
+#define CDR_SPOOL_MAX_ENTRIES 65536u
+
+/* 历史 v1 spool 二进制记录布局（除 call_id[40] 外字段顺序与当前 cdr_event_t 完全一致） */
+typedef struct {
+    char        call_id[40];
+    char        tenant[CDR_TENANT_MAX];
+    char        from[CDR_NUM_MAX];
+    char        to[CDR_NUM_MAX];
+    char        trunk[CDR_TRUNK_MAX];
+    char        trunk_in[CDR_TRUNK_MAX];
+    char        trunk_out[CDR_TRUNK_MAX];
+    int64_t     rule_id;
+    char        rec_path[CDR_REC_MAX];
+    cdr_dir_t   dir;
+    cdr_phase_t phase;
+    cdr_disp_t  disposition;
+    uint64_t    start_ms;
+    uint64_t    answer_ms;
+    uint64_t    end_ms;
+    uint32_t    billsec;
+    uint32_t    duration_s;
+    int         cause;
+    int         emergency;
+    char        from_ip[CDR_IP_MAX];
+    char        a_peer_ip[CDR_IP_MAX];
+    char        b_peer_ip[CDR_IP_MAX];
+    char        codec_a[CDR_CODEC_MAX];
+    char        codec_b[CDR_CODEC_MAX];
+    uint8_t     rtp_loss_pct;
+    uint16_t    rtp_jitter_ms;
+    int32_t     mos_x1000;
+    uint32_t    early_bytes;
+    uint32_t    early_duration_s;
+    uint8_t     is_malicious;
+    char        threat_reason[32];
+    char        account_key[64];
+    char        matched_prefix[24];
+    int64_t     rate_plan_id;
+    int8_t      bill_inbound;
+    int         billing_unit;
+    int64_t     unit_price_uc;
+    int         cycles;
+    int64_t     charge_uc;
+} cdr_event_v1_t;
+
+/* 编译期校验 v1/v2 尾部布局一致（40 与 128 均为 8 的整数倍，尾部相对偏移相同） */
+typedef char spool_v1_tail_off_check[
+    (offsetof(cdr_event_v1_t, tenant) == 40 &&
+     offsetof(cdr_event_t, tenant) == CDR_CALLID_MAX &&
+     offsetof(cdr_event_t, charge_uc) - offsetof(cdr_event_t, tenant) ==
+     offsetof(cdr_event_v1_t, charge_uc) - offsetof(cdr_event_v1_t, tenant)) ? 1 : -1];
 
 /* call_id → 在通片段槽的哈希桶数（2 的幂，需 > CDR_OPEN_CAP）*/
 #define CDR_OPEN_BUCKETS  (1 << 15)
@@ -33,6 +86,7 @@
 /* 前向声明（下面两个 helper 仍为 static，内部用） */
 static void ring_push_locked(cdr_sink_t *s, const cdr_event_t *ev);
 static void cdr_sink_drain_inline(cdr_sink_t *s, unsigned max_batches);
+static int cdr_sink_has_unflushed_locked(const cdr_sink_t *s);
 
 typedef struct {
     int     used;
@@ -198,6 +252,66 @@ static void open_release_locked(cdr_sink_t *s, cdr_open_t *o)
 
 /* ---------- spool binary file ---------- */
 
+static void spool_v1_to_ev(const cdr_event_v1_t *v1, cdr_event_t *ev)
+{
+    memset(ev, 0, sizeof(*ev));
+    memcpy(ev->call_id, v1->call_id, 40);
+    ev->call_id[40] = '\0';
+    memcpy(&ev->tenant, &v1->tenant,
+           sizeof(cdr_event_t) - offsetof(cdr_event_t, tenant));
+}
+
+/* 校验 12B 文件头与文件长度（需足够容纳 cnt 条对应版本的记录），成功后文件指针定位到偏移 12 */
+static int spool_check_header(FILE *f, uint32_t *ver_out, uint32_t *cnt_out)
+{
+    uint32_t magic = 0, ver = 0, cnt = 0;
+    if (fread(&magic, 4, 1, f) != 1 || magic != CDR_SPOOL_MAGIC ||
+        fread(&ver, 4, 1, f) != 1 ||
+        (ver != CDR_SPOOL_VER && ver != CDR_SPOOL_VER_V1) ||
+        fread(&cnt, 4, 1, f) != 1 || cnt == 0 || cnt > CDR_SPOOL_MAX_ENTRIES)
+        return NSBC_ERR;
+
+    size_t rec_sz = (ver == CDR_SPOOL_VER_V1) ? sizeof(cdr_event_v1_t)
+                                             : sizeof(cdr_event_t);
+    if (fseek(f, 0, SEEK_END) != 0) return NSBC_ERR;
+    long fsize = ftell(f);
+    if (fsize < 0 || (unsigned long long)fsize < 12ULL + (unsigned long long)cnt * rec_sz)
+        return NSBC_ERR;   /* 文件截断 */
+    if (fseek(f, 12, SEEK_SET) != 0) return NSBC_ERR;
+
+    *ver_out = ver;
+    *cnt_out = cnt;
+    return NSBC_OK;
+}
+
+/* 从文件偏移 12 起读取 cnt 条记录（兼容 v1 转换到 v2 结构），全部读到才返回 NSBC_OK */
+static int spool_read_records(FILE *f, uint32_t ver, uint32_t cnt, cdr_event_t *dst)
+{
+    if (ver == CDR_SPOOL_VER)
+        return fread(dst, sizeof(cdr_event_t), cnt, f) == cnt ? NSBC_OK : NSBC_ERR;
+
+    cdr_event_v1_t *v1 = (cdr_event_v1_t *)malloc(sizeof(cdr_event_v1_t) * cnt);
+    if (!v1) return NSBC_NOMEM;
+    size_t got = fread(v1, sizeof(cdr_event_v1_t), cnt, f);
+    if (got == cnt) {
+        for (uint32_t i = 0; i < cnt; ++i)
+            spool_v1_to_ev(&v1[i], &dst[i]);
+    }
+    free(v1);
+    return got == cnt ? NSBC_OK : NSBC_ERR;
+}
+
+/* 损坏/截断的 spool 不直接 unlink 丢证据：隔离为 .bad 并告警，避免反复重放卡死 */
+static void spool_quarantine_bad(const char *path, const char *why)
+{
+    char bad[576];
+    snprintf(bad, sizeof(bad), "%s.bad", path);
+    if (rename(path, bad) == 0)
+        log_err("cdr", "spool quarantined to .bad (%s): %s", why, path);
+    else
+        log_err("cdr", "spool corrupt (%s) and quarantine failed: %s", why, path);
+}
+
 /* C-07 修复：spool 不再覆盖旧批次。
  * 新逻辑：如果已有 spool 文件，先读出来 → 合并当前 batch → 原子写回。
  * 这样连续 DB 故障的多批次不会互相覆盖丢失。 */
@@ -209,31 +323,33 @@ static int spool_write(cdr_sink_t *s, const cdr_event_t *batch, int n)
     char tmp[576];
     snprintf(tmp, sizeof(tmp), "%s.tmp", s->spool_path);
 
-    /* 先读现有 spool 内容（如果有） */
+    /* 先读现有 spool 内容（兼容旧 v1 文件；损坏文件隔离 .bad 而非静默覆盖） */
     uint32_t old_cnt = 0;
     cdr_event_t *old_batch = NULL;
+    int old_corrupt = 0;
 
     FILE *existing = fopen(s->spool_path, "rb");
     if (existing) {
-        uint32_t magic = 0, ver = 0, cnt = 0;
-        if (fread(&magic, 4, 1, existing) == 1 && magic == CDR_SPOOL_MAGIC &&
-            fread(&ver, 4, 1, existing) == 1 && ver == CDR_SPOOL_VER &&
-            fread(&cnt, 4, 1, existing) == 1 && cnt > 0 && cnt <= 65536) {
+        uint32_t ver = 0, cnt = 0;
+        if (spool_check_header(existing, &ver, &cnt) == NSBC_OK) {
             old_batch = (cdr_event_t *)malloc(sizeof(cdr_event_t) * cnt);
-            if (old_batch && fread(old_batch, sizeof(cdr_event_t), cnt, existing) == cnt)
+            if (old_batch && spool_read_records(existing, ver, cnt, old_batch) == NSBC_OK)
                 old_cnt = cnt;
             else {
-                /* 读取失败或格式损坏 → 丢弃旧内容（避免无限增长） */
                 free(old_batch); old_batch = NULL;
+                old_corrupt = 1;
             }
+        } else {
+            old_corrupt = 1;
         }
         fclose(existing);
+        if (old_corrupt)
+            spool_quarantine_bad(s->spool_path, "merge source unreadable");
     }
 
     /* 合并：旧 + 新 */
     /* C-07 修复：合并后加上限，避免 DB 长期故障时 spool 文件无界增长。
      * CDR_SPOOL_MAX_ENTRIES 作为硬上限，超出时丢弃最旧条目。 */
-#define CDR_SPOOL_MAX_ENTRIES 65536u
     uint32_t total = old_cnt + (uint32_t)n;
     uint32_t skip_old = 0;
     if (total > CDR_SPOOL_MAX_ENTRIES) {
@@ -274,7 +390,8 @@ static int spool_write(cdr_sink_t *s, const cdr_event_t *batch, int n)
                 fwrite(&ver, 4, 1, f) == 1 &&
                 fwrite(&cnt, 4, 1, f) == 1 &&
                 fwrite(merged, sizeof(cdr_event_t), total, f) == total;
-    fflush(f); fsync(fileno(f)); fclose(f);
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) wr_ok = 0;
+    fclose(f);
 
     free(old_batch);
     if (merged != batch) free(merged);
@@ -290,62 +407,98 @@ static int spool_write(cdr_sink_t *s, const cdr_event_t *batch, int n)
     return NSBC_OK;
 }
 
-/* 启动 replay：把 spool 文件里遗留的 CDR push 进 ring。
- * 成功后 unlink 文件（避免重复 replay）。 */
+/* 启动 replay：分批把 spool 里遗留的 CDR 喂进 ring 并立即确认落 WAL/spool，全部成功才 unlink。
+ * 修复旧版一次性把最多 65536 条灌进 8191 槽 ring（溢出部分被覆盖）后立刻 unlink 导致永久丢单。 */
 static void spool_replay(cdr_sink_t *s)
 {
+    enum { SPOOL_FEED_CHUNK = 512 };
     if (s->spool_path[0] == '\0') return;
 
     FILE *f = fopen(s->spool_path, "rb");
     if (f == NULL) return; /* 文件不存在 = 无遗留，正常 */
 
-    uint32_t magic = 0, ver = 0, cnt = 0;
-    if (fread(&magic, 4, 1, f) != 1 || magic != CDR_SPOOL_MAGIC ||
-        fread(&ver, 4, 1, f) != 1 || ver != CDR_SPOOL_VER ||
-        fread(&cnt, 4, 1, f) != 1) {
-        fclose(f); unlink(s->spool_path);
-        return; /* 格式损坏：丢弃（避免无限循环） */
+    uint32_t ver = 0, cnt = 0;
+    if (spool_check_header(f, &ver, &cnt) != NSBC_OK) {
+        fclose(f);
+        spool_quarantine_bad(s->spool_path, "bad header/truncated body");
+        return;
     }
 
-    /* 上限 64K 防炸 */
-    if (cnt == 0 || cnt > 65536) { fclose(f); return; }
+    cdr_event_t *buf = (cdr_event_t *)malloc(sizeof(cdr_event_t) * SPOOL_FEED_CHUNK);
+    if (!buf) { fclose(f); return; }
 
-    cdr_event_t *tmp = (cdr_event_t *)malloc(sizeof(cdr_event_t) * cnt);
-    if (tmp == NULL) { fclose(f); return; }
+    uint32_t spool_ver = ver;
+    uint32_t done = 0;
+    int complete_ok = 1;
+    uint64_t spooled_before = s->total_spooled;
 
-    if (fread(tmp, sizeof(cdr_event_t), cnt, f) != cnt) {
-        free(tmp); fclose(f);
-        return; /* 截断：整份丢弃 */
+    while (done < cnt) {
+        uint32_t want = cnt - done;
+        if (want > SPOOL_FEED_CHUNK) want = SPOOL_FEED_CHUNK;
+
+        /* 读 want 条原始记录到临时缓冲（v1 走转换读，v2 直接读入 buf） */
+        uint32_t real_got = 0;
+        if (spool_ver == CDR_SPOOL_VER) {
+            real_got = (uint32_t)fread(buf, sizeof(cdr_event_t), want, f);
+        } else {
+            cdr_event_v1_t *v1 = (cdr_event_v1_t *)malloc(sizeof(cdr_event_v1_t) * want);
+            if (!v1) { complete_ok = 0; break; }
+            uint32_t r = (uint32_t)fread(v1, sizeof(cdr_event_v1_t), want, f);
+            for (uint32_t i = 0; i < r; ++i) spool_v1_to_ev(&v1[i], &buf[i]);
+            free(v1);
+            real_got = r;
+        }
+        if (real_got == 0) { complete_ok = 0; break; }
+
+        /* 推入前确保 ring 内既有条目已落盘（flush 不推进 ring_head，覆盖已落盘旧槽不丢单） */
+        cdr_sink_drain_inline(s, 0);
+        pthread_mutex_lock(&s->lock);
+        int prior_pending = cdr_sink_has_unflushed_locked(s);
+        pthread_mutex_unlock(&s->lock);
+        if (prior_pending) { complete_ok = 0; break; }
+
+        pthread_mutex_lock(&s->lock);
+        for (uint32_t i = 0; i < real_got; ++i)
+            ring_push_locked(s, &buf[i]);
+        uint64_t target_seq = s->total_emitted;
+        pthread_mutex_unlock(&s->lock);
+
+        /* 立即刷盘本批，确认 flush_seq 真正越过本批最后一条才继续下一批 */
+        cdr_sink_drain_inline(s, 0);
+
+        pthread_mutex_lock(&s->lock);
+        uint64_t fl_seq = s->flush_seq;
+        pthread_mutex_unlock(&s->lock);
+
+        if (fl_seq < target_seq) {
+            /* WAL 与 spool 均写失败（或 ring 未覆盖完）：源文件保持不动，下次启动重投 */
+            complete_ok = 0;
+            log_warn("cdr", "spool replay paused at %u/%u: flush_seq=%llu < target=%llu",
+                     done + real_got, cnt, (unsigned long long)fl_seq,
+                     (unsigned long long)target_seq);
+            break;
+        }
+        done += real_got;
+
+        if (s->total_spooled != spooled_before) {
+            /* 中途回落写入了 spool：spool_write 已将原 spool 全量+新批原子合并到新文件，
+             * 新 spool 文件里已包含全部原始话单，立即保留新文件并停止即可，绝不丢单也不重复删。 */
+            complete_ok = 0;
+            log_warn("cdr", "spool replay fell back to spool at %u/%u — merged spool kept",
+                     done, cnt);
+            break;
+        }
     }
+
+    free(buf);
     fclose(f);
 
-    pthread_mutex_lock(&s->lock);
-    int i;
-    for (i = 0; i < (int)cnt; ++i) {
-        /* ring_push_locked 内部已处理 ring_full → 自动覆盖最旧，不用手动 flush */
-        ring_push_locked(s, &tmp[i]);
-    }
-    pthread_mutex_unlock(&s->lock);
-
-    free(tmp);
-
-    /* 关键修复：必须先把 spool 里的兜底话单真正持久化（落 WAL/DB），
-     * 成功后才删除 spool 文件。旧实现 push 进 ring 后立即 unlink，
-     * 若随后 flush 失败或进程崩溃，这批话单就永久丢失了。
-     * 注意：若 persist 再次失败而回落到 spool_write（total_spooled 增长），
-     * 不能删文件——那正是新的兜底副本。 */
-    uint64_t spooled_before = s->total_spooled;
-    cdr_sink_drain_inline(s, 0);
-
-    pthread_mutex_lock(&s->lock);
-    int pending = (ring_count(s) > 0 && s->flush_seq < s->total_emitted);
-    pthread_mutex_unlock(&s->lock);
-
-    if (!pending && s->total_spooled == spooled_before) {
-        unlink(s->spool_path); /* 已真正持久化，安全清理 */
+    if (complete_ok && done == cnt && s->total_spooled == spooled_before) {
+        unlink(s->spool_path); /* 全部已真正写入 WAL 持久化，安全清理 */
+        log_info("cdr", "spool replay done: %u CDRs persisted", done);
     } else {
-        log_warn("cdr", "spool retained after replay: pending=%d spooled=%llu (persist failed)",
-                 pending ? 1 : 0, (unsigned long long)s->total_spooled);
+        log_warn("cdr", "spool replay incomplete (%u/%u persisted) — spool retained for next restart",
+                 done, cnt);
     }
 }
 
@@ -853,7 +1006,9 @@ static int cdr_sink_flush_inner(cdr_sink_t *s)
         ++n;
         idx = (idx + 1) % CDR_RING_CAP;
     }
-    s->flush_seq = first_seq + (uint64_t)n - 1;
+    /* 游标只在批次真正成功落 WAL 或 spool（或纯 replay 已持久化）后才推进；
+     * 写入失败保持 flush_seq 不动，供下次 flush 重试，绝不先推进后写失败丢批次。 */
+    uint64_t last_seq = n > 0 ? (first_seq + (uint64_t)n - 1) : s->flush_seq;
 
     pthread_mutex_unlock(&s->lock);
 
@@ -883,25 +1038,37 @@ static int cdr_sink_flush_inner(cdr_sink_t *s)
 
     if (np == 0) {
         /* 整批都是恢复事件：已在 WAL 中持久化，投递即完成 */
+        pthread_mutex_lock(&s->lock);
+        if (s->flush_seq < last_seq) s->flush_seq = last_seq;
         s->total_persisted += (uint64_t)n;
+        pthread_mutex_unlock(&s->lock);
         return n;
     }
 
+    rc = NSBC_ERR;
     if (s->ops.persist_batch != NULL) {
         rc = s->ops.persist_batch(s->ops.ud, batch, np);
         if (rc == NSBC_OK) {
+            pthread_mutex_lock(&s->lock);
+            if (s->flush_seq < last_seq) s->flush_seq = last_seq;
             s->total_persisted += (uint64_t)n;
+            pthread_mutex_unlock(&s->lock);
             return n;
         }
     }
     rc = spool_write(s, batch, np);
     if (rc == NSBC_OK) {
+        pthread_mutex_lock(&s->lock);
+        if (s->flush_seq < last_seq) s->flush_seq = last_seq;
         s->total_spooled += (uint64_t)n;
+        pthread_mutex_unlock(&s->lock);
         return n;
     }
-    /* spool 也写不了——真 drop。但 ring 里还有数据，poller 能兜底拉 */
+    /* spool 也写不了：不推进 flush_seq 保留重试资格，计数 drop（poller 仍可从 ring 兜底拉） */
+    pthread_mutex_lock(&s->lock);
     s->total_dropped += (uint64_t)n;
-    return -rc;
+    pthread_mutex_unlock(&s->lock);
+    return rc < 0 ? rc : -1;
 }
 
 int cdr_sink_flush(cdr_sink_t *s)

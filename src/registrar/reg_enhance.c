@@ -3,10 +3,11 @@
  * 安全备注（接线批必须处理，勿在评审中声称已安全）：
  *  - 当前 gruu_token 用 FNV-1a 占位，非密码学；生产必须换 HMAC（
  *    md5 头目前在 src/sip 私有目录，接线批将其提升为公共导出或经
- *    digest 模块挂回调），temp-gruu 用随机 128bit + 映射表而非派生；
+ *    digest 模块挂回调）；temp-gruu 已改用 CSPRNG 随机 token + 映射表（非派生）；
  *  - 映射表/授权表为无锁定槽，仅单线程口径；接线批分片哈希 + RCU。
  */
 #include "reg_enhance.h"
+#include "nsbc_id.h"
 
 #define GRUU_OPAQUE_MAX 24  /* base64url 截断长度 */
 
@@ -31,6 +32,7 @@ struct reg_enh {
     int n_gruu;
     grant_rec_t grants[REGENH_GRANT_CAP];
     int n_grants;
+    uint64_t pub_salt;   /* 随机实例盐，杜绝由 pub-GRUU 逆推堆槽地址 */
     reg_sync_ops_t sync;
 };
 
@@ -69,6 +71,8 @@ int reg_enh_create(const gruu_cfg_t *cfg, reg_enh_t **out)
         return NSBC_NOMEM;
     if (cfg != NULL)
         e->cfg = *cfg;
+    if (nsbc_rand_fill(&e->pub_salt, sizeof(e->pub_salt)) != NSBC_OK || e->pub_salt == 0)
+        e->pub_salt = (uint64_t)nsbc_now_ms() ^ 0x9E3779B97F4A7C15ULL;
     *out = e;
     return NSBC_OK;
 }
@@ -81,41 +85,60 @@ void reg_enh_destroy(reg_enh_t *e)
 int gruu_issue(reg_enh_t *e, const char *aor, gruu_kind_t kind,
                char *out, size_t cap)
 {
-    gruu_rec_t *r;
-    uint64_t h;
+    gruu_rec_t *slot = NULL;
+    int stale_idx = -1;
+    char tok[24];   /* nsbc_rand_token(hex_len=16) 输出 16 个 hex 字符 + NUL */
     size_t need;
     if (e == NULL || aor == NULL || out == NULL || cap < 8)
         return NSBC_INVAL;
     if (kind != GRUU_PUBLIC && kind != GRUU_TEMP)
         return NSBC_INVAL;
-    /* 已签发过同类 GRUU 则幂等返回（RFC5627 刷新注册不变 token） */
+    /* 已签发过同类且同周期 GRUU 则幂等返回；旧周期 temp-GRUU 原地换发（旧 token 失效且不额外占配额） */
     for (int i = 0; i < e->n_gruu; ++i) {
-        if (e->gruu[i].used && e->gruu[i].kind == kind &&
-            strcmp(e->gruu[i].aor, aor) == 0 &&
-            (kind == GRUU_PUBLIC ||
-             e->gruu[i].salt_epoch_ms == e->cfg.salt_epoch_ms)) {
-            need = strlen(e->gruu[i].opaque);
-            if (need >= cap)
-                return NSBC_NOSPC;
-            memcpy(out, e->gruu[i].opaque, need + 1);
-            return NSBC_OK;
+        gruu_rec_t *it = &e->gruu[i];
+        if (it->used && it->kind == kind && strcmp(it->aor, aor) == 0) {
+            if (kind == GRUU_PUBLIC || it->salt_epoch_ms == e->cfg.salt_epoch_ms) {
+                need = strlen(it->opaque);
+                if (need >= cap)
+                    return NSBC_NOSPC;
+                memcpy(out, it->opaque, need + 1);
+                return NSBC_OK;
+            }
+            stale_idx = i;
         }
     }
-    if (e->n_gruu >= REGENH_GRANT_CAP)
+    if (stale_idx >= 0) {
+        slot = &e->gruu[stale_idx];
+    } else if (e->n_gruu < REGENH_GRANT_CAP) {
+        slot = &e->gruu[e->n_gruu];
+    } else {
         return NSBC_NOSPC;
-    r = &e->gruu[e->n_gruu++];
-    r->used = 1;
-    snprintf(r->aor, sizeof(r->aor), "%s", aor);
-    r->kind = kind;
-    r->salt_epoch_ms = kind == GRUU_TEMP ? e->cfg.salt_epoch_ms : 0;
-    /* TODO：temp 改加密随机数；公 GRUU 改 HMAC(AOR) 定长 */
-    h = fnv1a(aor, kind == GRUU_TEMP ? e->cfg.salt_epoch_ms
-                                     : (uint64_t)(uintptr_t)r);
-    b64url(h, r->opaque, sizeof(r->opaque));
-    need = strlen(r->opaque);
-    if (need >= cap)
+    }
+
+    tok[0] = '\0';
+    if (kind == GRUU_TEMP) {
+        /* temp-GRUU 用 CSPRNG 64bit（16 hex 字符）随机 token，避免由 FNV 反推任何内部状态 */
+        if (nsbc_rand_token(tok, sizeof(tok), 16) != NSBC_OK || !tok[0])
+            return NSBC_ERR;
+    } else {
+        uint64_t h = fnv1a(aor, e->pub_salt ^ fnv1a(e->cfg.secret, 1469598103934665603ULL));
+        b64url(h, tok, sizeof(tok));
+    }
+    need = strlen(tok);
+    if (need == 0 || need >= cap || need >= sizeof(slot->opaque))
         return NSBC_NOSPC;
-    memcpy(out, r->opaque, need + 1);
+
+    gruu_rec_t nr;
+    memset(&nr, 0, sizeof(nr));
+    snprintf(nr.aor, sizeof(nr.aor), "%s", aor);
+    snprintf(nr.opaque, sizeof(nr.opaque), "%s", tok);
+    nr.kind = kind;
+    nr.salt_epoch_ms = (kind == GRUU_TEMP) ? e->cfg.salt_epoch_ms : 0;
+    *slot = nr;
+    slot->used = 1;
+    if (slot == &e->gruu[e->n_gruu])
+        e->n_gruu++;
+    memcpy(out, slot->opaque, need + 1);
     return NSBC_OK;
 }
 
@@ -127,6 +150,9 @@ int gruu_resolve(reg_enh_t *e, const char *opaque,
         return NSBC_INVAL;
     for (i = 0; i < e->n_gruu; ++i) {
         const gruu_rec_t *r = &e->gruu[i];
+        if (r->used && r->kind == GRUU_TEMP &&
+            r->salt_epoch_ms != e->cfg.salt_epoch_ms)
+            continue;   /* 换盐后旧 temp-GRUU 立即失效 */
         if (r->used && strcmp(r->opaque, opaque) == 0) {
             if (strlen(r->aor) >= cap)
                 return NSBC_NOSPC;
@@ -144,8 +170,8 @@ int reg_parse_q(const sip_tok_t *tp, int *q_milli)
 {
     const char *p;
     const char *end;
-    int whole = 0, frac = 0, ndig = 0;
-    if (tp == NULL || q_milli == NULL)
+    int whole = 0, frac = 0, ndig = 0, found = 0;
+    if (tp == NULL || q_milli == NULL || tp->p == NULL)
         return NSBC_INVAL;
     p = tp->p;
     end = p + tp->len;
@@ -153,11 +179,12 @@ int reg_parse_q(const sip_tok_t *tp, int *q_milli)
         if ((p[0] == ';' || p[0] == ' ' || p[0] == '\t') &&
             (p[1] == 'q' || p[1] == 'Q') && p[2] == '=') {
             p += 3;
+            found = 1;
             break;
         }
         ++p;
     }
-    if (p + 2 >= end) {
+    if (!found) {
         *q_milli = 1000; /* 缺省 1.000 */
         return NSBC_OK;
     }

@@ -24,6 +24,9 @@ int stun_parse(const uint8_t *buf, size_t len, stun_msg_t *m)
      * 由 nat_ice 层在 agent 配置允许时回退处理。 */
     if (m->cookie != STUN_COOKIE)
         return NSBC_PROTO;
+    /* RFC 5389 §6：消息长度必须为 4 的倍数（包含 TLV padding） */
+    if ((m->msg_len & 3u) != 0)
+        return NSBC_PROTO;
     if ((size_t)m->msg_len + STUN_HDR_LEN > len)
         return NSBC_PROTO; /* 截断（RFC5389：忽略多余尾部） */
     m->attrs = buf + STUN_HDR_LEN;
@@ -48,32 +51,45 @@ int stun_class(const stun_msg_t *m)
     return (int)(((m->type >> 4) & 0x1u) | (((m->type >> 8) & 0x1u) << 1));
 }
 
+/* 读取偏移 hdr_off 处的属性头并校验 value 长度不越界；成功返回 1 并填 *a */
+static int stun_read_attr_at(const stun_msg_t *m, size_t hdr_off, stun_attr_t *a)
+{
+    uint16_t len;
+    if (hdr_off + STUN_ATTR_HDR_LEN > m->attrs_len)
+        return 0;
+    len = rd16(m->attrs + hdr_off + 2);
+    /* 值区间 [hdr_off+4, hdr_off+4+len) 必须完整落在 m->attrs_len 内 */
+    if ((size_t)len > m->attrs_len - hdr_off - STUN_ATTR_HDR_LEN)
+        return 0;
+    a->type = rd16(m->attrs + hdr_off);
+    a->len = len;
+    a->v = m->attrs + hdr_off + STUN_ATTR_HDR_LEN;
+    return 1;
+}
+
 int stun_attr_first(const stun_msg_t *m, stun_attr_t *a)
 {
-    if (m == NULL || a == NULL || m->attrs_len < STUN_ATTR_HDR_LEN)
+    if (m == NULL || a == NULL || m->attrs == NULL ||
+        m->attrs_len < STUN_ATTR_HDR_LEN)
         return 0;
-    a->type = rd16(m->attrs);
-    a->len = rd16(m->attrs + 2);
-    a->v = m->attrs + STUN_ATTR_HDR_LEN;
-    return 1;
+    return stun_read_attr_at(m, 0, a);
 }
 
 int stun_attr_next(const stun_msg_t *m, stun_attr_t *a)
 {
-    size_t step, used;
-    const uint8_t *next;
-    if (m == NULL || a == NULL || a->v == NULL)
+    size_t cur_off, step, next_off;
+    if (m == NULL || a == NULL || a->v == NULL || m->attrs == NULL)
+        return 0;
+    if (a->v < m->attrs + STUN_ATTR_HDR_LEN || a->v > m->attrs + m->attrs_len)
+        return 0;
+    cur_off = (size_t)(a->v - m->attrs);
+    /* 校验当前属性自身长度仍在报文内，防外部传入伪造的 a->len */
+    if ((size_t)a->len > m->attrs_len - cur_off)
         return 0;
     step = STUN_ATTR_HDR_LEN + a->len;
     step = (step + 3u) & ~(size_t)3; /* 属性 4B 对齐填充 */
-    used = (size_t)(a->v - m->attrs) - STUN_ATTR_HDR_LEN + step;
-    if (used + STUN_ATTR_HDR_LEN > m->attrs_len)
-        return 0;
-    next = m->attrs + used;
-    a->type = rd16(next);
-    a->len = rd16(next + 2);
-    a->v = next + STUN_ATTR_HDR_LEN;
-    return 1;
+    next_off = (cur_off - STUN_ATTR_HDR_LEN) + step;
+    return stun_read_attr_at(m, next_off, a);
 }
 
 int stun_attr_find(const stun_msg_t *m, uint16_t type, stun_attr_t *out)

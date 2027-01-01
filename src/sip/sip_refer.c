@@ -71,28 +71,33 @@ int refer_parse(const sip_msg_t *msg, refer_req_t *out)
     out->refer_to = h->value;
 
     /* Refer-To:  "<sip:user@host?Replaces=...;norefersub>" (可带显示名) */
+    const char *gt = NULL;
     {
         const char *vp = h->value.p;
         size_t vl = h->value.len;
         const char *lt = memchr(vp, '<', vl);
         const char *uri_p;
         size_t uri_len;
-        const char *gt = NULL;
         if (lt != NULL) {
             gt = memchr(lt + 1, '>', vl - (size_t)(lt + 1 - vp));
+            if (gt == NULL)
+                return NSBC_PROTO; /* '<' 无 '>' 闭合：畸形 name-addr，由上层回 400 */
             uri_p = lt + 1;
-            uri_len = (gt != NULL) ? (size_t)(gt - uri_p) : vl;
+            uri_len = (size_t)(gt - uri_p);
         } else {
+            /* 裸 addr-spec：去掉首尾空白，严格限制在头切片 [vp, vp+vl) 内 */
             uri_p = vp;
             uri_len = vl;
+            while (uri_len > 0 && (*uri_p == ' ' || *uri_p == '\t')) { uri_p++; uri_len--; }
+            while (uri_len > 0 && (uri_p[uri_len - 1] == ' ' || uri_p[uri_len - 1] == '\t')) uri_len--;
         }
         out->refer_to_uri.p = uri_p;
         out->refer_to_uri.len = uri_len;
 
-        /* URI 参数从 '?' 开始，到 '>'（含）或值结尾。 */
+        /* URI 参数从 '?' 开始，到 URI 末尾（'>' 前或头值尾）为止。 */
         {
             const char *q = memchr(uri_p, '?', uri_len);
-            const char *end = (gt != NULL) ? gt : (vp + vl);
+            const char *end = uri_p + uri_len;
             if (q != NULL && q + 1 < end) {
                 const char *p = q + 1;
                 while (p < end) {
@@ -110,7 +115,7 @@ int refer_parse(const sip_msg_t *msg, refer_req_t *out)
                         size_t klen = (size_t)(kend - seg);
                         while (klen > 0 && (seg[klen - 1] == ' ' || seg[klen - 1] == '\t'))
                             klen--;
-                        if (klen == 9 && strncasecmp(seg, "norefersub", 9) == 0) {
+                        if (klen == 10 && strncasecmp(seg, "norefersub", 10) == 0) {
                             out->no_refersub = 1;
                         } else if (klen == 8 && strncasecmp(seg, "Replaces", 8) == 0 &&
                                    val != NULL && vlen > 0) {
@@ -132,12 +137,31 @@ int refer_parse(const sip_msg_t *msg, refer_req_t *out)
         }
     }
 
-    /* RFC 4488：norefersub 也可能出现在 Refer-To 头参数（<> 之后）：
-     *   Refer-To: <sip:c@host>;norefersub
-     * 对整个头值做一次宽松识别（误判概率极低）。 */
-    if (!out->no_refersub && h->value.p &&
-        memmem(h->value.p, h->value.len, "norefersub", 10) != NULL)
-        out->no_refersub = 1;
+    /* RFC 4488：norefersub 头参数在 Refer-To 的 URI 之后（<> 之后，或裸 URI 的 ';' 参数区）。
+     * 按 ';' 分隔的完整 token 大小写不敏感比较，避免 URI 用户名含 norefersub 时误判。 */
+    if (!out->no_refersub) {
+        const char *hp = NULL;
+        const char *hend = h->value.p + h->value.len;
+        if (gt) {
+            hp = gt + 1;
+        } else {
+            /* 裸 URI：跳过 URI 主体（到首个 ';' 或 '?' 前），仅扫后续 ';' 参数 */
+            const char *semi = memchr(h->value.p, ';', h->value.len);
+            if (semi) hp = semi;
+        }
+        while (hp && hp < hend) {
+            if (*hp != ';') { hp++; continue; }
+            hp++; /* 跳过 ';' */
+            const char *ks = hp;
+            while (hp < hend && *hp != ';') hp++;
+            const char *ke = ks;
+            while (ke < hp && *ke != '=') ke++;
+            while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+            while (ks < ke && (*ks == ' ' || *ks == '\t')) ks++;
+            if ((size_t)(ke - ks) == 10 && strncasecmp(ks, "norefersub", 10) == 0)
+                out->no_refersub = 1;
+        }
+    }
 
     h = sip_hdr_get(msg, SIP_H_REFERRED_BY);
     if (h != NULL && h->value.p != NULL)

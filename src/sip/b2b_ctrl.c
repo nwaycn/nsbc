@@ -138,11 +138,30 @@ void b2b__call_aor_of(const b2b_call_t *c, int li, char *out, size_t outsz)
     out[n] = '\0';
 }
 
+static void ws_lost_expire_cb(uint64_t cb_now, void *arg);
+
+/* 挂轮/重挂 ws_lost_node（调用方持 call_lock）：
+ * 保证「节点在轮上 ⇒ 恰好持有 1 个定时器 ref；节点被摘轮执行 ⇒ ref 归本次回调释放」。 */
+static void ws_lost_arm_locked(b2b_call_t *c, uint64_t dl)
+{
+    b2b_core_t *co = c->core;
+    if (!co || !co->cfg.tw) return;
+    if (tw_del(co->cfg.tw, &c->ws_lost_node))
+        b2b_call_put(c);   /* 成功摘除旧排队实例：释放旧实例持有的 ref */
+    b2b_call_ref(c);       /* 新排队实例持有 1 个 ref */
+    if (tw_add(co->cfg.tw, &c->ws_lost_node, dl,
+               ws_lost_expire_cb, c) != NSBC_OK)
+        b2b_call_put(c);   /* 挂轮失败未入轮：立即归还 */
+}
+
 void b2b__disarm_ws_lost_timer(b2b_call_t *c)
 {
     b2b_core_t *co = c ? c->core : NULL;
-    if (co && co->cfg.tw)
-        tw_del(co->cfg.tw, &c->ws_lost_node);
+    if (!co || !co->cfg.tw) return;
+    /* tw_del 返回 1 表示节点仍在轮上、回调不会执行，这里释放排队 ref；
+     * 返回 0 表示已被 TimerThread 摘轮（ref 由正在执行的回调结束时释放），不会漏 put。 */
+    if (tw_del(co->cfg.tw, &c->ws_lost_node))
+        b2b_call_put(c);
 }
 
 /* WS 断线宽限到期：期间未用新 conn 重绑，则按 transport lost 终止。 */
@@ -150,44 +169,47 @@ static void ws_lost_expire_cb(uint64_t cb_now, void *arg)
 {
     b2b_call_t *c = (b2b_call_t *)arg;
     (void)cb_now;
+    void *old = NULL;
+    void *fresh = NULL;
+    nsbc_ctx_t *ctx = NULL;
+    loc_db_t *db = NULL;
+    int li = -1;
+    char aor[128];
+    aor[0] = '\0';
+
     call_lock(c);
     if (c->dead) {
         call_unlock(c);
-        return;
+        goto out;
     }
     /* 已被后续断线重新武装（deadline 被推后）：本次是过期回调，按新 deadline 重挂 */
     if (c->ws_lost_deadline > nsbc_now_ms() + 50) {
-        b2b_core_t *co = c->core;
-        if (co && co->cfg.tw)
-            tw_add(co->cfg.tw, &c->ws_lost_node, c->ws_lost_deadline,
-                   ws_lost_expire_cb, c);
+        ws_lost_arm_locked(c, c->ws_lost_deadline);
         call_unlock(c);
-        return;
+        goto out;
     }
-    void *old = c->ws_lost_conn;
+    old = c->ws_lost_conn;
     c->ws_lost_conn = NULL;
     c->ws_lost_deadline = 0;
-    int li = (int)c->ws_lost_leg;
+    li = (int)c->ws_lost_leg;
     if (!old || li < 0 || li > 1) {
         call_unlock(c);
-        return;
+        goto out;
     }
 
     /* 已被其它路径换绑（例如重注册/新 INVITE 更新了 leg dst）→ 保留呼叫 */
     if (leg_ws_conn_of(&c->leg[li]) != old) {
-        llog(LOG_INFO, "b2b",
-             "ws grace: callid=%s leg=%d already re-bound, keep call",
-             c->leg[0].callid, li);
         call_unlock(c);
-        return;
+        goto out;
     }
 
-    /* 查 registrar：同一 AoR 是否已在宽限期内用新 conn 重新注册 */
-    void *fresh = NULL;
-    char aor[128];
     b2b__call_aor_of(c, li, aor, sizeof(aor));
-    nsbc_ctx_t *ctx = nsbc_get_ctx();
-    loc_db_t *db = ctx ? (loc_db_t *)ctx->loc_db : NULL;
+    call_unlock(c);
+
+    /* 查 registrar：同一 AoR 是否已在宽限期内用新 conn 重新注册。
+     * loc_query/ws_conn_alive 移到 call_lock 外执行，避免锁内外部调用/锁序倒置。 */
+    ctx = nsbc_get_ctx();
+    db = ctx ? (loc_db_t *)ctx->loc_db : NULL;
     if (db && aor[0]) {
         loc_binding_t bs[4];
         int nb = loc_query(db, aor, bs, 4, nsbc_now_ms());
@@ -199,13 +221,28 @@ static void ws_lost_expire_cb(uint64_t cb_now, void *arg)
             }
         }
     }
+
+    call_lock(c);
+    if (c->dead) {
+        call_unlock(c);
+        goto out;
+    }
+    if (c->ws_lost_conn != NULL) {
+        /* 锁外查询期间发生了新的断线并已排入宽限：本次结果作废，交给新定时器 */
+        call_unlock(c);
+        goto out;
+    }
     if (fresh) {
         leg_ws_conn_set(&c->leg[li], fresh);
         llog(LOG_WARN, "b2b",
              "ws grace: callid=%s leg=%d re-bound old=%p new=%p (reconnected)",
              c->leg[0].callid, li, old, fresh);
         call_unlock(c);
-        return;
+        goto out;
+    }
+    if (leg_ws_conn_of(&c->leg[li]) != old) {
+        call_unlock(c);
+        goto out;
     }
 
     llog(LOG_WARN, "b2b",
@@ -213,6 +250,10 @@ static void ws_lost_expire_cb(uint64_t cb_now, void *arg)
          c->leg[0].callid, li, B2B_WS_GRACE_MS);
     call_unlock(c);
     b2b_terminate(c, 503);
+
+out:
+    /* 释放本次回调从时间轮接管的一次性定时器 ref（在最后一次访问 c 之后） */
+    b2b_call_put(c);
 }
 
 int b2b_terminate_ws_conn(b2b_core_t *co, void *conn)
@@ -259,9 +300,7 @@ int b2b_terminate_ws_conn(b2b_core_t *co, void *conn)
                 c->ws_lost_leg = (uint8_t)li;
                 uint64_t dl = nsbc_now_ms() + B2B_WS_GRACE_MS;
                 c->ws_lost_deadline = dl;
-                tw_del(co->cfg.tw, &c->ws_lost_node);
-                tw_add(co->cfg.tw, &c->ws_lost_node, dl,
-                       ws_lost_expire_cb, c);
+                ws_lost_arm_locked(c, dl);
                 ++n_grace;
                 llog(LOG_WARN, "b2b",
                      "ws conn=%p closed → grace %ums before terminating callid=%s (leg=%d)",

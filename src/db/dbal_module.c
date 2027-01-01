@@ -2,8 +2,8 @@
  * Rust web side (sqlx Any driver) is the sole persistence layer.
  * Enabling: comment out "#define NSBC_NO_DBAL" below AND remove
  * src/db/%.c from Makefile filter-out. */
-#ifndef NSBC_NO_DBAL
 #define NSBC_NO_DBAL
+#ifndef NSBC_NO_DBAL
 
 /* dbal 模块描述符（REQ-DB-001/005）：进程启动期建异步 worker，
  * 关键路径只入队；默认 sqlite WAL，未编入驱动时降级为 none 不阻断启动。 */

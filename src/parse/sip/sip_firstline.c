@@ -2,44 +2,51 @@
  * 请求： METHOD SP RURI SP SIP/2.0
  * 响应： SIP/2.0 SP 3DIGIT SP reason
  * 仅接受单 SP 分隔（0x20），拒绝 HT/多空格
- * 方法名经 (长度,首字母,尾字母) perfect hash O(1) 判别 */
+ * 方法名按长度分桶 + 全串比较判别（大小写不敏感，拒绝同长同首尾伪造方法） */
 
 #include "sip_common.h"
 
+static int method_eq_ci(const char *p, const char *lit, size_t len)
+{
+    for (size_t i = 0; i < len; ++i) {
+        if (sip_lower(p[i]) != sip_lower(lit[i]))
+            return 0;
+    }
+    return 1;
+}
+
 sip_method_t sip_method_lookup(const char *p, size_t len)
 {
-    if (len == 0)
+    if (!p || len == 0)
         return SIP_M_UNKNOWN;
-    int f = sip_lower(p[0]);
-    int l = sip_lower(p[len - 1]);
     switch (len) {
     case 3:
-        if (f == 'a' && l == 'k') return SIP_M_ACK;
-        if (f == 'b' && l == 'e') return SIP_M_BYE;
+        if (method_eq_ci(p, "ACK", 3)) return SIP_M_ACK;
+        if (method_eq_ci(p, "BYE", 3)) return SIP_M_BYE;
         break;
     case 4:
-        if (f == 'i' && l == 'o') return SIP_M_INFO;
+        if (method_eq_ci(p, "INFO", 4)) return SIP_M_INFO;
         break;
     case 5:
-        if (f == 'p' && l == 'k') return SIP_M_PRACK;
-        if (f == 'r' && l == 'r') return SIP_M_REFER;
+        if (method_eq_ci(p, "PRACK", 5)) return SIP_M_PRACK;
+        if (method_eq_ci(p, "REFER", 5)) return SIP_M_REFER;
         break;
     case 6:
-        if (f == 'i' && l == 'e') return SIP_M_INVITE;
-        if (f == 'c' && l == 'l') return SIP_M_CANCEL;
-        if (f == 'n' && l == 'y') return SIP_M_NOTIFY;
-        if (f == 'u' && l == 'e') return SIP_M_UPDATE;
+        if (method_eq_ci(p, "INVITE", 6)) return SIP_M_INVITE;
+        if (method_eq_ci(p, "CANCEL", 6)) return SIP_M_CANCEL;
+        if (method_eq_ci(p, "NOTIFY", 6)) return SIP_M_NOTIFY;
+        if (method_eq_ci(p, "UPDATE", 6)) return SIP_M_UPDATE;
         break;
     case 7:
-        if (f == 'o' && l == 's') return SIP_M_OPTIONS;
-        if (f == 'p' && l == 'h') return SIP_M_PUBLISH;
-        if (f == 'm' && l == 'e') return SIP_M_MESSAGE;
+        if (method_eq_ci(p, "OPTIONS", 7)) return SIP_M_OPTIONS;
+        if (method_eq_ci(p, "PUBLISH", 7)) return SIP_M_PUBLISH;
+        if (method_eq_ci(p, "MESSAGE", 7)) return SIP_M_MESSAGE;
         break;
     case 8:
-        if (f == 'r' && l == 'r') return SIP_M_REGISTER;
+        if (method_eq_ci(p, "REGISTER", 8)) return SIP_M_REGISTER;
         break;
     case 9:
-        if (f == 's' && l == 'e') return SIP_M_SUBSCRIBE;
+        if (method_eq_ci(p, "SUBSCRIBE", 9)) return SIP_M_SUBSCRIBE;
         break;
     }
     return SIP_M_UNKNOWN;

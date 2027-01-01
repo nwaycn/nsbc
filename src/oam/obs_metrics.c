@@ -16,23 +16,35 @@
 #include "oam_internal.h"
 #include "reactor.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #define METRICS_BODY_MAX (256 * 1024)
-#define HTTP_REQ_MAX 2048
+#define HTTP_REQ_MAX 8192
+#define HTTP_MAX_CONNS 64              /* 并发 HTTP 连接硬上限，防 slowloris 耗尽进程 fd */
+#define HTTP_CONN_TIMEOUT_MS 5000ULL   /* 请求头收取/响应发送总超时（ms），timerfd 周期扫描 */
 
-typedef struct {
+typedef struct http_conn {
     int fd;
     char buf[HTTP_REQ_MAX];
     size_t n;
+    uint64_t since_ms;             /* accept 时间戳（单调时钟） */
+    char *out;                     /* 待发送完整响应缓冲（非阻塞半写续发） */
+    size_t out_len;
+    size_t out_off;
+    struct http_conn *next;
 } http_conn_t;
 
 static int g_lfd = -1;
+static int g_tmr_fd = -1;          /* 1s 周期 timerfd：回收空闲超时连接 */
 static nsbc_ctx_t *g_ctx;
+static http_conn_t *g_http_head = NULL;  /* 活动连接链表（仅 reactor owner 线程访问） */
+static int g_http_count = 0;
 
 /* ------------------------------------------------------------------ */
 /* 指标 render（拉取时才执行，REQ-OBS-002 采集开销 <1%）                */
@@ -57,22 +69,45 @@ static void register_sources(void)
 /* ------------------------------------------------------------------ */
 static void conn_close(http_conn_t *c)
 {
+    if (!c)
+        return;
+    for (http_conn_t **pp = &g_http_head; *pp; pp = &(*pp)->next) {
+        if (*pp == c) {
+            *pp = c->next;
+            break;
+        }
+    }
     if (c->fd >= 0) {
         reactor_del(g_ctx->re, c->fd);
         close(c->fd);
+        c->fd = -1;
     }
+    free(c->out);
+    c->out = NULL;
     free(c);
+    if (g_http_count > 0)
+        --g_http_count;
 }
 
-static void send_all(int fd, const char *p, size_t n)
+/* 非阻塞续发 c->out：全部发完返回 0（调用方负责 conn_close）；EAGAIN 返回 1 等 EPOLLOUT；硬错误返回 -1 */
+static int flush_out(http_conn_t *c)
 {
-    while (n) {
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
-        if (w <= 0)
-            return;
-        p += w;
-        n -= (size_t)w;
+    while (c->out_off < c->out_len) {
+        ssize_t w = send(c->fd, c->out + c->out_off, c->out_len - c->out_off,
+                         MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w > 0) {
+            c->out_off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            reactor_mod(g_ctx->re, c->fd, EPOLLOUT);
+            return 1;
+        }
+        return -1;
     }
+    return 0;
 }
 
 static const char *http_reason(int status)
@@ -84,6 +119,8 @@ static const char *http_reason(int status)
     return "Not Found"; /* 404 及其他 */
 }
 
+/* 拼装完整响应并立即尝试发送：未发完部分挂 EPOLLOUT 续发（绝不截断 Content-Length 后发一半），
+ * 本函数返回后无论关闭还是挂起都不再访问 c，调用方必须立即 return。 */
 static void respond(http_conn_t *c, int status, const char *ctype,
                     const char *body, size_t blen)
 {
@@ -94,31 +131,73 @@ static void respond(http_conn_t *c, int status, const char *ctype,
                       "Content-Length: %zu\r\n"
                       "Connection: close\r\n\r\n",
                       status, http_reason(status), ctype, blen);
-    send_all(c->fd, hdr, (size_t)hn);
-    send_all(c->fd, body, blen);
+    if (hn < 0 || (size_t)hn >= sizeof(hdr) || blen > METRICS_BODY_MAX) {
+        conn_close(c);
+        return;
+    }
+    size_t hlen = (size_t)hn;
+    char *buf = (char *)malloc(hlen + blen);
+    if (!buf) {
+        conn_close(c);
+        return;
+    }
+    memcpy(buf, hdr, hlen);
+    if (blen > 0 && body)
+        memcpy(buf + hlen, body, blen);
+    free(c->out);
+    c->out = buf;
+    c->out_len = hlen + blen;
+    c->out_off = 0;
+
+    int rc = flush_out(c);
+    if (rc == 0 || rc < 0) {
+        conn_close(c);
+        return;
+    }
+    /* rc == 1：仍有剩余待 EPOLLOUT 发送，连接保留在 g_http_head 由定时器兜底超时 */
 }
 
 static void on_conn_event(int fd, uint32_t ev, void *arg)
 {
     (void)fd;
     http_conn_t *c = (http_conn_t *)arg;
-    if (ev & (EPOLLHUP | EPOLLERR)) {
+    if (ev & (EPOLLERR | EPOLLHUP)) {
         conn_close(c);
         return;
     }
+    if (c->out != NULL) {
+        /* 响应发送阶段：只关心 EPOLLOUT 续发 */
+        int rc = flush_out(c);
+        if (rc == 0 || rc < 0)
+            conn_close(c);
+        return;
+    }
+    if (!(ev & EPOLLIN))
+        return;
     for (;;) {
-        ssize_t n = recv(c->fd, c->buf + c->n, sizeof(c->buf) - c->n, 0);
+        ssize_t n = recv(c->fd, c->buf + c->n, sizeof(c->buf) - c->n, MSG_DONTWAIT);
         if (n > 0) {
             c->n += (size_t)n;
-            if (c->n >= sizeof(c->buf)) {
+            if (c->n >= sizeof(c->buf) && !memmem(c->buf, c->n, "\r\n\r\n", 4)) {
                 respond(c, 404, "text/plain", "request too large\n", 18);
-                conn_close(c);
                 return;
             }
             if (!memmem(c->buf, c->n, "\r\n\r\n", 4))
                 continue;
-        } else if (n < 0)
-            return; /* EAGAIN：等更多数据（P0 浏览器一次性发来） */
+        } else if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return; /* EAGAIN：等更多数据 */
+            conn_close(c);
+            return;
+        } else {
+            /* EOF（n == 0）：客户端已关闭请求侧，无完整请求则直接回收 */
+            if (c->n == 0 || !memmem(c->buf, c->n, "\r\n\r\n", 4)) {
+                conn_close(c);
+                return;
+            }
+        }
         /* 请求行：GET <path> HTTP/1.x */
         int is_metrics = (c->n > 18 &&
                           strncmp(c->buf, "GET /metrics", 12) == 0 &&
@@ -136,14 +215,32 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
                 int bl = metric_render_all(body, METRICS_BODY_MAX);
                 respond(c, 200,
                         "text/plain; version=0.0.4; charset=utf-8", body,
-                        (size_t)bl);
+                        bl > 0 ? (size_t)bl : 0);
                 free(body);
             }
         } else {
             respond(c, 404, "text/plain", "not found\n", 10);
         }
-        conn_close(c);
-        return;
+        return; /* respond 内部已关闭或接管为 EPOLLOUT 续发，绝不再触碰 c */
+    }
+}
+
+static void on_timer_event(int fd, uint32_t ev, void *arg)
+{
+    (void)ev;
+    (void)arg;
+    uint64_t exp;
+    while (read(fd, &exp, sizeof(exp)) == (ssize_t)sizeof(exp))
+        ;
+    (void)exp;
+
+    uint64_t now = nsbc_now_ms();
+    http_conn_t *c = g_http_head;
+    while (c) {
+        http_conn_t *next = c->next;
+        if (now >= c->since_ms && now - c->since_ms > HTTP_CONN_TIMEOUT_MS)
+            conn_close(c);
+        c = next;
     }
 }
 
@@ -156,18 +253,26 @@ static void on_accept_event(int fd, uint32_t ev, void *arg)
         int cfd = net_tcp_accept(fd, &peer);
         if (cfd < 0)
             return;
+        if (g_http_count >= HTTP_MAX_CONNS) {
+            close(cfd);
+            continue;
+        }
         http_conn_t *c = calloc(1, sizeof(*c));
         if (!c) {
             close(cfd);
             return;
         }
         c->fd = cfd;
+        c->since_ms = nsbc_now_ms();
         if (reactor_add(g_ctx->re, cfd, EPOLLIN, on_conn_event, c) !=
             NSBC_OK) {
             close(cfd);
             free(c);
             return;
         }
+        c->next = g_http_head;
+        g_http_head = c;
+        ++g_http_count;
     }
 }
 
@@ -202,6 +307,25 @@ int obs_metrics_start(nsbc_ctx_t *ctx)
         g_lfd = -1;
         return NSBC_ERR;
     }
+
+    /* 周期定时器：回收 slowloris 空闲超时连接（在 reactor owner 线程非阻塞执行） */
+    if (g_tmr_fd < 0) {
+        int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (tfd >= 0) {
+            struct itimerspec its;
+            memset(&its, 0, sizeof(its));
+            its.it_interval.tv_sec = 1;
+            its.it_value.tv_sec = 1;
+            if (timerfd_settime(tfd, 0, &its, NULL) == 0 &&
+                reactor_add(ctx->re, tfd, EPOLLIN, on_timer_event, NULL) == NSBC_OK) {
+                g_tmr_fd = tfd;
+            } else {
+                close(tfd);
+                llog(LOG_WARN, "oam", "metrics timeout timer add failed");
+            }
+        }
+    }
+
     llog(LOG_NOTICE, "oam", "prometheus exporter on http://%s/metrics",
          bind);
     return NSBC_OK;
@@ -209,6 +333,15 @@ int obs_metrics_start(nsbc_ctx_t *ctx)
 
 void obs_metrics_stop(nsbc_ctx_t *ctx)
 {
+    if (g_tmr_fd >= 0) {
+        if (g_ctx && g_ctx->re)
+            reactor_del(g_ctx->re, g_tmr_fd);
+        close(g_tmr_fd);
+        g_tmr_fd = -1;
+    }
+    while (g_http_head)
+        conn_close(g_http_head);
+    g_http_count = 0;
     if (g_lfd >= 0) {
         reactor_del(ctx->re, g_lfd);
         close(g_lfd);

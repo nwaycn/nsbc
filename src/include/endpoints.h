@@ -24,8 +24,8 @@ extern "C" {
  * external_number / display_number / clip 做路由决策——必须放头文件而非
  * 隐藏在 endpoints.c 内部。
  *
- * 只读语义：调用方不可修改；reload 整表替换后旧指针悬空，但 resolve_cb
- * 是同步单次调用，不会跨 reload 持有，安全。 */
+ * 只读语义：调用方不可修改；更新采用写时复制，被替换/删除旧节点进入退休表
+ * 延迟 >=60s 才释放（字段全内联），ep_lookup 返回的只读指针在宽限期内始终完整有效。 */
 typedef struct ep_ext {
     char user[EP_USER_MAX];
     char ha1[EP_HA1_LEN + 1];
@@ -73,7 +73,7 @@ int ep_extensions_load(const char *cfg_str);
  * 两阶段替换（registrar 值拷贝 ha1_ud 指针，容器地址不动，仅换内容）：
  *   [1] 解析 JSON → 临时 store（失败不动线上表，事务性）
  *   [2] 逐 shard 指针交接（锁序：先 tmp 后 g_ep）
- *   [3] 锁外释放旧链
+ *   [3] 旧链挂入退休表延迟 >=60s 释放（宽限期内 ep_lookup 旧指针仍有效）
  * 返回 NSBC_OK / 错误码；失败时 out_err 填原因。 */
 int ext_table_reload_json(const char *json, char *out_err, size_t err_sz);
 

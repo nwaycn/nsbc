@@ -125,20 +125,18 @@ int tw_del(tw_t *w, tw_node_t *n)
 int tw_mod(tw_t *w, tw_node_t *n, uint64_t expire_ms)
 {
     pthread_mutex_lock(&w->lock);
-    int was = (n && n->queued);
-    if (was) {
-        nsbc_list_del(&n->link);
-        n->queued = 0;
-    }
-    if (!was || !n->cb || expire_ms <= w->now_ms) {
+    if (!n || !n->queued || !n->cb || expire_ms <= w->now_ms) {
         pthread_mutex_unlock(&w->lock);
         return NSBC_INVAL;
     }
     uint64_t d_ticks = (expire_ms - w->now_ms + w->tick_ms - 1) / w->tick_ms;
     if (d_ticks >= (uint64_t)TW_N0 * TW_N1 * TW_N2) {
+        /* 参数非法时不摘旧节点，避免 tw_mod 返回失败后原定时器被静默丢失 */
         pthread_mutex_unlock(&w->lock);
         return NSBC_INVAL;
     }
+    nsbc_list_del(&n->link);
+    n->queued = 0;
     n->expire_ms = expire_ms;
     n->cancelled = 0;
     tw_enqueue(w, n, tw_ticks(w, w->now_ms), 1);
@@ -155,17 +153,17 @@ static void tw_collect_fired(tw_t *w, nsbc_node_t *slot, uint64_t now_tick,
     nsbc_list_for_each_safe(pos, tmp, slot)
     {
         tw_node_t *n = NSBC_CONTAINER_OF(pos, tw_node_t, link);
-        nsbc_list_del(pos);
-        n->queued = 0;
-        if (n->cancelled)
+        if (n->cancelled) {
+            nsbc_list_del(pos);
+            n->queued = 0;
             continue;
+        }
         if (tw_ticks(w, n->expire_ms) <= now_tick) {
-            nsbc_list_append(fired, pos); /* 锁外统一回调 */
-        } else {
-            /* 未到期：原地 re-insert（slot 没变，因为 slot 索引就是
-             * deadline 桶的编码 —— 我们在扫描的就是它应该在的槽） */
-            nsbc_list_insert(slot, pos);
-            n->queued = 1;
+            /* 保持 queued=1：节点在 fired 链上时仍挂在有效链表中，
+             * 并发 tw_del/tw_mod 可凭同一把锁真实摘除，tw_add 拒绝重插；
+             * 待 tw_advance 锁内逐节点弹出时才清 queued=0。 */
+            nsbc_list_del(pos);
+            nsbc_list_append(fired, pos);
         }
     }
 }
@@ -211,19 +209,31 @@ uint32_t tw_advance(tw_t *w, uint64_t now_ms)
             tw_collect_fired(w, &slots[i], now_tick, &fired);
         }
     }
-
-    /* 计数 fired 链长度（仅用于日志/埋点） */
-    for (nsbc_node_t *p = fired.next; p != &fired; p = p->next)
-        ++fired_n;
+    /* 必须先释放收集阶段持有的 w->lock 再进入下方逐个加锁弹出的分发循环，
+     * 否则非递归互斥锁重入会立即自死锁（含 fired 为空的路径）。 */
     pthread_mutex_unlock(&w->lock);
 
-    /* 锁外回调：业务回调里可能调 tw_add/tw_mod —— 必须持锁 */
-    nsbc_node_t *pos, *tmp;
-    nsbc_list_for_each_safe(pos, tmp, &fired)
-    {
+    /* 锁外逐个分发：每轮重新持锁从 fired 弹出一个节点并清 queued=0，
+     * 之后才解锁调 cb。避免旧实现"解锁后遍历栈上 fired 链"与外部
+     * tw_add/tw_del 并发改写同一节点 link 指针撕裂链表/重入释放竞态；
+     * 弹出后当前节点已摘链，回调内对自身 tw_add/tw_del 均安全。 */
+    for (;;) {
+        pthread_mutex_lock(&w->lock);
+        if (nsbc_list_empty(&fired)) {
+            pthread_mutex_unlock(&w->lock);
+            break;
+        }
+        nsbc_node_t *pos = fired.next;
         nsbc_list_del(pos);
         tw_node_t *n = NSBC_CONTAINER_OF(pos, tw_node_t, link);
-        n->cb(now_ms, n->arg);
+        n->queued = 0;
+        n->cancelled = 0;
+        tw_cb_fn cb = n->cb;
+        void *arg = n->arg;
+        ++fired_n;
+        pthread_mutex_unlock(&w->lock);
+        if (cb)
+            cb(now_ms, arg);
     }
     return fired_n;
 }

@@ -36,32 +36,25 @@ int mkdir_p(const char *path)
         return NSBC_ERR;
     memcpy(tmp, path, len + 1);
 
-    /* Strip trailing filename, keep directory part */
-    p = strrchr(tmp, '/');
-    if (!p)
-        return 0;  /* no directory prefix, current dir is fine */
-    *p = '\0';
+    /* 去掉末尾多余 '/'（保留根 "/"） */
+    while (len > 1 && tmp[len - 1] == '/')
+        tmp[--len] = '\0';
+    if (strcmp(tmp, "/") == 0 || strcmp(tmp, ".") == 0)
+        return 0;
 
-    /* Segment-by-segment create: start from root, try mkdir at each '/' */
+    /* 标准 mkdir -p：逐级创建 path 本身，不再剥最后一段
+     * （传文件路径的调用方须自行传 dirname(path)） */
     for (p = tmp + 1; *p; ++p) {
         if (*p != '/')
             continue;
         *p = '\0';
-        if (stat(tmp, &st) == 0) {
-            if (!S_ISDIR(st.st_mode)) {
-                errno = ENOTDIR;
-                return NSBC_ERR;
-            }
-        } else if (mkdir(tmp, 0755) < 0 && errno != EEXIST) {
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
             return NSBC_ERR;
-        }
         *p = '/';
     }
-    /* Final segment */
-    if (stat(tmp, &st) != 0) {
-        if (mkdir(tmp, 0755) < 0 && errno != EEXIST)
-            return NSBC_ERR;
-    } else if (!S_ISDIR(st.st_mode)) {
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+        return NSBC_ERR;
+    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
         errno = ENOTDIR;
         return NSBC_ERR;
     }

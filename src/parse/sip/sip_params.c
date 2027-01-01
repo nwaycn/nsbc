@@ -2,10 +2,11 @@
 
 #include "sip_common.h"
 
-/* 值允许字符：token 字符 + '[', ']', ':'（host:port/IPv6） */
+/* 值允许字符：RFC 3261 paramchar（token + '[' ']' ':' '/' '&' '$'） */
 static int is_valchar(unsigned char c)
 {
-    return sip_is_tokchar(c) || c == '[' || c == ']' || c == ':';
+    return sip_is_tokchar(c) || c == '[' || c == ']' || c == ':' ||
+           c == '/' || c == '&' || c == '$';
 }
 
 nsbc_rc_t sip_parse_params(sip_param_t *out, int cap, const char *p,
@@ -27,16 +28,29 @@ nsbc_rc_t sip_parse_params(sip_param_t *out, int cap, const char *p,
         out[n].name.len = (size_t)(p - name);
         out[n].val.p = NULL;
         out[n].val.len = 0;
-        if (p < end && *p == '=') {
-            ++p;
+        /* RFC 3261 EQUAL 允许 SWS（无 '=' 时恢复指针走 ';' 分隔逻辑） */
+        const char *after_name = p;
+        const char *eqp = sip_skip_lws_run(p, end);
+        if (eqp < end && *eqp == '=') {
+            p = sip_skip_lws_run(eqp + 1, end);
             const char *v = p;
             if (v < end && *v == '"') {
-                /* 引号串：含内部任意字符直到闭合引号 */
+                /* 引号串：处理 quoted-pair 反斜杠转义（如 \" \\），直到未转义的闭合引号 */
                 ++v;
                 const char *q = v;
-                while (q < end && *q != '"')
+                int closed = 0;
+                while (q < end) {
+                    if (*q == '\\' && q + 1 < end) {
+                        q += 2;
+                        continue;
+                    }
+                    if (*q == '"') {
+                        closed = 1;
+                        break;
+                    }
                     ++q;
-                if (q >= end)
+                }
+                if (!closed)
                     return NSBC_ERR;
                 out[n].val.p = v;
                 out[n].val.len = (size_t)(q - v);
@@ -49,6 +63,8 @@ nsbc_rc_t sip_parse_params(sip_param_t *out, int cap, const char *p,
                 out[n].val.p = v;
                 out[n].val.len = (size_t)(p - v);
             }
+        } else {
+            p = after_name;
         }
         p = sip_skip_lws_run(p, end);
         if (p < end) {

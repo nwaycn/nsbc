@@ -150,26 +150,19 @@ static int yaml_replace_key(char **buf, size_t *bufsz,
                 if (!eol) line[old_len] = '\0';
             } else {
                 /* ==== 扩展分支 ====
-                 * 关键：realloc 路径上绝对不能出现任何从 *buf 派生的
-                 * 指针表达式（包括 line、line - *buf 等）。
-                 * 先存所有纯值，realloc 后用 memmem 重新搜索定位。
-                 * 这样 GCC 的 -Wuse-after-free 就跟踪不到任何从 *buf
-                 * 派生的指针身份变更链。 */
+                 * 先保存纯值字节偏移与尾部长度，realloc 后只按偏移 memmove/memcpy，
+                 * 既不触发 GCC -Wuse-after-free，也不会误用 memmem 命中其他段同名 key。 */
+                size_t line_off = (size_t)(line - *buf);
+                size_t tail_bytes = strlen(line + old_len) + 1;
                 size_t needed = *bufsz + new_len - old_len;
                 char *newbuf = realloc(*buf, needed);
                 if (!newbuf) return -1;
                 *buf = newbuf;
                 *bufsz = needed;
 
-                /* realloc 后用 memmem 纯值搜索重新定位目标行 ——
-                 * 完全不依赖 realloc 前的任何派生指针 */
-                char *found = memmem(*buf, strlen(*buf),
-                                     kprefix, (size_t)kpret);
-                if (!found) return -1;  /* 理论上不会发生 */
-
-                memmove(found + new_len, found + old_len,
-                        strlen(found + old_len) + 1);
-                memcpy(found, want_line, new_len);
+                memmove(*buf + line_off + new_len, *buf + line_off + old_len,
+                        tail_bytes);
+                memcpy(*buf + line_off, want_line, new_len);
             }
             return 1;
         }
@@ -179,6 +172,60 @@ static int yaml_replace_key(char **buf, size_t *bufsz,
         line = eol + 1;
     }
     return 0;
+}
+
+/* 在 "security:" 行之后插入新键（key 不存在时持久化，保证重启后不丢 fence_mode 等配置） */
+static int yaml_append_sec_key(char **buf, size_t *bufsz, const char *valfmt, ...)
+{
+    va_list ap;
+    va_start(ap, valfmt);
+    char want_line[512];
+    int vret = vsnprintf(want_line, sizeof(want_line), valfmt, ap);
+    va_end(ap);
+    if (vret < 0 || (size_t)vret >= sizeof(want_line)) return -1;
+    size_t new_len = (size_t)vret;   /* valfmt 自带 '\n' */
+
+    const char *s = *buf;
+    const char *end = s + strlen(s);
+    size_t ins = 0;
+    int found = 0, need_nl = 0;
+    while (s < end) {
+        const char *nl = memchr(s, '\n', (size_t)(end - s));
+        const char *line_end = nl ? nl : end;
+        size_t llen = (size_t)(line_end - s);
+        if (llen >= 9 && s[0] != ' ' && s[0] != '\t' &&
+            memcmp(s, "security:", 9) == 0 &&
+            (llen == 9 || s[9] == ' ' || s[9] == '\t' || s[9] == '#' || s[9] == '\r')) {
+            if (nl) {
+                ins = (size_t)(line_end - *buf) + 1;   /* 插在 security: 行的 '\n' 之后 */
+            } else {
+                /* security: 位于 EOF 且无换行：插到行尾（剔除尾部 \r）后自行补 '\n' */
+                size_t tail_len = llen;
+                while (tail_len > 0 && s[tail_len - 1] == '\r') --tail_len;
+                ins = (size_t)(s - *buf) + tail_len;
+                need_nl = 1;
+            }
+            found = 1;
+            break;
+        }
+        if (!nl) break;
+        s = nl + 1;
+    }
+    if (!found) return 0;   /* 无 security 段则不强加（保持 0 未写入语义） */
+    size_t extra = (size_t)need_nl + new_len;
+    size_t cur_len = strlen(*buf);
+    if (cur_len + extra + 1 > *bufsz) {
+        size_t needed = cur_len + extra + 256;
+        char *nb = realloc(*buf, needed);
+        if (!nb) return -1;
+        *buf = nb;
+        *bufsz = needed;
+    }
+    memmove(*buf + ins + extra, *buf + ins, cur_len - ins + 1);
+    size_t pos = ins;
+    if (need_nl) (*buf)[pos++] = '\n';
+    memcpy(*buf + pos, want_line, new_len);
+    return 1;
 }
 
 /* REQ-EXT-API-005: 原子写回 YAML security.段落。
@@ -229,6 +276,7 @@ int security_cfg_save_yaml(void)
     #define REPLACE_OR_APPEND(key, ...) do { \
         int did = yaml_replace_key(&buf, &bufsz, key, __VA_ARGS__); \
         if (did < 0) { free(buf); return -1; } \
+        if (did == 0 && yaml_append_sec_key(&buf, &bufsz, __VA_ARGS__) < 0) { free(buf); return -1; } \
     } while (0)
     /* ==== 只持久化安全行为参数（fail2ban 五维），不回写 ratelimit ====
      *

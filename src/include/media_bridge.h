@@ -219,7 +219,7 @@ void bridge_release_call(bridge_mgr_t *m, void *call_key);
  * mode 通常是 MB_SIMPLE_RELAY / MB_TRANSCODE / MB_SRTP_RELAY。
  *
  * 幂等: 已存在就跳过（返回 NSBC_AGAIN）。
- * 只挂 shard 链表，不触发 reactor/转发线程（relay 内部状态已由调用方建好）。 */
+ * 挂 shard 链表并绑定 relay->node，随后在锁外 arm relay 注册到 reactor。 */
 int bridge_register_call(bridge_mgr_t *m, void *call_key,
                          rtp_relay_t *relay, mb_mode_t mode);
 
@@ -232,7 +232,7 @@ int bridge_confirm(bridge_mgr_t *m, void *call_key, const char *offer,
 /* 视频录制规划：检查每腿协商的视频 codec，确保录像路径有正确的转码链。
  * 与 bridge_confirm 内录像规划块同逻辑，抽出来让 late-start 录像能
  * 在录音 sess 创建后补建 rec_xcode。幂等（sig 签名查重）。
- * 调用线程不限 —— 内部用 entry_get 自持 shard lock。
+ * 调用线程不限 —— 内部自持 shard lock 查 entry（找不到返回 NSBC_NOENT，不建孤儿节点）。
  * 录像 sess 尚未创建时跳过，稍后再调会自动建。
  * 所有视频腿统一走 rec_xcode 重编码（H.264→H.264 也走，不再零转码 reasm）。 */
 int bridge_plan_video_recording(bridge_mgr_t *m, void *call_key);

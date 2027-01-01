@@ -36,6 +36,8 @@ void vm_destroy(vm_store_t *s)
 static vm_box_t *box_find(vm_store_t *s, const char *tenant, const char *ext)
 {
     int i;
+    if (s == NULL || tenant == NULL || ext == NULL)
+        return NULL;
     for (i = 0; i < s->n; ++i) {
         if (strcmp(s->boxes[i].tenant, tenant) == 0 &&
             strcmp(s->boxes[i].ext, ext) == 0)
@@ -47,7 +49,10 @@ static vm_box_t *box_find(vm_store_t *s, const char *tenant, const char *ext)
 int vm_box_enable(vm_store_t *s, const char *tenant, const char *ext,
                   const char *greeting, int pin_required)
 {
-    vm_box_t *b = box_find(s, tenant, ext);
+    vm_box_t *b;
+    if (s == NULL || tenant == NULL || ext == NULL)
+        return NSBC_INVAL;
+    b = box_find(s, tenant, ext);
     if (b == NULL) {
         if (s->n >= VM_CAP)
             return NSBC_NOSPC;

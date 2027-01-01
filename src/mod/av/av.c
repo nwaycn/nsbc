@@ -24,8 +24,10 @@
 #include "video_mixer.h"
 #include "log.h"
 
-/* av_codec.c 里提供：把 10 个 codec_ops_t 注册进 registry */
+/* av_codec.c 里提供：把全部 codec_ops_t 注册进 registry */
 int av_register_all_codecs(void);
+/* av_codec.c：恢复进程级 av_log 默认回调（不依赖 FFmpeg 头文件，stub 构建为空实现）*/
+void av_codec_restore_log_default(void);
 
 static int av_init(struct nsbc_ctx *ctx)
 {
@@ -43,13 +45,13 @@ static int av_init(struct nsbc_ctx *ctx)
         llog(LOG_INFO, "av", "video mixer registered: MCU enabled");
     if (rc == NSBC_OK)
         llog(LOG_INFO, "av",
-             "HAVE_FFMPEG: 10 codecs registered (G722/G723.1/G726_16/24/32/40/Opus/H264/VP8/VP9)");
+             "HAVE_FFMPEG: 14 codecs registered (G722/AMR/G723.1/G726/Opus/H264/H265/VP8/VP9/MJPEG)");
     else
         llog(LOG_WARN, "av", "av_register_all_codecs failed rc=%d", rc);
 #else
     if (rc == NSBC_OK)
         llog(LOG_INFO, "av",
-             "stub mode: 10 codecs registered (no FFmpeg — build with -DHAVE_FFMPEG for real)");
+             "stub mode: 14 codecs registered (no FFmpeg — build with -DHAVE_FFMPEG for real)");
     else
         llog(LOG_WARN, "av", "av_register_all_codecs failed rc=%d (stub path)", rc);
 #endif
@@ -59,28 +61,30 @@ static int av_init(struct nsbc_ctx *ctx)
 
 static void av_fini(struct nsbc_ctx *ctx)
 {
+    static const codec_id_t ids[] = {
+        CODEC_G722, CODEC_AMR_NB, CODEC_AMR_WB, CODEC_G723_1,
+        CODEC_G726_16, CODEC_G726_24, CODEC_G726_32, CODEC_G726_40,
+        CODEC_OPUS, CODEC_H264, CODEC_VP8, CODEC_VP9, CODEC_H265,
+        CODEC_MJPEG
+    };
     (void)ctx;
 
-    codec_registry_unregister(CODEC_G722);
-    codec_registry_unregister(CODEC_G723_1);
-    codec_registry_unregister(CODEC_G726_16);
-    codec_registry_unregister(CODEC_G726_24);
-    codec_registry_unregister(CODEC_G726_32);
-    codec_registry_unregister(CODEC_G726_40);
-    codec_registry_unregister(CODEC_OPUS);
-    codec_registry_unregister(CODEC_H264);
-    codec_registry_unregister(CODEC_VP8);
-    codec_registry_unregister(CODEC_VP9);
-    codec_registry_unregister(CODEC_H265);
+    /* 注销全部 14 个 codec（含原先漏掉的 AMR_NB/AMR_WB/MJPEG）。
+     * 即使返回 NSBC_BUSY，槽位指针也已在 unload_wait 开头清空，不残留悬垂 ops。 */
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        int rc = codec_registry_unregister(ids[i]);
+        if (rc != NSBC_OK)
+            llog(LOG_WARN, "av", "unregister codec id=%d rc=%d (slot cleared)",
+                 (int)ids[i], rc);
+    }
 
     /* 撤销合屏函数表：核心后续的 MCU 切换会按不可用处理 */
     (void)video_mix_registry_register(NULL);
 
-#ifdef HAVE_FFMPEG
-    llog(LOG_INFO, "av", "all 10 FFmpeg-backed codecs unregistered");
-#else
-    llog(LOG_INFO, "av", "all 10 stub codecs unregistered");
-#endif
+    /* 恢复 av_log 默认回调，防止进程级回调指针指向已卸载的 mod_av.so */
+    av_codec_restore_log_default();
+
+    llog(LOG_INFO, "av", "all 14 av codecs unregistered");
 }
 
 NSBC_MOD0_CAT(av, 1, MOD_L_FINAL, 0, MOD_CAT_CODEC, av_init, av_fini);

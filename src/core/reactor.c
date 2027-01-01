@@ -4,9 +4,12 @@
 #include "reactor.h"
 #include "nsbc_atomic.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -42,6 +45,7 @@ struct reactor {
     pthread_t creator;    /* 创建者线程（main），多 Reactor 线程退出后恢复 */
     int loop_exited;      /* P1-9：loop 线程已退出（受 task_lock 保护） */
     pthread_mutex_t task_lock;
+    pthread_mutex_t inline_lock; /* loop_exited 停机内联执行与收尾 drain 互斥 */
     reactor_call_t *task_head;
     reactor_call_t *task_tail;
     uint32_t task_count;
@@ -83,6 +87,21 @@ static void reactor_drain_wake_fd(reactor_t *r)
     }
 }
 
+/* 慢回调诊断专用：dladdr 反查符号名（仅在 >500ms 极低频 WARN 分支调用，不进热路径） */
+static void cb_sym_desc(uintptr_t fn_addr, char *buf, size_t cap)
+{
+    Dl_info di;
+    memset(&di, 0, sizeof(di));
+    if (fn_addr != 0 && dladdr((void *)fn_addr, &di) != 0 &&
+        di.dli_sname != NULL) {
+        unsigned long off = di.dli_saddr != NULL
+            ? (unsigned long)(fn_addr - (uintptr_t)di.dli_saddr) : 0UL;
+        snprintf(buf, cap, "%.200s+%#lx", di.dli_sname, off);
+    } else {
+        snprintf(buf, cap, "unknown");
+    }
+}
+
 static unsigned reactor_run_tasks(reactor_t *r, unsigned budget)
 {
     /* P3-20：队列为空时直接返回，避免每个 epoll 批次都进 task_lock。
@@ -105,7 +124,26 @@ static unsigned reactor_run_tasks(reactor_t *r, unsigned budget)
         if (!task)
             break;
 
+        /* P2-2：慢任务 watchdog — 队列任务仅跨线程投递时运行，计时开销极低 */
+        struct timespec tt0, tt1;
+        int have_tt0 = clock_gettime(CLOCK_MONOTONIC, &tt0) == 0;
         int result = task->fn(task->arg);
+        if (have_tt0 && clock_gettime(CLOCK_MONOTONIC, &tt1) == 0) {
+            int64_t tns = (int64_t)(tt1.tv_sec - tt0.tv_sec) * 1000000000LL
+                        + (int64_t)tt1.tv_nsec - (int64_t)tt0.tv_nsec;
+            unsigned long tms = tns > 0 ? (unsigned long)(tns / 1000000LL) : 0UL;
+            if (tms > 500) {
+                static uint32_t slow_task_n = 0;
+                if (slow_task_n++ % 10 == 0) {
+                    char sym[256];
+                    cb_sym_desc((uintptr_t)task->fn, sym, sizeof(sym));
+                    llog(LOG_WARN, "reactor",
+                         "slow task %lu ms fn=%p (%s) arg=%p (slow_task_n=%u)",
+                         tms, (void *)(uintptr_t)task->fn, sym,
+                         task->arg, slow_task_n);
+                }
+            }
+        }
         pthread_mutex_lock(&task->lock);
         task->result = result;
         task->done = 1;
@@ -177,6 +215,15 @@ reactor_t *reactor_create(int max_events)
         free(r);
         return NULL;
     }
+    if (pthread_mutex_init(&r->inline_lock, NULL) != 0) {
+        pthread_mutex_destroy(&r->task_lock);
+        close(r->wake_fd);
+        close(r->epfd);
+        free(r->events);
+        free(r->slots);
+        free(r);
+        return NULL;
+    }
     r->task_queue_initialized = 1;
     r->owner = pthread_self();
     r->creator = r->owner;
@@ -193,32 +240,46 @@ reactor_t *reactor_create(int max_events)
  * 修复：Reactor 线程启动时把 owner 绑定到真实的 loop 线程，跨线程调用
  * 一律走任务队列；线程退出前恢复为创建者（main），保证停机阶段
  * modmgr_stop_all 的 reactor_call（rtp_relay_stop）仍可在 main 线程内联清理。 */
+static __thread reactor_t *tls_inline_reactor; /* 停机内联重入检测，防同线程嵌套自死锁 */
+
 void reactor_bind_owner_current(reactor_t *r)
 {
-    if (r) r->owner = pthread_self();
+    if (!r) return;
+    pthread_mutex_lock(&r->task_lock);
+    if (!r->loop_exited)
+        r->owner = pthread_self();
+    pthread_mutex_unlock(&r->task_lock);
 }
 
 /* P1-9：loop 线程退出后的最终收尾。
- * 在 task_lock 保护下置 loop_exited 并恢复 owner=creator：
- *   - 之后 reactor_call 在锁内看到 loop_exited → 直接调用方内联执行，
- *     不会把任务投进无人消费的队列后永久阻塞；
- *   - 之前已入队的任务由 manager 在调用本函数后再 drain 一次处理。 */
+ * 在 task_lock 保护下置 loop_exited：
+ *   - 之后 reactor_call 在锁内看到 loop_exited → 在 inline_lock 下由调用方执行，
+ *     不会把任务投进无人消费的队列后永久阻塞，也不会与收尾 drain 并发跑 fn；
+ *   - 之前已入队的任务由本函数在 inline_lock 内 drain 完成。 */
 void reactor_mark_loop_exited(reactor_t *r)
 {
     if (!r) return;
     pthread_mutex_lock(&r->task_lock);
     r->loop_exited = 1;
-    r->owner = r->creator;
     pthread_mutex_unlock(&r->task_lock);
     /* 兜底：执行置位前已入队的任务，避免其调用方永久 cond_wait。
-     * 必须在本线程直接跑（不能再走 reactor_wait：owner 已改回创建者，
-     * debug 构建的 owner 检查会拒绝，队列就永远没人消费）。 */
+     * 与后续 loop_exited 分支的 reactor_call 同持 inline_lock，串行收尾。 */
+    pthread_mutex_lock(&r->inline_lock);
+    reactor_t *prev = tls_inline_reactor;
+    tls_inline_reactor = r;
     (void)reactor_run_tasks(r, UINT_MAX);
+    tls_inline_reactor = prev;
+    pthread_mutex_unlock(&r->inline_lock);
 }
 
 int reactor_is_current(const reactor_t *r)
 {
-    return r && pthread_equal(pthread_self(), r->owner);
+    if (!r)
+        return 0;
+    pthread_mutex_lock((pthread_mutex_t *)&r->task_lock);
+    int yes = !r->loop_exited && pthread_equal(pthread_self(), r->owner);
+    pthread_mutex_unlock((pthread_mutex_t *)&r->task_lock);
+    return yes;
 }
 
 int reactor_destroy(reactor_t *r)
@@ -252,6 +313,7 @@ int reactor_destroy(reactor_t *r)
         pthread_mutex_unlock(&r->task_lock);
         pthread_mutex_destroy(&r->task_lock);
     }
+    pthread_mutex_destroy(&r->inline_lock);
     close(r->wake_fd);
     close(r->epfd);
     free(r->events);
@@ -305,18 +367,22 @@ int reactor_add(reactor_t *r, int fd, uint32_t events, reactor_cb_fn cb,
     int rc = slot_ensure(r, fd);
     if (rc != NSBC_OK)
         return rc;
+    /* 先填 slots 再 epoll_ctl ADD，避免 fd 就绪事件先于 cb/arg 写入到达被丢弃（ET 下尤甚）；
+     * ADD 失败恢复原槽位内容（兼容重复 ADD 报 EEXIST 时保留旧注册）。 */
+    slot_t old_slot = r->slots[fd];
+    r->slots[fd].cb = cb;
+    r->slots[fd].arg = arg;
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = events;
     ev.data.fd = fd;
     if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        r->slots[fd] = old_slot;
         llog(LOG_ERR, "reactor",
              "reactor_add: epoll_ctl(ADD) FAILED epfd=%d fd=%d errno=%d(%s)",
              r->epfd, fd, errno, strerror(errno));
         return NSBC_ERR;
     }
-    r->slots[fd].cb = cb;
-    r->slots[fd].arg = arg;
 #ifdef NSBC_DEBUG_REACTOR_SLOTS
     llog(LOG_DEBUG, "reactor",
          "reactor_add OK epfd=%d fd=%d slots[%d].cb=%p",
@@ -400,8 +466,28 @@ int reactor_call(reactor_t *r, reactor_task_fn fn, void *arg)
 {
     if (!r || !fn)
         return NSBC_INVAL;
-    if (pthread_equal(pthread_self(), r->owner))
+    /* 同一 reactor 的停机内联嵌套调用直接内联，避免 inline_lock 非重入自死锁 */
+    if (tls_inline_reactor == r)
         return fn(arg);
+
+    /* owner 与 loop_exited 统一在 task_lock 内读，与 bind/mark_loop_exited 写入互斥。
+     * 保持常规“owner 同步内联执行”语义不变（调用方依赖返回值与同步副作用）。 */
+    pthread_mutex_lock(&r->task_lock);
+    int is_owner_inline = !r->loop_exited && pthread_equal(pthread_self(), r->owner);
+    int loop_exited = r->loop_exited;
+    pthread_mutex_unlock(&r->task_lock);
+    if (is_owner_inline)
+        return fn(arg);
+    if (loop_exited) {
+        /* loop 已退出：与收尾 drain 及其它线程内联调用串行执行，杜绝多执行者并发 */
+        pthread_mutex_lock(&r->inline_lock);
+        reactor_t *prev = tls_inline_reactor;
+        tls_inline_reactor = r;
+        int rc = fn(arg);
+        tls_inline_reactor = prev;
+        pthread_mutex_unlock(&r->inline_lock);
+        return rc;
+    }
 
     reactor_call_t task;
     memset(&task, 0, sizeof(task));
@@ -420,7 +506,13 @@ int reactor_call(reactor_t *r, reactor_task_fn fn, void *arg)
         pthread_mutex_unlock(&r->task_lock);
         pthread_cond_destroy(&task.done_cond);
         pthread_mutex_destroy(&task.lock);
-        return fn(arg);
+        pthread_mutex_lock(&r->inline_lock);
+        reactor_t *prev = tls_inline_reactor;
+        tls_inline_reactor = r;
+        int rc = fn(arg);
+        tls_inline_reactor = prev;
+        pthread_mutex_unlock(&r->inline_lock);
+        return rc;
     }
     if (r->task_closing) {
         ++r->task_rejected;
@@ -548,6 +640,11 @@ int reactor_wait(reactor_t *r, int timeout_ms)
      * 用 CLOCK_MONOTONIC 不受 NTP 跳变影响。 */
     struct timespec t0, t1;
     int have_t0 = clock_gettime(CLOCK_MONOTONIC, &t0) == 0;
+    /* P2-2：记录批次内最慢的单次 fd 回调，批次超阈值时一并输出上下文 */
+    unsigned long max_cb_ms = 0;
+    int max_cb_fd = -1, max_cb_i = -1;
+    uint32_t max_cb_ev = 0;
+    reactor_cb_fn max_cb = NULL;
     for (int i = 0; i < n; ++i) {
         if (reactor_stopping(r)) {
             (void)reactor_run_tasks(r, UINT_MAX);
@@ -559,27 +656,49 @@ int reactor_wait(reactor_t *r, int timeout_ms)
             (void)reactor_run_tasks(r, (unsigned)r->max_events);
             continue;
         }
-        if (fd >= r->slots_cap || !r->slots[fd].cb) {
+        if (fd < 0 || fd >= r->slots_cap) {
 #ifdef NSBC_DEBUG_REACTOR_SLOTS
-            if (fd < r->slots_cap)
-                llog(LOG_DEBUG, "reactor",
-                     "i=%d fd=%d SKIP (slots[fd].cb=%p arg=%p)",
-                     i, fd, (void*)r->slots[fd].cb, r->slots[fd].arg);
-            else
-                llog(LOG_DEBUG, "reactor",
-                     "i=%d fd=%d SKIP (fd >= slots_cap=%zu)",
-                     i, fd, r->slots_cap);
+            llog(LOG_DEBUG, "reactor",
+                 "i=%d fd=%d SKIP (fd out of slots_cap=%d)",
+                 i, fd, r->slots_cap);
 #endif
             continue;
         }
         /* ★ 同一 epoll batch 内同一 fd 可能出现在多个 events 位置
          *   （EPOLLIN/EPOLLHUP 分别被 LT 模式捕获）。callback 可能 free(arg) →
          *   同 batch 后续 dispatch 访问已释放内存 → UAF。
-         *   先保存 cb/arg 到局部变量，再 dispatch —— slots 本身保持不动，
-         *   让 callback 自己通过 reactor_del/mod 管理生命周期。 */
+         *   一次性快照 cb 并判空后再读 arg：消除“检查后重读 cb 已被清 NULL”空指针调用。 */
         reactor_cb_fn cb = r->slots[fd].cb;
+        if (!cb)
+            continue;
         void *arg = r->slots[fd].arg;
-        cb(fd, r->events[i].events, arg);
+        uint32_t ev_mask = r->events[i].events;
+        struct timespec ct0, ct1;
+        int have_ct0 = clock_gettime(CLOCK_MONOTONIC, &ct0) == 0;
+        cb(fd, ev_mask, arg);
+        if (have_ct0 && clock_gettime(CLOCK_MONOTONIC, &ct1) == 0) {
+            int64_t cns = (int64_t)(ct1.tv_sec - ct0.tv_sec) * 1000000000LL
+                        + (int64_t)ct1.tv_nsec - (int64_t)ct0.tv_nsec;
+            unsigned long cms = cns > 0 ? (unsigned long)(cns / 1000000LL) : 0UL;
+            if (cms >= max_cb_ms) {
+                max_cb_ms = cms;
+                max_cb_fd = fd;
+                max_cb_i = i;
+                max_cb_ev = ev_mask;
+                max_cb = cb;
+            }
+            if (cms > 500) {
+                static uint32_t slow_cb_n = 0;
+                if (slow_cb_n++ % 10 == 0) {
+                    char sym[256];
+                    cb_sym_desc((uintptr_t)cb, sym, sizeof(sym));
+                    llog(LOG_WARN, "reactor",
+                         "slow fd callback %lu ms fd=%d slot_idx=%d ev=0x%x cb=%p (%s) arg=%p (slow_cb_n=%u)",
+                         cms, fd, i, (unsigned)ev_mask,
+                         (void *)(uintptr_t)cb, sym, arg, slow_cb_n);
+                }
+            }
+        }
     }
     if (reactor_stopping(r))
         (void)reactor_run_tasks(r, UINT_MAX);
@@ -591,10 +710,15 @@ int reactor_wait(reactor_t *r, int timeout_ms)
         uint64_t elapsed_ms = elapsed_ns > 0 ? (uint64_t)elapsed_ns / 1000000ULL : 0;
         if (elapsed_ms > 500) {
             static uint32_t wd_n = 0;
-            if (wd_n++ % 10 == 0)
+            if (wd_n++ % 10 == 0) {
+                char sym[256];
+                cb_sym_desc((uintptr_t)max_cb, sym, sizeof(sym));
                 llog(LOG_WARN, "reactor",
-                     "slow batch %lu ms n=%d (wd_n=%u)",
-                     (unsigned long)elapsed_ms, n, wd_n);
+                     "slow batch %lu ms n=%d (wd_n=%u) max_cb_ms=%lu max_fd=%d max_i=%d max_ev=0x%x max_cb=%p (%s)",
+                     (unsigned long)elapsed_ms, n, wd_n, max_cb_ms,
+                     max_cb_fd, max_cb_i, (unsigned)max_cb_ev,
+                     (void *)(uintptr_t)max_cb, sym);
+            }
         }
     }
     r->wait_active = 0;

@@ -3,7 +3,7 @@
  *
  * Enabling: comment out "#define NSBC_NO_DBAL" below AND remove src/db/%.c
  *           from Makefile filter-out. */
-#ifndef NSBC_NO_DBAL
+#ifndef NSBC_DBAL_H
 #define NSBC_DBAL_H
 
 /* 数据库访问抽象层（REQ-DB-003/005，P0）
@@ -51,7 +51,6 @@ uint64_t dbal_dropped(dbal_t *d);
 }
 #endif
 #endif /* NSBC_DBAL_H */
-#endif /* NSBC_NO_DBAL — end of dead-code DBAL guard */
 
 /*
     Author:       李浩 (Li Hao)

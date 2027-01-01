@@ -50,6 +50,7 @@ struct b2b_core {
     uint32_t atomic_concurrent; /* 原子计数：全局同时在处理的呼叫数（并发硬限制） */
     uint32_t dump_gen;          /* 枚举代数：每次 list 自增，配合 dump_mark 去重 */
     volatile int stopping;      /* 停机标志（b2b_core_destroy 置位） */
+    int own_sig_arena;          /* 1=cfg.sig_arena 由 b2b_core_create 自建，destroy 时回收 */
     struct {
         pthread_mutex_t lock;
         uint32_t count;
@@ -133,6 +134,8 @@ typedef struct {
     uint64_t srtp_roc_recv_a;
     uint64_t srtp_roc_send_b;
     uint64_t srtp_roc_recv_b;
+    /* 呼叫建立至今的已流逝毫秒数（同机单调时钟差），备端重建换算本地单调 start_ms */
+    uint64_t elapsed_ms;
 } b2b_repl_dlg_confirm_t;
 
 int  b2b__repl_apply(void *ud, const repl_rec_t *rec);

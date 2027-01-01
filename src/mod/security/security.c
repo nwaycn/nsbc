@@ -171,6 +171,10 @@ static int cidr_match(uint32_t ip, uint32_t net, int prefix)
 /* === security_check_ip — Phase 4 升级为标准 CIDR 前缀匹配 ===
  * 纯 C 实现，不依赖 libcidr，几十行代码搞定生产级 IPv4 CIDR 匹配。
  * 返回 0=未命中，1=命中黑名单，-1=CIDR 格式错（告警但不阻断）。*/
+/* 复杂度说明（附录 B-3）：本函数只查 cfg->blacklist_cidrs（逗号分隔字符串，上限 1024B），
+ * 内部 snprintf 拷贝 + strtok_r 切分 + 每 token parse_cidr（inet_pton）线性遍历，非链表 strcmp；
+ * N 为字符串内 CIDR 条数（通常几条到几十条）。security_is_blocked 已通过原子判空把
+ * 「blacklist_cidrs 为空」隔离在快路径之外，只有非空且 block_on_* 启用时才进入本慢路径。 */
 int security_check_ip(const char *ip, const security_cfg_t *cfg)
 {
     if (!ip || !cfg) return 0;
@@ -273,9 +277,14 @@ int bl_parse_cidr(const char *str, int *out_fam,
         ip_part[il] = '\0';
         const char *p = slash + 1;
         if (!*p) return -1;
-        for (const char *q = p; *q; ++q)
+        /* 拒绝空白/正负号/尾随垃圾/多个斜杠；数值提前判 >128 防 atoi 溢出变负或 /0 */
+        int pv = 0;
+        for (const char *q = p; *q; ++q) {
             if (*q < '0' || *q > '9') return -1;
-        prefix = atoi(p);
+            pv = pv * 10 + (*q - '0');
+            if (pv > 128) return -1;
+        }
+        prefix = pv;
     } else {
         snprintf(ip_part, sizeof(ip_part), "%s", s);
     }
@@ -288,6 +297,8 @@ int bl_parse_cidr(const char *str, int *out_fam,
         net[1] = net[2] = net[3] = 0;
         if (prefix < 0) prefix = 32;
         if (prefix > 32) return -1;
+        uint32_t mask = (prefix == 0) ? 0u : (~0u << (32 - prefix));
+        net[0] &= mask;   /* 主机位清零，保证快索引按 net[0] 二分一致 */
         *out_fam = AF_INET;
         *out_prefix = prefix;
         return 0;
@@ -301,6 +312,11 @@ int bl_parse_cidr(const char *str, int *out_fam,
                    | ((uint32_t)b[i * 4 + 2] << 8) | (uint32_t)b[i * 4 + 3];
         if (prefix < 0) prefix = 128;
         if (prefix > 128) return -1;
+        for (int i = 0; i < 4; ++i) {
+            int bits = prefix - i * 32;
+            uint32_t m = (bits >= 32) ? 0xFFFFFFFFu : (bits <= 0) ? 0u : (~0u << (32 - bits));
+            net[i] &= m;   /* 主机位清零 */
+        }
         *out_fam = AF_INET6;
         *out_prefix = prefix;
         return 0;
@@ -423,6 +439,7 @@ static void bl_build_fast_index(bl_fast_index_t *idx,
 
 /* IPv4 快查找：从长 prefix 往短 prefix 逐个桶二分
  * ip_host: host-order IPv4（同 bl_ip_match 的 ip[0]）
+ * 调用方须持 g_bl_rwlock 读锁（ptrs 指向可变的 g_deny_cidr/g_allow_cidr）
  * 返回 1=命中，0=未命中 */
 int bl_index_find_v4(const bl_fast_index_t *idx, uint32_t ip_host)
 {
@@ -561,11 +578,9 @@ void security_check_fence(security_fence_ctx_t *ctx)
         }
     }
 
-    /* === REQ-PERF-CIDR-001：deny CIDR 快索引查找（无锁！）
-     * 原线性遍历 O(N) — CN(~7K) + spamhaus(~12K) = 19K 条
-     * 换成 prefix 分桶 + 二分 → 最坏 33×log(N) ≈ 495 次比较，快 800×
-     * 构建时机：reload_json / geoip_load_file 持 wrlock 时立即重建，
-     * 热路径安全无锁读（构建期间 wrlock 阻塞热路径 rdlock）。 */
+    /* === deny CIDR 快索引查找（rdlock 保护：快表 ptrs 指向 g_deny_cidr，
+     * reload/geoip_load_file 写端持 g_bl_rwlock wrlock 重建并原地改数组，
+     * 读者必须持 rdlock 防止指针数组与规则 net 被写者撕裂） === */
     if (ctx->src && ctx->src->sa_family != AF_UNSPEC && g_deny_cidr_n > 0) {
         char ip_s[INET6_ADDRSTRLEN] = {0};
         const struct sockaddr *s = ctx->src;
@@ -573,6 +588,7 @@ void security_check_fence(security_fence_ctx_t *ctx)
             inet_ntop(AF_INET, &((const struct sockaddr_in *)s)->sin_addr, ip_s, sizeof(ip_s));
         if (!ban_is_private_ip(ip_s)) {
             int denied = 0;
+            pthread_rwlock_rdlock(&g_bl_rwlock);
             if (s->sa_family == AF_INET) {
                 uint32_t h; memcpy(&h, &((const struct sockaddr_in *)s)->sin_addr, 4);
                 uint32_t ip_host = ntohl(h);
@@ -593,11 +609,12 @@ void security_check_fence(security_fence_ctx_t *ctx)
                     denied = bl_index_find_v6(&g_deny_index, ip_host);
                 }
             }
+            pthread_rwlock_unlock(&g_bl_rwlock);
             if (denied) { ctx->hit = BLACKLIST_IP; return; }
         }
     }
 
-    /* === 读锁：UA + 号码前缀（条目极少 O(128)，rwlock 不是瓶颈） */
+    /* === 读锁：allow 快表 + UA + 号码前缀（条目极少 O(128)，rwlock 不是瓶颈） */
     pthread_rwlock_rdlock(&g_bl_rwlock);
 
     /* deny: UA */
@@ -636,8 +653,7 @@ void security_check_fence(security_fence_ctx_t *ctx)
      * 任一维度配了 allow 才算进入白名单模式；没配的维度默认放行。 */
     int allow_hit = 0, allow_miss = 0;
 
-    /* ★ REQ-PERF-CIDR-001：allow CIDR 也用快索引（无锁！）
-     * 拆到 rwlock 外面，UA/号码前缀的 allow 留在 rwlock 内继续用线性遍历 */
+    /* allow CIDR 快索引与 UA/号码前缀同在上方 g_bl_rwlock rdlock 内读取，与写端互斥 */
     int allow_ip_hit = 0;
     if (g_allow_cidr_n > 0) {
         if (ctx->src && ctx->src->sa_family != AF_UNSPEC) {
@@ -841,8 +857,9 @@ static int sec_reg_cb(sip_tr_proto_t proto, const nsbc_sa_t *src,
     }
 
     /* 动态封禁：命中即静默丢（限频采样日志，防攻击流量刷屏）
-     * CGNAT 修复：排除 BAN_REASON_INV_FLOOD（inv flood ban 不应 block REGISTER） */
-    if (cfg->auto_ban && ban_is_banned(ip, BAN_REASON_AUTH_FAIL | BAN_REASON_REG_REQ | BAN_REASON_INV_REQ)) {
+     * CGNAT 修复：排除 BAN_REASON_INV_FLOOD（inv flood ban 不应 block REGISTER）；
+     * 显式包含 BAN_REASON_MANUAL（运维 security.ban.add 手动封禁对 REGISTER 立即生效） */
+    if (cfg->auto_ban && ban_is_banned(ip, BAN_REASON_AUTH_FAIL | BAN_REASON_REG_REQ | BAN_REASON_INV_REQ | BAN_REASON_MANUAL)) {
         /* P2-3：多个 reactor 线程并发调用，采样计数改线程局部 */
         static _Thread_local unsigned ban_drop_n = 0;
         if (ban_drop_n++ % 512 == 0)
@@ -879,11 +896,12 @@ static int sec_guard_cb(const char *src_ip, b2b_guard_evt_t evt, void *ud)
     int priv = ban_is_private_ip(src_ip);
     if (priv) return NSBC_OK;
     {
-        static unsigned dbg_guard_priv = 0;
+        /* P2-11：多 reactor 并发调用，采样计数改线程局部；残留调试 NOTICE 降为 LOG_DEBUG */
+        static _Thread_local unsigned dbg_guard_priv = 0;
         if (dbg_guard_priv++ % 256 == 0)
-            log_notice("security",
-                       "sec_guard_cb src_ip='%s' ban_is_private_ip=%d (should be 1 for 10.x!)",
-                       src_ip, priv);
+            llog(LOG_DEBUG, "security",
+                 "sec_guard_cb src_ip='%s' ban_is_private_ip=%d",
+                 src_ip, priv);
     }
 
     if (evt == B2B_GUARD_AUTH_FAIL) {
@@ -964,7 +982,10 @@ static int security_init(struct nsbc_ctx *ctx)
 {
     /* 默认值全量内置（零配置可用，分发场景不依赖 YAML）：
      * 静态黑名单默认启用但列表为空 → 无影响；
-     * 动态封禁默认启用：60s 窗口内 5 次认证失败 → 封 1 小时。 */
+     * 动态封禁默认启用：60s 窗口内 5 次认证失败 → 封 1 小时。
+     * P2-12：authfail_threshold/authfail_window_s/ban_duration_s 单一事实源为
+     * cfg_schema.c（5 / 60 / 3600），与 Web DB schema 及 Rust unwrap_or 默认值一致；
+     * conf/nsbc.yaml 里的 3 / 30 / 3600 属显式覆盖配置，不改动内置默认以免改变默认安全策略强度。 */
     memset(&g_cfg, 0, sizeof(g_cfg));
     g_cfg.block_on_register = 1;
     g_cfg.block_on_invite = 1;

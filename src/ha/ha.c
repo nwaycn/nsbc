@@ -55,6 +55,9 @@ typedef struct {
     char secret[64];     /* ha.peer_secret：非空时心跳额外携带 keyed MAC，防伪造 */
     int peer_prio;
     char peer_node[64];
+    nsbc_sa_t local_sa;  /* 本机去往对端的出口 IP（同 node_id 平局决胜用） */
+    int have_local_sa;
+    uint64_t last_tie_warn_ms;
     uint64_t start_ms;   /* 线程启动时刻（last_recv==0 时的等待基准） */
     int unhealthy_run;   /* 健康门防抖计数 */
     ha_hc_t *hc;         /* NULL = 健康门降级关闭（心跳仲裁照常） */
@@ -116,40 +119,100 @@ int64_t ha_repl_publish(repl_type_t type, uint16_t ver,
     return rc;
 }
 
-/* === HA P1 备端 apply 订阅链 ===
- * 线程安全：订阅/遍历 不在并发路径
- *   subscribe_apply: 业务模块 init 时调（此时 transport 线程尚未 recv）
- *   apply_proxy:     transport recv 线程调
- * init 时序保证 subscribe 发生在 proxy 第一次被调之前。 */
+/* === HA P1 备端 apply / role_switch 订阅链 ===
+ * 线程安全模型（固定槽位 + 引用计数 + 条件变量）：
+ *  - active=1 才参与新分发快照；unsubscribe 在锁内先把匹配槽 active=0（立即阻断新快照）；
+ *  - 分发线程在锁内对每个 active 槽 refcnt++ 并把 (cb, ud, 槽下标) 快照到栈上，
+ *    随后在锁外依次调用回调，再回锁按原槽下标 refcnt-- 并 cond_broadcast；
+ *  - 槽位仅在 !active && refcnt==0 时才允许新订阅复用，保证在飞计数绝不串槽；
+ *  - unsubscribe 用掩码记录本次匹配的槽下标，cond_wait 等待这些槽 refcnt 全归零后返回。
+ * 注意：回调在锁外执行，且回调内部不会调用 HA subscribe/unsubscribe（不会自等待死锁）。 */
 
-#define HA_REPL_APPLY_MAX 4
+#define HA_REPL_APPLY_MAX 16
+#define HA_ROLE_MAX       16
+
 typedef struct {
     int  (*apply)(void *ud, const repl_rec_t *rec);
     void *ud;
+    int   refcnt;
+    int   active;
 } ha_repl_sub_t;
 
+typedef struct {
+    ha_role_switch_fn cb;
+    void *ud;
+    int   refcnt;
+    int   active;
+} ha_role_sub_t;
+
 static ha_repl_sub_t g_repl_subs[HA_REPL_APPLY_MAX];
-static int g_repl_sub_count;
+static ha_role_sub_t g_role_subs[HA_ROLE_MAX];
+static pthread_mutex_t g_sub_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_sub_cond = PTHREAD_COND_INITIALIZER;
 
 int ha_repl_subscribe_apply(int (*apply)(void *ud, const repl_rec_t *rec),
                             void *ud)
 {
     if (!apply) return NSBC_INVAL;
-    /* 幂等：相同 apply+ud 不重复注册 */
-    for (int i = 0; i < g_repl_sub_count; i++)
-        if (g_repl_subs[i].apply == apply && g_repl_subs[i].ud == ud)
-            return NSBC_OK;
-    if (g_repl_sub_count >= HA_REPL_APPLY_MAX) {
+    int idx = -1;
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_REPL_APPLY_MAX; i++) {
+        if (g_repl_subs[i].active && g_repl_subs[i].apply == apply &&
+            g_repl_subs[i].ud == ud) {
+            pthread_mutex_unlock(&g_sub_lock);
+            return NSBC_OK;   /* 幂等：相同 apply+ud 不重复注册 */
+        }
+    }
+    for (int i = 0; i < HA_REPL_APPLY_MAX; i++) {
+        if (!g_repl_subs[i].active && g_repl_subs[i].refcnt == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        pthread_mutex_unlock(&g_sub_lock);
         llog(LOG_WARN, "ha-repl",
              "apply subscriber FULL (max=%d) apply=%p", HA_REPL_APPLY_MAX, (void *)apply);
         return NSBC_NOSPC;
     }
-    g_repl_subs[g_repl_sub_count].apply = apply;
-    g_repl_subs[g_repl_sub_count].ud     = ud;
-    g_repl_sub_count++;
-    llog(LOG_NOTICE, "ha-repl",
-         "apply subscriber #%d apply=%p ud=%p",
-         g_repl_sub_count, (void *)apply, ud);
+    g_repl_subs[idx].apply  = apply;
+    g_repl_subs[idx].ud     = ud;
+    g_repl_subs[idx].active = 1;
+    pthread_mutex_unlock(&g_sub_lock);
+    llog(LOG_NOTICE, "ha-repl", "apply subscriber slot=%d apply=%p ud=%p",
+         idx, (void *)apply, ud);
+    return NSBC_OK;
+}
+
+int ha_repl_unsubscribe_apply(void *ud)
+{
+    unsigned mask = 0;
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_REPL_APPLY_MAX; i++) {
+        if (g_repl_subs[i].active && g_repl_subs[i].ud == ud) {
+            g_repl_subs[i].active = 0;
+            mask |= (1u << i);
+        }
+    }
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < HA_REPL_APPLY_MAX; i++) {
+            if ((mask & (1u << i)) && g_repl_subs[i].refcnt > 0) {
+                busy = 1;
+                break;
+            }
+        }
+        if (!busy)
+            break;
+        pthread_cond_wait(&g_sub_cond, &g_sub_lock);
+    }
+    for (int i = 0; i < HA_REPL_APPLY_MAX; i++) {
+        if (mask & (1u << i)) {
+            g_repl_subs[i].apply = NULL;
+            g_repl_subs[i].ud    = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_sub_lock);
     return NSBC_OK;
 }
 
@@ -157,65 +220,151 @@ int ha_repl_apply_proxy(void *ud, const repl_rec_t *rec)
 {
     (void)ud;   /* proxy 层不感知具体业务模块 ud —— 各订阅者自带 ud */
     if (!rec) return NSBC_INVAL;
-    if (g_repl_sub_count == 0) return NSBC_OK;  /* 无订阅者：骨架期 STANDBY 不重建 */
+
+    struct {
+        int idx;
+        int (*apply)(void *, const repl_rec_t *);
+        void *sub_ud;
+    } snap[HA_REPL_APPLY_MAX];
+    int n = 0;
+
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_REPL_APPLY_MAX; i++) {
+        if (g_repl_subs[i].active && g_repl_subs[i].apply) {
+            g_repl_subs[i].refcnt++;
+            snap[n].idx    = i;
+            snap[n].apply  = g_repl_subs[i].apply;
+            snap[n].sub_ud = g_repl_subs[i].ud;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_sub_lock);
+
     int first_err = NSBC_OK;
-    for (int i = 0; i < g_repl_sub_count; i++) {
-        int rc = g_repl_subs[i].apply(g_repl_subs[i].ud, rec);
+    for (int k = 0; k < n; k++) {
+        int rc = snap[k].apply(snap[k].sub_ud, rec);
         if (rc != NSBC_OK && first_err == NSBC_OK) {
             first_err = rc;
             llog(LOG_WARN, "ha-repl",
-                 "apply_proxy sub[%d] rc=%d type=%d seq=%llu",
-                 i, rc, (int)rec->type, (unsigned long long)rec->seq);
+                 "apply_proxy slot[%d] rc=%d type=%d seq=%llu",
+                 snap[k].idx, rc, (int)rec->type, (unsigned long long)rec->seq);
         }
+    }
+
+    if (n > 0) {
+        pthread_mutex_lock(&g_sub_lock);
+        for (int k = 0; k < n; k++) {
+            int idx = snap[k].idx;
+            if (g_repl_subs[idx].refcnt > 0)
+                g_repl_subs[idx].refcnt--;
+        }
+        pthread_cond_broadcast(&g_sub_cond);
+        pthread_mutex_unlock(&g_sub_lock);
     }
     return first_err;
 }
 
-/* === HA P1 角色切换回调订阅链 ===
- * 心跳线程 role transition 时调 proxy — 通知 b2bua 等业务模块重建内存状态
- * （特别是 STANDBY→ACTIVE failover 时 b2bua 需要重建对话锚点）。
- *
- * 线程安全：subscribe 只在业务 init 时调；role_switch_proxy 在心跳线程（ha_main）调。
- * init 时序保证 subscribe 先于任何 role_switch。数组遍历无锁。 */
-
-#define HA_ROLE_MAX 4
-typedef struct {
-    ha_role_switch_fn cb;
-    void *ud;
-} ha_role_sub_t;
-
-static ha_role_sub_t g_role_subs[HA_ROLE_MAX];
-static int g_role_sub_count;
-
 int ha_repl_subscribe_role_switch(ha_role_switch_fn cb, void *ud)
 {
     if (!cb) return NSBC_INVAL;
-    /* 幂等：相同 cb+ud 不重复注册 */
-    for (int i = 0; i < g_role_sub_count; i++)
-        if (g_role_subs[i].cb == cb && g_role_subs[i].ud == ud)
+    int idx = -1;
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_ROLE_MAX; i++) {
+        if (g_role_subs[i].active && g_role_subs[i].cb == cb && g_role_subs[i].ud == ud) {
+            pthread_mutex_unlock(&g_sub_lock);
             return NSBC_OK;
-    if (g_role_sub_count >= HA_ROLE_MAX) {
+        }
+    }
+    for (int i = 0; i < HA_ROLE_MAX; i++) {
+        if (!g_role_subs[i].active && g_role_subs[i].refcnt == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        pthread_mutex_unlock(&g_sub_lock);
         llog(LOG_WARN, "ha-repl",
              "role subscriber FULL (max=%d) cb=%p", HA_ROLE_MAX, (void *)cb);
         return NSBC_NOSPC;
     }
-    g_role_subs[g_role_sub_count].cb = cb;
-    g_role_subs[g_role_sub_count].ud = ud;
-    g_role_sub_count++;
-    llog(LOG_NOTICE, "ha-repl",
-         "role subscriber #%d cb=%p ud=%p",
-         g_role_sub_count, (void *)cb, ud);
+    g_role_subs[idx].cb     = cb;
+    g_role_subs[idx].ud     = ud;
+    g_role_subs[idx].active = 1;
+    pthread_mutex_unlock(&g_sub_lock);
+    llog(LOG_NOTICE, "ha-repl", "role subscriber slot=%d cb=%p ud=%p",
+         idx, (void *)cb, ud);
+    return NSBC_OK;
+}
+
+int ha_repl_unsubscribe_role_switch(void *ud)
+{
+    unsigned mask = 0;
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_ROLE_MAX; i++) {
+        if (g_role_subs[i].active && g_role_subs[i].ud == ud) {
+            g_role_subs[i].active = 0;
+            mask |= (1u << i);
+        }
+    }
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < HA_ROLE_MAX; i++) {
+            if ((mask & (1u << i)) && g_role_subs[i].refcnt > 0) {
+                busy = 1;
+                break;
+            }
+        }
+        if (!busy)
+            break;
+        pthread_cond_wait(&g_sub_cond, &g_sub_lock);
+    }
+    for (int i = 0; i < HA_ROLE_MAX; i++) {
+        if (mask & (1u << i)) {
+            g_role_subs[i].cb = NULL;
+            g_role_subs[i].ud = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_sub_lock);
     return NSBC_OK;
 }
 
 void ha_repl_role_switch_proxy(ha_role_t new_role)
 {
-    if (g_role_sub_count == 0) return;
-    for (int i = 0; i < g_role_sub_count; i++) {
+    struct {
+        int idx;
+        ha_role_switch_fn cb;
+        void *sub_ud;
+    } snap[HA_ROLE_MAX];
+    int n = 0;
+
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_ROLE_MAX; i++) {
+        if (g_role_subs[i].active && g_role_subs[i].cb) {
+            g_role_subs[i].refcnt++;
+            snap[n].idx    = i;
+            snap[n].cb     = g_role_subs[i].cb;
+            snap[n].sub_ud = g_role_subs[i].ud;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_sub_lock);
+
+    for (int k = 0; k < n; k++) {
         llog(LOG_INFO, "ha-repl",
-             "role_switch_proxy sub[%d] → %s",
-             i, new_role == HA_ROLE_ACTIVE ? "ACTIVE" : "STANDBY");
-        g_role_subs[i].cb(g_role_subs[i].ud, new_role);
+             "role_switch_proxy slot[%d] → %s",
+             snap[k].idx, new_role == HA_ROLE_ACTIVE ? "ACTIVE" : "STANDBY");
+        snap[k].cb(snap[k].sub_ud, new_role);
+    }
+
+    if (n > 0) {
+        pthread_mutex_lock(&g_sub_lock);
+        for (int k = 0; k < n; k++) {
+            int idx = snap[k].idx;
+            if (g_role_subs[idx].refcnt > 0)
+                g_role_subs[idx].refcnt--;
+        }
+        pthread_cond_broadcast(&g_sub_cond);
+        pthread_mutex_unlock(&g_sub_lock);
     }
 }
 
@@ -366,43 +515,120 @@ static int cmd_ha_freeze_status(cmd_ctx_t *c, int argc, char **argv, void *ud)
 }
 
 /* === HA P1 Drain 活跃对话订阅链 ===
- * Hitless Upgrade DRAIN 阶段轮询 — 所有业务模块 drain count 都为 0 才能 yield */
-#define HA_DRAIN_MAX 4
+ * Hitless Upgrade DRAIN 阶段轮询 — 所有业务模块 drain count 都为 0 才能 yield。
+ * 与上方 apply/role 共用 g_sub_lock / g_sub_cond 与槽位 refcnt 模型。 */
+#define HA_DRAIN_MAX 16
 typedef struct {
     ha_drain_count_fn cb;
     void *ud;
+    int   refcnt;
+    int   active;
 } ha_drain_sub_t;
 
 static ha_drain_sub_t g_drain_subs[HA_DRAIN_MAX];
-static int g_drain_sub_count;
 
 int ha_drain_subscribe(ha_drain_count_fn cb, void *ud)
 {
     if (!cb) return NSBC_INVAL;
-    for (int i = 0; i < g_drain_sub_count; i++)
-        if (g_drain_subs[i].cb == cb && g_drain_subs[i].ud == ud)
+    int idx = -1;
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_DRAIN_MAX; i++) {
+        if (g_drain_subs[i].active && g_drain_subs[i].cb == cb &&
+            g_drain_subs[i].ud == ud) {
+            pthread_mutex_unlock(&g_sub_lock);
             return NSBC_OK;   /* 幂等 */
-    if (g_drain_sub_count >= HA_DRAIN_MAX) {
+        }
+    }
+    for (int i = 0; i < HA_DRAIN_MAX; i++) {
+        if (!g_drain_subs[i].active && g_drain_subs[i].refcnt == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        pthread_mutex_unlock(&g_sub_lock);
         llog(LOG_WARN, "ha", "drain subscriber FULL (max=%d)", HA_DRAIN_MAX);
         return NSBC_NOSPC;
     }
-    g_drain_subs[g_drain_sub_count].cb = cb;
-    g_drain_subs[g_drain_sub_count].ud = ud;
-    g_drain_sub_count++;
-    llog(LOG_INFO, "ha", "drain subscriber #%d cb=%p ud=%p",
-         g_drain_sub_count, (void *)cb, ud);
+    g_drain_subs[idx].cb     = cb;
+    g_drain_subs[idx].ud     = ud;
+    g_drain_subs[idx].active = 1;
+    pthread_mutex_unlock(&g_sub_lock);
+    llog(LOG_INFO, "ha", "drain subscriber slot=%d cb=%p ud=%p",
+         idx, (void *)cb, ud);
+    return NSBC_OK;
+}
+
+int ha_drain_unsubscribe(void *ud)
+{
+    unsigned mask = 0;
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_DRAIN_MAX; i++) {
+        if (g_drain_subs[i].active && g_drain_subs[i].ud == ud) {
+            g_drain_subs[i].active = 0;
+            mask |= (1u << i);
+        }
+    }
+    for (;;) {
+        int busy = 0;
+        for (int i = 0; i < HA_DRAIN_MAX; i++) {
+            if ((mask & (1u << i)) && g_drain_subs[i].refcnt > 0) {
+                busy = 1;
+                break;
+            }
+        }
+        if (!busy)
+            break;
+        pthread_cond_wait(&g_sub_cond, &g_sub_lock);
+    }
+    for (int i = 0; i < HA_DRAIN_MAX; i++) {
+        if (mask & (1u << i)) {
+            g_drain_subs[i].cb = NULL;
+            g_drain_subs[i].ud = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_sub_lock);
     return NSBC_OK;
 }
 
 int64_t ha_drain_proxy(void)
 {
-    if (g_drain_sub_count == 0) return 0;   /* 无订阅 → 安全退化，立即 yield */
+    struct {
+        int idx;
+        ha_drain_count_fn cb;
+        void *sub_ud;
+    } snap[HA_DRAIN_MAX];
+    int n = 0;
+
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_DRAIN_MAX; i++) {
+        if (g_drain_subs[i].active && g_drain_subs[i].cb) {
+            g_drain_subs[i].refcnt++;
+            snap[n].idx    = i;
+            snap[n].cb     = g_drain_subs[i].cb;
+            snap[n].sub_ud = g_drain_subs[i].ud;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_sub_lock);
+
     int64_t max_cnt = 0;
-    for (int i = 0; i < g_drain_sub_count; i++) {
-        int64_t c = g_drain_subs[i].cb(g_drain_subs[i].ud);
+    for (int k = 0; k < n; k++) {
+        int64_t c = snap[k].cb(snap[k].sub_ud);
         if (c > max_cnt) max_cnt = c;
     }
-    return max_cnt;
+
+    if (n > 0) {
+        pthread_mutex_lock(&g_sub_lock);
+        for (int k = 0; k < n; k++) {
+            int idx = snap[k].idx;
+            if (g_drain_subs[idx].refcnt > 0)
+                g_drain_subs[idx].refcnt--;
+        }
+        pthread_cond_broadcast(&g_sub_cond);
+        pthread_mutex_unlock(&g_sub_lock);
+    }
+    return max_cnt;   /* 无订阅时 max_cnt=0 → 安全退化立即 yield */
 }
 
 /* === HA P1 Hitless Upgrade ===
@@ -415,19 +641,22 @@ int64_t ha_drain_proxy(void)
  *   ④ yield 后 keepalived track_process nsbcd → 摘 VIP → 新进程从 STANDBY 变 ACTIVE
  */
 static int g_frozen;
-static uint64_t g_frozen_until_ms;   /* auto-unfreeze 时间戳（mono_ms），0=永不自动 */
+static uint64_t g_frozen_until_ms;   /* auto-unfreeze 时间戳（mono_ms），>0 恒有效 */
+#define HA_FREEZE_MAX_HOLD_MS 600000ULL   /* 最大安全冻结兜底：10 分钟 */
 /* g_hitless_yield_requested / g_hitless_in_progress 已在文件顶部前向声明 */
 
 void ha_freeze_input(int freeze_ms)
 {
+    uint64_t now = mono_ms();
+    uint64_t max_hold = (freeze_ms > 0) ? (uint64_t)freeze_ms : HA_FREEZE_MAX_HOLD_MS;
+    if (max_hold > HA_FREEZE_MAX_HOLD_MS)
+        max_hold = HA_FREEZE_MAX_HOLD_MS;   /* 0 或超大值都兜底最多冻结 10 分钟，防永久拒新呼 */
+    uint64_t until = now + max_hold;
+    /* 先写 deadline 再置 frozen，避免读者看到 g_frozen=1 而 until 尚未更新 */
+    __atomic_store_n(&g_frozen_until_ms, until, __ATOMIC_RELEASE);
     __atomic_store_n(&g_frozen, 1, __ATOMIC_RELEASE);
-    uint64_t until = 0;
-    if (freeze_ms > 0) {
-        until = mono_ms() + (uint64_t)freeze_ms;
-        __atomic_store_n(&g_frozen_until_ms, until, __ATOMIC_RELEASE);
-    }
-    llog(LOG_NOTICE, "ha", "hitless freeze input freeze_ms=%d auto_until=%llu",
-         freeze_ms, (unsigned long long)until);
+    llog(LOG_NOTICE, "ha", "hitless freeze input freeze_ms=%d auto_until=%llu (max_hold_ms=%llu)",
+         freeze_ms, (unsigned long long)until, (unsigned long long)max_hold);
 }
 
 void ha_unfreeze_input(void)
@@ -460,14 +689,15 @@ int ha_is_frozen(void)
 int ha_hitless_upgrade(int force)
 {
     (void)force;
-    if (__atomic_test_and_set(&g_hitless_in_progress, __ATOMIC_ACQ_REL)) {
+    /* test_and_set 只操作首字节（大端错误），改用 exchange_n 整个 int */
+    if (__atomic_exchange_n(&g_hitless_in_progress, 1, __ATOMIC_ACQ_REL) != 0) {
         llog(LOG_WARN, "ha", "hitless upgrade already in progress");
         return NSBC_NOSPC;
     }
 
     if (ha_role() != HA_ROLE_ACTIVE) {
         llog(LOG_INFO, "ha", "hitless: not ACTIVE (role=%d), skip", ha_role());
-        __atomic_clear(&g_hitless_in_progress, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_hitless_in_progress, 0, __ATOMIC_RELEASE);
         return NSBC_NOENT;
     }
 
@@ -481,7 +711,7 @@ int ha_hitless_upgrade(int force)
             llog(LOG_WARN, "ha",
                  "hitless upgrade disabled (ha.hitless.enabled=false; "
                  "set enabled:true or pass force=1 to override)");
-            __atomic_clear(&g_hitless_in_progress, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hitless_in_progress, 0, __ATOMIC_RELEASE);
             return NSBC_PERM_DENIED;
         }
         if (!hitless_en && force) {
@@ -492,8 +722,8 @@ int ha_hitless_upgrade(int force)
 
     llog(LOG_WARN, "ha", "=== Hitless Upgrade BEGIN ===");
 
-    /* Step 1: FREEZE input — b2bua INVITE gate 拒绝新呼 */
-    ha_freeze_input(0);  /* 0 = 永不自动（yield 后由新进程 unfreeze） */
+    /* Step 1: FREEZE input — b2bua INVITE gate 拒绝新呼（带 10 分钟兜底自动解冻，进程崩溃/未退出也不永久冻结） */
+    ha_freeze_input(0);
     llog(LOG_NOTICE, "ha", "hitless: FREEZE done — new INVITE rejected");
 
     /* Step 2: DRAIN — 等 in-dialog BYE 让活跃对话降到 0
@@ -555,14 +785,15 @@ int ha_hitless_upgrade(int force)
         nanosleep(&ts, NULL);
     }
 
-    /* Step 5: 收尾 */
+    /* Step 5: 收尾（进程未退出，必须显式解冻恢复新呼能力） */
     if (ha_role() == HA_ROLE_STANDBY) {
         llog(LOG_NOTICE, "ha", "=== Hitless Upgrade DONE (now STANDBY) ===");
     } else {
-        llog(LOG_WARN, "ha", "=== Hitless Upgrade TIMEOUT (still ACTIVE after 1.5s) ===");
+        llog(LOG_WARN, "ha", "=== Hitless Upgrade TIMEOUT (still ACTIVE after 1.5s) — unfreeze ===");
     }
+    ha_unfreeze_input();
     __atomic_store_n(&g_hitless_yield_requested, 0, __ATOMIC_RELEASE);
-    __atomic_clear(&g_hitless_in_progress, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hitless_in_progress, 0, __ATOMIC_RELEASE);
     return NSBC_OK;
 }
 
@@ -746,6 +977,28 @@ static ssize_t ha_send_signed(const ha_t *h, const char *body,
     return sendto(h->fd, pkt, (size_t)n, MSG_NOSIGNAL, dst, dlen);
 }
 
+/* 通过 UDP connect 路由查询本机去往 peer 的出口 IP（不发送任何报文） */
+static int ha_local_addr_for_peer(const nsbc_sa_t *peer, nsbc_sa_t *local_out)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    int rc = -1;
+    if (connect(fd, (const struct sockaddr *)&peer->ss, peer->len) == 0) {
+        memset(local_out, 0, sizeof(*local_out));
+        socklen_t sl = sizeof(local_out->ss);
+        if (getsockname(fd, (struct sockaddr *)&local_out->ss, &sl) == 0) {
+            local_out->len = sl;
+            struct sockaddr_in *sin = (struct sockaddr_in *)&local_out->ss;
+            if (sin->sin_family == AF_INET &&
+                sin->sin_addr.s_addr != htonl(INADDR_ANY))
+                rc = 0;
+        }
+    }
+    close(fd);
+    return rc;
+}
+
 static void *ha_main(void *arg)
 {
     ha_t *h = (ha_t *)arg;
@@ -758,6 +1011,15 @@ static void *ha_main(void *arg)
 
     while (!__atomic_load_n(&h->stop, __ATOMIC_ACQUIRE)) {
         uint64_t now = mono_ms();
+
+        /* 后台定时兜底解冻（只在 HA 心跳线程执行，绝不阻塞 SIP 收包） */
+        if (__atomic_load_n(&g_frozen, __ATOMIC_ACQUIRE)) {
+            uint64_t fu = __atomic_load_n(&g_frozen_until_ms, __ATOMIC_ACQUIRE);
+            if (fu > 0 && now >= fu) {
+                ha_unfreeze_input();
+                llog(LOG_WARN, "ha", "hitless freeze max hold expired in ha tick → auto unfreeze");
+            }
+        }
 
         /* 循环周期超期 = 线程被调度延迟（系统压力粗粒度代理） */
         if (h->last_iter_ms) {
@@ -815,6 +1077,8 @@ static void *ha_main(void *arg)
                     h->peer_prio = pprio;
                     snprintf(h->peer_node, sizeof(h->peer_node), "%s", pnode);
                     h->have_peer = 1;
+                    h->have_local_sa =
+                        (ha_local_addr_for_peer(&h->peer, &h->local_sa) == 0);
                     /* 回 DISCOVER-ACK — 对方 discover 窗口正在等这个 */
                     char abody[192];
                     snprintf(abody, sizeof(abody), "NSBC-DISCOVER-ACK/1 %s %d %d",
@@ -828,17 +1092,24 @@ static void *ha_main(void *arg)
             } else if (!h->have_peer || nsbc_sa_eq_addr(&src, &h->peer)) {
                 if (!ha_verify_mac(h, in, "heartbeat"))
                     continue;
-                last_recv = mono_ms();
-                got_hb = 1;
-                unsigned long long pseq;
-                int prole, pprio = 100;
+                unsigned long long pseq = 0;
+                int prole = -1, pprio = 100;
                 char pnode[64] = "";
-                /* V1 四字段；旧 3 字段包 sscanf 返回 2，按默认值处理 */
-                if (sscanf(in, "NSBC-HB/1 %llu %d %d %63s",
-                           &pseq, &prole, &pprio, pnode) >= 3) {
+                /* 必须完整解析出合法 NSBC-HB/1 四字段且 pnode 非空才认存活：
+                 * 防截断/3 字段包把 peer_node 清成 "" 触发翻转，也防非心跳垃圾包刷新 last_recv */
+                if (strncmp(in, "NSBC-HB/1 ", 10) == 0 &&
+                    sscanf(in, "NSBC-HB/1 %llu %d %d %63s",
+                           &pseq, &prole, &pprio, pnode) == 4 &&
+                    pnode[0] != '\0' &&
+                    (prole == (int)HA_ROLE_ACTIVE || prole == (int)HA_ROLE_STANDBY)) {
                     (void)pseq;
                     h->peer_prio = pprio;
                     snprintf(h->peer_node, sizeof(h->peer_node), "%s", pnode);
+                    last_recv = mono_ms();
+                    got_hb = 1;
+                    if (!h->have_local_sa)
+                        h->have_local_sa =
+                            (ha_local_addr_for_peer(&h->peer, &h->local_sa) == 0);
                     /* 双主瞬间（如网络分区愈合）：留痕一拍，随仲裁收敛 */
                     if (prole == (int)HA_ROLE_ACTIVE &&
                         __atomic_load_n(&h->role, __ATOMIC_RELAXED) ==
@@ -917,9 +1188,36 @@ static void *ha_main(void *arg)
             want = h->my_prio > h->peer_prio ? HA_ROLE_ACTIVE
                                              : HA_ROLE_STANDBY;
         } else {
-            want = strcmp(h->node_id, h->peer_node) >= 0
-                       ? HA_ROLE_ACTIVE
-                       : HA_ROLE_STANDBY;
+            int cmp = strcmp(h->node_id, h->peer_node);
+            if (cmp > 0) {
+                want = HA_ROLE_ACTIVE;
+            } else if (cmp < 0) {
+                want = HA_ROLE_STANDBY;
+            } else if (h->peer_node[0] != '\0') {
+                /* 优先级与 node_id 完全相同（如镜像克隆 hostname 相同）：
+                 * 用电波可达的唯一 IP 维度严格 > 决胜，保证恰好一端 ACTIVE；
+                 * 无法区分 IP 时宁可本端 STANDBY 告警，也不双 ACTIVE 脑裂双写 */
+                uint32_t peer_ip = ntohl(((struct sockaddr_in *)&h->peer.ss)->sin_addr.s_addr);
+                uint32_t my_ip = h->have_local_sa
+                    ? ntohl(((struct sockaddr_in *)&h->local_sa.ss)->sin_addr.s_addr) : 0;
+                if (h->have_local_sa && my_ip != peer_ip) {
+                    want = (my_ip > peer_ip) ? HA_ROLE_ACTIVE : HA_ROLE_STANDBY;
+                } else {
+                    want = HA_ROLE_STANDBY;
+                }
+                if (now - h->last_tie_warn_ms > 10000) {
+                    h->last_tie_warn_ms = now;
+                    char ip1[INET_ADDRSTRLEN] = "?", ip2[INET_ADDRSTRLEN] = "?";
+                    inet_ntop(AF_INET, &((struct sockaddr_in *)&h->local_sa.ss)->sin_addr, ip1, sizeof(ip1));
+                    inet_ntop(AF_INET, &((struct sockaddr_in *)&h->peer.ss)->sin_addr, ip2, sizeof(ip2));
+                    llog(LOG_WARN, "ha",
+                         "HA config conflict: identical node_id='%s' and prio=%d; IP tie-break (me=%s peer=%s) → %s",
+                         h->node_id, h->my_prio, ip1, ip2,
+                         want == HA_ROLE_ACTIVE ? "ACTIVE" : "STANDBY");
+                }
+            } else {
+                want = HA_ROLE_STANDBY;
+            }
         }
 
         /* 健康门：集群模式下本机 UNHEALTHY 连续 3 个仲裁周期让位 */
@@ -1273,6 +1571,8 @@ static int ha_init(struct nsbc_ctx *ctx)
                  peer);
         }
     }
+    if (h->have_peer)
+        h->have_local_sa = (ha_local_addr_for_peer(&h->peer, &h->local_sa) == 0);
     /* 绑定固定本地端口，否则对端无法把心跳发到本 socket */
     struct sockaddr_in la;
     memset(&la, 0, sizeof(la));
@@ -1348,13 +1648,14 @@ static int ha_init(struct nsbc_ctx *ctx)
             tcfg.payload_max = (uint32_t)payload_max;
             tcfg.lag_warn = (uint64_t)lag_warn;
             tcfg.full_resync_interval = (uint32_t)full_resync_interval;
-            tcfg.is_active = 0;   /* 角色稍后通知；init 时 role 尚未仲裁 */
+            tcfg.is_active = (ha_role() == HA_ROLE_ACTIVE) ? 1 : 0;
             tcfg.have_peer = 1;
             tcfg.peer_addr = h->peer;
             int rc = ha_repl_trans_create(&tcfg, &g_repl_trans);
             if (rc == NSBC_OK && g_repl_trans) {
-                /* transport 初始化后立即通知当前 role（避免首次仲裁前角色=STANDBY） */
-                ha_repl_trans_notify_role(g_repl_trans, HA_ROLE_STANDBY);
+                /* transport 创建后立即同步当前真实仲裁角色（心跳线程可能已完成首轮仲裁为 ACTIVE），
+                 * 保证 r->active 与发布/ingest 守卫一致 */
+                ha_repl_trans_notify_role(g_repl_trans, ha_role());
             }
         }
     }
@@ -1380,12 +1681,19 @@ static int ha_init(struct nsbc_ctx *ctx)
             cfg_get_int(ctx->cfg, "ha.bfd.desired_min_tx_interval", &tx_ms, NULL);
             cfg_get_int(ctx->cfg, "ha.bfd.required_min_rx_interval", &rx_ms, NULL);
             cfg_get_int(ctx->cfg, "ha.bfd.detect_multiplier", &mult, NULL);
+            /* 参数硬钳制：防 tx_ms=0/负数导致 CPU 忙转或 poll 负超时 join 死锁 */
+            if (tx_ms < 50) tx_ms = 50;
+            if (tx_ms > 3000) tx_ms = 3000;
+            if (rx_ms < 50) rx_ms = 50;
+            if (rx_ms > 3000) rx_ms = 3000;
+            if (mult < 1) mult = 3;
+            if (mult > 255) mult = 255;
 
             /* P1-⑥ 自动调 failover_ms（仅当用户没显式配） */
             if (fo_layer == CFG_L_DEFAULT) {
                 long bfd_win = (tx_ms > rx_ms ? tx_ms : rx_ms) * mult;
                 long new_fo = bfd_win + 500;   /* +500ms UDP 心跳兜底 */
-                if (new_fo < 100) new_fo = 100;
+                if (new_fo < 1000) new_fo = 1000;   /* 下限 1s，防 BFD 未建会话时误判 */
                 if ((uint32_t)new_fo != h->failover_ms) {
                     llog(LOG_INFO, "ha",
                          "P1-6 auto-tune failover_ms: %ums → %ums "
@@ -1406,6 +1714,9 @@ static int ha_init(struct nsbc_ctx *ctx)
             bcfg.detect_multiplier = (uint8_t)mult;
             bcfg.have_peer = 1;
             bcfg.peer_addr = h->peer;
+            /* BFD 走独立标准端口 3784，绝不复用 HA UDP 心跳端口（5070）互相污染 */
+            if (bcfg.peer_addr.ss.ss_family == AF_INET)
+                ((struct sockaddr_in *)&bcfg.peer_addr.ss)->sin_port = htons(3784);
             bcfg.hc = h->hc;     /* BFD 线程通过 ha_hc_peer_probe 更新健康门探测结果 */
             ha_bfd_create(&bcfg, &g_bfd);
         }
@@ -1440,26 +1751,39 @@ static void ha_fini(struct nsbc_ctx *ctx)
 {
     (void)ctx;
     ha_t *h = g_ha;
-    if (!h)
-        return;
-    __atomic_store_n(&h->stop, 1, __ATOMIC_RELEASE);
-    pthread_join(h->thr, NULL);
-    close(h->fd);
-    if (h->hc)
-        ha_hc_destroy(h->hc);
-    /* === HA P1 状态复制传输层 ===
-     * 心跳线程已停（pthread_join 已返回），此时 destroy transport 安全 */
-    if (g_repl_trans) {
-        ha_repl_trans_destroy(g_repl_trans);
-        g_repl_trans = NULL;
+    if (h) {
+        __atomic_store_n(&h->stop, 1, __ATOMIC_RELEASE);
+        pthread_join(h->thr, NULL);
+        close(h->fd);
+        /* === HA P1 状态复制传输层 ===
+         * 心跳线程已停（pthread_join 已返回），此时 destroy transport 安全 */
+        if (g_repl_trans) {
+            ha_repl_trans_destroy(g_repl_trans);
+            g_repl_trans = NULL;
+        }
+        /* === HA P1 BFD === */
+        if (g_bfd) {
+            ha_bfd_destroy(g_bfd);
+            g_bfd = NULL;
+        }
+        g_ha = NULL;
+        if (h->hc)
+            ha_hc_destroy(h->hc);
+        free(h);
     }
-    /* === HA P1 BFD === */
-    if (g_bfd) {
-        ha_bfd_destroy(g_bfd);
-        g_bfd = NULL;
-    }
-    g_ha = NULL;
-    free(h);
+    /* 清空订阅链与一次性状态，避免进程内二次初始化残留旧 ud */
+    pthread_mutex_lock(&g_sub_lock);
+    for (int i = 0; i < HA_REPL_APPLY_MAX; i++)
+        g_repl_subs[i].active = 0;
+    for (int i = 0; i < HA_ROLE_MAX; i++)
+        g_role_subs[i].active = 0;
+    for (int i = 0; i < HA_DRAIN_MAX; i++)
+        g_drain_subs[i].active = 0;
+    pthread_mutex_unlock(&g_sub_lock);
+    __atomic_store_n(&g_frozen, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_frozen_until_ms, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hitless_in_progress, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hitless_yield_requested, 0, __ATOMIC_RELEASE);
 }
 
 NSBC_MOD0_CAT(ha, 1, MOD_L_FINAL, 0, MOD_CAT_CORE, ha_init, ha_fini);

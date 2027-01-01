@@ -20,7 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <alloca.h>       /* Linux/glibc alloca() — rec_feed_raw 栈上 PCM 解码缓冲区 */
+#include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <math.h>          /* sqrt —— 录音通道响度对齐 */
@@ -30,6 +32,8 @@
 /* §17 static 函数前向声明（文件内部使用） */
 static void fill_wav_header(uint8_t *hdr, int rate, int channels);
 static void patch_wav_sizes(uint8_t *hdr, uint64_t data_bytes);
+static void rec_sanitize_component(char *dst, size_t cap, const char *src);
+static void rec_quarantine_reap(void);
 
 /* mkdir_p 已在 src/base/log.c 实现，include/log.h 已声明 —— 直接用 */
 
@@ -110,7 +114,7 @@ struct rec_sess {
      * 媒体线程零阻塞）→ 全局 rec_writer 线程 fwrite .h264 → stop 时 ffmpeg 合成。
      * slot 数 2：一个在写、一个在填；writer 慢则丢帧（video_drops 计数）。 */
     int              video_enabled;
-    char             video_path[REC_PATH_MAX]; /* <date_dir>/<callid>_<leg>.h264 */
+    char             video_path[REC_PATH_MAX]; /* <date_dir>/<callid>_<leg>_<seq>.h264（防重录覆盖） */
     FILE            *video_fp;      /* 仅 rec_writer 线程 open/write，rec_stop pending==0 后 close */
     int              video_opened;  /* 首帧落盘后置 1（rec_video_path 依据） */
     uint64_t         video_bytes;
@@ -127,7 +131,112 @@ struct rec_sess {
      * 同一时间轴还让"AI 注入（系统侧）+ 人工座席"共用 B 腿轨而不互相污染。 */
     uint64_t         start_ms;      /* sess open 的单调时钟（时间轴 0 点） */
     uint64_t         write_slot;    /* 已推进到的样本位置（含补零） */
+    struct rec_sess *live_next;     /* live-set / quarantine 链（仅 g_rec_gate 保护下读写） */
+    uint64_t         retired_at_ms; /* 退休入隔离区时刻（延迟 free 防 ABA 地址复用） */
 };
+
+/* ---------- 活动会话登记表 + 入口闸（g_rec_gate） ----------
+ * rec_feed/rec_feed_raw/rec_feed_video 的调用方可能裸持指针（如 call->rec[leg]）与
+ * rec_stop 并发。所有 rec_enter 必须在 g_rec_gate 内先确认指针值仍在 live-set 中
+ * 再解引用 s 和加 in_flight；rec_stop 在同一 gate 内置 closing=1 拒新入，
+ * drain 完成后先从 live-set 摘除再销毁/入隔离区。 */
+#define REC_LIVE_BUCKETS 1024
+static rec_sess_t *g_live_buckets[REC_LIVE_BUCKETS];
+static rec_sess_t *g_quarantine_head;
+static pthread_mutex_t g_rec_gate = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t rec_live_bucket_of(const rec_sess_t *s)
+{
+    uintptr_t v = (uintptr_t)s;
+    return (uint32_t)(((v >> 4) ^ (v >> 9)) & (REC_LIVE_BUCKETS - 1));
+}
+
+static int rec_live_add_locked(rec_sess_t *s)
+{
+    uint32_t b = rec_live_bucket_of(s);
+    for (rec_sess_t *p = g_live_buckets[b]; p; p = p->live_next)
+        if (p == s) return -1;
+    s->live_next = g_live_buckets[b];
+    g_live_buckets[b] = s;
+    return 0;
+}
+
+/* 只比较指针值，不解引用 s（s 可能指向已释放地址） */
+static int rec_live_has_locked(const rec_sess_t *s)
+{
+    uint32_t b = rec_live_bucket_of(s);
+    for (rec_sess_t *p = g_live_buckets[b]; p; p = p->live_next)
+        if (p == s) return 1;
+    return 0;
+}
+
+static void rec_live_del_locked(rec_sess_t *s)
+{
+    uint32_t b = rec_live_bucket_of(s);
+    rec_sess_t **pp = &g_live_buckets[b];
+    while (*pp) {
+        if (*pp == s) { *pp = s->live_next; s->live_next = NULL; return; }
+        pp = &(*pp)->live_next;
+    }
+}
+
+static void rec_quarantine_reap(void)
+{
+    rec_sess_t *free_head = NULL;
+    uint64_t now = nsbc_now_ms();
+    pthread_mutex_lock(&g_rec_gate);
+    rec_sess_t **pp = &g_quarantine_head;
+    while (*pp) {
+        rec_sess_t *s = *pp;
+        if (now >= s->retired_at_ms + 30000ULL) {
+            *pp = s->live_next;
+            s->live_next = free_head;
+            free_head = s;
+        } else {
+            pp = &s->live_next;
+        }
+    }
+    pthread_mutex_unlock(&g_rec_gate);
+    while (free_head) {
+        rec_sess_t *nx = free_head->live_next;
+        free(free_head);
+        free_head = nx;
+    }
+}
+
+/* 用 O_CREAT|O_EXCL 原子占位分配新 segment，同时避开已存在的最终 .wav，绝不覆盖旧录音。
+ * 成功返回已打开的 fd（>=0）并回填 tmp/fin/seq_out；失败返回 -1 并设置 errno。 */
+static int rec_claim_segment_paths(const char *date_dir, const char *cid,
+                                  const char *leg_sfx, int seq0,
+                                  char *tmp_out, size_t tmp_cap,
+                                  char *fin_out, size_t fin_cap, int *seq_out)
+{
+    int saved_errno = EEXIST;
+    for (int seq = seq0; seq < REC_SEQ_MAX; ++seq) {
+        int n = snprintf(tmp_out, tmp_cap, "%s/%s_%s_%d.wav.tmp",
+                         date_dir, cid, leg_sfx, seq);
+        if (n < 0 || (size_t)n >= tmp_cap) { errno = ENAMETOOLONG; return -1; }
+        size_t tl = (size_t)n; /* 末 4 字节为 ".tmp" */
+        if (tl < 5 || tl - 4 >= fin_cap) { errno = ENAMETOOLONG; return -1; }
+        memcpy(fin_out, tmp_out, tl - 4);
+        fin_out[tl - 4] = '\0';
+
+        if (access(fin_out, F_OK) == 0) continue;  /* 上一轮最终 .wav 已存在 → 下一 seq */
+
+        int fd = open(tmp_out, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0) { saved_errno = errno; continue; }
+
+        if (access(fin_out, F_OK) == 0) {  /* 占位期间被并发 rename 占用 → 换 seq */
+            close(fd);
+            unlink(tmp_out);
+            continue;
+        }
+        *seq_out = seq;
+        return fd;
+    }
+    errno = saved_errno;
+    return -1;
+}
 
 /* ---------- segment helpers（在 lock 保护下调用） ---------- */
 
@@ -157,25 +266,34 @@ static int segment_close_locked(rec_sess_t *s)
 static int segment_open_next_locked(rec_sess_t *s)
 {
     int next_seq = s->seq + 1;
-    if (next_seq >= REC_SEQ_MAX) return NSBC_NOSPC;
+    if (next_seq >= REC_SEQ_MAX) { s->segment_switching = 0; return NSBC_NOSPC; }
 
-    snprintf(s->tmp_path, sizeof(s->tmp_path),
-        "%s/%s_%s_%d.wav.tmp", s->date_dir, s->req.callid, s->leg_sfx, next_seq);
-    size_t tl = strlen(s->tmp_path);
-    memcpy(s->final_path, s->tmp_path, tl - 4);
-    s->final_path[tl - 4] = '\0';
+    char tmp_p[REC_PATH_MAX], fin_p[REC_PATH_MAX];
+    int seq = next_seq;
+    int fd = rec_claim_segment_paths(s->date_dir, s->req.callid, s->leg_sfx,
+                                     next_seq, tmp_p, sizeof(tmp_p),
+                                     fin_p, sizeof(fin_p), &seq);
+    if (fd < 0) { s->segment_switching = 0; return NSBC_ERR; }
 
-    s->fp = fopen(s->tmp_path, "wb");
-    if (s->fp == NULL) return NSBC_ERR;
-    (void)setvbuf(s->fp, NULL, _IOFBF, 65536);
-    uint8_t hdr[44];
-    fill_wav_header(hdr, s->rate, s->channels);
-    if (fwrite(hdr, 1, 44, s->fp) != 44) {
-        fclose(s->fp); s->fp = NULL;
+    FILE *fp = fdopen(fd, "wb");
+    if (fp == NULL) {
+        close(fd); unlink(tmp_p);
+        s->segment_switching = 0;
         return NSBC_ERR;
     }
+    (void)setvbuf(fp, NULL, _IOFBF, 65536);
+    uint8_t hdr[44];
+    fill_wav_header(hdr, s->rate, s->channels);
+    if (fwrite(hdr, 1, 44, fp) != 44) {
+        fclose(fp); unlink(tmp_p);
+        s->segment_switching = 0;
+        return NSBC_ERR;
+    }
+    snprintf(s->tmp_path, sizeof(s->tmp_path), "%.*s", (int)sizeof(s->tmp_path) - 1, tmp_p);
+    snprintf(s->final_path, sizeof(s->final_path), "%.*s", (int)sizeof(s->final_path) - 1, fin_p);
+    s->fp = fp;
     s->bytes = 0;
-    s->seq = next_seq;
+    s->seq = seq;
     s->segment_switching = 0;  /* segment 切换完成 */
     return NSBC_OK;
 }
@@ -191,7 +309,8 @@ static int ensure_date_dir(const char *base, char *out, size_t outsz)
     snprintf(date, sizeof(date), "%04d%02d%02d",
              tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
 
-    snprintf(out, outsz, "%s/%s", base, date);
+    int n = snprintf(out, outsz, "%s/%s", base, date);
+    if (n < 0 || (size_t)n >= outsz) return NSBC_ERR;
     for (char *p = out + 1; *p; ++p) {
         if (*p == '/') {
             *p = '\0';
@@ -340,12 +459,18 @@ void rec_video_writer_stop(void)
  * rec_stop 置 closing 后等待 in_flight 归零再销毁。 */
 static int rec_enter(rec_sess_t *s)
 {
-    __atomic_add_fetch(&s->in_flight, 1, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
-        __atomic_sub_fetch(&s->in_flight, 1, __ATOMIC_ACQ_REL);
-        return 0;
+    if (s == NULL) return 0;
+    /* 在 gate 内先查 live-set（仅比指针值），确认未释放后才解引用 s 加 in_flight，
+     * 消除“裸 load call->rec → rec_enter 之间被 rec_stop free”的 TOCTOU UAF。 */
+    pthread_mutex_lock(&g_rec_gate);
+    int ok = 0;
+    if (rec_live_has_locked(s) &&
+        !__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&s->in_flight, 1, __ATOMIC_ACQ_REL);
+        ok = 1;
     }
-    return 1;
+    pthread_mutex_unlock(&g_rec_gate);
+    return ok;
 }
 
 static void rec_leave(rec_sess_t *s)
@@ -366,32 +491,44 @@ static int rec_feed_video_impl(rec_sess_t *s, const uint8_t *annexb, size_t len,
         return NSBC_OK;
     }
 
-    /* 首帧惰性分配双 slot（一次性，之后热路径零 malloc） */
-    if (s->video_slots == NULL) {
-        rec_video_slot_t *slots =
-            (rec_video_slot_t *)calloc(REC_VIDEO_SLOTS, sizeof(*slots));
-        if (slots == NULL) return NSBC_NOMEM;
-        for (int i = 0; i < REC_VIDEO_SLOTS; ++i) {
-            slots[i].buf = (uint8_t *)malloc(REC_VIDEO_FRAME_MAX);
-            if (slots[i].buf == NULL) {
-                for (int j = 0; j < i; ++j) free(slots[j].buf);
-                free(slots);
-                return NSBC_NOMEM;
+    /* 首帧惰性分配双 slot：加锁防双腿并发 calloc 双重分配，发布用原子写。
+     * 释放只在 rec_stop drain 完 in_flight/video_pending 之后，这里持有 in_flight 不会悬空。 */
+    rec_video_slot_t *slots = __atomic_load_n(&s->video_slots, __ATOMIC_ACQUIRE);
+    if (slots == NULL) {
+        pthread_mutex_lock(&s->lock);
+        slots = __atomic_load_n(&s->video_slots, __ATOMIC_RELAXED);
+        if (slots == NULL && !s->closing) {
+            rec_video_slot_t *ns =
+                (rec_video_slot_t *)calloc(REC_VIDEO_SLOTS, sizeof(*ns));
+            if (ns != NULL) {
+                int ok = 1;
+                for (int i = 0; i < REC_VIDEO_SLOTS; ++i) {
+                    ns[i].buf = (uint8_t *)malloc(REC_VIDEO_FRAME_MAX);
+                    if (ns[i].buf == NULL) { ok = 0; break; }
+                    ns[i].msg.s    = s;
+                    ns[i].msg.slot = i;
+                }
+                if (!ok) {
+                    for (int i = 0; i < REC_VIDEO_SLOTS; ++i) free(ns[i].buf);
+                    free(ns);
+                } else {
+                    __atomic_store_n(&s->video_slots, ns, __ATOMIC_RELEASE);
+                    slots = ns;
+                }
             }
-            slots[i].msg.s    = s;
-            slots[i].msg.slot = i;
         }
-        s->video_slots = slots;
+        pthread_mutex_unlock(&s->lock);
+        if (slots == NULL) return NSBC_NOMEM;
     }
 
     /* 找空闲 slot（CAS 抢占；两 slot 全忙 → 丢帧，writer 落后于帧率时发生） */
     rec_video_slot_t *slot = NULL;
     for (int i = 0; i < REC_VIDEO_SLOTS; ++i) {
         int expected = 0;
-        if (__atomic_compare_exchange_n(&s->video_slots[i].busy, &expected, 1,
+        if (__atomic_compare_exchange_n(&slots[i].busy, &expected, 1,
                                         0, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
-            slot = &s->video_slots[i];
+            slot = &slots[i];
             break;
         }
     }
@@ -438,13 +575,17 @@ uint64_t rec_video_frames(const rec_sess_t *s)
 
 /* ---------- rec_open ---------- */
 
-static void rec_sanitize_component(char *dst, size_t cap, const char *src);
-
 int rec_open(rec_mgr_t *m, const rec_open_t *req, rec_sess_t **out)
 {
     rec_sess_t *s;
-    if (m == NULL || req == NULL || out == NULL || req->callid[0] == '\0')
+    if (m == NULL || req == NULL || out == NULL || req->callid[0] == '\0' ||
+        m->cfg.base_dir[0] == '\0')
         return NSBC_INVAL;
+
+    if (m->cfg.max_concurrent > 0 &&
+        __atomic_load_n(&m->st.active, __ATOMIC_RELAXED) >=
+            (uint64_t)m->cfg.max_concurrent)
+        return NSBC_NOSPC;
 
     s = (rec_sess_t *)calloc(1, sizeof(*s));
     if (s == NULL) return NSBC_NOMEM;
@@ -465,40 +606,41 @@ int rec_open(rec_mgr_t *m, const rec_open_t *req, rec_sess_t **out)
     s->write_slot = 0;
     pthread_mutex_init(&s->lock, NULL);
 
-    /* 1. 日期目录 + 存储�?sess */
     if (ensure_date_dir(m->cfg.base_dir, s->date_dir, sizeof(s->date_dir)) != NSBC_OK) {
         pthread_mutex_destroy(&s->lock); free(s); return NSBC_ERR;
     }
 
-    /* 2. �?leg 标记存到 sess，供 segment_open_next 复用 */
-    /* leg 标记 —— 每条 leg 独立 mono 文件（merge_stereo_wav 按 a/b 合并成真正 stereo）*/
     if (req->leg_mask & 1)      snprintf(s->leg_sfx, sizeof(s->leg_sfx), "a");
     else if (req->leg_mask & 2) snprintf(s->leg_sfx, sizeof(s->leg_sfx), "b");
     else                        snprintf(s->leg_sfx, sizeof(s->leg_sfx), "x");
 
-    /* M1 视频轨：leg=0 的 sess 启用 .h264 侧车文件（recording.c 侧 req.video=1）。
-     * 路径与音频同目录：<date_dir>/<callid>_<leg>.h264 —— 不分段（视频一个文件）。 */
+    /* 用清洗后的 s->req.callid 拼路径（原代码误用未清洗的 req->callid 导致路径穿越）；
+     * O_CREAT|O_EXCL 原子占位 + 同时检查最终 .wav 不存在，重录自动递增 seq 不覆盖旧文件 */
+    int seq = 0;
+    int fd = rec_claim_segment_paths(s->date_dir, s->req.callid, s->leg_sfx, 0,
+                                     s->tmp_path, sizeof(s->tmp_path),
+                                     s->final_path, sizeof(s->final_path), &seq);
+    if (fd < 0) {
+        int e = errno;
+        pthread_mutex_destroy(&s->lock); free(s);
+        return (e == ENOSPC) ? NSBC_NOSPC : NSBC_ERR;
+    }
+    s->seq = seq;
+
     if (req->video) {
         s->video_enabled = 1;
-        snprintf(s->video_path, sizeof(s->video_path),
-                 "%s/%s_%s.h264", s->date_dir, req->callid, s->leg_sfx);
-    }
-
-    /* 3. 找空�?seq 开当前 segment */
-    for (int seq = 0; seq < REC_SEQ_MAX; ++seq) {
-        snprintf(s->tmp_path, sizeof(s->tmp_path),
-            "%s/%s_%s_%d.wav.tmp", s->date_dir, req->callid, s->leg_sfx, seq);
-        if (access(s->tmp_path, F_OK) != 0) {
-            size_t tl = strlen(s->tmp_path);
-            memcpy(s->final_path, s->tmp_path, tl - 4);
-            s->final_path[tl - 4] = '\0';
-            s->seq = seq;
-            break;
+        int vn = snprintf(s->video_path, sizeof(s->video_path),
+                          "%s/%s_%s_%d.h264",
+                          s->date_dir, s->req.callid, s->leg_sfx, s->seq);
+        if (vn < 0 || (size_t)vn >= sizeof(s->video_path)) {
+            close(fd); unlink(s->tmp_path);
+            pthread_mutex_destroy(&s->lock); free(s); return NSBC_ERR;
         }
     }
 
-    s->fp = fopen(s->tmp_path, "wb");
+    s->fp = fdopen(fd, "wb");
     if (s->fp == NULL) {
+        close(fd); unlink(s->tmp_path);
         pthread_mutex_destroy(&s->lock); free(s); return NSBC_ERR;
     }
     /* 64KB 全缓冲 —— 8kHz 16bit mono = 16000B/s，64KB 可缓存 ~4s，
@@ -511,7 +653,18 @@ int rec_open(rec_mgr_t *m, const rec_open_t *req, rec_sess_t **out)
         pthread_mutex_destroy(&s->lock); free(s); return NSBC_ERR;
     }
 
-    ++m->st.active;
+    /* 初始化全部完成后再纳入 live-set，外部随后才能经 rec_enter 找到它 */
+    pthread_mutex_lock(&g_rec_gate);
+    if (rec_live_add_locked(s) != 0) {
+        pthread_mutex_unlock(&g_rec_gate);
+        fclose(s->fp); s->fp = NULL; unlink(s->tmp_path);
+        pthread_mutex_destroy(&s->lock); free(s);
+        return NSBC_NOSPC;
+    }
+    pthread_mutex_unlock(&g_rec_gate);
+
+    __atomic_fetch_add(&m->st.active, 1, __ATOMIC_RELAXED);
+    rec_quarantine_reap();
     *out = s;
     return NSBC_OK;
 }
@@ -690,40 +843,57 @@ int rec_feed(rec_sess_t *s, int leg, const media_frame_t *frm)
 
 /* ---------- rec_stop ---------- */
 
+/* 有界等待计数归零（sched_yield + 单调时钟 deadline，不用 usleep 长睡），超时返回 -1 */
+static int rec_wait_zero(_Atomic int *cnt, uint64_t budget_ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t deadline = (uint64_t)ts.tv_sec * 1000ULL +
+                        (uint64_t)ts.tv_nsec / 1000000ULL + budget_ms;
+    while (__atomic_load_n(cnt, __ATOMIC_ACQUIRE) > 0) {
+        sched_yield();
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000ULL +
+                       (uint64_t)ts.tv_nsec / 1000000ULL;
+        if (now >= deadline) return -1;
+    }
+    return 0;
+}
+
 int rec_stop(rec_sess_t *s, char *path_out, size_t path_cap, uint64_t *bytes_out)
 {
     if (s == NULL) return NSBC_INVAL;
-    /* ★ 先置 closing=1 —— 媒体线程的 rec_feed/rec_feed_raw/rec_feed_video 快路径
-     * 检测到后立即 return，不会再进入 s->lock。从这一刻起 mutex 不会再被争用。 */
-    __atomic_store_n(&s->closing, 1, __ATOMIC_RELEASE);
+    if (path_out != NULL && path_cap > 0) path_out[0] = '\0';
+    if (bytes_out != NULL) *bytes_out = 0;
 
-    /* 等在途 feed 退出：挂断最后一包与 rec_stop 天然并发，closing 只能挡住新包，
-     * 挡不住已进入 fwrite(s->fp/raw_fp) 的包；不等就 free 会 UAF。 */
-    {
-        int guard = 0;
-        while (__atomic_load_n(&s->in_flight, __ATOMIC_ACQUIRE) > 0) {
-            usleep(500);
-            if (++guard > 4000) {  /* 2s 兜底 */
-                llog(LOG_ERR, "rec",
-                     "in-flight feed drain timeout=%d — force close", guard);
-                break;
-            }
-        }
+    /* gate 内原子认领 stop 所有权：closing 检查与置位在同一临界区完成，
+     * 并发双 stop 只有一个执行者进入 drain/释放段，另一个返回 NSBC_NOENT 不再碰 s。 */
+    pthread_mutex_lock(&g_rec_gate);
+    if (!rec_live_has_locked(s) ||
+        __atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_rec_gate);
+        return NSBC_NOENT;
     }
+    __atomic_store_n(&s->closing, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_rec_gate);
 
-    /* M1 视频轨：等 rec_writer 线程把在途帧写完（pending 由媒体线程 ++，
-     * writer 写完 --）。writer 存活期间这里最多等帧间隔（~33ms）量级。 */
-    if (s->video_slots != NULL) {
-        int guard = 0;
-        while (__atomic_load_n(&s->video_pending, __ATOMIC_RELAXED) > 0) {
-            usleep(1000);
-            if (++guard > 5000) {  /* 5s 兜底：writer 卡死也不挂 stop 路径 */
-                llog(LOG_ERR, "rec",
-                     "video pending drain timeout=%d — force close (bytes may be truncated)",
-                     guard);
-                break;
-            }
+    int drain_ok = 1;
+    if (rec_wait_zero(&s->in_flight, 2000) != 0) drain_ok = 0;
+    if (rec_wait_zero(&s->video_pending, 5000) != 0) drain_ok = 0;
+
+    if (!drain_ok) {
+        /* 超时绝不能 close 文件 / destroy mutex / free s 或 video_slots：
+         * 未退出的 feed/writer 恢复后会继续访问它们。保持 closing=1 永久拒绝新 feed，
+         * 本次内存与 fd 有意保留（宁漏不 UAF），仅归还并发额度并记一次 ERROR。 */
+        llog(LOG_ERR, "rec",
+             "rec_stop drain timeout in_flight=%d video_pending=%d — keep sess allocated (no UAF)",
+             (int)__atomic_load_n(&s->in_flight, __ATOMIC_RELAXED),
+             (int)__atomic_load_n(&s->video_pending, __ATOMIC_RELAXED));
+        if (s->mgr) {
+            __atomic_fetch_sub(&s->mgr->st.active, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&s->mgr->st.failed, 1, __ATOMIC_RELAXED);
         }
+        return NSBC_ERR;
     }
 
     pthread_mutex_lock(&s->lock);
@@ -749,27 +919,16 @@ int rec_stop(rec_sess_t *s, char *path_out, size_t path_cap, uint64_t *bytes_out
 
     /* path_out 输出当前最后一�?segment �?final_path —�?CDR 里显示的是主文件�?     * �?segment 场景�?seq>0 时我们把 base path（不�?_seq）返回给 caller�?     * 但实际落盘路径是�?seq 的。Web 层按 path glob 能找全所�?segment�?*/
     if (path_out != NULL && path_cap > 0) {
-        if (rc == NSBC_OK) {
+        if (rc == NSBC_OK)
             snprintf(path_out, path_cap, "%s", s->final_path);
-        } else {
+        else
             path_out[0] = '\0';
-        }
     }
     if (bytes_out != NULL) *bytes_out = s->total_bytes;
 
     pthread_mutex_unlock(&s->lock);
-    pthread_mutex_destroy(&s->lock);  /* closing=1 后无新进锁者，安全 destroy */
 
-    if (s->mgr) {
-        __atomic_fetch_sub(&s->mgr->st.active, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&s->mgr->st.total, 1, __ATOMIC_RELAXED);
-        if (rc != NSBC_OK)
-            __atomic_fetch_add(&s->mgr->st.failed, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&s->mgr->st.bytes_written, s->total_bytes, __ATOMIC_RELAXED);
-    }
-
-    /* M1 视频轨收尾：pending 已 drain 到 0，writer 不再持有 s ——
-     * close .h264 + free 双 slot。无帧到达（video_fp==NULL）则直接跳过。 */
+    /* M1 视频轨收尾：pending 已 drain 到 0，writer 不再持有本 sess 的 slot/video_fp */
     if (s->video_fp != NULL) {
         fflush(s->video_fp);
         fsync(fileno(s->video_fp));
@@ -787,7 +946,28 @@ int rec_stop(rec_sess_t *s, char *path_out, size_t path_cap, uint64_t *bytes_out
         s->video_slots = NULL;
     }
 
-    free(s);
+    /* 先从 live-set 摘除，此后 rec_enter 不会再放行任何新访问者 */
+    pthread_mutex_lock(&g_rec_gate);
+    rec_live_del_locked(s);
+    pthread_mutex_unlock(&g_rec_gate);
+
+    pthread_mutex_destroy(&s->lock);
+
+    if (s->mgr) {
+        __atomic_fetch_sub(&s->mgr->st.active, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s->mgr->st.total, 1, __ATOMIC_RELAXED);
+        if (rc != NSBC_OK)
+            __atomic_fetch_add(&s->mgr->st.failed, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s->mgr->st.bytes_written, s->total_bytes, __ATOMIC_RELAXED);
+    }
+
+    /* 控制块外壳延迟 30s 隔离回收（不在此直接 free），防陈旧裸指针遭遇 ABA 地址复用 */
+    pthread_mutex_lock(&g_rec_gate);
+    s->retired_at_ms = nsbc_now_ms();
+    s->live_next = g_quarantine_head;
+    g_quarantine_head = s;
+    pthread_mutex_unlock(&g_rec_gate);
+    rec_quarantine_reap();
     return rc;
 }
 
@@ -951,6 +1131,60 @@ static void rec_sanitize_component(char *dst, size_t cap, const char *src)
     dst[i] = '\0';
     if (dst[0] == '\0' || !strcmp(dst, ".") || !strcmp(dst, ".."))
         snprintf(dst, cap, "_");
+}
+
+int rec_stop_extra_by_callid(rec_mgr_t *m, const char *callid,
+                             char *first_path, size_t path_cap)
+{
+    if (m == NULL || callid == NULL || callid[0] == '\0') return 0;
+    char scid[REC_CALLID_MAX];
+    rec_sanitize_component(scid, sizeof(scid), callid);
+
+    int stopped = 0;
+    /* 每次只取一个 closing==0 的会话并在 gate 外 rec_stop，绝不持锁跑关闭流程 */
+    for (int round = 0; round < 64; ++round) {
+        rec_sess_t *found = NULL;
+        pthread_mutex_lock(&g_rec_gate);
+        for (uint32_t b = 0; b < REC_LIVE_BUCKETS && !found; ++b) {
+            for (rec_sess_t *p = g_live_buckets[b]; p; p = p->live_next) {
+                if (p->mgr == m && !p->closing && strcmp(p->req.callid, scid) == 0) {
+                    found = p;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_rec_gate);
+        if (!found) break;
+
+        char tmp[REC_PATH_MAX];
+        int rc = rec_stop(found, tmp, sizeof(tmp), NULL);
+        if (rc == NSBC_OK) {
+            if (first_path && path_cap > 0 && first_path[0] == '\0')
+                snprintf(first_path, path_cap, "%.*s", (int)path_cap - 1, tmp);
+            stopped++;
+        } else if (rc == NSBC_ERR) {
+            /* drain 超时：closing 已置 1，下轮不会重复选中它 */
+            continue;
+        }
+    }
+    return stopped;
+}
+
+void rec_stop_all_for_mgr(rec_mgr_t *m)
+{
+    if (m == NULL) return;
+    for (int round = 0; round < 256; ++round) {
+        rec_sess_t *found = NULL;
+        pthread_mutex_lock(&g_rec_gate);
+        for (uint32_t b = 0; b < REC_LIVE_BUCKETS && !found; ++b) {
+            for (rec_sess_t *p = g_live_buckets[b]; p; p = p->live_next) {
+                if (p->mgr == m && !p->closing) { found = p; break; }
+            }
+        }
+        pthread_mutex_unlock(&g_rec_gate);
+        if (!found) break;
+        rec_stop(found, NULL, 0, NULL);
+    }
 }
 
 int resolve_rec_path_template(char *out, size_t out_cap,
@@ -1188,18 +1422,27 @@ int merge_stereo_wav(const char *a_path, const char *b_path,
     hdr[40] = (uint8_t)(data_sz & 0xff); hdr[41] = (uint8_t)((data_sz >> 8) & 0xff);
     hdr[42] = (uint8_t)((data_sz >> 16) & 0xff); hdr[43] = (uint8_t)((data_sz >> 24) & 0xff);
 
-    fwrite(hdr, 1, 44, fo);
-    fwrite(stereo, 1, mix_bytes, fo);
-    fflush(fo); fsync(fileno(fo)); fclose(fo);
+    int wok = (fwrite(hdr, 1, 44, fo) == 44 &&
+               (mix_bytes == 0 || fwrite(stereo, 1, mix_bytes, fo) == mix_bytes) &&
+               fflush(fo) == 0);
+    if (wok) (void)fsync(fileno(fo));
+    if (fclose(fo) != 0) wok = 0;
     free(stereo);
+    if (!wok) { unlink(out_path); return NSBC_ERR; }
     return NSBC_OK;
 }
 
 void rec_mgr_stat(const rec_mgr_t *m, rec_stat_t *out)
 {
     if (out == NULL) return;
-    memset(out, 0, sizeof(*out));
-    if (m != NULL) *out = m->st;
+    if (m != NULL) {
+        out->total = __atomic_load_n(&m->st.total, __ATOMIC_RELAXED);
+        out->active = __atomic_load_n(&m->st.active, __ATOMIC_RELAXED);
+        out->failed = __atomic_load_n(&m->st.failed, __ATOMIC_RELAXED);
+        out->bytes_written = __atomic_load_n(&m->st.bytes_written, __ATOMIC_RELAXED);
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
 }
 
 /*

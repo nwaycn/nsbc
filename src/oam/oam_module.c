@@ -2,6 +2,9 @@
  * init 创建 cmd_reg（security/billing 等模块 init 阶段就依赖它注册命令），
  * start 绑定端口/套接字。
  * 热加载边界（REQ-OAM-003）：仅 metrics_bind 支持先开后关。 */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "module.h"
 #include "obs.h"
 #include "oam_internal.h"
@@ -12,6 +15,131 @@
 #include "vad_engine.h"
 #include "log.h"
 #include "cfg_sync.h"     /* P0: 启动时从 nsbc-web DB 拉全量配置 */
+#include "cfg.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <stdlib.h>
+
+/* ESL 密码与配置串静态缓冲：esl_start 内部会拷贝，password 持久存于 s_esl_pw_buf */
+static char s_esl_pw_buf[256];
+static char s_esl_uds_buf[512];
+static char s_esl_tcp_buf[128];
+
+/* P2-10 cfg_sync_on_startup 后台化状态（joinable 线程 + 可中断停止标志） */
+static pthread_t s_cfg_sync_th;
+static volatile int s_cfg_sync_running = 0;
+static volatile int s_cfg_sync_stop = 1;
+
+/* 密码读取优先级：
+ *   1) 环境变量 NSBC_ESL_PASSWORD（非空直接用）；
+ *   2) cfg_get_secret（file:/enc: 或允许的 plain: 前缀）成功且非空；
+ *   3) cfg_get_str 原始串：裸口令原样使用，plain: 跳过前 6 字符；
+ *      file:/enc: 走到这里说明 cfg_get_secret 已失败 → 打 WARN 视为未配密码（TCP 不启动）。
+ * 绝不写死密码。 */
+static void load_esl_password(struct nsbc_ctx *ctx)
+{
+    char pwbuf[256];
+    s_esl_pw_buf[0] = '\0';
+    memset(pwbuf, 0, sizeof(pwbuf));
+
+    const char *ep = getenv("NSBC_ESL_PASSWORD");
+    if (ep && *ep) {
+        snprintf(s_esl_pw_buf, sizeof(s_esl_pw_buf), "%s", ep);
+        return;
+    }
+
+    if (!ctx || !ctx->cfg) return;
+
+    int src = cfg_get_secret(ctx->cfg, "esl.password", pwbuf, sizeof(pwbuf));
+    if (src == NSBC_OK && pwbuf[0] != '\0') {
+        snprintf(s_esl_pw_buf, sizeof(s_esl_pw_buf), "%s", pwbuf);
+        memset(pwbuf, 0, sizeof(pwbuf));
+        return;
+    }
+    memset(pwbuf, 0, sizeof(pwbuf));
+
+    const char *s = NULL;
+    if (cfg_get_str(ctx->cfg, "esl.password", &s, NULL) == NSBC_OK && s && *s) {
+        if (strncmp(s, "file:", 5) == 0) {
+            llog(LOG_WARN, "oam",
+                 "esl.password file: secret read failed (treated as unconfigured password)");
+        } else if (strncmp(s, "enc:", 4) == 0) {
+            llog(LOG_WARN, "oam",
+                 "esl.password enc: decrypt failed (treated as unconfigured password)");
+        } else if (strncmp(s, "plain:", 6) == 0) {
+            snprintf(s_esl_pw_buf, sizeof(s_esl_pw_buf), "%s", s + 6);
+        } else {
+            snprintf(s_esl_pw_buf, sizeof(s_esl_pw_buf), "%s", s);
+        }
+    }
+}
+
+/* cfg_sync.c 内 cfg_sync_on_startup 单次 uds_request 超时上限 2s、内部还含不可中断
+ * usleep(500ms)，直接在 oam_start 调用最坏阻塞约 25s（P2-10）。
+ * 改为后台 joinable 线程：用 cfg_sync_after_reload()（= cfg_pull_all_from_web(0, 0)，单次
+ * 无内部 sleep）做同样的 1+10 次尝试，间隔 500ms 拆成 10×50ms 检查停止标志。
+ * 关机时 oam_stop 在 uds_client_stop 之前置标志并 pthread_join，最多等当前单次 uds_request
+ * 返回（≤2s，web 未启动时 connect 立即拒绝为毫秒级），零关机 UAF。 */
+static void *cfg_sync_startup_thread(void *arg)
+{
+    (void)arg;
+    log_thread_attach();
+
+    const int max_retry = 10;
+    int ok = 0;
+    for (int attempt = 0; attempt <= max_retry; ++attempt) {
+        if (__atomic_load_n(&s_cfg_sync_stop, __ATOMIC_ACQUIRE)) break;
+
+        int rc = cfg_sync_after_reload();
+        if (rc == NSBC_OK) {
+            llog(LOG_NOTICE, "oam",
+                 "cfg_sync_on_startup (background): DB tables loaded from web (attempt %d)",
+                 attempt + 1);
+            ok = 1;
+            break;
+        }
+
+        if (attempt < max_retry) {
+            for (int k = 0; k < 10; ++k) {
+                if (__atomic_load_n(&s_cfg_sync_stop, __ATOMIC_ACQUIRE)) break;
+                usleep(50 * 1000);
+            }
+        }
+    }
+
+    if (!ok && !__atomic_load_n(&s_cfg_sync_stop, __ATOMIC_ACQUIRE)) {
+        llog(LOG_WARN, "oam",
+             "cfg_sync_on_startup failed (web not ready yet — DB tables will be synced on next web push or control.sock reload)");
+    }
+
+    log_thread_detach();
+    return NULL;
+}
+
+static void start_cfg_sync_bg(void)
+{
+    if (__atomic_load_n(&s_cfg_sync_running, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&s_cfg_sync_stop, 0, __ATOMIC_RELEASE);
+    if (pthread_create(&s_cfg_sync_th, NULL, cfg_sync_startup_thread, NULL) == 0) {
+        __atomic_store_n(&s_cfg_sync_running, 1, __ATOMIC_RELEASE);
+        llog(LOG_INFO, "oam", "cfg_sync_on_startup scheduled in background thread (non-blocking oam_start)");
+    } else {
+        __atomic_store_n(&s_cfg_sync_stop, 1, __ATOMIC_RELEASE);
+        llog(LOG_WARN, "oam", "cfg_sync background pthread_create failed (non-fatal)");
+    }
+}
+
+static void stop_cfg_sync_bg(void)
+{
+    if (!__atomic_load_n(&s_cfg_sync_running, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&s_cfg_sync_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(s_cfg_sync_th, NULL);
+    __atomic_store_n(&s_cfg_sync_running, 0, __ATOMIC_RELEASE);
+}
 
 static int oam_init(struct nsbc_ctx *ctx)
 {
@@ -55,14 +183,9 @@ static int oam_start(struct nsbc_ctx *ctx)
             /* P0: 启动时从 nsbc-web DB 拉全量 enabled 配置表（trunks/dialplan_rules/sip_profiles）。
              * 解决两套 reload 通道互不关联：nsbcd 重启后自动知道 DB 里的 trunk，
              * 不再等 nsbc-web 运行时推 JSON reload。retry 10×500ms 等 data.sock bind。
-             * 失败只打 WARN（web 还没起来正常，后续 Rust web 启动后会自动推 reload）。 */
-            int sync_rc = cfg_sync_on_startup();
-            if (sync_rc != NSBC_OK) {
-                llog(LOG_WARN, "oam",
-                     "cfg_sync_on_startup failed (web not ready yet — DB tables will be synced on next web push or control.sock reload)");
-            } else {
-                llog(LOG_NOTICE, "oam", "cfg_sync_on_startup: DB tables loaded from web");
-            }
+             * 失败只打 WARN（web 还没起来正常，后续 Rust web 启动后会自动推 reload）。
+             * P2-10：原同步 cfg_sync_on_startup() 最坏阻塞 oam_start 约 25s，改为后台线程。 */
+            start_cfg_sync_bg();
         }
     } else {
         llog(LOG_WARN, "oam", "uds_client_init failed rc=%d (non-fatal)", rc);
@@ -77,30 +200,61 @@ static int oam_start(struct nsbc_ctx *ctx)
         llog(LOG_NOTICE, "oam", "vad_engine initialized (AI barge-in ready)");
     }
 
-    /* === 第 3 批：ESL Socket ===
-     * 2026-10-20 暂停：control.sock 已提供全部 OAM 命令能力，
-     * Rust 边车（nsbc-web）只用 data.sock 收事件、control.sock 发命令，
-     * esl.sock 在实际部署中从未启用。保留 esl_server.c 文件（留后门），
-     * 这里注释掉启动块，有需要时再恢复。 */
-#if 0
+    /* === 第 3 批：ESL Socket（2026-12-31 恢复启用，FreeSWITCH 标准协议） ===
+     * 2026-10-20 暂停历史：control.sock 提供全部 OAM 命令能力，Rust 边车（nsbc-web）用
+     * data.sock 收事件、control.sock 发命令，故暂停过 esl.sock。
+     * 现按配置恢复：默认 UDS /var/run/nsbc/esl.sock（0600 本机 root 免认证）+
+     * TCP 127.0.0.1:8021（仅在配置了 esl.password 时监听；未配密码自动跳过 TCP）。 */
     if (ctx) {
-        esl_cfg_t esl_cfg = {
-            .uds_path = "/var/run/nsbc/esl.sock",
-            .tcp_addr = "0.0.0.0:8021",
-            .max_clients = 64,
-            .password = NULL,   /* P0 无认证；P1 加 mTLS */
-        };
-        if (esl_start(ctx->re, &esl_cfg, obs_control_get_cmd_reg()) == NSBC_OK) {
-            ctx->esl_event_fire = esl_event_fire;
-            llog(LOG_NOTICE, "oam", "ESL socket started (shared cmd_reg with obs_control)");
+        long esl_enabled = 1;
+        if (ctx->cfg) {
+            (void)cfg_get_int(ctx->cfg, "esl.enabled", &esl_enabled, NULL);
+        }
 
-            /* Phase 4: 绑定 event_handler 通配订阅 — 内核事件自动推 ESL */
-            esl_bind_event_bus();
+        if (esl_enabled != 0) {
+            snprintf(s_esl_uds_buf, sizeof(s_esl_uds_buf), "/var/run/nsbc/esl.sock");
+            snprintf(s_esl_tcp_buf, sizeof(s_esl_tcp_buf), "127.0.0.1:8021");
+            if (ctx->cfg) {
+                /* cfg_get_str 使用 TLS 静态缓冲，每次读取后立即拷贝到独立静态缓冲 */
+                const char *us = NULL;
+                if (cfg_get_str(ctx->cfg, "esl.uds_path", &us, NULL) == NSBC_OK && us) {
+                    snprintf(s_esl_uds_buf, sizeof(s_esl_uds_buf), "%s", us);
+                }
+                us = NULL;
+                if (cfg_get_str(ctx->cfg, "esl.tcp_addr", &us, NULL) == NSBC_OK && us) {
+                    snprintf(s_esl_tcp_buf, sizeof(s_esl_tcp_buf), "%s", us);
+                }
+            }
+
+            long max_clients = 64;
+            if (ctx->cfg) {
+                (void)cfg_get_int(ctx->cfg, "esl.max_clients", &max_clients, NULL);
+            }
+            if (max_clients <= 0) max_clients = 64;
+
+            load_esl_password(ctx);
+
+            esl_cfg_t ec;
+            memset(&ec, 0, sizeof(ec));
+            ec.uds_path = s_esl_uds_buf;   /* 空 / "off" / "none" 时 esl_server 内部禁用 */
+            ec.tcp_addr = s_esl_tcp_buf;   /* 空 / "off" / "none" 时禁用 */
+            ec.max_clients = (int)max_clients;
+            ec.password = s_esl_pw_buf[0] ? s_esl_pw_buf : NULL;
+
+            if (esl_start(ctx->re, &ec, obs_control_get_cmd_reg()) == NSBC_OK) {
+                ctx->esl_event_fire = esl_event_fire;
+                esl_bind_event_bus();
+                llog(LOG_INFO, "oam", "esl started: uds=%s tcp=%s",
+                     s_esl_uds_buf[0] ? s_esl_uds_buf : "(off)",
+                     ec.password ? s_esl_tcp_buf : "(disabled: no password)");
+            } else {
+                ctx->esl_event_fire = NULL;
+                llog(LOG_WARN, "oam", "ESL start failed (non-fatal, continuing)");
+            }
         } else {
-            llog(LOG_WARN, "oam", "ESL start failed (non-fatal, continuing)");
+            llog(LOG_INFO, "oam", "ESL disabled by esl.enabled=0");
         }
     }
-#endif
 
     obs_event(5, "OAM_STARTED", "metrics, control, playback, uds client, and ESL interface up");
     return NSBC_OK;
@@ -108,20 +262,20 @@ static int oam_start(struct nsbc_ctx *ctx)
 
 static void oam_stop(struct nsbc_ctx *ctx)
 {
-    (void)ctx;
+    /* P2-10：先回收后台配置拉取线程，避免停机期间继续 reload 表或访问即将关闭的 uds_client */
+    stop_cfg_sync_bg();
+
+    /* ESL Socket：先断事件源并置空 ctx 槽，再解绑总线与停止服务（内部幂等，未启动也安全） */
+    if (ctx) ctx->esl_event_fire = NULL;
+    esl_unbind_event_bus();
+    esl_stop();
+    memset(s_esl_pw_buf, 0, sizeof(s_esl_pw_buf));
 
     /* Playback Engine 优雅停机（先停，避免 VAD stop 时还有在播） */
     pb_engine_stop();
 
     /* VAD Engine：注销 media_bug consumer + 停 worker + 清状态表 */
     vad_engine_shutdown();
-
-    /* ESL Socket 已暂停（2026-10-20）：无启动就不 stop，避免空指针 */
-#if 0
-    esl_unbind_event_bus();
-    esl_stop();
-    if (ctx) ctx->esl_event_fire = NULL;
-#endif
 
     /* Data Service 优雅停机：flush ring 里剩余的 CDR/注册事件 */
     uds_client_stop();

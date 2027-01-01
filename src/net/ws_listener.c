@@ -47,6 +47,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -141,6 +142,13 @@ typedef struct ws_conn {
     uint64_t       last_rx_ms;     /* last frame received (ms since epoch) */
     uint64_t       last_ping_ms;   /* last ping sent */
     int            pongs_missed;   /* consecutive pong misses, close at 3 */
+
+    /* 已关闭连接壳链表（retired_head）：关闭后从活跃 conn_head 摘下挂到此链表。
+     * 壳在运行期不 free（ws_listener.h 契约：registrar/呼叫腿长期持有裸 conn 指针，
+     * 壳保留可保证 ws_conn_alive/ws_conn_send/ws_conn_peer_sa 解引用壳绝不 UAF，
+     * 也杜绝 calloc 复用同地址把老注册/呼叫流量错发到新连接上）；大缓冲/ssl/fd 在关闭即释放，
+     * 所有壳统一在进程退出 ws_listener_shutdown 时 free。 */
+    struct ws_conn *retired_next;
 } ws_conn_t;
 
 /* compact: read_pos > 0 时把剩余数据移到 buf 开头 */
@@ -215,17 +223,21 @@ typedef struct {
     ws_close_fn  close_fn;      /* REQ-CALL-HANGUP-001：conn 关闭 → 终止绑定呼叫 */
     void        *close_ud;
     pthread_mutex_t conn_mtx;
-    ws_conn_t   *conn_head;
-    int          conn_count;    /* __atomic_* 操作保护 */
+    ws_conn_t   *conn_head;     /* 仅活跃连接：关闭即摘除，链表扫描 O(活跃数) */
+    ws_conn_t   *retired_head;  /* 已关闭连接小壳（供 shutdown 统一释放） */
+    int          conn_count;    /* __atomic_* 操作保护：当前活跃连接数 */
 
     int          worker_count;
-    ws_worker_t *workers;
+    ws_worker_t *workers;       /* conn_mtx 保护生命周期（防 ws_conn_send 读到已释放数组） */
 
     /* P2-2：当前处于 TLS 握手中的连接数（__atomic_* 维护） */
     volatile int tls_hs_active;
 } ws_state_t;
 
-static ws_state_t g_ws = { .listen_fd = -1, .stop_flag = 0 };
+static ws_state_t g_ws = {
+    .listen_fd = -1, .stop_flag = 0,
+    .conn_mtx = PTHREAD_MUTEX_INITIALIZER
+};
 
 /* P2-2：释放一个握手并发槽（幂等，任意关闭路径都可调用） */
 static void ws_hs_release(ws_conn_t *c)
@@ -401,7 +413,7 @@ static int ws_http_process(ws_conn_t *c, const uint8_t *hdrs, size_t hdrs_len)
     size_t vlen = 0;
     const char *upg = http_find_header((const char *)hdrs, hdrs_len,
                                        "Upgrade", &vlen);
-    if (!upg || strncasecmp(upg, "websocket", 9)) return -1;
+    if (!upg || vlen != 9 || strncasecmp(upg, "websocket", 9)) return -1;
 
     const char *ws_key = http_find_header((const char *)hdrs, hdrs_len,
                                           "Sec-WebSocket-Key", &vlen);
@@ -784,40 +796,130 @@ static int ws_epoll_update(int epfd, ws_conn_t *c, uint32_t events)
     return epoll_ctl(epfd, EPOLL_CTL_MOD, c->fd, &ee);
 }
 
-/* ==== 关闭一个 conn（helper — worker 和其他地方都可能调用）====
- * ⚠️ 不 free(c) — registrar 可能持有指针，留 shutdown 统一释放 */
-static void ws_close_conn(int epfd, ws_conn_t *c)
+/* ==== 释放单连接占用资源（不关壳、不改链表、不调回调）==== */
+static void ws_teardown_conn_resources(int epfd, ws_conn_t *c)
 {
-    /* 防重入：同一 conn 只清理/通知一次（shutdown 路径不经过这里） */
-    if (c->close_notified)
-        return;
-    c->close_notified = 1;
-
-    epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
+    if (c->fd >= 0 && epfd >= 0)
+        (void)epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
     ws_hs_release(c);   /* P2-2：任何关闭路径都要归还握手并发槽 */
     if (c->ssl) {
 #ifdef NSBC_WITH_OPENSSL
-        SSL_free((SSL *)c->ssl);   /* SSL_set_bio 后 SSL_free 连带 free BIO */
+        SSL_free((SSL *)c->ssl);   /* SSL_set_bio 后 SSL_free 连带 free BIO（BIO_NOCLOSE 不重复 close fd） */
 #endif
         c->ssl = NULL;
         c->rbio = NULL;
     }
-    if (c->fd >= 0) { close(c->fd); c->fd = -1; }
-    if (c->read_buf) { free(c->read_buf); c->read_buf = NULL; c->read_buf_cap = 0; }
     pthread_mutex_lock(&c->send_mtx);
+    c->closed = 1;
+    if (c->fd >= 0) { close(c->fd); c->fd = -1; }
     while (c->send_q_count > 0) {
         ws_send_item_t *item = &c->send_q[c->send_q_head];
         free(item->data);
+        item->data = NULL;
+        item->len = 0;
+        item->sent = 0;
         c->send_q_head = (c->send_q_head + 1) % WS_SEND_QUEUE_CAP;
         c->send_q_count--;
     }
+    c->send_q_head = c->send_q_tail = 0;
+    c->send_pending = 0;
     pthread_mutex_unlock(&c->send_mtx);
+    if (c->read_buf) {
+        free(c->read_buf);
+        c->read_buf = NULL;
+        c->read_buf_cap = c->read_pos = c->read_len = 0;
+    }
+}
+
+/* ==== 关闭一个 conn（由所属 worker 线程调用）====
+ * 立即从活跃 conn_head 摘链（消除全局锁 O(N) 扫描死连接与 ping 扫描放大），
+ * 释放 fd/ssl/read_buf/send_q；小壳挂 retired_head 保留（不 free、地址不复用），
+ * 保证 registrar loc_binding/leg->dst 里的旧裸指针后续调用 ws_conn_alive/send/peer_sa 安全。 */
+static void ws_close_conn(int epfd, ws_conn_t *c)
+{
+    if (!c)
+        return;
+    pthread_mutex_lock(&g_ws.conn_mtx);
+    if (c->close_notified) {
+        pthread_mutex_unlock(&g_ws.conn_mtx);
+        return;
+    }
+    c->close_notified = 1;
+    c->closed = 1;
+
+    ws_conn_t **pp = &g_ws.conn_head;
+    while (*pp) {
+        if (*pp == c) { *pp = c->next; break; }
+        pp = &(*pp)->next;
+    }
+    c->next = NULL;
+    c->retired_next = g_ws.retired_head;
+    g_ws.retired_head = c;
     WS_ATOMIC_FETCH_SUB(&g_ws.conn_count, 1);
 
-    /* 通知上层连接已死（REQ-CALL-HANGUP-001）。此处已不持任何锁，
-     * 回调内可安全调用 b2b_terminate_*（仅做非阻塞发送）。 */
-    if (g_ws.close_fn)
-        g_ws.close_fn(g_ws.close_ud, c);
+    ws_close_fn fn = __atomic_load_n(&g_ws.close_fn, __ATOMIC_ACQUIRE);
+    void *fn_ud = __atomic_load_n(&g_ws.close_ud, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_ws.conn_mtx);
+
+    ws_teardown_conn_resources(epfd, c);
+
+    /* 通知上层连接已死（REQ-CALL-HANGUP-001）。此处已摘链且不持任何锁，
+     * 回调内可安全调用 b2b_terminate_* / ws_conn_alive（只会查到未挂链返回 0）。 */
+    if (fn)
+        fn(fn_ud, c);
+}
+
+/* ==== 快照某 worker 名下的活跃连接（持 conn_mtx 拷贝指针后立即释放锁）==== */
+static ws_conn_t **ws_snapshot_worker_conns(ws_worker_t *w, int *out_n)
+{
+    *out_n = 0;
+    pthread_mutex_lock(&g_ws.conn_mtx);
+    int cap = 0;
+    for (ws_conn_t *p = g_ws.conn_head; p; p = p->next) {
+        if (!p->closed && p->worker_idx == w->idx)
+            cap++;
+    }
+    ws_conn_t **arr = NULL;
+    if (cap > 0) {
+        arr = (ws_conn_t **)malloc((size_t)cap * sizeof(*arr));
+        if (arr) {
+            int n = 0;
+            for (ws_conn_t *p = g_ws.conn_head; p && n < cap; p = p->next) {
+                if (!p->closed && p->worker_idx == w->idx)
+                    arr[n++] = p;
+            }
+            *out_n = n;
+        }
+    }
+    pthread_mutex_unlock(&g_ws.conn_mtx);
+    return arr;   /* 这些 c 属于本 worker：其它线程不会关闭/释放它们，快照外遍历安全 */
+}
+
+/* ==== 外部线程投递发送后，由本 worker 自己 flush 队列并更新 epoll ====
+ * 发送线程绝不直接对 c->fd 调 epoll_ctl：fd 关闭后可能被系统分配给新连接，
+ * 跨线程 epoll_ctl(MOD) 会把新连接的 epoll data.ptr 篡改成已关闭的旧 conn。 */
+static void ws_worker_flush_pending(ws_worker_t *w)
+{
+    int n = 0;
+    ws_conn_t **arr = ws_snapshot_worker_conns(w, &n);
+    if (!arr) return;
+    for (int i = 0; i < n; i++) {
+        ws_conn_t *c = arr[i];
+        if (c->closed)
+            continue;
+        pthread_mutex_lock(&c->send_mtx);
+        int pending = (c->send_q_count > 0 && !c->closed);
+        pthread_mutex_unlock(&c->send_mtx);
+        if (!pending)
+            continue;
+        int rc = ws_flush_send_queue(c);
+        if (rc < 0) {
+            ws_close_conn(w->epfd, c);
+        } else if (!c->closed) {
+            ws_epoll_update(w->epfd, c, (uint32_t)ws_calc_epoll_events(c));
+        }
+    }
+    free(arr);
 }
 
 /* ==== Worker 主循环 ==== */
@@ -827,7 +929,9 @@ static void *ws_worker_thread(void *ud)
     w->running = 1;
     llog(LOG_INFO, "ws", "worker[%d] started (epfd=%d)", w->idx, w->epfd);
 
+#define WS_WAKEUP_DATA_MAGIC  0x8000000000000000ULL
     struct epoll_event events[WS_EPOLL_BATCH];
+    uint64_t last_idle_ms = 0;
 
     while (WS_ATOMIC_LOAD(&g_ws.stop_flag) == 0) {
         int n = epoll_wait(w->epfd, events, WS_EPOLL_BATCH, 500);  /* 500ms 超时 */
@@ -838,17 +942,24 @@ static void *ws_worker_thread(void *ud)
             continue;
         }
 
+        int flushed = 0;
         for (int i = 0; i < n; i++) {
             struct epoll_event *ev = &events[i];
 
-            /* eventfd 唤醒 — 主线程 handoff 了新 fd（已被主线程直接 epoll_ctl ADD 进来）*/
-            if (ev->data.fd == w->wakeup_fd) {
+            /* eventfd 唤醒：有外部线程投递了发送数据或 accept 新连接 */
+            if (ev->data.u64 == (WS_WAKEUP_DATA_MAGIC | (uint64_t)(unsigned)w->wakeup_fd)) {
                 uint64_t kick;
-                (void)read(w->wakeup_fd, &kick, sizeof(kick));
+                while (read(w->wakeup_fd, &kick, sizeof(kick)) == (ssize_t)sizeof(kick)) {}
+                if (!flushed) {
+                    ws_worker_flush_pending(w);
+                    flushed = 1;
+                }
                 continue;
             }
 
             ws_conn_t *c = (ws_conn_t *)ev->data.ptr;
+            if (!c || c->closed)
+                continue;
 
             /* EPOLLERR / EPOLLHUP — 关 */
             if (ev->events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
@@ -885,7 +996,16 @@ static void *ws_worker_thread(void *ud)
             ws_epoll_update(w->epfd, c, new_ev);
         }
 
-        /* ==== Idle pass (ping detection) — runs every 500ms ====
+        if (n == 0 && !flushed) {
+            /* 500ms 超时兜底 flush 一次（防 eventfd 合并/边界漏发） */
+            ws_worker_flush_pending(w);
+        }
+        uint64_t now = ws_now_ms();
+        if (now - last_idle_ms < 500)
+            continue;
+        last_idle_ms = now;
+
+        /* ==== Idle pass (ping detection) — rate-limited 500ms ====
          * Iterate all active conns on this worker's round-robin slice.
          * If a conn has been idle (no RX) >= WS_PING_INTERVAL_MS,
          * send a ping frame. If ping sent and no pong after
@@ -900,22 +1020,18 @@ static void *ws_worker_thread(void *ud)
          * conn (and sends BYE into a black hole). Ping every 30s keeps proxy
          * table entries alive and detects dead proxies/peers quickly. */
         {
-            uint64_t now = ws_now_ms();
-            pthread_mutex_lock(&g_ws.conn_mtx);
-            ws_conn_t *c = g_ws.conn_head;
-            while (c) {
-                ws_conn_t *next = c->next;  /* snapshot — c may close below */
-                if (!c->closed && c->worker_idx == w->idx) {
-                    /* P2-2：握手超时兜底（替代原 SO_RCVTIMEO 的 Slowloris 保护） */
+            int sn = 0;
+            ws_conn_t **arr = ws_snapshot_worker_conns(w, &sn);
+            for (int k = 0; k < sn; k++) {
+                ws_conn_t *c = arr[k];
+                if (!c->closed) {
+                    /* P2-2：握手超时兜底（快照数组遍历，无需持 conn_mtx 开关锁） */
                     if (c->state == CS_TLS_HANDSHAKE &&
                         c->tls_deadline_ms > 0 && now > c->tls_deadline_ms) {
                         llog(LOG_WARN, "ws", "worker[%d] TLS handshake timeout fd=%d",
                              w->idx, c->fd);
                         c->closed = 1;
-                        pthread_mutex_unlock(&g_ws.conn_mtx);
                         ws_close_conn(w->epfd, c);
-                        pthread_mutex_lock(&g_ws.conn_mtx);
-                        c = next;
                         continue;
                     }
 
@@ -937,16 +1053,14 @@ static void *ws_worker_thread(void *ud)
                                      "worker[%d] pong miss MAX -> close fd=%d",
                                      w->idx, c->fd);
                                 c->closed = 1;
-                                pthread_mutex_unlock(&g_ws.conn_mtx);
                                 ws_close_conn(w->epfd, c);
-                                pthread_mutex_lock(&g_ws.conn_mtx);
                             }
                         }
                     }
 
                     /* 2) Idle long enough — send ping（last_ping_ms==0 表示当前不在等 pong，
                      *    否则每 500ms 会重复灌一个 ping 帧） */
-                    if (c->pongs_missed < WS_PING_MAX_MISSED &&
+                    if (!c->closed && c->pongs_missed < WS_PING_MAX_MISSED &&
                         c->last_ping_ms == 0 &&
                         idle >= WS_PING_INTERVAL_MS) {
                         uint8_t ping_frame[2];
@@ -960,7 +1074,7 @@ static void *ws_worker_thread(void *ud)
                             if (item.data) {
                                 memcpy(item.data, ping_frame, plen);
                                 pthread_mutex_lock(&c->send_mtx);
-                                if (c->send_q_count < WS_SEND_QUEUE_CAP) {
+                                if (!c->closed && c->send_q_count < WS_SEND_QUEUE_CAP) {
                                     c->send_q[c->send_q_tail] = item;
                                     c->send_q_tail = (c->send_q_tail + 1) % WS_SEND_QUEUE_CAP;
                                     c->send_q_count++;
@@ -968,25 +1082,28 @@ static void *ws_worker_thread(void *ud)
                                     c->last_ping_ms = now;
                                 } else {
                                     free(item.data);
+                                    item.data = NULL;
                                 }
                                 pthread_mutex_unlock(&c->send_mtx);
                                 /* ★ 关键：idle pass 不是 epoll 事件回调，仅入队不会触发
                                  * EPOLLOUT；worker 的 epoll_wait 超时分支也不 flush 队列，
                                  * 结果 ping 永远发不出去 → 对端不回 pong → 误判断线。
                                  * 与 ws_conn_send 一致，直接 epoll_ctl MOD 唤醒本 worker。 */
-                                if (c->fd >= 0) {
-                                    struct epoll_event ee;
-                                    ee.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
-                                    ee.data.ptr = c;
-                                    (void)epoll_ctl(w->epfd, EPOLL_CTL_MOD, c->fd, &ee);
+                                if (item.data && !c->closed) {
+                                    if (ws_flush_send_queue(c) < 0) {
+                                        c->closed = 1;
+                                        ws_close_conn(w->epfd, c);
+                                    } else if (!c->closed) {
+                                        ws_epoll_update(w->epfd, c,
+                                                        (uint32_t)ws_calc_epoll_events(c));
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                c = next;
             }
-            pthread_mutex_unlock(&g_ws.conn_mtx);
+            free(arr);
         }
     }
 
@@ -1014,6 +1131,10 @@ static void *ws_accept_thread(void *ud)
             if (errno == EINTR) continue;
             if (WS_ATOMIC_LOAD(&g_ws.stop_flag)) break;
             llog(LOG_WARN, "ws", "accept errno=%d", errno);
+            if (errno == EMFILE || errno == ENFILE) {
+                struct timespec ts = { 0, 50 * 1000 * 1000L };   /* fd 耗尽退避 50ms 防日志风暴 */
+                (void)nanosleep(&ts, NULL);
+            }
             continue;
         }
 
@@ -1021,8 +1142,7 @@ static void *ws_accept_thread(void *ud)
         if (WS_ATOMIC_LOAD(&g_ws.stop_flag)) { close(fd); break; }
 
         /* P2-2：TLS 握手改为 worker 内非阻塞状态机（CS_TLS_HANDSHAKE），
-         * accept 线程只创建 SSL 对象并挂 epoll，绝不做阻塞 SSL_accept。
-         * ssl/rbio 类型：OpenSSL 开时用具体类型获编译期检查，关时用 void* 占位（ws_conn_t 已用 void* 存）*/
+         * accept 线程只创建 SSL 对象并挂 epoll，绝不做阻塞 SSL_accept。*/
 #ifdef NSBC_WITH_OPENSSL
         SSL *ssl = NULL;
         BIO *rbio = NULL;
@@ -1030,32 +1150,35 @@ static void *ws_accept_thread(void *ud)
         void *ssl = NULL;
         void *rbio = NULL;
 #endif
-        void *tls_ctx = __atomic_load_n(&g_ws.tls_ctx, __ATOMIC_ACQUIRE);
-        if (g_ws.tls_enabled && tls_ctx) {
+        if (g_ws.tls_enabled) {
 #ifdef NSBC_WITH_OPENSSL
-            SSL_CTX *ssl_ctx = (SSL_CTX *)tls_ctx_get_ssl(tls_ctx);
-            if (ssl_ctx) {
-                /* 握手洪水保护：并发握手数达上限直接拒绝（快速失败，不排队） */
-                int active = __atomic_load_n(&g_ws.tls_hs_active, __ATOMIC_RELAXED);
-                if (active >= WS_TLS_HS_MAX) {
-                    llog(LOG_WARN, "ws", "tls handshake slots exhausted (%d) — dropping peer", active);
-                    close(fd);
-                    continue;
-                }
-                ssl = SSL_new(ssl_ctx);
-                if (!ssl) {
-                    close(fd);
-                    continue;
-                }
-                SSL_set_accept_state(ssl);
-                rbio = BIO_new_socket(fd, BIO_NOCLOSE);
-                if (!rbio) {
-                    SSL_free(ssl);
-                    close(fd);
-                    continue;
-                }
-                SSL_set_bio(ssl, rbio, rbio);
+            void *tls_ctx = __atomic_load_n(&g_ws.tls_ctx, __ATOMIC_ACQUIRE);
+            /* TLS 监听器绝不降级明文：ctx 已被热重载释放或停机置空时直接丢弃连接 */
+            if (!tls_ctx) {
+                close(fd);
+                continue;
             }
+            /* 握手洪水保护：并发握手数达上限直接拒绝（快速失败，不排队） */
+            int active = __atomic_load_n(&g_ws.tls_hs_active, __ATOMIC_RELAXED);
+            if (active >= WS_TLS_HS_MAX) {
+                llog(LOG_WARN, "ws", "tls handshake slots exhausted (%d) — dropping peer", active);
+                close(fd);
+                continue;
+            }
+            /* tls_ssl_new 内部与 tls_ctx_free 持同一把锁：消除读 ctx->ssl 后 SSL_new 前的释放窗口 */
+            ssl = (SSL *)tls_ssl_new((tls_ctx_t *)tls_ctx);
+            if (!ssl) {
+                close(fd);
+                continue;
+            }
+            SSL_set_accept_state(ssl);
+            rbio = BIO_new_socket(fd, BIO_NOCLOSE);
+            if (!rbio) {
+                SSL_free(ssl);
+                close(fd);
+                continue;
+            }
+            SSL_set_bio(ssl, rbio, rbio);
 #endif
         }
 
@@ -1152,6 +1275,7 @@ static void *ws_accept_thread(void *ud)
 
         /* epoll_ctl ADD 到 worker 的 epfd（TLS 握手需要读写双事件） */
         struct epoll_event ee;
+        memset(&ee, 0, sizeof(ee));
         ee.events = (uint32_t)(EPOLLIN | EPOLLRDHUP | (ssl ? EPOLLOUT : 0));
         ee.data.ptr = c;
         if (epoll_ctl(w->epfd, EPOLL_CTL_ADD, fd, &ee) != 0) {
@@ -1189,6 +1313,8 @@ static void *ws_accept_thread(void *ud)
 int ws_listener_init(uint16_t port, int tls_enabled, int enabled,
                      void *tls_ctx, ws_rx_fn rx, void *rx_ud)
 {
+    /* conn_mtx 为静态 PTHREAD_MUTEX_INITIALIZER，只初始化一次，重复 init 不重复 pthread_mutex_init */
+    pthread_mutex_lock(&g_ws.conn_mtx);
     g_ws.port = port;
     g_ws.tls_enabled = tls_enabled;
     g_ws.enabled = enabled;
@@ -1196,18 +1322,29 @@ int ws_listener_init(uint16_t port, int tls_enabled, int enabled,
     g_ws.rx_fn = rx;
     g_ws.rx_ud = rx_ud;
     g_ws.listen_fd = -1;
-    g_ws.conn_head = NULL;
+    /* 若上次 stop 后还有活跃链表残留（未走 stop），挂到 retired 等待 shutdown 释放 */
+    while (g_ws.conn_head) {
+        ws_conn_t *c = g_ws.conn_head;
+        g_ws.conn_head = c->next;
+        c->closed = 1;
+        ws_teardown_conn_resources(-1, c);
+        c->retired_next = g_ws.retired_head;
+        g_ws.retired_head = c;
+    }
     WS_ATOMIC_STORE(&g_ws.conn_count, 0);
     g_ws.worker_count = 0;
     g_ws.workers = NULL;
-    pthread_mutex_init(&g_ws.conn_mtx, NULL);
+    g_ws.accept_started = 0;
+    WS_ATOMIC_STORE(&g_ws.stop_flag, 0);
+    pthread_mutex_unlock(&g_ws.conn_mtx);
     return NSBC_OK;
 }
 
 void ws_listener_set_close_cb(ws_close_fn cb, void *ud)
 {
-    g_ws.close_fn = cb;
-    g_ws.close_ud = ud;
+    /* 先写 ud 后写 cb（release），读者先读 cb（acquire）再读 ud 保证配对 */
+    __atomic_store_n(&g_ws.close_ud, ud, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ws.close_fn, cb, __ATOMIC_RELEASE);
 }
 
 /* TLS 证书热重载：nsbc-web 更新 cert.pem 后 kill SIGHUP → nsbcd reload → 调此函数 */
@@ -1272,106 +1409,150 @@ int ws_listener_start(void)
         return NSBC_ERR;
     }
 
-    /* 2. 创建 worker 线程池 */
-    g_ws.worker_count = cpu_count();
-    if (g_ws.worker_count < 2) g_ws.worker_count = 2;
-    if (g_ws.worker_count > 16) g_ws.worker_count = 16;
-    g_ws.workers = (ws_worker_t *)calloc((size_t)g_ws.worker_count, sizeof(ws_worker_t));
-    if (!g_ws.workers) {
+    /* 2. 创建 worker 线程池（stop_flag 必须在创建线程前清 0，防新线程看到旧 stop=1 秒退） */
+    WS_ATOMIC_STORE(&g_ws.stop_flag, 0);
+    int full_wc = cpu_count();
+    if (full_wc < 2) full_wc = 2;
+    if (full_wc > 16) full_wc = 16;
+    ws_worker_t *warr = (ws_worker_t *)calloc((size_t)full_wc, sizeof(ws_worker_t));
+    if (!warr) {
         close(g_ws.listen_fd);
         g_ws.listen_fd = -1;
         return NSBC_ERR;
     }
+    for (int i = 0; i < full_wc; i++) {
+        warr[i].epfd = -1;
+        warr[i].wakeup_fd = -1;
+    }
+    pthread_mutex_lock(&g_ws.conn_mtx);
+    g_ws.workers = warr;
+    g_ws.worker_count = 0;   /* 只记录已成功创建的 worker 数，stop 按此 join */
+    pthread_mutex_unlock(&g_ws.conn_mtx);
 
-    for (int i = 0; i < g_ws.worker_count; i++) {
-        g_ws.workers[i].idx = i;
-        g_ws.workers[i].epfd = epoll_create1(EPOLL_CLOEXEC);
-        if (g_ws.workers[i].epfd < 0) {
+    for (int i = 0; i < full_wc; i++) {
+        warr[i].idx = i;
+        warr[i].epfd = epoll_create1(EPOLL_CLOEXEC);
+        if (warr[i].epfd < 0) {
             llog(LOG_ERR, "ws", "epoll_create1[%d] errno=%d", i, errno);
-            return NSBC_ERR;
+            goto fail_start;
         }
-        g_ws.workers[i].wakeup_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        if (g_ws.workers[i].wakeup_fd < 0) {
+        warr[i].wakeup_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (warr[i].wakeup_fd < 0) {
             llog(LOG_ERR, "ws", "eventfd[%d] errno=%d", i, errno);
-            return NSBC_ERR;
+            goto fail_start;
         }
-        /* wakeup_fd 自己也要加进 epoll（用于主线程 handoff 唤醒）*/
+        /* wakeup_fd 加进 epoll：data.u64 打标记，避免低 32 位与指针碰撞或读未初始化栈 */
         struct epoll_event we;
+        memset(&we, 0, sizeof(we));
         we.events = EPOLLIN;
-        we.data.fd = g_ws.workers[i].wakeup_fd;
-        epoll_ctl(g_ws.workers[i].epfd, EPOLL_CTL_ADD,
-                  g_ws.workers[i].wakeup_fd, &we);
+        we.data.u64 = WS_WAKEUP_DATA_MAGIC | (uint64_t)(unsigned)warr[i].wakeup_fd;
+        epoll_ctl(warr[i].epfd, EPOLL_CTL_ADD, warr[i].wakeup_fd, &we);
 
-        int rc = pthread_create(&g_ws.workers[i].tid, NULL, ws_worker_thread,
-                                &g_ws.workers[i]);
+        int rc = pthread_create(&warr[i].tid, NULL, ws_worker_thread, &warr[i]);
         if (rc != 0) {
             llog(LOG_ERR, "ws", "pthread_create worker[%d] rc=%d", i, rc);
-            return NSBC_ERR;
+            goto fail_start;
         }
+        g_ws.worker_count = i + 1;   /* 已成功 joinable 的 worker 数 */
     }
 
     /* 3. accept 线程 */
-    WS_ATOMIC_STORE(&g_ws.stop_flag, 0);
     int rc = pthread_create(&g_ws.accept_tid, NULL, ws_accept_thread, NULL);
     if (rc != 0) {
         llog(LOG_ERR, "ws", "pthread_create accept rc=%d", rc);
         close(g_ws.listen_fd);
         g_ws.listen_fd = -1;
+        ws_listener_stop();
         return NSBC_ERR;
     }
     g_ws.accept_started = 1;
     llog(LOG_NOTICE, "ws", "listener bound %s :%u (workers=%d)",
          g_ws.tls_enabled ? "WSS" : "WS", g_ws.port, g_ws.worker_count);
     return NSBC_OK;
+
+fail_start:
+    /* 部分 worker 创建失败：先关掉尚未创建线程槽位的 epfd/wakeup_fd，
+     * 再 stop 并 join 已创建的 worker（不 pthread_join 未建 tid） */
+    for (int i = g_ws.worker_count; i < full_wc; i++) {
+        if (warr[i].epfd >= 0) { close(warr[i].epfd); warr[i].epfd = -1; }
+        if (warr[i].wakeup_fd >= 0) { close(warr[i].wakeup_fd); warr[i].wakeup_fd = -1; }
+    }
+    ws_listener_stop();
+    return NSBC_ERR;
 }
 
 void ws_listener_stop(void)
 {
-    if (!g_ws.accept_started) return;
-
     WS_ATOMIC_STORE(&g_ws.stop_flag, 1);
 
-    /* ---- 先关监听 fd 并 join accept 线程 ----
-     * P2-2 后 accept 线程不再阻塞在 TLS 握手，join 应在毫秒级返回；
-     * 但仍须先停 accept 再释放 workers，否则 accept 可能向已释放的
-     * workers 数组投递连接（worker_round_robin % 0 或 UAF）。*/
-    uint64_t stop_t0 = ws_now_ms();
-    if (g_ws.listen_fd >= 0) {
-        shutdown(g_ws.listen_fd, SHUT_RDWR);
+    /* ---- 先停监听并 join accept 线程（accept_started 才 join，幂等安全）---- */
+    if (g_ws.accept_started) {
+        uint64_t stop_t0 = ws_now_ms();
+        if (g_ws.listen_fd >= 0) {
+            shutdown(g_ws.listen_fd, SHUT_RDWR);
+            close(g_ws.listen_fd);
+            g_ws.listen_fd = -1;
+        }
+        pthread_join(g_ws.accept_tid, NULL);
+        g_ws.accept_started = 0;
+        llog(LOG_INFO, "ws", "accept thread joined in %llu ms",
+             (unsigned long long)(ws_now_ms() - stop_t0));
+    } else if (g_ws.listen_fd >= 0) {
         close(g_ws.listen_fd);
         g_ws.listen_fd = -1;
     }
-    pthread_join(g_ws.accept_tid, NULL);
-    g_ws.accept_started = 0;
-    llog(LOG_INFO, "ws", "accept thread joined in %llu ms",
-         (unsigned long long)(ws_now_ms() - stop_t0));
 
-    /* ---- accept 已停，安全停止并释放 worker ---- */
+    /* ---- accept 已停，安全停止并 join worker ----
+     * close wakeup_fd / free workers 必须持 conn_mtx，且 ws_conn_send 也在 conn_mtx 内
+     * 写 wakeup_fd —— 保证发送线程绝不往已关闭/已释放的 wakeup_fd 写 */
     if (g_ws.workers) {
-        for (int i = 0; i < g_ws.worker_count; i++) {
-            uint64_t kick = 1;
-            write(g_ws.workers[i].wakeup_fd, &kick, sizeof(kick));
+        int wc = g_ws.worker_count;
+        for (int i = 0; i < wc; i++) {
+            if (g_ws.workers[i].wakeup_fd >= 0) {
+                uint64_t kick = 1;
+                ssize_t wr = write(g_ws.workers[i].wakeup_fd, &kick, sizeof(kick));
+                (void)wr;
+            }
         }
-        for (int i = 0; i < g_ws.worker_count; i++) {
+        for (int i = 0; i < wc; i++) {
             pthread_join(g_ws.workers[i].tid, NULL);
-            close(g_ws.workers[i].epfd);
-            close(g_ws.workers[i].wakeup_fd);
+            g_ws.workers[i].running = 0;
+        }
+        pthread_mutex_lock(&g_ws.conn_mtx);
+        for (int i = 0; i < wc; i++) {
+            if (g_ws.workers[i].epfd >= 0) {
+                close(g_ws.workers[i].epfd);
+                g_ws.workers[i].epfd = -1;
+            }
+            if (g_ws.workers[i].wakeup_fd >= 0) {
+                close(g_ws.workers[i].wakeup_fd);
+                g_ws.workers[i].wakeup_fd = -1;
+            }
         }
         free(g_ws.workers);
         g_ws.workers = NULL;
         g_ws.worker_count = 0;
+        pthread_mutex_unlock(&g_ws.conn_mtx);
     }
 
-    /* ---- 关闭所有活跃连接（标记 closed + shutdown fd）---- */
+    /* ---- worker 全部 join 后：彻底释放所有剩余活跃连接的 fd/ssl/read_buf/send_q 并摘链 ----
+     * 小壳移入 retired_head 供 ws_listener_shutdown 统一释放，运行期绝不 free（防旧裸指针 UAF/ABA） */
     pthread_mutex_lock(&g_ws.conn_mtx);
-    ws_conn_t *c = g_ws.conn_head;
-    while (c) {
-        ws_conn_t *next = c->next;
+    while (g_ws.conn_head) {
+        ws_conn_t *c = g_ws.conn_head;
+        g_ws.conn_head = c->next;
+        c->next = NULL;
         c->closed = 1;
-        ws_hs_release(c);   /* P2-2：停机归还握手槽，避免下次 init 计数残留 */
-        if (c->fd >= 0) shutdown(c->fd, SHUT_RDWR);
-        c = next;
+        c->close_notified = 1;
+        c->retired_next = g_ws.retired_head;
+        g_ws.retired_head = c;
     }
+    WS_ATOMIC_STORE(&g_ws.conn_count, 0);
+    pthread_mutex_unlock(&g_ws.conn_mtx);
+    /* 遍历刚摘到 retired 的这些节点做资源释放（只放非 NULL 资源，已清理过的节点幂等无副作用） */
+    pthread_mutex_lock(&g_ws.conn_mtx);
+    for (ws_conn_t *c = g_ws.retired_head; c; c = c->retired_next)
+        ws_teardown_conn_resources(-1, c);
     pthread_mutex_unlock(&g_ws.conn_mtx);
 }
 
@@ -1379,34 +1560,27 @@ void ws_listener_shutdown(void)
 {
     ws_listener_stop();
 
-    /* 全部 free（包括 closed 的 conn — shutdown 时没人持有 registrar 指针了）*/
+    /* 进程退出前统一释放所有 retired 小壳；conn_mtx 保持有效不 destroy（防停机尾声他人调用） */
     pthread_mutex_lock(&g_ws.conn_mtx);
-    ws_conn_t *c = g_ws.conn_head;
+    ws_conn_t *c = g_ws.retired_head;
     while (c) {
-        ws_conn_t *next = c->next;
-        if (c->read_buf) { free(c->read_buf); c->read_buf = NULL; }
-        ws_hs_release(c);   /* P2-2 */
-        if (c->ssl) {
-#ifdef NSBC_WITH_OPENSSL
-            SSL_free((SSL *)c->ssl);   /* 连带 free BIO — 不要 double free */
-#endif
-        }
-        if (c->fd >= 0) close(c->fd);
+        ws_conn_t *next = c->retired_next;
+        ws_teardown_conn_resources(-1, c);
         pthread_mutex_destroy(&c->send_mtx);
         free(c);
         c = next;
     }
+    g_ws.retired_head = NULL;
     g_ws.conn_head = NULL;
     WS_ATOMIC_STORE(&g_ws.conn_count, 0);
     pthread_mutex_unlock(&g_ws.conn_mtx);
-    pthread_mutex_destroy(&g_ws.conn_mtx);
 }
 
 /* ==== ws_conn_send — 公开（signaling/b2bua 调用）==== */
 int ws_conn_send(void *conn, const char *buf, size_t len)
 {
     ws_conn_t *c = (ws_conn_t *)conn;
-    if (!c || c->closed) return -1;
+    if (!c || (len > 0 && !buf)) return -1;
 
     /* 构建 WS frame header (unmasked, 服务端发客户端) */
     uint8_t frame_hdr[10];
@@ -1433,10 +1607,19 @@ int ws_conn_send(void *conn, const char *buf, size_t len)
     memcpy(frame, frame_hdr, hdr_len);
     if (len > 0) memcpy(frame + hdr_len, buf, len);
 
-    /* 进发送队列 */
+    /* 在锁保护下完成 closed/fd 检查、入队与唤醒。
+     * 锁序恒为 conn_mtx → send_mtx（与 idle/close 一致，绝不反向）；
+     * conn 壳在运行期不释放，即便传入陈旧指针也只会在锁内看到 closed=1 安全返回。 */
+    pthread_mutex_lock(&g_ws.conn_mtx);
+    if (c->closed || c->fd < 0 || WS_ATOMIC_LOAD(&g_ws.stop_flag)) {
+        pthread_mutex_unlock(&g_ws.conn_mtx);
+        free(frame);
+        return -1;
+    }
     pthread_mutex_lock(&c->send_mtx);
-    if (c->send_q_count >= WS_SEND_QUEUE_CAP) {
+    if (c->closed || c->send_q_count >= WS_SEND_QUEUE_CAP) {
         pthread_mutex_unlock(&c->send_mtx);
+        pthread_mutex_unlock(&g_ws.conn_mtx);
         free(frame);
         return -1;   /* 队列满 — 反压 */
     }
@@ -1448,17 +1631,17 @@ int ws_conn_send(void *conn, const char *buf, size_t len)
     c->send_q_count++;
     pthread_mutex_unlock(&c->send_mtx);
 
-    /* 直接 epoll_ctl MOD 加 EPOLLOUT — epoll_ctl 线程安全，任何线程都能调
-     * 这样 worker 的 epoll_wait 立刻返回该 conn 的 EPOLLOUT 事件，flush send queue
-     * （之前的 send_pending+kick eventfd 方案有 gap：conn 无 epoll 事件时 worker 不会检查）*/
-    if (c->worker_idx >= 0 && g_ws.workers && c->fd >= 0) {
+    /* 唤醒对应 worker 的 eventfd（wakeup_fd 生命周期由本 conn_mtx 保护），
+     * 由 worker 在自己线程内 flush 队列并 epoll_ctl(MOD)，彻底消除跨线程 epoll_ctl 操作已复用 fd 的隐患 */
+    if (g_ws.workers && c->worker_idx >= 0 && c->worker_idx < g_ws.worker_count) {
         ws_worker_t *w = &g_ws.workers[c->worker_idx];
-        struct epoll_event ee;
-        ee.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
-        ee.data.ptr = c;
-        /* ENOENT = conn 刚关了，正常忽略 */
-        (void)epoll_ctl(w->epfd, EPOLL_CTL_MOD, c->fd, &ee);
+        if (w->wakeup_fd >= 0) {
+            uint64_t kick = 1;
+            ssize_t wr = write(w->wakeup_fd, &kick, sizeof(kick));
+            (void)wr;   /* EFD_NONBLOCK：满则 EAGAIN 忽略（已有未消费唤醒信号） */
+        }
     }
+    pthread_mutex_unlock(&g_ws.conn_mtx);
     return 0;
 }
 

@@ -19,6 +19,9 @@
 #include "srtp_session.h"
 #include "log.h"
 
+#include <pthread.h>
+#include <time.h>
+
 #ifdef NSBC_WITH_SRTP
 /* libsrtp 头文件路径：Debian 11/Ubuntu 22.04 → <srtp2/srtp.h>
  * Debian 12/Ubuntu 24.04+ (libsrtp ≥ 2.4) → <srtp/srtp.h>
@@ -42,7 +45,91 @@ struct srtp_sess {
     srtp_t send_ctx;   /* outbound：protect（本端发→加密） */
     srtp_t recv_ctx;   /* inbound ：unprotect（对端来→解密） */
 #endif
+    /* send_mu 同时保护 send_ctx 的 RTP/RTCP protect（共享 libsrtp 流表与序号/ROC）；
+     * recv_mu 保护 recv_ctx 的 unprotect。三把锁互不嵌套持有，
+     * 锁内只做纯内存加解密/释放，绝不回调 bridge 或做网络 I/O。 */
+    pthread_mutex_t send_mu;
+    pthread_mutex_t recv_mu;
+    pthread_mutex_t state_mu;
+    int closing;       /* 原子读写：CAS 置 1 后拒绝一切新的加解密与 material 读取 */
+    uint64_t retire_ms;
+    struct srtp_sess *retire_next;
+    unsigned rx_fail_cnt;
+    unsigned rtcp_fail_cnt;
+    unsigned tx_cap_fail_cnt;
+    unsigned rtcptx_cap_fail_cnt;
 };
+
+/* 内存延迟回收：调用方（bridge/会议/OAM）通过 r->srtp[i] 取出裸指针后不加外部引用，
+ * destroy 若立即 free，在途线程会解引用已释放堆块。这里 destroy 先在各自锁内完成
+ * srtp_dealloc 并置 closing，但把结构体与互斥锁挂入退休链保留 10s 宽限期后才 free。
+ * 宽限期内晚到的调用方拿到锁后看到 closing/ctx==NULL，安全返回 NSBC_ERR。 */
+#define SRTP_RETIRE_GRACE_MS 10000ULL
+
+static pthread_mutex_t g_retire_mu = PTHREAD_MUTEX_INITIALIZER;
+static nsbc_srtp_sess_t *g_retire_head = NULL;
+static nsbc_srtp_sess_t *g_retire_tail = NULL;
+static uint64_t g_last_sweep_ms = 0;
+
+static uint64_t srtp_mono_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return nsbc_now_ms();
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+/* 仅在 session create/destroy（信令建拆路径）调用，绝不在 RTP 每包路径执行 */
+static void srtp_sweep_retired(void)
+{
+    uint64_t now = srtp_mono_ms();
+    pthread_mutex_lock(&g_retire_mu);
+    if (now >= g_last_sweep_ms && now - g_last_sweep_ms < 1000ULL) {
+        pthread_mutex_unlock(&g_retire_mu);
+        return;
+    }
+    g_last_sweep_ms = now;
+    while (g_retire_head != NULL) {
+        nsbc_srtp_sess_t *s = g_retire_head;
+        if (now >= s->retire_ms && now - s->retire_ms < SRTP_RETIRE_GRACE_MS)
+            break;  /* 链尾更新更晚，队首未到期则后面都未到期 */
+        g_retire_head = s->retire_next;
+        if (g_retire_head == NULL)
+            g_retire_tail = NULL;
+        pthread_mutex_destroy(&s->send_mu);
+        pthread_mutex_destroy(&s->recv_mu);
+        pthread_mutex_destroy(&s->state_mu);
+        memset(&s->policy, 0, sizeof(s->policy));
+        memset(s->inbound.key, 0, sizeof(s->inbound.key));
+        memset(s->outbound.key, 0, sizeof(s->outbound.key));
+        free(s);
+    }
+    pthread_mutex_unlock(&g_retire_mu);
+}
+
+/* 仅供 create 失败路径清理尚未发布的会话（所有调用点均在 NSBC_WITH_SRTP 内） */
+#ifdef NSBC_WITH_SRTP
+static void srtp_sess_free_raw(nsbc_srtp_sess_t *s)
+{
+    if (s == NULL)
+        return;
+    if (s->send_ctx) {
+        srtp_dealloc(s->send_ctx);
+        s->send_ctx = NULL;
+    }
+    if (s->recv_ctx) {
+        srtp_dealloc(s->recv_ctx);
+        s->recv_ctx = NULL;
+    }
+    pthread_mutex_destroy(&s->send_mu);
+    pthread_mutex_destroy(&s->recv_mu);
+    pthread_mutex_destroy(&s->state_mu);
+    memset(&s->policy, 0, sizeof(s->policy));
+    memset(s->inbound.key, 0, sizeof(s->inbound.key));
+    memset(s->outbound.key, 0, sizeof(s->outbound.key));
+    free(s);
+}
+#endif
 
 #ifdef NSBC_WITH_SRTP
 /* libsrtp2 cipher/auth 常量必须来自官方头文件 crypto_types.h。
@@ -124,6 +211,10 @@ int nsbc_srtp_session_create(const nsbc_srtp_policy_t *policy,
     nsbc_srtp_sess_t *s = (nsbc_srtp_sess_t *)calloc(1, sizeof(*s));
     if (s == NULL)
         return NSBC_NOMEM;
+    pthread_mutex_init(&s->send_mu, NULL);
+    pthread_mutex_init(&s->recv_mu, NULL);
+    pthread_mutex_init(&s->state_mu, NULL);
+    __atomic_store_n(&s->closing, 0, __ATOMIC_RELEASE);
     s->policy = *policy;
     s->inbound = *inbound;
     s->outbound = *outbound;
@@ -140,7 +231,7 @@ int nsbc_srtp_session_create(const nsbc_srtp_policy_t *policy,
         profile = srtp_profile_aead_aes_256_gcm;
         break;
     default:
-        free(s);
+        srtp_sess_free_raw(s);
         return NSBC_INVAL;
     }
 
@@ -152,7 +243,7 @@ int nsbc_srtp_session_create(const nsbc_srtp_policy_t *policy,
     if (rc != srtp_err_status_ok) {
         llog(LOG_ERR, "srtp", "set_from_profile_for_rtp FAIL rc=%d profile=%d",
              (int)rc, (int)profile);
-        free(s);
+        srtp_sess_free_raw(s);
         return NSBC_ERR;
     }
     /* ★★ 绝对不要覆盖 set_from_profile 的任何字段！
@@ -162,7 +253,7 @@ int nsbc_srtp_session_create(const nsbc_srtp_policy_t *policy,
     rc = srtp_crypto_policy_set_from_profile_for_rtcp(&sp.rtcp, profile);
     if (rc != srtp_err_status_ok) {
         llog(LOG_ERR, "srtp", "set_from_profile_for_rtcp FAIL rc=%d", (int)rc);
-        free(s);
+        srtp_sess_free_raw(s);
         return NSBC_ERR;
     }
 
@@ -196,7 +287,7 @@ int nsbc_srtp_session_create(const nsbc_srtp_policy_t *policy,
              "key_ptr=%p",
              (int)rc, (int)profile, sp.rtp.cipher_key_len,
              inbound->keylen, sp.window_size, sp.ssrc.type, (void *)sp.key);
-        free(s);
+        srtp_sess_free_raw(s);
         return NSBC_ERR;
     }
 
@@ -204,9 +295,9 @@ int nsbc_srtp_session_create(const nsbc_srtp_policy_t *policy,
     memset(&sp, 0, sizeof(sp));
 
     rc = srtp_crypto_policy_set_from_profile_for_rtp(&sp.rtp, profile);
-    if (rc != srtp_err_status_ok) { free(s); return NSBC_ERR; }
+    if (rc != srtp_err_status_ok) { srtp_sess_free_raw(s); return NSBC_ERR; }
     rc = srtp_crypto_policy_set_from_profile_for_rtcp(&sp.rtcp, profile);
-    if (rc != srtp_err_status_ok) { free(s); return NSBC_ERR; }
+    if (rc != srtp_err_status_ok) { srtp_sess_free_raw(s); return NSBC_ERR; }
 
     sp.ssrc.type = ssrc_any_outbound;
     sp.ssrc.value = 0;
@@ -229,13 +320,13 @@ int nsbc_srtp_session_create(const nsbc_srtp_policy_t *policy,
              (int)rc, (int)profile, sp.rtp.cipher_type, sp.rtp.cipher_key_len,
              sp.rtp.auth_tag_len, sp.rtp.sec_serv, outbound->keylen,
              sp.window_size, sp.ssrc.type);
-        srtp_dealloc(s->recv_ctx);
-        free(s);
+        srtp_sess_free_raw(s);
         return NSBC_ERR;
     }
 #endif
 
     *out = s;
+    srtp_sweep_retired();
     return NSBC_OK;
 }
 
@@ -243,15 +334,43 @@ void nsbc_srtp_session_destroy(nsbc_srtp_sess_t *s)
 {
     if (s == NULL)
         return;
+    int expected = 0;
+    /* CAS 保证并发/重复 destroy 只执行一次；置 closing 后新 protect/unprotect 拒绝进入 */
+    if (!__atomic_compare_exchange_n(&s->closing, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
 #ifdef NSBC_WITH_SRTP
-    srtp_dealloc(s->send_ctx);
-    srtp_dealloc(s->recv_ctx);
+    /* 与各方向加解密互斥：拿到锁说明此前在途的 libsrtp 调用已完成，dealloc 安全 */
+    pthread_mutex_lock(&s->send_mu);
+    if (s->send_ctx) {
+        srtp_dealloc(s->send_ctx);
+        s->send_ctx = NULL;
+    }
+    pthread_mutex_unlock(&s->send_mu);
+
+    pthread_mutex_lock(&s->recv_mu);
+    if (s->recv_ctx) {
+        srtp_dealloc(s->recv_ctx);
+        s->recv_ctx = NULL;
+    }
+    pthread_mutex_unlock(&s->recv_mu);
 #endif
-    memset(&s->policy, 0, sizeof(s->policy));
+    pthread_mutex_lock(&s->state_mu);
     memset(s->inbound.key, 0, sizeof(s->inbound.key));
     memset(s->outbound.key, 0, sizeof(s->outbound.key));
-    memset(s, 0, sizeof(*s));
-    free(s);
+    pthread_mutex_unlock(&s->state_mu);
+
+    pthread_mutex_lock(&g_retire_mu);
+    s->retire_ms = srtp_mono_ms();
+    s->retire_next = NULL;
+    if (g_retire_tail)
+        g_retire_tail->retire_next = s;
+    else
+        g_retire_head = s;
+    g_retire_tail = s;
+    pthread_mutex_unlock(&g_retire_mu);
+
+    srtp_sweep_retired();
 }
 
 /* SRTP 认证标签长度：AES-CM + HMAC-SHA1-80 = 10B；AEAD GCM = 16B。
@@ -266,23 +385,32 @@ int nsbc_srtp_protect_rtp(nsbc_srtp_sess_t *s, uint8_t *buf, size_t *len, size_t
     if (s == NULL || buf == NULL || len == NULL)
         return NSBC_INVAL;
 #ifdef NSBC_WITH_SRTP
-    /* 追加 tag 后不得超过调用者缓冲容量，否则写越界 */
-    if (*len + srtp_tag_len(s) > cap) {
-        llog(LOG_WARN, "srtp", "protect_rtp buffer too small: len=%zu tag=%zu cap=%zu",
-             *len, srtp_tag_len(s), cap);
+    /* 追加 tag 后不得超过调用者缓冲容量，否则写越界（防 size_t 加法回绕） */
+    size_t tag = srtp_tag_len(s);
+    if (*len > cap || tag > cap - *len || *len > 0x7fffffffu) {
+        unsigned n = __atomic_add_fetch(&s->tx_cap_fail_cnt, 1, __ATOMIC_RELAXED);
+        if (n <= 5 || n % 1000 == 0)
+            llog(LOG_WARN, "srtp", "protect_rtp buffer too small: len=%zu tag=%zu cap=%zu",
+                 *len, tag, cap);
         return NSBC_ERR;
     }
     int slen = (int)*len;
+    int out_rc = NSBC_ERR;
+    pthread_mutex_lock(&s->send_mu);
+    if (__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE) || s->send_ctx == NULL) {
+        pthread_mutex_unlock(&s->send_mu);
+        return NSBC_ERR;
+    }
     srtp_err_status_t rc = srtp_protect(s->send_ctx, buf, &slen);
     if (rc == srtp_err_status_ok) {
         *len = (size_t)slen;
-        return NSBC_OK;
+        out_rc = NSBC_OK;
+    } else if (rc == srtp_err_status_replay_fail ||
+               rc == srtp_err_status_replay_old) {
+        out_rc = NSBC_AGAIN;
     }
-    if (rc == srtp_err_status_replay_fail ||
-        rc == srtp_err_status_replay_old) {
-        return NSBC_AGAIN;
-    }
-    return NSBC_ERR;
+    pthread_mutex_unlock(&s->send_mu);
+    return out_rc;
 #else
     (void)cap;
     return NSBC_NOTSUP;
@@ -294,18 +422,32 @@ int nsbc_srtp_unprotect_rtp(nsbc_srtp_sess_t *s, uint8_t *buf, size_t *len)
     if (s == NULL || buf == NULL || len == NULL)
         return NSBC_INVAL;
 #ifdef NSBC_WITH_SRTP
+    if (*len > 0x7fffffffu)
+        return NSBC_ERR;
     int slen = (int)*len;
-    srtp_err_status_t rc = srtp_unprotect(s->recv_ctx, buf, &slen);
+    int out_rc = NSBC_ERR;
+    srtp_err_status_t rc;
+    pthread_mutex_lock(&s->recv_mu);
+    if (__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE) || s->recv_ctx == NULL) {
+        pthread_mutex_unlock(&s->recv_mu);
+        return NSBC_ERR;
+    }
+    rc = srtp_unprotect(s->recv_ctx, buf, &slen);
     if (rc == srtp_err_status_ok) {
         *len = (size_t)slen;
-        return NSBC_OK;
+        out_rc = NSBC_OK;
+    } else if (rc == srtp_err_status_replay_fail ||
+               rc == srtp_err_status_replay_old) {
+        out_rc = NSBC_AGAIN;
     }
-    if (rc == srtp_err_status_replay_fail ||
-        rc == srtp_err_status_replay_old) {
-        return NSBC_AGAIN;
-    }
-    llog(LOG_WARN, "srtp", "unprotect_rtp FAIL libsrtp_rc=%d in_len=%zu "
-         "first_byte=0x%02x", (int)rc, *len, buf[0]);
+    pthread_mutex_unlock(&s->recv_mu);
+    if (out_rc == NSBC_OK || out_rc == NSBC_AGAIN)
+        return out_rc;
+    /* 未认证 UDP 洪水可按包触发失败，必须限频（首 5 条 + 每 1000 次 1 条） */
+    unsigned n = __atomic_add_fetch(&s->rx_fail_cnt, 1, __ATOMIC_RELAXED);
+    if (n <= 5 || n % 1000 == 0)
+        llog(LOG_WARN, "srtp", "unprotect_rtp FAIL libsrtp_rc=%d in_len=%zu "
+             "first_byte=0x%02x", (int)rc, *len, *len > 0 ? buf[0] : 0);
     return NSBC_ERR;
 #else
     return NSBC_NOTSUP;
@@ -318,19 +460,30 @@ int nsbc_srtp_protect_rtcp(nsbc_srtp_sess_t *s, uint8_t *buf, size_t *len, size_
         return NSBC_INVAL;
 #ifdef NSBC_WITH_SRTP
     /* RTCP 同样会在尾部追加 auth tag（10B/16B），容量不足必须拒绝 */
-    if (*len + srtp_tag_len(s) > cap) {
-        llog(LOG_WARN, "srtp", "protect_rtcp buffer too small: len=%zu tag=%zu cap=%zu",
-             *len, srtp_tag_len(s), cap);
+    size_t tag = srtp_tag_len(s);
+    if (*len > cap || tag > cap - *len || *len > 0x7fffffffu) {
+        unsigned n = __atomic_add_fetch(&s->rtcptx_cap_fail_cnt, 1, __ATOMIC_RELAXED);
+        if (n <= 5 || n % 1000 == 0)
+            llog(LOG_WARN, "srtp", "protect_rtcp buffer too small: len=%zu tag=%zu cap=%zu",
+                 *len, tag, cap);
         return NSBC_ERR;
     }
     int slen = (int)*len;
+    int out_rc = NSBC_ERR;
+    /* 与 protect_rtp 共用 send_mu：send_ctx 内流表与状态跨 RTP/RTCP 共享 */
+    pthread_mutex_lock(&s->send_mu);
+    if (__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE) || s->send_ctx == NULL) {
+        pthread_mutex_unlock(&s->send_mu);
+        return NSBC_ERR;
+    }
     /* 调用 libsrtp2 的 srtp_protect_rtcp——不是 nsbc_srtp_protect_rtcp 自身！ */
     srtp_err_status_t rc = srtp_protect_rtcp(s->send_ctx, buf, &slen);
     if (rc == srtp_err_status_ok) {
         *len = (size_t)slen;
-        return NSBC_OK;
+        out_rc = NSBC_OK;
     }
-    return NSBC_ERR;
+    pthread_mutex_unlock(&s->send_mu);
+    return out_rc;
 #else
     (void)cap;
     return NSBC_NOTSUP;
@@ -342,13 +495,25 @@ int nsbc_srtp_unprotect_rtcp(nsbc_srtp_sess_t *s, uint8_t *buf, size_t *len)
     if (s == NULL || buf == NULL || len == NULL)
         return NSBC_INVAL;
 #ifdef NSBC_WITH_SRTP
+    if (*len > 0x7fffffffu)
+        return NSBC_ERR;
     int slen = (int)*len;
+    int out_rc = NSBC_ERR;
+    srtp_err_status_t rc;
+    pthread_mutex_lock(&s->recv_mu);
+    if (__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE) || s->recv_ctx == NULL) {
+        pthread_mutex_unlock(&s->recv_mu);
+        return NSBC_ERR;
+    }
     /* 调用 libsrtp2 的 srtp_unprotect_rtcp——不是 nsbc_srtp_unprotect_rtcp 自身！ */
-    srtp_err_status_t rc = srtp_unprotect_rtcp(s->recv_ctx, buf, &slen);
+    rc = srtp_unprotect_rtcp(s->recv_ctx, buf, &slen);
     if (rc == srtp_err_status_ok) {
         *len = (size_t)slen;
-        return NSBC_OK;
+        out_rc = NSBC_OK;
     }
+    pthread_mutex_unlock(&s->recv_mu);
+    if (out_rc == NSBC_OK)
+        return NSBC_OK;
     /* RTCP unprotect 失败（rc=7 replay_fail / rc=14 ssrc_mismatch）是 libsrtp2
      * ssrc_any_inbound 通配对 RTCP 的已知 bug——RTP 通配 OK 但 RTCP 仍做硬校验。
      * bridge 层会静默 drop，这里只 DEBUG 级留痕，避免日志风暴。 */
@@ -359,8 +524,11 @@ int nsbc_srtp_unprotect_rtcp(nsbc_srtp_sess_t *s, uint8_t *buf, size_t *len)
              "in_len=%zu", (int)rc, *len);
         return NSBC_ERR;  /* bridge 层区分 RTP/RTCP，RTCP fail 不计数 */
     }
-    llog(LOG_WARN, "srtp", "unprotect_rtcp FAIL libsrtp_rc=%d in_len=%zu "
-         "first_byte=0x%02x", (int)rc, *len, buf[0]);
+    /* auth_fail 等其余失败同样可被未认证报文触发，必须限频 */
+    unsigned n = __atomic_add_fetch(&s->rtcp_fail_cnt, 1, __ATOMIC_RELAXED);
+    if (n <= 3 || n % 1000 == 0)
+        llog(LOG_WARN, "srtp", "unprotect_rtcp FAIL libsrtp_rc=%d in_len=%zu "
+             "first_byte=0x%02x", (int)rc, *len, *len > 0 ? buf[0] : 0);
     return NSBC_ERR;
 #else
     return NSBC_NOTSUP;
@@ -401,9 +569,15 @@ int nsbc_srtp_session_get_material(nsbc_srtp_sess_t *s,
                                    nsbc_srtp_cipher_t *cipher_out)
 {
     if (!s) return NSBC_INVAL;
+    pthread_mutex_lock(&s->state_mu);
+    if (__atomic_load_n(&s->closing, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&s->state_mu);
+        return NSBC_ERR;
+    }
     if (outbound)  *outbound  = s->outbound;
     if (inbound)   *inbound   = s->inbound;
     if (cipher_out) *cipher_out = s->policy.cipher;
+    pthread_mutex_unlock(&s->state_mu);
     return NSBC_OK;
 }
 

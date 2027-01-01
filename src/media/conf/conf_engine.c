@@ -27,7 +27,9 @@
 #include "b2bua.h"
 #include "log.h"
 
+#include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <strings.h>
 #include <time.h>
 
@@ -156,6 +158,60 @@ static void           *g_hook;
 static pthread_t       g_thread;
 static int             g_thread_started;
 static volatile int    g_stop;
+static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int    g_ce_sending;   /* ce_ticker 调 bridge_send_raw 期间置 1，防自回灌 */
+
+/* 每腿 feed 分条叶锁：保护 rx_tc/rx_cid 与生产者串行（conf_leg 会被 memset/memcpy，
+ * 故锁外置不随结构拷贝；调用方在持此锁期间绝不获取 g_lock/r->lock）。 */
+#define CE_FEED_STRIPES 64
+static pthread_mutex_t g_feed_locks[CE_FEED_STRIPES] = {
+    [0 ... (CE_FEED_STRIPES - 1)] = PTHREAD_MUTEX_INITIALIZER
+};
+
+static inline pthread_mutex_t *leg_feed_lock_of(const conf_leg_t *l)
+{
+    return &g_feed_locks[((uintptr_t)l >> 4) & (CE_FEED_STRIPES - 1)];
+}
+
+/* 呼叫映射 Bloom 预筛：非会议腿 RTP 无锁直接返回，不再每包抢 g_lock */
+#define CE_BLOOM_BITS 4096u
+#define CE_BLOOM_WORDS (CE_BLOOM_BITS / 64u)
+static uint64_t g_bloom[CE_BLOOM_WORDS];
+
+static void ce_bloom_bits_of(const void *key, uint32_t *b0, uint32_t *b1)
+{
+    uint64_t h = (uint64_t)(uintptr_t)key;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    *b0 = (uint32_t)(h & (CE_BLOOM_BITS - 1u));
+    *b1 = (uint32_t)((h >> 21) & (CE_BLOOM_BITS - 1u));
+}
+
+static int ce_bloom_may_have(const void *key)
+{
+    uint32_t b0, b1;
+    ce_bloom_bits_of(key, &b0, &b1);
+    uint64_t w0 = __atomic_load_n(&g_bloom[b0 >> 6], __ATOMIC_ACQUIRE);
+    uint64_t w1 = __atomic_load_n(&g_bloom[b1 >> 6], __ATOMIC_ACQUIRE);
+    return ((w0 & (1ULL << (b0 & 63))) != 0 && (w1 & (1ULL << (b1 & 63))) != 0);
+}
+
+/* 调用方持 g_lock（attach/detach 控制路径调用） */
+static void ce_bloom_rebuild_locked(void)
+{
+    uint64_t nb[CE_BLOOM_WORDS];
+    memset(nb, 0, sizeof(nb));
+    for (int i = 0; i < CE_MAP_CAP; ++i) {
+        if (!g_map[i].used || !g_map[i].call_key) continue;
+        uint32_t b0, b1;
+        ce_bloom_bits_of(g_map[i].call_key, &b0, &b1);
+        nb[b0 >> 6] |= (1ULL << (b0 & 63));
+        nb[b1 >> 6] |= (1ULL << (b1 & 63));
+    }
+    for (uint32_t w = 0; w < CE_BLOOM_WORDS; ++w)
+        __atomic_store_n(&g_bloom[w], nb[w], __ATOMIC_RELEASE);
+}
 
 /* ------------------------------------------------------------------ */
 /* 基础工具                                                            */
@@ -196,6 +252,7 @@ static int map_insert_locked(void *call_key, int room, int slot, uint32_t id)
             g_map[i].room = room;
             g_map[i].slot = slot;
             g_map[i].id = id;
+            ce_bloom_rebuild_locked();
             return NSBC_OK;
         }
     }
@@ -247,6 +304,10 @@ static ce_room_t *room_get_locked(const char *tenant, const char *room,
 /* ------------------------------------------------------------------ */
 /* SDP：PT → codec 映射                                                */
 /* ------------------------------------------------------------------ */
+static int ce_transcode_open_ref(codec_id_t src, codec_id_t dst,
+                                transcode_sess_t **out);
+static void ce_transcode_close_ref(transcode_sess_t *tc);
+
 static void build_pmap(conf_leg_t *l, const char *sdp, size_t len)
 {
     sdp_t s;
@@ -355,7 +416,7 @@ fallback:
         }
     }
     if (l->tx_cid != CODEC_PCMA && l->tx_cid != CODEC_PCMU) {
-        if (transcode_open(CODEC_PCMA, l->tx_cid, &l->tx_tc) != NSBC_OK) {
+        if (ce_transcode_open_ref(CODEC_PCMA, l->tx_cid, &l->tx_tc) != NSBC_OK) {
             l->tx_tc = NULL;
             llog(LOG_WARN, "conf",
                  "attach: 无 %u→PCMA 编码器，该腿将收不到混音（检查 codec 模块）",
@@ -385,15 +446,13 @@ static void ring_push(conf_leg_t *l, const int16_t *pcm, size_t n)
     uint32_t tail = __atomic_load_n(&l->rt, __ATOMIC_ACQUIRE);
     uint32_t space = CE_RING_SAMPLES - (head - tail);
     if (n > space) {
-        /* 文档 §5.1：环满时丢弃最旧帧（写者推进读指针），保证延迟有上界。
-         * 读者用 relaxed 读 rt，最坏情况下多丢一帧，不影响正确性。 */
-        uint32_t drop_old = (uint32_t)n - space;
-        __atomic_store_n(&l->rt, tail + drop_old, __ATOMIC_RELEASE);
-        l->ring_drops += drop_old;
-        tail += drop_old;
-        space = CE_RING_SAMPLES - (head - tail);
-        if (n > space)
-            n = space;
+        /* 环满丢新到溢出样本：rt 只由消费者单写，彻底消除 rt 跨线程双写与
+         * 覆盖消费者未读完槽位的竞争；rt 单调推进延迟仍有界。 */
+        uint32_t drop = (uint32_t)n - space;
+        __atomic_add_fetch(&l->ring_drops, drop, __ATOMIC_RELAXED);
+        n = space;
+        if (n == 0)
+            return;
     }
     for (size_t i = 0; i < n; ++i) {
         l->ring[(head + (uint32_t)i) % CE_RING_SAMPLES] = pcm[i];
@@ -417,37 +476,151 @@ static int ring_pop(conf_leg_t *l, int16_t *out, size_t n)
 /* ------------------------------------------------------------------ */
 /* 音频入向（relay 线程）                                              */
 /* ------------------------------------------------------------------ */
+/* codec_ops 代码所属 .so 的 dlopen 引用：防止会议存续期间模块被 mod.unload 卸载
+ * dlclose 后，已缓存的 dops/eops/mix_ops 函数指针跳到已 unmap 的代码页。
+ * 仅在打开/关闭会话或入会/退会时获取与释放，绝不在每帧路径调用。 */
+static void *ce_dso_ref(const codec_ops_t *ops)
+{
+    Dl_info info;
+    void *h = NULL;
+    if (!ops || !ops->fini)
+        return NULL;
+    if (dladdr((const void *)(uintptr_t)ops->fini, &info) == 0 || !info.dli_fname)
+        return NULL;
+    h = dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL);
+    if (!h)
+        h = dlopen(NULL, RTLD_NOW);
+    return h;
+}
+
+static void *ce_fn_dso_ref(const void *fn)
+{
+    Dl_info info;
+    if (!fn)
+        return NULL;
+    if (dladdr(fn, &info) == 0 || !info.dli_fname)
+        return NULL;
+    return dlopen(info.dli_fname, RTLD_NOW | RTLD_LOCAL);
+}
+
+/* transcode_sess 内部同样裸缓存 dops/eops（media_codec.c 私有结构）：
+ * 在 conf_engine 侧为每次 transcode_open 记录两方向所属 .so 句柄，
+ * close 时先 transcode_close（内部调 codec fini）再对称 dlclose。 */
+#define CE_TC_REF_MAX (CE_MAP_CAP * 2)
+typedef struct ce_tc_ref_ent {
+    transcode_sess_t *tc;
+    void *ds_d;
+    void *ds_e;
+} ce_tc_ref_ent_t;
+static ce_tc_ref_ent_t g_tc_refs[CE_TC_REF_MAX];
+static pthread_mutex_t g_tc_ref_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int ce_transcode_open_ref(codec_id_t src, codec_id_t dst,
+                                transcode_sess_t **out)
+{
+    const codec_ops_t *dops = codec_registry_find(src);
+    const codec_ops_t *eops = codec_registry_find(dst);
+    void *ds_d = (src != CODEC_NONE && dops) ? ce_dso_ref(dops) : NULL;
+    void *ds_e = (dst != CODEC_NONE && eops) ? ce_dso_ref(eops) : NULL;
+    transcode_sess_t *tc = NULL;
+    int rc = transcode_open(src, dst, &tc);
+    if (rc != NSBC_OK || !tc) {
+        if (ds_d) dlclose(ds_d);
+        if (ds_e) dlclose(ds_e);
+        *out = NULL;
+        return rc != NSBC_OK ? rc : NSBC_ERR;
+    }
+
+    int inserted = 0;
+    pthread_mutex_lock(&g_tc_ref_lock);
+    for (int i = 0; i < CE_TC_REF_MAX; ++i) {
+        if (!g_tc_refs[i].tc) {
+            g_tc_refs[i].tc = tc;
+            g_tc_refs[i].ds_d = ds_d;
+            g_tc_refs[i].ds_e = ds_e;
+            inserted = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_tc_ref_lock);
+    if (!inserted) {
+        transcode_close(tc);
+        if (ds_d) dlclose(ds_d);
+        if (ds_e) dlclose(ds_e);
+        *out = NULL;
+        return NSBC_NOSPC;
+    }
+    *out = tc;
+    return NSBC_OK;
+}
+
+static void ce_transcode_close_ref(transcode_sess_t *tc)
+{
+    if (!tc)
+        return;
+    void *ds_d = NULL, *ds_e = NULL;
+    pthread_mutex_lock(&g_tc_ref_lock);
+    for (int i = 0; i < CE_TC_REF_MAX; ++i) {
+        if (g_tc_refs[i].tc == tc) {
+            ds_d = g_tc_refs[i].ds_d;
+            ds_e = g_tc_refs[i].ds_e;
+            memset(&g_tc_refs[i], 0, sizeof(g_tc_refs[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_tc_ref_lock);
+    transcode_close(tc);   /* 先让 codec fini 执行完（代码仍映射） */
+    if (ds_d) dlclose(ds_d);
+    if (ds_e) dlclose(ds_e);
+}
+
 static void leg_feed_audio(conf_leg_t *l, const uint8_t *payload, size_t len,
                            int pt)
 {
     int16_t pcm[1024];
     size_t n = 0;
     codec_id_t cid;
+    pthread_mutex_t *fl;
 
-    if (!l || !payload || len < 8 || l->muted)
+    if (!l || !payload || len < 8 || __atomic_load_n(&l->muted, __ATOMIC_ACQUIRE))
         return;
     if (len > 1024)
         len = 1024;
 
-    cid = audio_cid_for_pt(l, pt);
-    if (cid == CODEC_NONE)
+    fl = leg_feed_lock_of(l);
+    pthread_mutex_lock(fl);
+    if (!l->used || __atomic_load_n(&l->dead, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&l->muted, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(fl);
         return;
+    }
+
+    cid = audio_cid_for_pt(l, pt);
+    if (cid == CODEC_NONE) {
+        pthread_mutex_unlock(fl);
+        return;
+    }
 
     if (cid == CODEC_PCMA) {
+        if (l->rx_tc) { ce_transcode_close_ref(l->rx_tc); l->rx_tc = NULL; }
+        l->rx_cid = cid;
         n = g711_alaw_decode(payload, len, pcm);
     } else if (cid == CODEC_PCMU) {
+        if (l->rx_tc) { ce_transcode_close_ref(l->rx_tc); l->rx_tc = NULL; }
+        l->rx_cid = cid;
         n = g711_ulaw_decode(payload, len, pcm);
     } else {
         uint8_t law[1024];
         size_t law_len = 0;
         if (!l->rx_tc || l->rx_cid != cid) {
             if (l->rx_tc) {
-                transcode_close(l->rx_tc);
+                ce_transcode_close_ref(l->rx_tc);
                 l->rx_tc = NULL;
             }
-            if (transcode_open(cid, CODEC_PCMA, &l->rx_tc) != NSBC_OK) {
+            if (ce_transcode_open_ref(cid, CODEC_PCMA, &l->rx_tc) != NSBC_OK) {
                 l->rx_tc = NULL;
                 l->rx_cid = CODEC_NONE;
+                pthread_mutex_unlock(fl);
                 return;
             }
             l->rx_cid = cid;
@@ -459,6 +632,7 @@ static void leg_feed_audio(conf_leg_t *l, const uint8_t *payload, size_t len,
     }
     if (n > 0)
         ring_push(l, pcm, n);
+    pthread_mutex_unlock(fl);
 }
 
 /* rec_feed hook：所有腿、所有 payload；只处理会议腿的音频 */
@@ -470,7 +644,15 @@ static void ce_rec_feed(void *ud, void *call_key, const void *payload,
     conf_leg_t *l;
     (void)ud;
     (void)leg;
+    /* 自混音回灌根治：conf_engine 自己经 bridge_send_raw 发出的混音包，
+     * bridge 同步回调 rec_hooks 到这里——线程本地标志为 1 立即丢弃，
+     * 绝不把发出去的混音当作成员输入再喂回自己的 RX 环（消除正反馈振荡）。 */
+    if (g_ce_sending)
+        return;
     if (!call_key || !payload || !len)
+        return;
+    /* 非会议呼叫无锁 Bloom 预筛直接返回，不再每包抢全局 g_lock */
+    if (!ce_bloom_may_have(call_key))
         return;
 
     pthread_mutex_lock(&g_lock);
@@ -714,6 +896,7 @@ typedef struct {
     int            kind;        /* 1=H264 2=VP9 3=VP8 4=H265 0=不支持 */
     codec_id_t     vcid;
     const codec_ops_t *dops;
+    void          *dso_dec;     /* 解码器所属 .so 的 dlopen 句柄，防卸载后代码 unmap */
     codec_sess_t  *dec;
     union {
         rtp_h264_depack_t h264;
@@ -741,6 +924,8 @@ typedef struct ce_mcu {
 
     codec_id_t     enc_cid;
     const codec_ops_t *eops;
+    void          *dso_enc;     /* eops 所属 .so dlopen 句柄 */
+    void          *dso_mix;     /* mix_ops 所属 .so dlopen 句柄 */
     codec_sess_t  *enc;
     uint8_t       *enc_buf;
     size_t         enc_cap;
@@ -799,7 +984,12 @@ static void mcu_src_reset(ce_mcu_src_t *s)
     else if (s->kind == 2) rtp_vp9_depack_free(&s->dep.vp9);
     else if (s->kind == 3) rtp_vp8_depack_free(&s->dep.vp8);
     else if (s->kind == 4) rtp_h265_depack_free(&s->dep.h265);
-    memset(s, 0, sizeof(*s));
+    {
+        void *dso = s->dso_dec;
+        memset(s, 0, sizeof(*s));
+        /* 所有解码器 fini/frame_free 已执行完，最后才放 .so 引用 */
+        if (dso) dlclose(dso);
+    }
 }
 
 /* 首次收到该腿视频包：建解包器 + 解码会话；不支持的编码返回 <0（该腿不进合屏） */
@@ -807,14 +997,18 @@ static int mcu_src_open(ce_mcu_src_t *s, const ce_leg_snap_t *snap)
 {
     int k = ce_vcid_kind(snap->vcid);
     const codec_ops_t *ops = codec_registry_find(snap->vcid);
+    void *dso;
 
     if (!k || !ops || !ops->vid_decode || !ops->vid_dec_init)
         return NSBC_NOTSUP;
+    dso = ce_dso_ref(ops);
     if (ops->vid_dec_init(NULL, &s->dec) != NSBC_OK) {
         s->dec = NULL;
+        if (dso) dlclose(dso);
         return NSBC_ERR;
     }
     s->dops = ops;
+    s->dso_dec = dso;
     s->vcid = snap->vcid;
     s->leg_id = snap->id;
     s->kind = k;
@@ -1211,6 +1405,9 @@ static void ce_mcu_destroy(ce_mcu_t *m)
         m->eops->fini(m->enc);
     if (m->mix && m->mix_ops)
         m->mix_ops->destroy(m->mix);
+    /* 线程已 join、fini/destroy 已全部完成 → 此处才释放 .so 映射引用 */
+    if (m->dso_enc) { dlclose(m->dso_enc); m->dso_enc = NULL; }
+    if (m->dso_mix) { dlclose(m->dso_mix); m->dso_mix = NULL; }
     free(m->enc_buf);
     free(m->yuv);
     free(m);
@@ -1234,6 +1431,10 @@ static ce_mcu_t *ce_mcu_create(ce_room_t *r, const char *layout,
     m->mix_ops = ops;
     m->enc_cid = cid;
     m->eops = eops;
+    /* 在首次调用 mix/encoder 接口前持有所属 .so 引用：模块被卸载时 .so 仅减引用计数
+     * 不 unmap，正在进行的会议合屏/编码不会跳已释放代码；create 失败走 fail 对称释放。 */
+    m->dso_mix = ce_fn_dso_ref((const void *)(uintptr_t)ops->frame);
+    m->dso_enc = ce_dso_ref(eops);
     m->out_w = CE_MCU_W;
     m->out_h = CE_MCU_H;
     snprintf(m->layout, sizeof(m->layout), "%s",
@@ -1404,6 +1605,18 @@ static void room_tick(ce_room_t *r)
     int16_t master[CE_FRAME_SAMPLES];
     int speaker;
     int any = 0;
+    /* 锁内完成编码与状态快照，锁外再 sendto / 通知控制面（消除 r->lock 持锁
+     * 经 bridge_send_raw → ce_rec_feed → g_lock 与 attach g_lock→r->lock 的 AB-BA） */
+    uint8_t sbuf[CE_LEG_PER_ROOM][1024];
+    size_t slen[CE_LEG_PER_ROOM];
+    void *scall[CE_LEG_PER_ROOM];
+    int sside[CE_LEG_PER_ROOM], spt[CE_LEG_PER_ROOM];
+    uint32_t sssrc[CE_LEG_PER_ROOM], sts[CE_LEG_PER_ROOM], stinc[CE_LEG_PER_ROOM];
+    uint16_t sseq[CE_LEG_PER_ROOM];
+    int send_slots[CE_LEG_PER_ROOM], send_n = 0;
+    int utalk[CE_LEG_PER_ROOM], uflr[CE_LEG_PER_ROOM];
+    void *ucall[CE_LEG_PER_ROOM];
+    int upd_n = 0;
 
     pthread_mutex_lock(&r->lock);
     if (r->n_legs == 0) {
@@ -1413,17 +1626,19 @@ static void room_tick(ce_room_t *r)
 
     for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
         conf_leg_t *l = &r->legs[i];
+        int m = __atomic_load_n(&l->muted, __ATOMIC_ACQUIRE);
+        int dead = __atomic_load_n(&l->dead, __ATOMIC_ACQUIRE);
         out[i] = obuf[i];
         in[i] = NULL;
-        if (!l->used) {
+        if (!l->used || dead) {
             r->mixer.members[i].present = 0;
             r->mixer.members[i].muted = 0;
             continue;
         }
         any = 1;
         r->mixer.members[i].present = 1;
-        r->mixer.members[i].muted = l->muted; /* vmuted 只影响视频 */
-        if (!l->muted && ring_pop(l, ibuf[i], CE_FRAME_SAMPLES))
+        r->mixer.members[i].muted = m; /* vmuted 只影响视频 */
+        if (!m && ring_pop(l, ibuf[i], CE_FRAME_SAMPLES))
             in[i] = ibuf[i];
     }
     if (!any) {
@@ -1482,32 +1697,44 @@ static void room_tick(ce_room_t *r)
         r->rec_bytes += (uint32_t)(CE_FRAME_SAMPLES * sizeof(int16_t));
     }
 
+    send_n = 0;
+    upd_n = 0;
     for (int i = 0; i < CE_LEG_PER_ROOM; ++i) {
         conf_leg_t *l = &r->legs[i];
-        uint8_t payload[1024];
         size_t plen = 0;
-        if (!l->used || l->deaf)
-            continue;
-        if (leg_encode(l, out[i], payload, sizeof(payload), &plen) == NSBC_OK &&
-            plen > 0 && g_mgr) {
-            ssize_t rc = bridge_send_raw(g_mgr, l->call_key, l->tx_side, payload,
-                                         plen, l->tx_pt, l->ssrc, &l->seq,
-                                         &l->ts, l->ts_inc);
-            (void)rc; /* 未 latch 时 -ENODEV，下一 tick 再试 */
-        }
-        /* 说话人状态同步给控制面（只在变化时写，避免每 20ms 抢锁） */
-        {
-            int talking = (r->last_speaker == i) ? 1 : 0;
-            int want_floor = (r->floor_slot == i) ? 1 : 0;
-            if (l->talking_now != talking) {
-                l->talking_now = talking;
-                (void)conf_room_update_media(conf_global(), l->call_key,
-                                             talking, -1, want_floor);
-            } else if (l->floor_now != want_floor) {
-                (void)conf_room_update_media(conf_global(), l->call_key,
-                                             -1, -1, want_floor);
+        if (!l->used || l->deaf || __atomic_load_n(&l->dead, __ATOMIC_ACQUIRE)) {
+            /* 说话人状态同步对死亡腿跳过 */
+        } else {
+            if (leg_encode(l, out[i], sbuf[i], sizeof(sbuf[i]), &plen) == NSBC_OK &&
+                plen > 0 && plen <= sizeof(sbuf[i]) && g_mgr) {
+                scall[send_n] = l->call_key;
+                sside[send_n] = l->tx_side;
+                spt[send_n] = (int)l->tx_pt;
+                sssrc[send_n] = l->ssrc;
+                sseq[send_n] = __atomic_load_n(&l->seq, __ATOMIC_RELAXED);
+                sts[send_n] = __atomic_load_n(&l->ts, __ATOMIC_RELAXED);
+                stinc[send_n] = l->ts_inc;
+                slen[send_n] = plen;
+                send_slots[send_n++] = i;
             }
-            l->floor_now = want_floor;
+            /* 说话人状态同步给控制面（只在变化时写，避免每 20ms 抢锁） */
+            {
+                int talking = (r->last_speaker == i) ? 1 : 0;
+                int want_floor = (r->floor_slot == i) ? 1 : 0;
+                if (l->talking_now != talking) {
+                    l->talking_now = talking;
+                    utalk[upd_n] = talking;
+                    uflr[upd_n] = want_floor;
+                    ucall[upd_n] = l->call_key;
+                    ++upd_n;
+                } else if (l->floor_now != want_floor) {
+                    utalk[upd_n] = -1;
+                    uflr[upd_n] = want_floor;
+                    ucall[upd_n] = l->call_key;
+                    ++upd_n;
+                }
+                l->floor_now = want_floor;
+            }
         }
     }
 
@@ -1553,15 +1780,151 @@ static void room_tick(ce_room_t *r)
         }
     }
     pthread_mutex_unlock(&r->lock);
+
+    /* 锁外发送混音（g_ce_sending 线程标志阻断 rec_hooks 自回灌），锁外同步控制面 */
+    {
+        void *bm = __atomic_load_n(&g_mgr, __ATOMIC_ACQUIRE);
+        if (bm) {
+            g_ce_sending = 1;
+            for (int k = 0; k < send_n; ++k) {
+                int i = send_slots[k];
+                uint16_t seq = sseq[k];
+                uint32_t ts = sts[k];
+                ssize_t rc = bridge_send_raw(bm, scall[k], sside[k], sbuf[i],
+                                             slen[k], (uint8_t)spt[k], sssrc[k],
+                                             &seq, &ts, stinc[k]);
+                (void)rc; /* 未 latch 时 -ENODEV，下一 tick 再试 */
+                __atomic_store_n(&r->legs[i].seq, seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&r->legs[i].ts, ts, __ATOMIC_RELAXED);
+            }
+            g_ce_sending = 0;
+        }
+    }
+    for (int k = 0; k < upd_n; ++k) {
+        if (ucall[k])
+            (void)conf_room_update_media(conf_global(), ucall[k],
+                                         utalk[k], -1, uflr[k]);
+    }
+}
+
+/* ---------- detach 延迟清理（in_flight 超时归零前绝不 close/memset l） ---------- */
+typedef struct ce_defer_ent {
+    ce_room_t *r;
+    int slot;
+    uint32_t id;
+} ce_defer_ent_t;
+#define CE_DEFER_MAX 256
+static ce_defer_ent_t g_defer[CE_DEFER_MAX];
+static int g_defer_n;
+static pthread_mutex_t g_defer_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* 关闭并复位单个腿槽（调用方不持任何锁）；in_flight 未归零或槽已复用则不动。
+ * 返回需锁外销毁的空房间 MCU（可空），n_left_out 回填剩余人数。 */
+static int ce_leg_cleanup_slot(ce_room_t *r, int slot, uint32_t expect_id,
+                               ce_mcu_t **mcu_out, int *n_left_out)
+{
+    conf_leg_t *l;
+    pthread_mutex_t *fl;
+    ce_mcu_t *dead_mcu = NULL;
+    int cleaned = 0;
+
+    if (mcu_out) *mcu_out = NULL;
+    if (n_left_out) *n_left_out = 0;
+    if (!r || slot < 0 || slot >= CE_LEG_PER_ROOM)
+        return 0;
+    l = &r->legs[slot];
+    fl = leg_feed_lock_of(l);
+    pthread_mutex_lock(&r->lock);
+    pthread_mutex_lock(fl);
+    if (l->id != expect_id || !l->used ||
+        __atomic_load_n(&l->in_flight, __ATOMIC_ACQUIRE) != 0) {
+        pthread_mutex_unlock(fl);
+        pthread_mutex_unlock(&r->lock);
+        return 0;
+    }
+    if (l->rx_tc) { ce_transcode_close_ref(l->rx_tc); l->rx_tc = NULL; }
+    if (l->tx_tc) { ce_transcode_close_ref(l->tx_tc); l->tx_tc = NULL; }
+    memset(l, 0, sizeof(*l));
+    if (r->n_legs > 0)
+        --r->n_legs;
+    if (r->floor_slot == slot)
+        r->floor_slot = -1;
+    if (r->video_src_slot == slot)
+        r->video_src_slot = -1;
+    if (r->last_speaker == slot)
+        r->last_speaker = -1;
+    if (n_left_out)
+        *n_left_out = r->n_legs;
+    if (r->n_legs == 0 && r->mcu) {
+        dead_mcu = r->mcu;
+        r->mcu = NULL;
+    }
+    cleaned = 1;
+    pthread_mutex_unlock(fl);
+    pthread_mutex_unlock(&r->lock);
+    if (cleaned && mcu_out)
+        *mcu_out = dead_mcu;
+    return cleaned;
+}
+
+static void ce_defer_push(ce_room_t *r, int slot, uint32_t id)
+{
+    pthread_mutex_lock(&g_defer_lock);
+    if (g_defer_n < CE_DEFER_MAX) {
+        g_defer[g_defer_n].r = r;
+        g_defer[g_defer_n].slot = slot;
+        g_defer[g_defer_n].id = id;
+        ++g_defer_n;
+    }
+    pthread_mutex_unlock(&g_defer_lock);
+}
+
+/* ticker/控制路径调用：快照当前队列，单趟非阻塞处理一遍；未归零项回挂队尾 */
+static void drain_deferred_clean(void)
+{
+    ce_defer_ent_t batch[CE_DEFER_MAX];
+    int n = 0;
+
+    pthread_mutex_lock(&g_defer_lock);
+    n = g_defer_n;
+    if (n > 0) {
+        memcpy(batch, g_defer, (size_t)n * sizeof(batch[0]));
+        g_defer_n = 0;
+    }
+    pthread_mutex_unlock(&g_defer_lock);
+
+    for (int i = 0; i < n; ++i) {
+        int cleaned;
+        int still_dead = 0;
+        ce_mcu_t *dead_mcu = NULL;
+
+        cleaned = ce_leg_cleanup_slot(batch[i].r, batch[i].slot, batch[i].id,
+                                      &dead_mcu, NULL);
+        if (dead_mcu)
+            ce_mcu_destroy(dead_mcu);
+        if (cleaned || !batch[i].r)
+            continue;
+        pthread_mutex_lock(&batch[i].r->lock);
+        if (batch[i].slot >= 0 && batch[i].slot < CE_LEG_PER_ROOM) {
+            conf_leg_t *l = &batch[i].r->legs[batch[i].slot];
+            if (l->used && l->id == batch[i].id &&
+                __atomic_load_n(&l->dead, __ATOMIC_ACQUIRE))
+                still_dead = 1;
+        }
+        pthread_mutex_unlock(&batch[i].r->lock);
+        if (still_dead)
+            ce_defer_push(batch[i].r, batch[i].slot, batch[i].id);
+    }
 }
 
 static void *ce_ticker(void *arg)
 {
     uint64_t next = nsbc_now_ms();
     (void)arg;
-    while (!g_stop) {
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
         ce_room_t *snap[CE_ROOM_MAX];
         int n = 0;
+        drain_deferred_clean();
         pthread_mutex_lock(&g_lock);
         for (int i = 0; i < g_nrooms; ++i) {
             if (g_rooms[i] && g_rooms[i]->used)
@@ -1591,15 +1954,23 @@ static void *ce_ticker(void *arg)
 /* ------------------------------------------------------------------ */
 /* 对外接口                                                            */
 /* ------------------------------------------------------------------ */
-static void ensure_ticker(void)
+/* 单实例守卫 + 锁内挂 rec_feed hook：防多线程并发入会重复创建 ticker / 重复挂 hook */
+static void ensure_ticker(void *bridge_mgr)
 {
-    if (g_thread_started)
-        return;
-    g_thread_started = 1;
-    if (pthread_create(&g_thread, NULL, ce_ticker, NULL) != 0) {
-        g_thread_started = 0;
-        llog(LOG_ERR, "conf", "ticker pthread_create failed");
+    pthread_mutex_lock(&g_init_lock);
+    if (bridge_mgr && !g_hook)
+        g_hook = bridge_add_rec_feed_hook((bridge_mgr_t *)bridge_mgr, ce_rec_feed,
+                                          NULL);
+    if (!g_thread_started) {
+        __atomic_store_n(&g_stop, 0, __ATOMIC_RELEASE);
+        if (pthread_create(&g_thread, NULL, ce_ticker, NULL) != 0) {
+            g_thread_started = 0;
+            llog(LOG_ERR, "conf", "ticker pthread_create failed");
+        } else {
+            g_thread_started = 1;
+        }
     }
+    pthread_mutex_unlock(&g_init_lock);
 }
 
 int conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
@@ -1626,7 +1997,7 @@ int conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
             snprintf(err, errsz, "invalid argument");
         return NSBC_INVAL;
     }
-    g_mgr = bridge_mgr;
+    __atomic_store_n(&g_mgr, bridge_mgr, __ATOMIC_RELEASE);
 
     /* 1) 控制面入会（角色/PIN/锁定/满员都在这里判定） */
     rc = conf_room_join(conf_global(), tenant, room, ext, pin, call_key, &role);
@@ -1754,6 +2125,7 @@ int conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
     }
 
     if (map_insert_locked(call_key, room_index_locked(r), slot, id) != NSBC_OK) {
+        if (l->tx_tc) { ce_transcode_close_ref(l->tx_tc); l->tx_tc = NULL; }
         memset(l, 0, sizeof(*l));
         if (r->n_legs > 0)
             --r->n_legs;
@@ -1774,10 +2146,7 @@ int conf_engine_attach(void *bridge_mgr, void *call_key, const char *tenant,
      * 已在运行时只补 tap，不会重启视频管线。 */
     if (video_on)
         (void)conf_engine_set_video(tenant, room, 1, vmode, vcodec, vlayout);
-    if (!g_hook)
-        g_hook = bridge_add_rec_feed_hook((bridge_mgr_t *)bridge_mgr, ce_rec_feed,
-                                          NULL);
-    ensure_ticker();
+    ensure_ticker(bridge_mgr);
 
     (void)conf_room_update_media(conf_global(), call_key, 0, l->has_video, -1);
     /* 入会提示音：房间没配 welcome_sound 时播内置双音（配了的话
@@ -1800,7 +2169,8 @@ void conf_engine_detach(void *call_key)
     ce_room_t *r;
     conf_leg_t *l;
     ce_mcu_t *dead_mcu = NULL;
-    int ri, slot;
+    uint32_t leg_id = 0;
+    int ri, slot, n_left = 0, cleaned;
 
     if (!call_key)
         return;
@@ -1814,56 +2184,46 @@ void conf_engine_detach(void *call_key)
     slot = e->slot;
     r = (ri >= 0 && ri < g_nrooms) ? g_rooms[ri] : NULL;
     e->used = 0;
+    ce_bloom_rebuild_locked();
     if (!r) {
         pthread_mutex_unlock(&g_lock);
         return;
     }
     pthread_mutex_lock(&r->lock);
     l = &r->legs[slot];
+    leg_id = l->id;
     __atomic_store_n(&l->dead, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&r->lock);
     pthread_mutex_unlock(&g_lock);
 
-    /* 等在途 feed/video 回调退出（relay 线程最多几十微秒） */
-    for (int spin = 0; spin < 20000; ++spin) {
-        if (__atomic_load_n(&l->in_flight, __ATOMIC_ACQUIRE) == 0)
-            break;
-        struct timespec ts = {0, 100000}; /* 0.1ms */
-        nanosleep(&ts, NULL);
+    /* detach 可在 reactor / tw ticker 线程（call_destroy）：禁止 nanosleep/usleep，
+     * 用 sched_yield 有界让出（预算 100ms，正常几十微秒即归零）。 */
+    {
+        uint64_t deadline = nsbc_now_ms() + 100ULL;
+        while (__atomic_load_n(&l->in_flight, __ATOMIC_ACQUIRE) != 0) {
+            if (nsbc_now_ms() >= deadline)
+                break;
+            sched_yield();
+        }
     }
-    if (__atomic_load_n(&l->in_flight, __ATOMIC_ACQUIRE) != 0)
-        llog(LOG_WARN, "conf", "detach: call=%p in_flight 未归零", call_key);
 
-    pthread_mutex_lock(&r->lock);
-    if (l->rx_tc) {
-        transcode_close(l->rx_tc);
-        l->rx_tc = NULL;
+    cleaned = ce_leg_cleanup_slot(r, slot, leg_id, &dead_mcu, &n_left);
+    if (!cleaned) {
+        /* 超时仍未退出：绝不 close rx_tc/tx_tc 或 memset(l)（在途回调仍在写），
+         * 挂入延迟清理链表，由 ticker/后续控制路径在归零后安全回收。 */
+        llog(LOG_WARN, "conf",
+             "detach: call=%p in_flight 未归零，挂延迟清理（不立即释放）", call_key);
+        ce_defer_push(r, slot, leg_id);
+        pthread_mutex_lock(&r->lock);
+        n_left = r->n_legs;
+        pthread_mutex_unlock(&r->lock);
     }
-    if (l->tx_tc) {
-        transcode_close(l->tx_tc);
-        l->tx_tc = NULL;
-    }
-    memset(l, 0, sizeof(*l));
-    if (r->n_legs > 0)
-        --r->n_legs;
-    if (r->floor_slot == slot)
-        r->floor_slot = -1;
-    if (r->video_src_slot == slot)
-        r->video_src_slot = -1;
-    if (r->last_speaker == slot)
-        r->last_speaker = -1;
-    /* 空房间：停掉 MCU 合屏线程（锁内摘指针，锁外 join/释放） */
-    if (r->n_legs == 0 && r->mcu) {
-        dead_mcu = r->mcu;
-        r->mcu = NULL;
-    }
-    pthread_mutex_unlock(&r->lock);
 
     if (dead_mcu)
         ce_mcu_destroy(dead_mcu);
     (void)conf_room_leave(conf_global(), call_key);
     llog(LOG_INFO, "conf", "detach room=%s call=%p members_left=%d",
-         r->name, call_key, r->n_legs);
+         r->name, call_key, n_left);
 }
 
 int conf_engine_is_conf(void *call_key)
@@ -2439,34 +2799,37 @@ int conf_engine_refresh_pt(void *call_key, const char *sdp, size_t len)
     }
     pthread_mutex_lock(&r->lock);
     l = &r->legs[e->slot];
-    if (!l->used) {
+    if (!l->used || __atomic_load_n(&l->dead, __ATOMIC_ACQUIRE)) {
         pthread_mutex_unlock(&r->lock);
         pthread_mutex_unlock(&g_lock);
         return NSBC_NOENT;
     }
-    /* re-INVITE 改了 codec：先释放旧的转码会话，再按新 SDP 重建映射 */
-    if (l->rx_tc) {
-        transcode_close(l->rx_tc);
-        l->rx_tc = NULL;
+    /* re-INVITE 改了 codec：锁内串行化 rx_tc（叶锁 feed_fl 与 leg_feed_audio 同步，
+     * tx_tc 由 r->lock 与 room_tick leg_encode 同步），杜绝跨线程关闭在用的 codec 句柄 */
+    {
+        pthread_mutex_t *fl = leg_feed_lock_of(l);
+        uint32_t log_pt;
+        int log_vid, log_tc;
+        pthread_mutex_lock(fl);
+        if (l->rx_tc) { ce_transcode_close_ref(l->rx_tc); l->rx_tc = NULL; }
+        if (l->tx_tc) { ce_transcode_close_ref(l->tx_tc); l->tx_tc = NULL; }
+        l->rx_cid = CODEC_NONE;
+        l->n_vpts = 0;
+        /* 视频 PT 必须一起失效：build_pmap 只在 vcid 为空时采信第一个视频
+         * codec。若沿用旧 vcid/vpt，answer 裁剪后出向 PT 会按旧 PT 发包丢包。 */
+        l->vcid = CODEC_NONE;
+        l->vpt = 0;
+        build_pmap(l, sdp, len);
+        log_pt = l->tx_pt;
+        log_vid = l->has_video;
+        log_tc = l->tx_tc != NULL;
+        pthread_mutex_unlock(fl);
+        pthread_mutex_unlock(&r->lock);
+        pthread_mutex_unlock(&g_lock);
+        llog(LOG_INFO, "conf", "refresh pt call=%p tx_pt=%u video=%d%s",
+             call_key, (unsigned)log_pt, log_vid, log_tc ? " (transcode)" : "");
+        return NSBC_OK;
     }
-    if (l->tx_tc) {
-        transcode_close(l->tx_tc);
-        l->tx_tc = NULL;
-    }
-    l->rx_cid = CODEC_NONE;
-    l->n_vpts = 0;
-    /* 视频 PT 必须一起失效：build_pmap 只在 vcid 为空时采信第一个视频
-     * codec。若沿用旧 vcid/vpt，answer 裁剪后（例如只留 H264）腿的出向
-     * PT 仍是 offer 里已被删掉的 VP8 PT → 对端按 answer 查表失败丢包。 */
-    l->vcid = CODEC_NONE;
-    l->vpt = 0;
-    build_pmap(l, sdp, len);
-    pthread_mutex_unlock(&r->lock);
-    pthread_mutex_unlock(&g_lock);
-    llog(LOG_INFO, "conf", "refresh pt call=%p tx_pt=%u video=%d%s",
-         call_key, (unsigned)l->tx_pt, l->has_video,
-         l->tx_tc ? " (transcode)" : "");
-    return NSBC_OK;
 }
 
 int conf_engine_kick(void *call_key, int cause){
@@ -2506,6 +2869,61 @@ int conf_engine_record(const char *tenant, const char *room, int on,
     }
     pthread_mutex_unlock(&target->lock);
     return rc;
+}
+
+/* 显式停止会议引擎后台线程与 rec_feed hook，并回收所有在会腿/MCU/录音资源。
+ * 只能在进程停机或模块 stop 的普通线程调用（内部 join ticker，禁在 ticker/reactor 调）。
+ * 可重复调用；停机后若有新 attach，ensure_ticker 会按需重新挂 hook/起线程。 */
+void conf_engine_shutdown(void)
+{
+    void *cks[CE_MAP_CAP];
+    ce_room_t *rs[CE_ROOM_MAX];
+    int nck = 0, nr = 0;
+    int started = 0;
+    void *hk = NULL, *bm = NULL;
+
+    pthread_mutex_lock(&g_init_lock);
+    __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+    started = g_thread_started;
+    pthread_mutex_unlock(&g_init_lock);
+    if (started)
+        pthread_join(g_thread, NULL);
+
+    pthread_mutex_lock(&g_init_lock);
+    g_thread_started = 0;
+    hk = g_hook;
+    g_hook = NULL;
+    bm = g_mgr;
+    pthread_mutex_unlock(&g_init_lock);
+    if (hk && bm)
+        bridge_remove_rec_feed_hook((bridge_mgr_t *)bm, hk);
+
+    /* ticker 已停、hook 已摘（bridge_remove 等在途回调退出）→ in_flight 已停增 */
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < CE_MAP_CAP; ++i)
+        if (g_map[i].used && g_map[i].call_key)
+            cks[nck++] = g_map[i].call_key;
+    nr = g_nrooms;
+    if (nr > CE_ROOM_MAX) nr = CE_ROOM_MAX;
+    for (int i = 0; i < nr; ++i)
+        rs[i] = g_rooms[i];
+    pthread_mutex_unlock(&g_lock);
+
+    for (int i = 0; i < nck; ++i)
+        conf_engine_detach(cks[i]);
+    drain_deferred_clean();
+
+    for (int i = 0; i < nr; ++i) {
+        ce_mcu_t *m = NULL;
+        if (!rs[i]) continue;
+        pthread_mutex_lock(&rs[i]->lock);
+        room_rec_stop(rs[i]);
+        if (rs[i]->mcu) { m = rs[i]->mcu; rs[i]->mcu = NULL; }
+        pthread_mutex_unlock(&rs[i]->lock);
+        if (m)
+            ce_mcu_destroy(m);
+    }
+    llog(LOG_INFO, "conf", "conf_engine shutdown complete");
 }
 
 /*

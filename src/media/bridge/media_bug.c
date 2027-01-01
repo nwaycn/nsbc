@@ -12,6 +12,7 @@
 #include "mem.h"
 #include "log.h"
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -57,6 +58,7 @@ typedef struct bug_snap {
 
 static bug_snap_t *volatile g_snap[BUG_SNAP_BUCKETS];
 static bug_snap_t *g_snap_retired;   /* 受 g_bug_lock 保护 */
+static uint32_t g_snap_readers;      /* 正在遍历快照的读者计数（__atomic SEQ_CST） */
 
 /* ===== PCM tap 懒解码（P1）=====
  * 只有挂了 BUG_PCM_READ/WRITE 的呼叫才需要解码；用 g_pcm_tap_count 做全局开关，
@@ -88,19 +90,9 @@ static void pcm_dec_free_one_locked(bug_pcm_dec_t *e)
     free(e);
 }
 
-/* 释放一条 PCM 解码器链（调用方持 g_bug_lock）*/
-static void pcm_dec_free_chain_locked(bug_pcm_dec_t *p)
-{
-    while (p != NULL) {
-        bug_pcm_dec_t *nx = p->next;
-        pcm_dec_free_one_locked(p);
-        p = nx;
-    }
-}
-
 /* 槽位已替换后回收旧解码器：等该槽在读计数归零再释放。
  * 解码临界区很短（一次 codec decode），正常几次 yield 即归零；
- * 极端情况（消费者长时间占用）超时后挂 retired 兜底，由 purge_all 释放。 */
+ * 极端情况（消费者长时间占用）超时后挂 retired 兜底链延迟回收，不强行 free。 */
 static void pcm_dec_retire_locked(bug_pcm_dec_t *e, int slot)
 {
     int spins = 0;
@@ -286,12 +278,39 @@ static void snap_free_chain(bug_snap_t *p)
     }
 }
 
+/* 旧链整体挂入退休链尾部拼接（不重写内部节点 next，减少无锁读者链跳变）。
+ * 调用方必须持有 g_bug_lock。 */
+static void snap_retire_chain_locked(bug_snap_t *old)
+{
+    if (old == NULL) return;
+    bug_snap_t *tail = old;
+    while (tail->next != NULL) tail = tail->next;
+    tail->next = g_snap_retired;
+    g_snap_retired = old;
+}
+
+/* 宽限回收退休快照：SEQ_CST 与读者 fetch_add/load 配对，
+ * 确认无读者仍在遍历才 free；读者未退尽则留待下次控制路径回收（绝不阻塞热路径）。
+ * 调用方必须持有 g_bug_lock。 */
+static void snap_reap_retired_locked(void)
+{
+    if (g_snap_retired == NULL) return;
+    int spins = 0;
+    while (__atomic_load_n(&g_snap_readers, __ATOMIC_SEQ_CST) != 0) {
+        if (++spins >= 200) return;
+        sched_yield();
+    }
+    bug_snap_t *p = g_snap_retired;
+    g_snap_retired = NULL;
+    snap_free_chain(p);
+}
+
 /* 用当前 bug 表重建 call_key 的快照，并原子发布新桶链。
  * 调用方必须持有 g_bug_lock（控制路径，非热路径）。 */
 static int snap_rebuild_locked(void *call_key)
 {
     int bkt = snap_bucket_of(call_key);
-    bug_snap_t *old = g_snap[bkt];
+    bug_snap_t *old = __atomic_load_n(&g_snap[bkt], __ATOMIC_SEQ_CST);
     bug_snap_t *head = NULL;
     bug_snap_t **tail = &head;
     bug_snap_t *node;
@@ -329,31 +348,11 @@ static int snap_rebuild_locked(void *call_key)
     else
         free(node);
 
-    __atomic_store_n(&g_snap[bkt], head, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_snap[bkt], head, __ATOMIC_SEQ_CST);
 
-    /* 旧链整体退役：媒体线程可能仍持有旧指针，延迟释放防 UAF */
-    while (old != NULL) {
-        bug_snap_t *nx = old->next;
-        old->next = g_snap_retired;
-        g_snap_retired = old;
-        old = nx;
-    }
+    /* 旧链整体退役：媒体线程可能仍持有旧指针，统一延迟回收 */
+    snap_retire_chain_locked(old);
     return NSBC_OK;
-}
-
-/* 释放 retired 链中属于该呼叫的快照（call destroy 时已无媒体线程在用）*/
-static void snap_free_retired_for_locked(void *call_key)
-{
-    bug_snap_t **pp = &g_snap_retired;
-    while (*pp != NULL) {
-        if ((*pp)->call_key == call_key) {
-            bug_snap_t *v = *pp;
-            *pp = v->next;
-            free(v);
-        } else {
-            pp = &(*pp)->next;
-        }
-    }
 }
 
 uint64_t media_bug_attach(void *call_key, int leg_mask,
@@ -381,6 +380,7 @@ uint64_t media_bug_attach(void *call_key, int leg_mask,
     if (snap_rebuild_locked(call_key) != NSBC_OK)
         llog(LOG_ERR, "media_bug", "snapshot rebuild failed (call=%p) — "
              "hot path may miss bugs until next attach", call_key);
+    snap_reap_retired_locked();
     pthread_mutex_unlock(&g_bug_lock);
     return id;
 }
@@ -406,6 +406,7 @@ void media_bug_detach(uint64_t bug_id) {
         }
         pp = &(*pp)->next;
     }
+    snap_reap_retired_locked();
     pthread_mutex_unlock(&g_bug_lock);
 }
 
@@ -421,21 +422,34 @@ void media_bug_purge_all(void) {
         g_bug_table[i] = NULL;
     }
     __atomic_store_n(&g_bug_count, 0, __ATOMIC_RELAXED);
+    /* 先用原子交换摘除链头，再把旧链挂退休链表；绝不先 free 再置 NULL */
     for (int i = 0; i < BUG_SNAP_BUCKETS; ++i) {
-        snap_free_chain(g_snap[i]);
-        __atomic_store_n(&g_snap[i], (bug_snap_t *)NULL, __ATOMIC_RELEASE);
+        bug_snap_t *old = __atomic_exchange_n(&g_snap[i], (bug_snap_t *)NULL,
+                                              __ATOMIC_SEQ_CST);
+        snap_retire_chain_locked(old);
     }
-    snap_free_chain(g_snap_retired);
-    g_snap_retired = NULL;
+    snap_reap_retired_locked();
+
+    /* 解码器按槽引用计数退休：不清零 g_pcm_dec_rc，不释放超时未退出的 retired 节点 */
     for (int i = 0; i < BUG_PCM_SLOTS; ++i) {
-        bug_pcm_dec_t *p = g_pcm_dec[i];
-        __atomic_store_n(&g_pcm_dec[i], (bug_pcm_dec_t *)NULL, __ATOMIC_RELEASE);
-        pcm_dec_free_chain_locked(p);
-        __atomic_store_n(&g_pcm_dec_rc[i], 0, __ATOMIC_RELAXED);
+        bug_pcm_dec_t *p = __atomic_exchange_n(&g_pcm_dec[i],
+                                               (bug_pcm_dec_t *)NULL,
+                                               __ATOMIC_SEQ_CST);
+        if (p != NULL) {
+            p->next = NULL;
+            pcm_dec_retire_locked(p, i);
+        }
     }
-    pcm_dec_free_chain_locked(g_pcm_dec_retired);
-    g_pcm_dec_retired = NULL;
-    __atomic_store_n(&g_pcm_tap_count, 0, __ATOMIC_RELAXED);
+    /* 重算 PCM tap 开关：只保留仍存活的全局消费者贡献（不关闭 VAD 等全局消费者） */
+    uint32_t tap = 0;
+    for (int i = 0; i < MAX_GLOBAL_CONSUMERS; ++i) {
+        if (__atomic_load_n(&g_global_consumers[i].cb, __ATOMIC_ACQUIRE) == NULL) continue;
+        if (__atomic_load_n(&g_consumer_unloading[i], __ATOMIC_ACQUIRE)) continue;
+        if (__atomic_load_n(&g_global_consumers[i].type_mask, __ATOMIC_RELAXED) &
+            (BUG_PCM_READ | BUG_PCM_WRITE))
+            ++tap;
+    }
+    __atomic_store_n(&g_pcm_tap_count, tap, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_bug_lock);
 }
 
@@ -457,11 +471,11 @@ void media_bug_detach_all_for_call(void *call_key) {
             pp = &(*pp)->next;
         }
     }
-    /* 清空该呼叫的快照并回收延迟释放链（呼叫已销毁，无媒体线程再用）*/
+    /* 清空该呼叫的快照：旧链进入退休链表，读者宽限回收（媒体线程可能仍在遍历） */
     if (snap_rebuild_locked(call_key) != NSBC_OK)
         llog(LOG_ERR, "media_bug", "snapshot rebuild failed on destroy (call=%p)",
              call_key);
-    snap_free_retired_for_locked(call_key);
+    snap_reap_retired_locked();
     pcm_dec_release_call_locked(call_key);
     pthread_mutex_unlock(&g_bug_lock);
 }
@@ -759,10 +773,11 @@ static inline void dispatch_frame(media_bug_frame_t *frame)
         }
     }
 
-    /* 2) per-call bugs——无锁快照遍历（attach/detach 由控制线程重建并发布）*/
-    {
+    /* 2) per-call bugs——无锁快照遍历 + 读者计数保护（retire 宽限回收的安全依据）*/
+    if (__atomic_load_n(&g_bug_count, __ATOMIC_RELAXED) > 0) {
+        __atomic_add_fetch(&g_snap_readers, 1, __ATOMIC_SEQ_CST);
         int bkt = snap_bucket_of(call_key);
-        bug_snap_t *snap = __atomic_load_n(&g_snap[bkt], __ATOMIC_ACQUIRE);
+        bug_snap_t *snap = __atomic_load_n(&g_snap[bkt], __ATOMIC_SEQ_CST);
         for (; snap != NULL; snap = snap->next) {
             if (snap->call_key != call_key) continue;
             for (int i = 0; i < snap->n; ++i) {
@@ -772,6 +787,7 @@ static inline void dispatch_frame(media_bug_frame_t *frame)
             }
             break;
         }
+        __atomic_sub_fetch(&g_snap_readers, 1, __ATOMIC_SEQ_CST);
     }
 }
 

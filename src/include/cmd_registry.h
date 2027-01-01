@@ -55,6 +55,8 @@ typedef struct cmd_reg cmd_reg_t;
 int  cmd_reg_create(cmd_reg_t **out);
 void cmd_reg_destroy(cmd_reg_t *r);
 
+/* 注册/注销线程安全。cmd_unregister 返回前会等待所有在飞 fn 执行结束
+ * （供模块 fini 安全 dlclose 使用），严禁在命令自身 fn 内注销自己（会自等待）。 */
 int  cmd_register(cmd_reg_t *r, const cmd_desc_t *d);
 int  cmd_unregister(cmd_reg_t *r, const char *name);
 

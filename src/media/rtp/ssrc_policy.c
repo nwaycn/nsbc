@@ -60,26 +60,49 @@ static src_entry_t *alloc_entry(ssrc_policy_t *p, uint32_t ssrc,
                                 uint64_t now)
 {
     if (p->n >= p->cfg.max_sources) {
-        /* 回收最久未用的非主源 */
+        /* 回收最久未用的非主源、非 SDP 显式预登记项（绝不驱逐 admit 进来的 last_ms=0 预登记槽位） */
         src_entry_t *victim = NULL;
         for (int i = 0; i < p->n; ++i) {
-            if (p->src[i].used && !p->src[i].primary &&
-                (!victim || p->src[i].last_ms < victim->last_ms))
+            if (p->src[i].used && !p->src[i].primary && !p->src[i].admitted &&
+                (!victim || __atomic_load_n(&p->src[i].last_ms, __ATOMIC_RELAXED) <
+                           __atomic_load_n(&victim->last_ms, __ATOMIC_RELAXED)))
                 victim = &p->src[i];
         }
         if (!victim)
             return NULL;
-        memset(victim, 0, sizeof(*victim));
+        /* R#9 发布顺序保持不变：先 RELEASE 撤下 primary=0，再写其余字段与 ssrc，
+         * 由调用方最后 RELEASE 发布 primary=1；绝不与无锁快路径混用非原子写 */
+        __atomic_store_n(&victim->primary, 0, __ATOMIC_RELEASE);
+        victim->aux = 0;
+        victim->admitted = 0;
+        victim->used = 0;
+        victim->cname_set = 0;
+        victim->cname[0] = '\0';
+        __atomic_store_n(&victim->pkts, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&victim->ssrc, ssrc, __ATOMIC_RELAXED);
+        __atomic_store_n(&victim->last_ms, now, __ATOMIC_RELAXED);
         victim->used = 1;
-        victim->ssrc = ssrc;
-        victim->last_ms = now;
         return victim;
     }
     src_entry_t *e = &p->src[p->n++];
+    e->aux = 0;
+    e->admitted = 0;
+    __atomic_store_n(&e->primary, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->ssrc, ssrc, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->last_ms, now, __ATOMIC_RELAXED);
     e->used = 1;
-    e->ssrc = ssrc;
-    e->last_ms = now;
     return e;
+}
+
+/* P1-6 快路径专用：原子读 n_aux_pt（ACQUIRE）后只读已发布下标的 aux_pt（先写后发布，不再改）。
+ * 若命中 aux_pt 则返回 1，由调用方回落加锁路径处理 aux/aux_pt 匹配判定。 */
+static int fast_aux_pt(const ssrc_policy_t *p, uint8_t pt)
+{
+    int n = __atomic_load_n(&p->cfg.n_aux_pt, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; ++i)
+        if (p->cfg.aux_pt[i] == pt)
+            return 1;
+    return 0;
 }
 
 void ssrc_policy_admit(ssrc_policy_t *p, uint32_t ssrc, int aux)
@@ -90,13 +113,14 @@ void ssrc_policy_admit(ssrc_policy_t *p, uint32_t ssrc, int aux)
         e = alloc_entry(p, ssrc, 0);
     if (e) {
         e->aux = aux;
+        e->admitted = 1;   /* 显式预登记标记：在 RELEASE primary=1 之前写好 */
         /* REQ-MEDIA-SSRC-003：预登记的非 aux SSRC = 合法主源，直接标 primary。
          * 之前只设 aux 不设 primary → ssrc_policy_on_rtp 判定时
          * "found entry + !primary + !aux" 还是 SRC_DEC_DROP，admit 白加。
          * WebRTC unified-plan 每个 m-line 各一个 primary（audio + video），
          * 多 primary 同时存在是合法的。 */
         if (!aux) {
-            e->primary = 1;
+            __atomic_store_n(&e->primary, 1, __ATOMIC_RELEASE);
             /* 同时置 learned_primary=1，挡住未登记的新 SSRC 被"先到先学"放行。
              * 攻击者随机 SSRC 会命中 inject_drops++ 路径而非新 primary。 */
             p->learned_primary = 1;
@@ -111,8 +135,11 @@ void ssrc_policy_admit(ssrc_policy_t *p, uint32_t ssrc, int aux)
 void ssrc_policy_set_aux_pt(ssrc_policy_t *p, uint8_t pt)
 {
     SSRC_LOCK(p);
-    if (p->cfg.n_aux_pt < 8)
-        p->cfg.aux_pt[p->cfg.n_aux_pt++] = pt;
+    if (p->cfg.n_aux_pt < 8) {
+        int idx = p->cfg.n_aux_pt;
+        p->cfg.aux_pt[idx] = pt;
+        __atomic_store_n(&p->cfg.n_aux_pt, idx + 1, __ATOMIC_RELEASE);
+    }
     SSRC_UNLOCK(p);
 }
 
@@ -149,8 +176,11 @@ void ssrc_policy_retarget(ssrc_policy_t *p)
     SSRC_LOCK(p);
     p->learned_primary = 0;
     for (int i = 0; i < p->n; ++i) {
-        if (p->src[i].used && p->src[i].primary)
-            p->src[i].primary = 0;
+        if (p->src[i].used) {
+            if (p->src[i].primary)
+                __atomic_store_n(&p->src[i].primary, 0, __ATOMIC_RELEASE);
+            p->src[i].admitted = 0;
+        }
     }
     SSRC_UNLOCK(p);
 }
@@ -158,18 +188,47 @@ void ssrc_policy_retarget(ssrc_policy_t *p)
 void ssrc_policy_set_local(ssrc_policy_t *p, uint32_t local_ssrc)
 {
     SSRC_LOCK(p);
-    p->cfg.local_ssrc = local_ssrc;
+    __atomic_store_n(&p->cfg.local_ssrc, local_ssrc, __ATOMIC_RELEASE);
     SSRC_UNLOCK(p);
 }
 
 src_decision_t ssrc_policy_on_rtp(ssrc_policy_t *p, uint32_t ssrc,
                                   uint8_t pt, uint64_t now_ms)
 {
+    /* P1-6 无锁稳态快路径：只放行「已明确锁定为 primary 的既有 SSRC 普通媒体包」。
+     * 判定条件与内存序论证：
+     *  1) ssrc 非 0 且不等于 local_ssrc（local_ssrc 用 ACQUIRE 读，写方在 set_local 内 RELEASE 发布），
+     *     且 pt 不在 aux_pt 内；碰撞、aux_pt 命中均回落加锁路径做完整 PT 匹配与计数。
+     *  2) 槽位上先 ACQUIRE 读 primary==1，再 ACQUIRE 读同槽 ssrc 比对相等：
+     *     写方先原子写好 ssrc（在 alloc_entry 内），最后才 RELEASE store 发布 primary=1；
+     *     而槽位回收复用又先 RELEASE store 把 primary 清 0 再改 ssrc（且只对 !primary 槽位回收），
+     *     retarget / 发言切换同样原子清 primary。
+     *     故 acquire(primary==1) 与 acquire(ssrc) 的 happens-before 链保证：读到 primary==1 后再读到
+     *     的 ssrc 必属于该 primary 代，且该代存活期间 ssrc 不变。若并发发生 retarget/切换/复用，
+     *     本次判定按线性化点等价于状态变更前的合法并发结果（不会把非 primary 或别的 SSRC 错放）。
+     *  3) last_ms / pkts 用 RELAXED 原子更新，加锁侧读 last_ms 也全部用 RELAXED 原子读，
+     *     保证发言切换空闲阈值与最久未用槽位回收仍看到活跃主源时间戳。
+     *  其余任何状态迁移、新 SSRC、aux、丢弃判定一律走原 SSRC_LOCK 完整逻辑，行为不变。 */
+    if (ssrc != 0 &&
+        ssrc != __atomic_load_n(&p->cfg.local_ssrc, __ATOMIC_ACQUIRE) &&
+        !fast_aux_pt(p, pt)) {
+        for (int i = 0; i < SSRC_POLICY_MAX_SRC; ++i) {
+            src_entry_t *slot = &p->src[i];
+            if (__atomic_load_n(&slot->primary, __ATOMIC_ACQUIRE) != 1)
+                continue;
+            if (__atomic_load_n(&slot->ssrc, __ATOMIC_ACQUIRE) != ssrc)
+                continue;
+            __atomic_store_n(&slot->last_ms, now_ms, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&slot->pkts, 1, __ATOMIC_RELAXED);
+            return SRC_DEC_PRIMARY;
+        }
+    }
+
     SSRC_LOCK(p);  /* P1: 并发保护 — SIP 线程 admit ↔ reactor RTP 回调 */
 
     /* RFC3550 §8.2 collision */
     if (ssrc == p->cfg.local_ssrc && ssrc != 0) {
-        ++p->collision_drops;
+        __atomic_add_fetch(&p->collision_drops, 1, __ATOMIC_RELAXED);
         SSRC_UNLOCK(p);
         return SRC_DEC_DROP;
     }
@@ -178,25 +237,46 @@ src_decision_t ssrc_policy_on_rtp(ssrc_policy_t *p, uint32_t ssrc,
     int aux_pt = is_aux_pt(p, pt);
 
     if (e) {
-        e->pkts++;
-        e->last_ms = now_ms;
-        if (aux_pt)
-            e->aux = 1;
-        src_decision_t dec = e->primary ? SRC_DEC_PRIMARY
-                          : (e->aux ? SRC_DEC_AUX : SRC_DEC_DROP);
+        __atomic_fetch_add(&e->pkts, 1, __ATOMIC_RELAXED);
+        if (e->primary) {
+            __atomic_store_n(&e->last_ms, now_ms, __ATOMIC_RELAXED);
+            SSRC_UNLOCK(p);
+            return SRC_DEC_PRIMARY;
+        }
+        /* SRC_DEC_AUX 必须要求当前包 PT 命中 aux_pt：不再做 e->aux=1 永久粘性提升，
+         * 防止攻击者用一个 RTX PT 包为任意 SSRC 换来后续任意 PT 全放行。 */
+        if (e->aux && aux_pt) {
+            __atomic_store_n(&e->last_ms, now_ms, __ATOMIC_RELAXED);
+            SSRC_UNLOCK(p);
+            return SRC_DEC_AUX;
+        }
+        /* 被切换降级/CNAME 预登记的非 aux 条目：收到 SDP 音视频白名单 PT 允许恢复为 primary，
+         * 修复降级后 find 命中即永久 DROP 的黑洞；同时不刷新被拒包的 last_ms。 */
+        if (!e->aux && (is_audio_pt(p, pt) || is_video_pt(p, pt))) {
+            __atomic_store_n(&e->primary, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&e->last_ms, now_ms, __ATOMIC_RELAXED);
+            SSRC_UNLOCK(p);
+            return SRC_DEC_PRIMARY;
+        }
         SSRC_UNLOCK(p);
-        return dec;
+        return SRC_DEC_DROP;
     }
 
-    /* 全新 SSRC */
+    /* 全新 SSRC 携带 aux_pt：已锁定 SDP 白名单时不为陌生 SSRC 自动建 aux 项（只认 admit 登记的）；
+     * 未预登记 SSRC 的传统 SIP 场景允许受限学习，但满表时不驱逐既有合法槽位。 */
     if (aux_pt) {
+        if (p->learned_primary || p->n >= p->cfg.max_sources) {
+            __atomic_add_fetch(&p->inject_drops, 1, __ATOMIC_RELAXED);
+            SSRC_UNLOCK(p);
+            return SRC_DEC_DROP;
+        }
         e = alloc_entry(p, ssrc, now_ms);
         if (e) {
             e->aux = 1;
             SSRC_UNLOCK(p);
             return SRC_DEC_AUX;
         }
-        ++p->inject_drops;
+        __atomic_add_fetch(&p->inject_drops, 1, __ATOMIC_RELAXED);
         SSRC_UNLOCK(p);
         return SRC_DEC_DROP;
     }
@@ -204,11 +284,11 @@ src_decision_t ssrc_policy_on_rtp(ssrc_policy_t *p, uint32_t ssrc,
     if (!p->learned_primary) {
         e = alloc_entry(p, ssrc, now_ms);
         if (!e) {
-            ++p->inject_drops;
+            __atomic_add_fetch(&p->inject_drops, 1, __ATOMIC_RELAXED);
             SSRC_UNLOCK(p);
             return SRC_DEC_DROP;
         }
-        e->primary = 1;
+        __atomic_store_n(&e->primary, 1, __ATOMIC_RELEASE);
         p->learned_primary = 1;
         SSRC_UNLOCK(p);
         return SRC_DEC_PRIMARY;
@@ -232,35 +312,48 @@ src_decision_t ssrc_policy_on_rtp(ssrc_policy_t *p, uint32_t ssrc,
     if (is_audio_pt(p, pt) || is_video_pt(p, pt)) {
         e = alloc_entry(p, ssrc, now_ms);
         if (e) {
-            e->primary = 1;
+            __atomic_store_n(&e->primary, 1, __ATOMIC_RELEASE);
             SSRC_UNLOCK(p);
             return SRC_DEC_PRIMARY;
         }
-        ++p->inject_drops;
+        __atomic_add_fetch(&p->inject_drops, 1, __ATOMIC_RELAXED);
         SSRC_UNLOCK(p);
         return SRC_DEC_DROP;
     }
 
-    /* 发言切换：现主源静默超过阈值才接纳 */
-    src_entry_t *cur = NULL;
-    for (int i = 0; i < p->n; ++i)
-        if (p->src[i].used && p->src[i].primary)
-            cur = &p->src[i];
-    if (cur && now_ms - cur->last_ms >= p->cfg.switch_idle_ms) {
-        cur->primary = 0;
-        e = alloc_entry(p, ssrc, now_ms);
-        if (!e) {
-            ++p->inject_drops;
-            SSRC_UNLOCK(p);
-            return SRC_DEC_DROP;
+    /* 发言切换：仅限 RTP 媒体 PT（pt < 128，排除 bridge 传入的 RTCP 类型号 200/201 等触发切换），
+     * 只对非 SDP admit 的自动学习主源做静默挤占，避免误降级 BUNDLE 下多个合法静态主源；
+     * cur 取最久未活跃且 last_ms>0 者（不拿 last_ms==0 的未发包预登记源开刀）。 */
+    if (pt < 128) {
+        src_entry_t *cur = NULL;
+        uint64_t cur_last = 0;
+        for (int i = 0; i < p->n; ++i) {
+            if (!p->src[i].used || !p->src[i].primary || p->src[i].admitted)
+                continue;
+            uint64_t lms = __atomic_load_n(&p->src[i].last_ms, __ATOMIC_RELAXED);
+            if (lms == 0 || now_ms < lms)
+                continue;
+            if (!cur || lms < cur_last) {
+                cur = &p->src[i];
+                cur_last = lms;
+            }
         }
-        e->primary = 1;
-        ++p->switches;
-        SSRC_UNLOCK(p);
-        return SRC_DEC_NEW_PRIMARY;
+        if (cur && now_ms - cur_last >= p->cfg.switch_idle_ms) {
+            __atomic_store_n(&cur->primary, 0, __ATOMIC_RELEASE);
+            e = alloc_entry(p, ssrc, now_ms);
+            if (!e) {
+                __atomic_add_fetch(&p->inject_drops, 1, __ATOMIC_RELAXED);
+                SSRC_UNLOCK(p);
+                return SRC_DEC_DROP;
+            }
+            __atomic_store_n(&e->primary, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&p->switches, 1, __ATOMIC_RELAXED);
+            SSRC_UNLOCK(p);
+            return SRC_DEC_NEW_PRIMARY;
+        }
     }
 
-    ++p->inject_drops;
+    __atomic_add_fetch(&p->inject_drops, 1, __ATOMIC_RELAXED);
     SSRC_UNLOCK(p);
     return SRC_DEC_DROP;
 }
@@ -282,7 +375,7 @@ int ssrc_policy_on_cname(ssrc_policy_t *p, uint32_t ssrc, const char *cname,
     }
     if (e->cname_set && (strlen(e->cname) != clen ||
                          memcmp(e->cname, cname, clen))) {
-        ++p->cname_drops;
+        __atomic_add_fetch(&p->cname_drops, 1, __ATOMIC_RELAXED);
         SSRC_UNLOCK(p);
         return 0;
     }
