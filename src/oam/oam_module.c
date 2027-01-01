@@ -28,6 +28,7 @@
 static char s_esl_pw_buf[256];
 static char s_esl_uds_buf[512];
 static char s_esl_tcp_buf[128];
+static char s_esl_allow_buf[1024];
 
 /* P2-10 cfg_sync_on_startup 后台化状态（joinable 线程 + 可中断停止标志） */
 static pthread_t s_cfg_sync_th;
@@ -214,6 +215,8 @@ static int oam_start(struct nsbc_ctx *ctx)
         if (esl_enabled != 0) {
             snprintf(s_esl_uds_buf, sizeof(s_esl_uds_buf), "/var/run/nsbc/esl.sock");
             snprintf(s_esl_tcp_buf, sizeof(s_esl_tcp_buf), "127.0.0.1:8021");
+            /* 空 = 由 esl_server 回退内置默认（回环 + RFC1918 + IPv6 回环/ULA/链路本地） */
+            s_esl_allow_buf[0] = '\0';
             if (ctx->cfg) {
                 /* cfg_get_str 使用 TLS 静态缓冲，每次读取后立即拷贝到独立静态缓冲 */
                 const char *us = NULL;
@@ -223,6 +226,10 @@ static int oam_start(struct nsbc_ctx *ctx)
                 us = NULL;
                 if (cfg_get_str(ctx->cfg, "esl.tcp_addr", &us, NULL) == NSBC_OK && us) {
                     snprintf(s_esl_tcp_buf, sizeof(s_esl_tcp_buf), "%s", us);
+                }
+                us = NULL;
+                if (cfg_get_str(ctx->cfg, "esl.allow_ips", &us, NULL) == NSBC_OK && us) {
+                    snprintf(s_esl_allow_buf, sizeof(s_esl_allow_buf), "%s", us);
                 }
             }
 
@@ -240,6 +247,7 @@ static int oam_start(struct nsbc_ctx *ctx)
             ec.tcp_addr = s_esl_tcp_buf;   /* 空 / "off" / "none" 时禁用 */
             ec.max_clients = (int)max_clients;
             ec.password = s_esl_pw_buf[0] ? s_esl_pw_buf : NULL;
+            ec.allow_ips = s_esl_allow_buf[0] ? s_esl_allow_buf : NULL;
 
             if (esl_start(ctx->re, &ec, obs_control_get_cmd_reg()) == NSBC_OK) {
                 ctx->esl_event_fire = esl_event_fire;

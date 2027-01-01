@@ -2,7 +2,7 @@
  *
  * 设计：
  *   - 复用 obs_control 的 reactor_add 模式（非阻塞 accept + epoll 多路复用）
- *   - 双监听：UDS（本机特权） + TCP（网络，可加防火墙）
+ *   - 双监听：UDS（本机特权） + TCP（网络；密码 + 源地址准入 allow_ips 双闸门）
  *   - 连接管理：单链表维护，每个连接存 fd + 订阅位图 + 接收缓冲 + 认证状态
  *   - 命令路由：api → cmd_registry（复用 obs_control 的注册表）
  *   - 事件推送：esl_event_fire 遍历连接链表，订阅位图 & 事件位 → 推送
@@ -79,6 +79,8 @@ extern int oam_exec_line(const char *line, char *out, size_t out_cap);
 #define ESL_EVT_Q_MAX        4096                 /* 跨线程事件队列节点上限 */
 #define ESL_API_OUT_CAP      (512 * 1024)         /* oam_exec_line 输出缓冲（<1MB 帧上限） */
 #define ESL_JOB_UUID_LEN     40                   /* Job-UUID 缓冲（存 32 hex + NUL） */
+#define ESL_ACL_MAX_RULES    64                   /* TCP 源地址准入规则上限（超出部分忽略并告警） */
+#define ESL_ACL_SPEC_MAX     1024                 /* allow_ips 原始串最大长度（含 NUL） */
 
 /* 事件来源标记 */
 #define EVT_SRC_DIRECT 0    /* ctx->esl_event_fire 直接调用（cdr.c / playback_engine 等） */
@@ -174,6 +176,29 @@ static char g_tcp_addr[128] = "";
 static char g_pw_buf[256] = "";
 static int  g_max_clients = ESL_MAX_CLIENTS;
 static cmd_reg_t *g_cmd_reg = NULL; /* 仅用于裸命令快捷识别（可选参数传入，可 NULL） */
+
+/* ----------------------------------------------------------------
+ * TCP 源地址准入（esl.allow_ips）
+ *
+ * 默认仅放行本机回环 + RFC1918 私网 + IPv6 回环/ULA/链路本地：即使误把
+ * tcp_addr 配成 0.0.0.0:8021，公网也连不进来（密码 + 源地址双闸门）。
+ *
+ * 规则在 esl_start（I/O 线程启动前）一次性编译成二进制前缀，accept 热路径
+ * 只做 memcmp，无解析、无 strtok_r、无内存分配。
+ * ---------------------------------------------------------------- */
+#define ESL_DEFAULT_ALLOW_CIDRS \
+    "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7,fe80::/10"
+
+typedef struct {
+    int family;                     /* AF_INET / AF_INET6 */
+    int bits;                       /* 前缀长度 */
+    unsigned char addr[16];         /* 网络号前缀字节（IPv4 只用前 4 字节，余者置 0） */
+} esl_acl_rule_t;
+
+static esl_acl_rule_t g_acl[ESL_ACL_MAX_RULES];
+static int g_acl_n = 0;             /* 有效规则数（仅 esl_start 写，I/O 线程只读） */
+static int g_acl_allow_all = 0;     /* 1=显式 "any"/"*"/"all" 放行全部源 */
+static char g_allow_spec[ESL_ACL_SPEC_MAX] = ESL_DEFAULT_ALLOW_CIDRS;
 
 /* 生命周期与线程句柄 */
 static pthread_mutex_t g_lc_lock = PTHREAD_MUTEX_INITIALIZER;      /* 串行化 start/stop */
@@ -2030,16 +2055,216 @@ static void on_conn_event(int fd, uint32_t ev, void *arg)
     conn_update_events(c);
 }
 
+/* ================================================================
+ * TCP 源地址准入（esl.allow_ips）
+ * ================================================================ */
+
+/* 解析单条 token 并追加到 g_acl[]。非法条目/超限只告警并跳过。 */
+static void acl_add_token(const char *tok)
+{
+    if (!tok || !*tok) return;
+
+    if (strcasecmp(tok, "any") == 0 || strcasecmp(tok, "all") == 0 ||
+        strcmp(tok, "*") == 0) {
+        g_acl_allow_all = 1;
+        return;
+    }
+
+    char buf[128];
+    if (snprintf(buf, sizeof(buf), "%s", tok) >= (int)sizeof(buf)) {
+        llog(LOG_WARN, "esl", "esl.allow_ips entry too long, ignored: %.64s...", tok);
+        return;
+    }
+
+    int bits = -1;
+    char *slash = strchr(buf, '/');
+    if (slash) {
+        *slash = '\0';
+        char *endp = NULL;
+        long v = strtol(slash + 1, &endp, 10);
+        if (!endp || endp == slash + 1 || *endp != '\0' || v < 0 || v > 128) {
+            llog(LOG_WARN, "esl", "esl.allow_ips bad prefix length, ignored: %s/%s",
+                 buf, slash + 1);
+            return;
+        }
+        bits = (int)v;
+    }
+
+    unsigned char addr[16];
+    memset(addr, 0, sizeof(addr));
+    int family;
+    if (inet_pton(AF_INET, buf, addr) == 1) {
+        family = AF_INET;
+    } else if (inet_pton(AF_INET6, buf, addr) == 1) {
+        family = AF_INET6;
+    } else {
+        llog(LOG_WARN, "esl", "esl.allow_ips invalid IP/CIDR, ignored: %s", tok);
+        return;
+    }
+
+    int maxbits = (family == AF_INET) ? 32 : 128;
+    if (bits < 0) bits = maxbits;
+    if (bits > maxbits) {
+        llog(LOG_WARN, "esl", "esl.allow_ips prefix /%d exceeds /%d for %s, ignored",
+             bits, maxbits, buf);
+        return;
+    }
+
+    /* 网络号归零：容忍 10.1.2.3/8 这类非规范写法，避免匹配语义与直觉不符 */
+    int full = bits / 8;
+    int rem = bits % 8;
+    if (rem) {
+        addr[full] &= (unsigned char)(0xFFu << (8 - rem));
+        full++;
+    }
+    for (int i = full; i < (family == AF_INET ? 4 : 16); ++i) addr[i] = 0;
+
+    if (g_acl_n >= ESL_ACL_MAX_RULES) {
+        llog(LOG_WARN, "esl", "esl.allow_ips rules exceed %d, ignored: %s",
+             ESL_ACL_MAX_RULES, tok);
+        return;
+    }
+
+    g_acl[g_acl_n].family = family;
+    g_acl[g_acl_n].bits = bits;
+    memcpy(g_acl[g_acl_n].addr, addr, sizeof(addr));
+    g_acl_n++;
+}
+
+/* 逗号/分号/空白分隔编译整串，返回新增规则数 */
+static int acl_parse_spec(const char *spec)
+{
+    char buf[ESL_ACL_SPEC_MAX];
+    snprintf(buf, sizeof(buf), "%s", spec);
+    int before = g_acl_n;
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",; \t\r\n", &save); tok;
+         tok = strtok_r(NULL, ",; \t\r\n", &save)) {
+        acl_add_token(tok);
+    }
+    return g_acl_n - before;
+}
+
+/* esl_start 调用（I/O 线程启动前，单线程写）；空配置回退内置局域网默认集 */
+static void acl_init(const char *spec)
+{
+    g_acl_n = 0;
+    g_acl_allow_all = 0;
+
+    if (spec && *spec) {
+        snprintf(g_allow_spec, sizeof(g_allow_spec), "%s", spec);
+    } else {
+        snprintf(g_allow_spec, sizeof(g_allow_spec), "%s", ESL_DEFAULT_ALLOW_CIDRS);
+    }
+
+    acl_parse_spec(g_allow_spec);
+
+    if (!g_acl_allow_all && g_acl_n == 0) {
+        llog(LOG_WARN, "esl",
+             "esl.allow_ips '%s' contains no valid entry, fall back to default LAN ranges",
+             g_allow_spec);
+        snprintf(g_allow_spec, sizeof(g_allow_spec), "%s", ESL_DEFAULT_ALLOW_CIDRS);
+        acl_parse_spec(g_allow_spec);
+    }
+
+    if (g_acl_allow_all) {
+        llog(LOG_WARN, "esl",
+             "esl.allow_ips allows ANY source address (password is the only gate) — "
+             "not recommended for internet-facing deployments");
+    }
+}
+
+/* TCP 源地址是否命中允许列表（仅 I/O 线程调用；纯 memcmp，无分配无解析） */
+static int acl_peer_allowed(const struct sockaddr_storage *ss)
+{
+    if (g_acl_allow_all) return 1;
+    if (!ss) return 0;
+
+    int family;
+    unsigned char ip[16];
+    memset(ip, 0, sizeof(ip));
+
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *a4 = (const struct sockaddr_in *)ss;
+        family = AF_INET;
+        memcpy(ip, &a4->sin_addr, 4);
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
+        /* 双栈监听：[::] 上 accept 的 IPv4 客户端是 ::ffff:a.b.c.d，归一为 IPv4 再匹配，
+         * 否则 127.0.0.0/8、10.0.0.0/8 等 IPv4 规则对双栈监听全部失效。 */
+        if (IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr)) {
+            family = AF_INET;
+            memcpy(ip, a6->sin6_addr.s6_addr + 12, 4);
+        } else {
+            family = AF_INET6;
+            memcpy(ip, &a6->sin6_addr, 16);
+        }
+    } else {
+        return 0;   /* TCP 监听只可能出现 v4/v6，未知地址族一律拒绝 */
+    }
+
+    for (int i = 0; i < g_acl_n; ++i) {
+        const esl_acl_rule_t *r = &g_acl[i];
+        if (r->family != family) continue;
+        int full = r->bits / 8;
+        int rem = r->bits % 8;
+        if (full > 0 && memcmp(r->addr, ip, (size_t)full) != 0) continue;
+        if (rem) {
+            unsigned char mask = (unsigned char)(0xFFu << (8 - rem));
+            if ((r->addr[full] & mask) != (ip[full] & mask)) continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* 源地址格式化（仅日志用，热路径不调用） */
+static const char *acl_peer_str(const struct sockaddr_storage *ss, char *buf, size_t cap)
+{
+    const void *src = NULL;
+    if (ss && ss->ss_family == AF_INET)
+        src = &((const struct sockaddr_in *)ss)->sin_addr;
+    else if (ss && ss->ss_family == AF_INET6)
+        src = &((const struct sockaddr_in6 *)ss)->sin6_addr;
+    if (!src || !inet_ntop(ss->ss_family, src, buf, (socklen_t)cap))
+        snprintf(buf, cap, "?");
+    return buf;
+}
+
 static void on_accept_event(int fd, uint32_t ev, void *arg)
 {
     (void)ev;
     int is_uds = (int)(intptr_t)arg;
 
     for (;;) {
-        int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        struct sockaddr_storage peer;
+        socklen_t peer_len = sizeof(peer);
+        memset(&peer, 0, sizeof(peer));
+        int cfd = accept4(fd, (struct sockaddr *)&peer, &peer_len,
+                          SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             return; /* EAGAIN / ECONNABORTED 等本轮结束 */
+        }
+
+        /* F#11：TCP 源地址准入（esl.allow_ips，默认仅回环 + RFC1918 私网）。
+         * 未命中直接 close：不发 auth/request，不给扫描器任何协议指纹；
+         * 日志严格限速（5s 一条汇总），防被刷爆磁盘。 */
+        if (!is_uds && !acl_peer_allowed(&peer)) {
+            static uint64_t s_last_acl_rej_ms = 0;
+            static unsigned long s_acl_rej_cnt = 0;
+            s_acl_rej_cnt++;
+            uint64_t now_ms = nsbc_now_ms();
+            if (now_ms >= s_last_acl_rej_ms && now_ms - s_last_acl_rej_ms >= 5000) {
+                char ipbuf[64];
+                llog(LOG_WARN, "esl",
+                     "tcp peer %s not in esl.allow_ips, reject fd=%d (rejected=%lu)",
+                     acl_peer_str(&peer, ipbuf, sizeof(ipbuf)), cfd, s_acl_rej_cnt);
+                s_last_acl_rej_ms = now_ms;
+                s_acl_rej_cnt = 0;
+            }
+            close(cfd);
+            continue;
         }
 
         /* F#10：未认证 TCP 独立配额隔离，防占满 g_max_clients 连坐本机 UDS 管理口 */
@@ -2534,6 +2759,9 @@ nsbc_rc_t esl_start(void *reactor, const esl_cfg_t *cfg, cmd_reg_t *reg)
     if (g_max_clients > 4096) g_max_clients = 4096;
     g_cmd_reg = reg;
 
+    /* TCP 源地址准入表在 I/O 线程启动前一次性编译（此后 I/O 线程只读） */
+    acl_init(cfg ? cfg->allow_ips : NULL);
+
     /* 复位运行期状态与残留队列（上次 stop 已清理，防御性保证重入干净） */
     drain_event_queue_all();
     drain_done_queue_all();
@@ -2598,6 +2826,8 @@ nsbc_rc_t esl_start(void *reactor, const esl_cfg_t *cfg, cmd_reg_t *reg)
          g_uds_path[0] ? g_uds_path : "(off)",
          (g_tcp_addr[0] && g_pw_buf[0]) ? g_tcp_addr : "(off/no-password)",
          g_max_clients, g_pw_buf[0] ? 1 : 0);
+    llog(LOG_NOTICE, "esl", "ESL tcp allow_ips: %s (rules=%d allow_all=%d)",
+         g_allow_spec, g_acl_n, g_acl_allow_all);
     return NSBC_OK;
 }
 

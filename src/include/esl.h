@@ -52,6 +52,13 @@ typedef struct {
     int max_clients;
     /* L1 认证口令（TCP 必填：为空时 TCP 不启动；UDS 0600 本机 root/euid 免认证） */
     const char *password;
+    /* TCP 源地址准入列表（与密码构成双因子；仅作用于 TCP，UDS 不受影响）。
+     * 逗号/空格分隔的 CIDR 或裸 IP，IPv4/IPv6 混配，如
+     * "10.0.0.0/8,192.168.1.0/24,2001:db8::/32"。
+     * NULL / 空串 → 内置默认仅放行本机回环 + RFC1918 私网 + IPv6 回环/ULA/链路本地
+     * （见 esl_server.c ESL_DEFAULT_ALLOW_CIDRS）；全部条目非法时同样回退默认。
+     * 显式 "any" / "*" / "all" → 放行任意源（不推荐，仅测试用，启动会打 WARN）。 */
+    const char *allow_ips;
 } esl_cfg_t;
 
 /* ------------------------------------------------------------------ */

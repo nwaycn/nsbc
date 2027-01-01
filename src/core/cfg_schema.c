@@ -265,6 +265,12 @@ static const cfg_desc_t k_core[] = {
     {"esl.enabled", CGT_INT, CGF_RESTART, "1", NULL, 0, 1},
     {"esl.uds_path", CGT_STR, CGF_RESTART, "/var/run/nsbc/esl.sock", NULL, 0, 0},
     {"esl.tcp_addr", CGT_STR, CGF_RESTART, "127.0.0.1:8021", NULL, 0, 0},
+    /* TCP 源地址准入（逗号分隔 CIDR/IP，IPv4/IPv6 混配）。
+     * 默认放行本机回环 + RFC1918 私网 + IPv6 回环/ULA/链路本地；
+     * "any"/"*"/"all" 才放行任意源（不推荐）。仅作用于 TCP，UDS 不受影响。 */
+    {"esl.allow_ips", CGT_STR, CGF_RESTART,
+     "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7,fe80::/10",
+     NULL, 0, 0},
     {"esl.max_clients", CGT_INT, CGF_RESTART, "64", NULL, 1, 256},
     {"esl.password", CGT_STR, CGF_SECRET | CGF_RESTART, "", NULL, 0, 0},
 
