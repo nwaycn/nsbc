@@ -1398,6 +1398,105 @@ int b2b_originate(b2b_core_t *co, const b2b_orig_t *o, b2b_call_t **out)
     b2b__tbl_link(co, c, 0);
     b2b__add_atomic(&co->total, 1);
 
+    /* ★ BUGFIX（bridge 模式媒体不通）：
+     * P0-1 事件驱动改造时，bridge 分支只保留了"A 腿发 INVITE + 挂 supervisor"，
+     * 丢掉了单腿模式里那套「生成 SDP offer → offer_hook 链 → NAT rewrite」。
+     * 后果：
+     *   1) A 腿 INVITE 不带 SDP，对端自己产生 offer，NSBC 从未分配 relay 端口；
+     *   2) bridge_offer_hook 从未执行 → media bridge 没建 entry、没起 rtp_relay；
+     *   3) 后续 bridge_confirm 里 entry_find() 返回 NULL → 直接 NSBC_NOENT 退出，
+     *      于是没有 BRIDGE_B_SDP / relay_start / relay_arm，媒体彻底不通。
+     * 日志特征：`BRIDGE_CONFIRM` 之后紧跟 `bridge_release_call: ... NOT FOUND in shard`。
+     *
+     * 修复：与单腿模式对称，先构造最小 offer（PCMU/PCMA + telephone-event），
+     * 再走 offer_hook 链（bridge_offer_hook 会创建 relay 并把 c=/m= 改写成
+     * relay 实际地址+端口），最后做 NAT rewrite 并回存 leg[0].offer，
+     * 供 bridge_confirm 读取（bridge 模式 offer 在 leg[0]）。 */
+    if (a->offer_len == 0) {
+        char auto_offer[B2B_SDP_MAX];
+        int an = snprintf(auto_offer, sizeof(auto_offer),
+                 "v=0\r\n"
+                 "o=- 0 0 IN IP4 0.0.0.0\r\n"
+                 "s=-\r\n"
+                 "c=IN IP4 0.0.0.0\r\n"
+                 "t=0 0\r\n"
+                 "m=audio 1 RTP/AVP 0 8 101\r\n"
+                 "a=rtpmap:0 PCMU/8000\r\n"
+                 "a=rtpmap:8 PCMA/8000\r\n"
+                 "a=rtpmap:101 telephone-event/8000\r\n"
+                 "a=fmtp:101 0-16\r\n"
+                 "a=sendrecv\r\n");
+        if (an > 0 && (size_t)an < sizeof(auto_offer)) {
+            size_t auto_len = (size_t)an;
+            const char *out_sdp = auto_offer;
+            size_t out_sdp_len = auto_len;
+            char rewritten[B2B_SDP_MAX];
+            rewritten[0] = '\0';
+
+            /* offer_hook 多槽链（bridge_offer_hook 在此创建 relay）
+             * 锁只保护回调数组快照，快照后释放再调用（与单腿模式同一防死锁约定）。 */
+            if (b2b__sdp_hook_count(B2B_SDP_OFFER) > 0) {
+                b2b_sdp_hook_slot_t hsnap[B2B_SDP_HOOK_MAX];
+                int hn = b2b__sdp_hooks_snapshot(B2B_SDP_OFFER, hsnap,
+                                                 B2B_SDP_HOOK_MAX);
+                for (int i = 0; i < hn; ++i) {
+                    char buf[B2B_SDP_MAX];
+                    buf[0] = '\0';
+                    const char *in = rewritten[0] ? rewritten : out_sdp;
+                    size_t inlen = rewritten[0] ? strlen(rewritten) : out_sdp_len;
+                    int n = hsnap[i].fn(c, in, inlen, buf, sizeof(buf), hsnap[i].ud);
+                    if (n >= 0) {
+                        if ((size_t)n >= sizeof(rewritten))
+                            n = (int)sizeof(rewritten) - 1;
+                        memcpy(rewritten, buf, (size_t)n);
+                        rewritten[n] = '\0';
+                    }
+                }
+                if (rewritten[0]) {
+                    out_sdp = rewritten;
+                    out_sdp_len = strlen(rewritten);
+                }
+                llog(LOG_INFO, "b2b",
+                     "bridge A leg offer_hook done out_len=%zu rewritten=%d",
+                     out_sdp_len, rewritten[0] ? 1 : 0);
+            } else {
+                llog(LOG_WARN, "b2b",
+                     "bridge A leg no offer_hook registered (media bridge not loaded?)");
+            }
+
+            /* NAT rewrite：relay SDP 里的 c= 改成对外 RTP IP（内网时通常不变） */
+            const char *nat_rtp_ip =
+                (a->ext_rtp_ip[0]) ? a->ext_rtp_ip
+                : (c->prof && c->prof->external_rtp_ip[0]) ? c->prof->external_rtp_ip
+                : (co->cfg.external_rtp_ip && co->cfg.external_rtp_ip[0]) ? co->cfg.external_rtp_ip
+                : co->cfg.external_sip_ip;
+            if (nat_rtp_ip && nat_rtp_ip[0] && out_sdp_len) {
+                if (out_sdp != rewritten) {
+                    memcpy(rewritten, out_sdp, out_sdp_len);
+                    rewritten[out_sdp_len] = '\0';
+                }
+                out_sdp_len = b2b__nat_sdp_rewrite(rewritten, out_sdp_len,
+                                                   sizeof(rewritten),
+                                                   nat_rtp_ip, NULL);
+                out_sdp = rewritten;
+                llog(LOG_INFO, "b2b",
+                     "bridge A leg NAT rewrite nat=[%s] out_len=%zu",
+                     nat_rtp_ip, out_sdp_len);
+            }
+
+            if (out_sdp_len > 0 && out_sdp_len <= B2B_SDP_MAX) {
+                memcpy(a->offer, out_sdp, out_sdp_len);
+                a->offer_len = out_sdp_len;
+                llog(LOG_INFO, "b2b", "bridge A leg offer built len=%zu",
+                     a->offer_len);
+            } else {
+                a->offer_len = 0;
+            }
+        } else {
+            llog(LOG_WARN, "b2b", "bridge A leg auto offer too long");
+        }
+    }
+
     if (b2b__arm_noanswer_timer(c) != NSBC_OK) {
         b2b__call_destroy(c); /* P2-19：同 INVITE 发送失败清理路径 */
         return NSBC_ERR;
