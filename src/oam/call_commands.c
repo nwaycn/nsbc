@@ -1319,6 +1319,53 @@ static int cmd_originate(cmd_ctx_t *c, int argc, char **argv, void *ud)
         if (!kv || !*kv) continue;
         const char *eq = strchr(kv, '=');
         if (!eq) {
+            /* ★ FS app 语法：独立 argv token 以 & 开头。
+             * 例 `originate user/1005 &bridge(user/1004)` —— ESL/cmd 分词后
+             * argv[1]="user/1005"、argv[2]="&bridge(user/1004)"。
+             *
+             * BUGFIX：此分支必须排在「位置参数当 bridge 目标」之前。
+             * 旧代码把 "&bridge(...)" 当 bridge 目标，用 strchr('&') 切出
+             * ulen = & 下标 = 0 → bridge_url 被写成空串 → bridge 模式不成立，
+             * 只呼 A 腿，B 腿（1004）永远不响。 */
+            if (kv[0] == '&') {
+                const char *app = kv + 1;
+                size_t an = 0;
+                while (app[an] && app[an] != '(' && app[an] != ')' &&
+                       app[an] != ' ' && app[an] != '\t') an++;
+                if (an == 6 && !strncasecmp(app, "bridge", 6)) {
+                    const char *lp = strchr(app, '(');
+                    const char *rp = lp ? strchr(lp + 1, ')') : NULL;
+                    if (lp && rp && rp > lp + 1) {
+                        size_t blen = (size_t)(rp - lp - 1);
+                        if (blen < sizeof(bridge_url_buf)) {
+                            memcpy(bridge_url_buf, lp + 1, blen);
+                            bridge_url_buf[blen] = '\0';
+                            bridge_url_saved = bridge_url_buf;
+                            llog(LOG_INFO, "oam",
+                                 "originate: argv app bridge-url='%s'", bridge_url_buf);
+                        }
+                    } else {
+                        c->io_printf(c->io_ud, "ERR &bridge missing url\n");
+                        return NSBC_INVAL;
+                    }
+                } else if (an == 4 && !strncasecmp(app, "park", 4)) {
+                    post_app = B2B_APP_PARK;
+                } else if (an == 6 && !strncasecmp(app, "hangup", 6)) {
+                    post_app = B2B_APP_HANGUP;
+                } else if (an == 4 && !strncasecmp(app, "echo", 4)) {
+                    post_app = B2B_APP_ECHO;
+                } else if (an == 2 && !strncasecmp(app, "ai", 2)) {
+                    post_app = B2B_APP_AI;
+                    if (!originate_parse_ai_backend(app, ai_backend_buf,
+                                                    sizeof(ai_backend_buf)))
+                        llog(LOG_INFO, "oam",
+                             "originate &ai backend 非法 → 用默认后端");
+                } else if (an > 0) {
+                    llog(LOG_INFO, "oam", "originate argv-app skip: %.*s",
+                         (int)an, app);
+                }
+                continue;
+            }
             /* 非 key=value → bridge 目标（FS 位置参数风格） */
             if (bridge_url_buf[0]) {
                 c->io_printf(c->io_ud, "ERR duplicate-bridge-url:%s\n", kv);
@@ -1554,9 +1601,22 @@ static int cmd_originate(cmd_ctx_t *c, int argc, char **argv, void *ud)
             log_audit("oam", "originate", "bridge=%s result=resolve-fail rc=%d", bridge_url_buf, rc);
             return rc;
         }
-        o.bridge_url = bridge_url_buf;
+        /* ★ BUGFIX：B 腿必须使用 resolve_cb 规范化后的 SIP URI。
+         *
+         * 旧代码直接 o.bridge_url = bridge_url_buf（原始 FS 风格 "user/1004"），
+         * 而 bw_start_b_task 会把它原样写进 leg[1].to/ruri/target，最终
+         * send_invite_b 拼出的请求行是 "INVITE user/1004 SIP/2.0" ——
+         * Request-URI 不是 sip:/sips: scheme，对端软电话直接拒收/丢弃，
+         * 表现为「A 腿（1005）正常振铃，B 腿（1004）完全不响」。
+         *
+         * A 腿（上面 1512 行）一直用的是 out_ruri，所以 A 腿正常。
+         * br_out_ruri 是本函数栈缓冲；b2b_originate 内部会把它 snprintf 拷贝
+         * 进 bridge_wait_item.bridge_url，不存在生命周期问题。 */
+        o.bridge_url = br_out_ruri[0] ? br_out_ruri : br_ruri;
         o.bridge_dst = br_dst;
         o.bridge_resolve_meta = br_meta;
+        llog(LOG_INFO, "oam", "originate: bridge-url normalized '%s' -> '%s'",
+             bridge_url_buf, o.bridge_url);
     }
 
     /* ---- 6. 传递参数 ---- */
