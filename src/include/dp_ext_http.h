@@ -33,6 +33,16 @@ void dp_ext_http_stop(void);
 /* 主动驱动一轮 drain（无 timer_wheel 环境或测试用；reactor 线程调用） */
 void dp_ext_http_drain(void);
 
+/* ---- 同步路由咨询：dialplan target = external:<url> ----
+ * 命中规则后在信令线程同步 POST 呼叫上下文，由外部应用决定下一步路由。
+ * target_out 为空表示外部未给路由 → 调用方应拒呼（避免误路由）。
+ * 返回 NSBC_OK 时 target_out/dst_out 有效；NSBC_ERR 表示拒绝或咨询失败。 */
+int dp_ext_http_resolve(const char *url_in, const char *caller, const char *dest,
+                        const char *profile,
+                        char *target_out, size_t tcap,
+                        char *dst_out, size_t dcap,
+                        char *cause_out, size_t ccap);
+
 /* ---- 运行时统计 / 管理（MI 风格：ESL api ext_http stats 也可查） ---- */
 typedef struct dp_ext_http_stat {
     uint64_t hit;        /* 缓存命中（零延迟决策） */
@@ -43,6 +53,9 @@ typedef struct dp_ext_http_stat {
     uint64_t resume;     /* 续跑 app_chain 次数 */
     uint64_t resume_gone;/* 结果回来时呼叫已消失 */
     uint64_t enq_drop;   /* 入队失败（内存/队列） */
+    uint64_t resolve;      /* target=external 同步咨询成功次数 */
+    uint64_t resolve_hit;  /* 同步咨询命中缓存（零网络） */
+    uint64_t resolve_fail; /* 同步咨询失败（超时/非 2xx）→ 拒呼 */
     int64_t  cache_used; /* 当前有效缓存条数 */
     int64_t  cache_size; /* 缓存槽位总数 */
     char     url[256];   /* 当前全局默认 URL（含运行时覆盖） */

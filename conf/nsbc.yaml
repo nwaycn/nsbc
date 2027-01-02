@@ -157,6 +157,7 @@ dialplan:
                                         # 实际线程数 = min(workers, nproc-1)，懒启动
                                         # 小栈 512KB + nice(+5)，不与 reactor 抢优先级
     queue_max: 4096                     # 待处理队列封顶；满了丢弃并降级走本地路由
+    resolve_timeout_ms: 200             # target=external 同步咨询超时（信令线程，必须短）
 
 registrar:
   # SIP REGISTER auth secret; empty = use digest_secret default

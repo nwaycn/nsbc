@@ -39,6 +39,10 @@ static void ext_stat_printf(cmd_ctx_t *c, const dp_ext_http_stat_t *s)
                  (unsigned long long)s->resume_gone);
     c->io_printf(c->io_ud, "http_fail   : %llu\n", (unsigned long long)s->fail);
     c->io_printf(c->io_ud, "enqueue_drop: %llu\n", (unsigned long long)s->enq_drop);
+    c->io_printf(c->io_ud, "resolve     : %llu (cache_hit=%llu fail=%llu)\n",
+                 (unsigned long long)s->resolve,
+                 (unsigned long long)s->resolve_hit,
+                 (unsigned long long)s->resolve_fail);
 }
 
 static int cmd_ext_http(cmd_ctx_t *c, int argc, char **argv, void *ud)

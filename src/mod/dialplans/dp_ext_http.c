@@ -75,6 +75,11 @@ typedef struct {
 typedef struct {
     int          action;
     char         cause[EXT_CAUSE_MAX];
+    /* 路由决策（仅 target=external: 同步咨询路径使用）：
+     *   target = 外部决定的下一步路由（ivr:main_menu / queue:sales / gateway:xxx）
+     *   dst    = 可选，外部指定的被叫号码（改写 dst_number） */
+    char         target[192];
+    char         dst[64];
     int          nvars;
     ext_kv_t     vars[EXT_VAR_N];
 } ext_decision_t;
@@ -108,6 +113,7 @@ typedef struct ext_job {
     uint32_t        rule_id;
 
     int             done;
+    int             timeout_ms;    /* 0 = 用 g_timeout_ms；同步路由咨询走短超时 */
     ext_decision_t  d;
 } ext_job_t;
 
@@ -124,10 +130,12 @@ static int        g_ttl_ms = 60000;
 static int        g_wait_mode;        /* on_miss = wait */
 static int        g_on_fail_hangup;   /* on_fail = hangup（当前仅落变量，由链上 hangup 执行） */
 static int        g_prefix_len = 6;
+static int        g_resolve_timeout_ms = 200;  /* target=external 同步咨询超时 */
 
 /* 运行时计数（MI: ext_http stats 可查；全部 __atomic 自增，无锁） */
 static uint64_t   g_st_hit, g_st_miss, g_st_prefetch, g_st_wait;
 static uint64_t   g_st_fail, g_st_resume, g_st_resume_gone, g_st_enq_drop;
+static uint64_t   g_st_resolve, g_st_resolve_fail, g_st_resolve_hit;
 
 static ext_cache_ent_t g_cache[EXT_CACHE_N];
 static uint32_t        g_cache_rr;
@@ -181,15 +189,17 @@ static void ext_cfg_load(void)
         g_queue_cap = (v >= 16 && v <= 65536) ? (int)v : EXT_QUEUE_MAX;
     if (cfg_get_str(c, "dialplan.ext_http.on_miss", &s, NULL) == NSBC_OK && s)
         g_wait_mode = (strcmp(s, "wait") == 0);
+    if (cfg_get_int(c, "dialplan.ext_http.resolve_timeout_ms", &v, NULL) == NSBC_OK)
+        g_resolve_timeout_ms = (v >= 20 && v <= 2000) ? (int)v : 200;
     if (cfg_get_str(c, "dialplan.ext_http.on_fail", &s, NULL) == NSBC_OK && s)
         g_on_fail_hangup = (strcmp(s, "hangup") == 0);
 
     llog(LOG_NOTICE, "ext_http", "cfg: enabled=%d url=%s timeout=%dms ttl=%ds "
-         "on_miss=%s on_fail=%s prefix=%d workers=%d queue=%d",
+         "on_miss=%s on_fail=%s prefix=%d workers=%d queue=%d resolve_to=%dms",
          g_enabled, g_url[0] ? g_url : "(none)", g_timeout_ms, g_ttl_ms / 1000,
          g_wait_mode ? "wait" : "skip",
          g_on_fail_hangup ? "hangup" : "continue", g_prefix_len,
-         g_worker_n, g_queue_cap);
+         g_worker_n, g_queue_cap, g_resolve_timeout_ms);
 }
 
 /* ================================================================
@@ -327,6 +337,9 @@ static void ext_parse_resp(const char *buf, ext_decision_t *d)
     else if (strcmp(act, "park") == 0) d->action = EXT_ACT_PARK;
     else                               d->action = EXT_ACT_ALLOW;
     (void)j_get_str(buf, "cause", d->cause, sizeof(d->cause));
+    /* 路由决策字段：target=external 同步咨询路径靠这两个字段下发下一步 */
+    (void)j_get_str(buf, "target", d->target, sizeof(d->target));
+    (void)j_get_str(buf, "dst", d->dst, sizeof(d->dst));
     j_get_vars(buf, d);
 }
 
@@ -378,7 +391,8 @@ static int ext_http_post(ext_job_t *j, ext_decision_t *d)
     curl_easy_setopt(ch, CURLOPT_POSTFIELDSIZE, (long)strlen(body));
     curl_easy_setopt(ch, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(ch, CURLOPT_CONNECTTIMEOUT_MS, 200L);
-    curl_easy_setopt(ch, CURLOPT_TIMEOUT_MS, (long)g_timeout_ms);
+    curl_easy_setopt(ch, CURLOPT_TIMEOUT_MS,
+                     (long)(j->timeout_ms > 0 ? j->timeout_ms : g_timeout_ms));
     curl_easy_setopt(ch, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(ch, CURLOPT_WRITEFUNCTION, ext_curl_write);
     curl_easy_setopt(ch, CURLOPT_WRITEDATA, &w);
@@ -497,6 +511,16 @@ static uint32_t ext_url_hash(const char *s)
     return h;
 }
 
+/* 从被叫号取缓存前缀（app 路径与同步路由路径共用同一规则） */
+static void ext_prefix_from_dest(const char *num, char *out, size_t cap)
+{
+    int n = g_prefix_len;
+    size_t len = strlen(num ? num : "");
+    if (n <= 0 || (size_t)n > len) n = (int)len;
+    if (n <= 0) { snprintf(out, cap, "*"); return; }
+    snprintf(out, cap, "%.*s", n, num);
+}
+
 /* 被叫号前缀：chan_var destination_number 优先，退化用 dp_target 的 user 部分 */
 static void ext_prefix_of(app_ctx_t *c, char *out, size_t cap,
                           char *dest_out, size_t dest_cap)
@@ -512,12 +536,7 @@ static void ext_prefix_of(app_ctx_t *c, char *out, size_t cap,
         snprintf(num, sizeof(num), "%s", slash ? slash + 1 : t);
     }
     snprintf(dest_out, dest_cap, "%s", num);
-
-    int n = g_prefix_len;
-    size_t len = strlen(num);
-    if (n <= 0 || (size_t)n > len) n = (int)len;
-    if (n <= 0) { snprintf(out, cap, "*"); return; }
-    snprintf(out, cap, "%.*s", n, num);
+    ext_prefix_from_dest(num, out, cap);
 }
 
 /* 懒启动：只有真的要抓取时才建线程池。
@@ -823,6 +842,78 @@ void dp_ext_http_stop(void)
 }
 
 /* ================================================================
+ * 同步路由咨询：dialplan 规则 target = external:<url>
+ *
+ * 语义等价 FreeSWITCH mod_xml_curl —— 呼入命中规则后，把"下一步做什么"
+ * 交给外部应用决定，再按返回的 target 继续走 NSBC 自己的路由。
+ *
+ * 在信令线程同步调用，因此三重保护：
+ *   1) 短超时（resolve_timeout_ms，默认 200ms）
+ *   2) 复用决策缓存（命中即 0 网络开销，与 app 路径共享 key）
+ *   3) 失败/无 target 一律拒呼 —— 宁可拒绝也不误路由
+ * ================================================================ */
+int dp_ext_http_resolve(const char *url_in, const char *caller, const char *dest,
+                        const char *profile,
+                        char *target_out, size_t tcap,
+                        char *dst_out, size_t dcap,
+                        char *cause_out, size_t ccap)
+{
+    if (target_out && tcap) target_out[0] = '\0';
+    if (dst_out && dcap)    dst_out[0] = '\0';
+    if (cause_out && ccap)  cause_out[0] = '\0';
+
+    const char *url = (url_in && url_in[0]) ? url_in : g_url;
+    if (!g_enabled || !url || !url[0]) {
+        llog(LOG_WARN, "ext_http", "resolve: disabled or no url "
+             "(dialplan.ext_http.enabled/url 未配) → 拒呼");
+        return NSBC_ERR;
+    }
+
+    char prefix[EXT_KEY_MAX];
+    char key[EXT_KEY_MAX];
+    ext_prefix_from_dest(dest ? dest : "", prefix, sizeof(prefix));
+    snprintf(key, sizeof(key), "%08x:%s", ext_url_hash(url), prefix);
+
+    ext_decision_t d;
+    if (ext_cache_get(key, &d)) {
+        __atomic_add_fetch(&g_st_resolve_hit, 1, __ATOMIC_RELAXED);
+    } else {
+        ext_job_t j;
+        memset(&j, 0, sizeof(j));
+        snprintf(j.key, sizeof(j.key), "%s", key);
+        snprintf(j.url, sizeof(j.url), "%s", url);
+        snprintf(j.caller, sizeof(j.caller), "%s", caller ? caller : "");
+        snprintf(j.dest, sizeof(j.dest), "%s", dest ? dest : "");
+        snprintf(j.profile, sizeof(j.profile), "%s", profile ? profile : "");
+        j.timeout_ms = g_resolve_timeout_ms;   /* 信令线程：短超时 */
+        if (ext_http_post(&j, &d) != 0) {
+            __atomic_add_fetch(&g_st_resolve_fail, 1, __ATOMIC_RELAXED);
+            llog(LOG_WARN, "ext_http", "resolve FAIL url=%s dst=%s → 拒呼",
+                 url, dest ? dest : "");
+            return NSBC_ERR;
+        }
+        pthread_mutex_lock(&g_lock);
+        ext_cache_put_locked(key, &d);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    if (d.action == EXT_ACT_DENY) {
+        if (cause_out && ccap)
+            snprintf(cause_out, ccap, "%s", d.cause[0] ? d.cause : "603");
+        __atomic_add_fetch(&g_st_resolve, 1, __ATOMIC_RELAXED);
+        llog(LOG_NOTICE, "ext_http", "resolve: DENY cause=%s dst=%s",
+             d.cause[0] ? d.cause : "603", dest ? dest : "");
+        return NSBC_ERR;
+    }
+    if (target_out && tcap) snprintf(target_out, tcap, "%s", d.target);
+    if (dst_out && dcap)    snprintf(dst_out, dcap, "%s", d.dst);
+    __atomic_add_fetch(&g_st_resolve, 1, __ATOMIC_RELAXED);
+    llog(LOG_NOTICE, "ext_http", "resolve: target='%s' dst='%s' key=%s",
+         d.target, d.dst[0] ? d.dst : (dest ? dest : ""), key);
+    return NSBC_OK;
+}
+
+/* ================================================================
  * 运行时管理 API（MI 风格：ESL `api ext_http stats|flush|url`）
  * ================================================================ */
 
@@ -838,6 +929,9 @@ void dp_ext_http_stats(dp_ext_http_stat_t *out)
     out->resume      = __atomic_load_n(&g_st_resume, __ATOMIC_RELAXED);
     out->resume_gone = __atomic_load_n(&g_st_resume_gone, __ATOMIC_RELAXED);
     out->enq_drop    = __atomic_load_n(&g_st_enq_drop, __ATOMIC_RELAXED);
+    out->resolve      = __atomic_load_n(&g_st_resolve, __ATOMIC_RELAXED);
+    out->resolve_hit  = __atomic_load_n(&g_st_resolve_hit, __ATOMIC_RELAXED);
+    out->resolve_fail = __atomic_load_n(&g_st_resolve_fail, __ATOMIC_RELAXED);
     out->cache_size  = EXT_CACHE_N;
     out->enabled     = g_enabled;
     out->wait_mode   = g_wait_mode;

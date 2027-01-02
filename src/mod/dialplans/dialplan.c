@@ -133,6 +133,13 @@ int dp_rule_add(dp_table_t *t, dp_rule_t *rule)
     return NSBC_OK;
 }
 
+/* dp_ext_http.c：target=external 的同步路由咨询（信令线程，带短超时+缓存） */
+int dp_ext_http_resolve(const char *url_in, const char *caller, const char *dest,
+                        const char *profile,
+                        char *target_out, size_t tcap,
+                        char *dst_out, size_t dcap,
+                        char *cause_out, size_t ccap);
+
 /* ====== §15 新增：从 target 前缀自动推断 layer（彻底取代手动 dp_rule_t.layer 配置）====== */
 static dp_layer_t dp_infer_layer_from_target(const char *target)
 {
@@ -491,6 +498,10 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
                  * 不是被叫号码。若不在名单里，dst_number 会被覆盖成
                  * "conference:board@default"，导致 CDR/呼叫记录的被叫号码错误。 */
                 (strncmp(route_part, "conference:", 11) == 0) ||
+                /* ★ 外部应用决策：external[:url] 同样是路由指令，不是被叫号码，
+                 * 否则 dst_number 会被写成 "external:http://..." 这种垃圾值。 */
+                (strncmp(route_part, "external:", 9) == 0) ||
+                (strcmp(route_part, "external") == 0) ||
                 (strncmp(route_part, "hangup", 6) == 0);
             int no_apply = (r->strip == 0 && addprefix_sub[0] == '\0');
             if (no_apply && !is_route_pfx && route_part[0]) {
@@ -498,6 +509,39 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
                 llog(LOG_DEBUG, "dp", "  rule[%zu] dst_number override from target='%s'", i, route_part);
             }
         }
+        /* ★ 外部应用决策（target = external:<url> / external）
+         * 呼入命中规则后，把"下一步做什么"同步交给外部应用决定：
+         * 外部返回 target（ivr:main_menu / queue:sales / gateway:rg 等）后，
+         * 由 NSBC 自己的路由继续执行。语义等价 FreeSWITCH mod_xml_curl。
+         * 失败或无 target 一律拒呼 —— 宁可拒绝也不误路由。 */
+        if (strncmp(res->target, "external:", 9) == 0 ||
+            strcmp(res->target, "external") == 0) {
+            const char *xurl = (res->target[8] == ':') ? res->target + 9 : "";
+            char x_t[sizeof(res->target)]  = {0};
+            char x_d[sizeof(res->dst_number)] = {0};
+            char x_c[16] = {0};
+            int xrc = dp_ext_http_resolve(xurl, groups[1], res->dst_number,
+                                          r->profile_name,
+                                          x_t, sizeof(x_t), x_d, sizeof(x_d),
+                                          x_c, sizeof(x_c));
+            if (xrc != NSBC_OK) {
+                llog(LOG_WARN, "dp", "  external deny/fail rule=%u url='%s' cause=%s dst='%s' → reject",
+                     r->id, xurl[0] ? xurl : "(global)",
+                     x_c[0] ? x_c : "-", res->dst_number);
+                return NSBC_PERM_DENIED;
+            }
+            if (x_t[0] == '\0') {
+                llog(LOG_WARN, "dp", "  external returned no target rule=%u → reject", r->id);
+                return NSBC_PERM_DENIED;
+            }
+            if (x_d[0])
+                snprintf(res->dst_number, sizeof(res->dst_number), "%s", x_d);
+            snprintf(res->target, sizeof(res->target), "%s", x_t);
+            res->layer = dp_infer_layer_from_target(res->target);
+            llog(LOG_NOTICE, "dp", "  external decision rule=%u target='%s' dst='%s'",
+                 r->id, res->target, res->dst_number);
+        }
+
         res->rule_id = r->id;
         res->rec_action = r->rec_action;
         res->media_mode = r->media_mode;   /* REQ-MEDIA-DP-001：媒体模式透传到 media_bridge */

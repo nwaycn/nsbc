@@ -11,6 +11,22 @@
             :label="'T' + tn.id + ' — ' + tn.tenant_name + (tn.enabled ? '' : t(' (Disable)'))">
           </el-option>
         </el-select>
+        <el-popover placement="bottom-end" :width="190" trigger="click">
+          <template #reference>
+            <el-button size="small"><i class="fa-solid fa-table-columns mr-1"></i>{{ t('Columns') }}</el-button>
+          </template>
+          <div class="space-y-1">
+            <el-checkbox v-model="colVis.tenant">{{ t('Tenant') }}</el-checkbox>
+            <el-checkbox v-model="colVis.recording">{{ t('Recording') }}</el-checkbox>
+            <el-checkbox v-model="colVis.rec_path">{{ t('Recording path template') }}</el-checkbox>
+            <el-checkbox v-model="colVis.rec_fmt">{{ t('Recording format') }}</el-checkbox>
+            <el-checkbox v-model="colVis.prio">{{ t('Priority') }}</el-checkbox>
+            <el-checkbox v-model="colVis.src_ip">{{ t('IP allowlist CIDR') }}</el-checkbox>
+            <div class="pt-1 border-t border-slate-200">
+              <el-button link size="small" @click="resetCols">{{ t('Reset') }}</el-button>
+            </div>
+          </div>
+        </el-popover>
         <el-button size="small" @click="topoOpen = !topoOpen">
           <i class="fa-solid fa-diagram-project mr-1"></i>{{ topoOpen ? t('Collapse topology') : t('Routing topology') }}
         </el-button>
@@ -31,7 +47,7 @@
       <el-tab-pane :label="t('📥 Internal (SIP → internal)')" name="internal">
         <el-table :data="pagedItems" border stripe size="default" style="width:100%">
           <el-table-column type="index" label="#" width="55" align="center"></el-table-column>
-          <el-table-column prop="tenant_id" :label="t('Tenant')" width="80" align="center">
+          <el-table-column v-if="colVis.tenant" prop="tenant_id" :label="t('Tenant')" width="80" align="center">
             <template #default="{ row }"><el-tag size="small" effect="plain">T{{ row.tenant_id || 1 }}</el-tag></template>
           </el-table-column>
           <el-table-column prop="name" :label="t('Name')" min-width="140"></el-table-column>
@@ -39,27 +55,27 @@
             <template #default="{ row }"><code class="text-xs bg-slate-100 px-1 rounded">{{ row.match_expr }}</code></template>
           </el-table-column>
           <el-table-column prop="target" :label="t('Target')" min-width="160"></el-table-column>
-          <el-table-column prop="rec_action" :label="t('Recording')" width="90" align="center">
+          <el-table-column v-if="colVis.recording" prop="rec_action" :label="t('Recording')" width="90" align="center">
             <template #default="{ row }">
               <el-tag v-if="row.rec_action === 1" type="danger" effect="light" size="small" round>{{ t('Start') }}</el-tag>
               <el-tag v-else-if="row.rec_action === 2" type="warning" effect="light" size="small" round>{{ t('Stop') }}</el-tag>
               <span v-else class="text-slate-400 text-xs">—</span>
             </template>
           </el-table-column>
-          <el-table-column prop="rec_path_template" :label="t('Recording path template')" min-width="200">
+          <el-table-column v-if="colVis.rec_path" prop="rec_path_template" :label="t('Recording path template')" min-width="200">
             <template #default="{ row }">
               <code v-if="row.rec_path_template" class="text-xs text-emerald-600">{{ row.rec_path_template }}</code>
               <span v-else class="text-slate-400 text-xs">{{ t('Default') }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="rec_fmt" :label="t('Recording format')" width="110" align="center">
+          <el-table-column v-if="colVis.rec_fmt" prop="rec_fmt" :label="t('Recording format')" width="110" align="center">
             <template #default="{ row }">
               <el-tag v-if="row.rec_fmt" :type="row.rec_fmt === 'mp4' ? 'danger' : 'info'" effect="plain" size="small" round>{{ row.rec_fmt }}</el-tag>
               <span v-else class="text-slate-400 text-xs">{{ t('Global') }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="prio" :label="t('Priority')" width="80" align="center"></el-table-column>
-          <el-table-column prop="src_ip_cidr" :label="t('IP allowlist CIDR')" min-width="180">
+          <el-table-column v-if="colVis.prio" prop="prio" :label="t('Priority')" width="80" align="center"></el-table-column>
+          <el-table-column v-if="colVis.src_ip" prop="src_ip_cidr" :label="t('IP allowlist CIDR')" min-width="180">
             <template #default="{ row }">
               <code class="text-xs" :class="row.src_ip_cidr === '0.0.0.0/0' ? 'text-amber-600' : 'text-slate-500'">{{ row.src_ip_cidr }}</code>
             </template>
@@ -89,7 +105,7 @@
       <el-tab-pane :label="t('📤 External (Gateway/Trunk → internal)')" name="external">
         <el-table :data="pagedItems" border stripe size="default" style="width:100%">
           <el-table-column type="index" label="#" width="55" align="center"></el-table-column>
-          <el-table-column prop="tenant_id" :label="t('Tenant')" width="80" align="center">
+          <el-table-column v-if="colVis.tenant" prop="tenant_id" :label="t('Tenant')" width="80" align="center">
             <template #default="{ row }"><el-tag size="small" effect="plain">T{{ row.tenant_id || 1 }}</el-tag></template>
           </el-table-column>
           <el-table-column prop="name" :label="t('Name')" min-width="140"></el-table-column>
@@ -97,27 +113,27 @@
             <template #default="{ row }"><code class="text-xs bg-slate-100 px-1 rounded">{{ row.match_expr }}</code></template>
           </el-table-column>
           <el-table-column prop="target" :label="t('Target')" min-width="160"></el-table-column>
-          <el-table-column prop="rec_action" :label="t('Recording')" width="90" align="center">
+          <el-table-column v-if="colVis.recording" prop="rec_action" :label="t('Recording')" width="90" align="center">
             <template #default="{ row }">
               <el-tag v-if="row.rec_action === 1" type="danger" effect="light" size="small" round>{{ t('Start') }}</el-tag>
               <el-tag v-else-if="row.rec_action === 2" type="warning" effect="light" size="small" round>{{ t('Stop') }}</el-tag>
               <span v-else class="text-slate-400 text-xs">—</span>
             </template>
           </el-table-column>
-          <el-table-column prop="rec_path_template" :label="t('Recording path template')" min-width="200">
+          <el-table-column v-if="colVis.rec_path" prop="rec_path_template" :label="t('Recording path template')" min-width="200">
             <template #default="{ row }">
               <code v-if="row.rec_path_template" class="text-xs text-emerald-600">{{ row.rec_path_template }}</code>
               <span v-else class="text-slate-400 text-xs">{{ t('Default') }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="rec_fmt" :label="t('Recording format')" width="110" align="center">
+          <el-table-column v-if="colVis.rec_fmt" prop="rec_fmt" :label="t('Recording format')" width="110" align="center">
             <template #default="{ row }">
               <el-tag v-if="row.rec_fmt" :type="row.rec_fmt === 'mp4' ? 'danger' : 'info'" effect="plain" size="small" round>{{ row.rec_fmt }}</el-tag>
               <span v-else class="text-slate-400 text-xs">{{ t('Global') }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="prio" :label="t('Priority')" width="80" align="center"></el-table-column>
-          <el-table-column prop="src_ip_cidr" :label="t('IP allowlist CIDR')" min-width="180">
+          <el-table-column v-if="colVis.prio" prop="prio" :label="t('Priority')" width="80" align="center"></el-table-column>
+          <el-table-column v-if="colVis.src_ip" prop="src_ip_cidr" :label="t('IP allowlist CIDR')" min-width="180">
             <template #default="{ row }">
               <code class="text-xs" :class="row.src_ip_cidr === '0.0.0.0/0' ? 'text-amber-600' : 'text-slate-500'">{{ row.src_ip_cidr }}</code>
             </template>
@@ -148,6 +164,9 @@
     <!-- 新建/Edit弹窗 -->
     <el-dialog v-model="showModal" :title="editingId ? t('Edit Dialplan Rule') : t('New Dialplan Rule')" width="900px" destroy-on-close>
       <el-form tag="div" :model="form" label-position="top">
+        <el-tabs v-model="formTab">
+          <!-- ① 基础信息 -->
+          <el-tab-pane :label="t('1. Basic')" name="base">
         <el-form-item :label="t('Tenant')">
           <el-select v-model="form.tenant_id" style="width:100%" filterable disabled>
             <el-option v-for="tn in tenantOptions" :key="tn.id" :value="tn.id"
@@ -167,6 +186,9 @@
         <el-form-item :label="t('Source IP allowlist CIDR (comma separated for multiple subnets)') + (form.profile_name === 'external' ? t(' — for external gateways use the carrier IP') : t(' — the default allows 0.0.0.0/0; tighten it per rule in production'))">
           <el-input v-model="form.src_ip_cidr" :placeholder="t('e.g. 0.0.0.0/0 or 10.0.0.0/8,192.168.0.0/16')"></el-input>
         </el-form-item>
+          </el-tab-pane>
+          <!-- ② 匹配与号码变换 -->
+          <el-tab-pane :label="t('2. Match & number transform')" name="match">
         <el-form-item :label="t('CalleeMatch Expression')">
           <div class="flex gap-2 items-start w-full">
             <el-input v-model="form.match_expr" :placeholder="t('Regex / wildcard') + ': ^1[01]\\d{2}$ / 100[0-9] / 51350820'" style="flex:1"></el-input>
@@ -210,6 +232,9 @@
             {{ t('Priority：') }}<b>dst_override</b> > strip > add_prefix。
           </div>
         </el-form-item>
+          </el-tab-pane>
+          <!-- ③ 路由（目标资源 + 外部应用 URL） -->
+          <el-tab-pane :label="t('3. Routing')" name="route">
         <el-form-item :label="t('Target resource (routing only)')">
           <el-select v-model="form.target" filterable allow-create default-first-option
             :placeholder="t('Select target...')" style="width:100%" clearable>
@@ -234,6 +259,9 @@
             <el-option-group v-if="conferenceOptions.length" :label="t('— CONFERENCE —')">
               <el-option v-for="o in conferenceOptions" :key="o.value" :value="o.value" :label="o.label"></el-option>
             </el-option-group>
+            <el-option-group :label="t('— EXTERNAL APPLICATION —')">
+              <el-option value="external" :label="t('external → an external app decides the next target (mod_xml_curl style)')"></el-option>
+            </el-option-group>
             <el-option-group :label="t('— LOCAL —')">
               <el-option value="local:ai"   :label="t('local:ai → 🤖 AI conversation (via the ai_backends table)')"></el-option>
             </el-option-group>
@@ -242,9 +270,26 @@
             <b>★ {{ t('Design decoupling') }}</b>: <b>{{ t('The target resource only drives routing') }}</b>{{ t(', the callee number transform (strip/${N}/dst_override) is configured on its own under "Dial Action" below. This avoids a cartesian explosion.') }}<br>
             <b>{{ t('e.g.') }}</b>: match=<code>^(\d{3,6})(\d{11})$</code>, target=gateway:all_trunks, <b>dst_override=${2}</b> → {{ t('outbound to capture group 2@all_trunks') }} ✅<br>
             <b>{{ t('Queue') }}</b>: target=<code>queue:name</code>, {{ t('a member is picked by the queue strategy and rung; strip/dst_override do not take part in queue routing.') }}<br>
-            <b>{{ t('Conference') }}</b>: target=<code>conference:room_name@profile</code> ({{ t('profile is optional') }}), {{ t('a matching inbound call joins that room as a single leg (the room must be created and pushed on the Conferences page first).') }}
+            <b>{{ t('Conference') }}</b>: target=<code>conference:room_name@profile</code> ({{ t('profile is optional') }}), {{ t('a matching inbound call joins that room as a single leg (the room must be created and pushed on the Conferences page first).') }}<br>
+            <b>{{ t('External app') }}</b>: target=<code>external</code> {{ t('asks dialplan.ext_http.url which target to use next;') }} <code>external:http://10.0.0.9:8080/route</code> {{ t('uses a dedicated service for this rule (type it directly). The external reply') }} <code>{"target":"ivr:main_menu"}</code> {{ t('is executed by NSBC routing itself; on failure the call is rejected.') }}
           </div>
         </el-form-item>
+        <!-- ③-1 外部应用决策 URL（target 以 external 开头时出现） -->
+        <el-form-item v-if="isExternalTarget" :label="t('External decision service URL (per-rule override)')">
+          <el-input v-model="extUrl" clearable
+            :placeholder="t('http://10.0.0.9:8080/route — empty = use the global dialplan.ext_http.url')">
+            <template #prepend>external:</template>
+          </el-input>
+          <div class="text-xs text-slate-400 mt-1">
+            {{ t('NSBC POSTs the call context to this URL and routes by the reply') }}
+            <code class="bg-slate-100 px-1 rounded">{"target":"ivr:main_menu"}</code>.
+            {{ t('Reply with') }} <code class="bg-slate-100 px-1 rounded">{"action":"deny","cause":"603"}</code>
+            {{ t('to reject the call. Requires dialplan.ext_http.enabled=1 and a libcurl build.') }}
+          </div>
+        </el-form-item>
+          </el-tab-pane>
+          <!-- ④ 动作与媒体 -->
+          <el-tab-pane :label="t('4. Actions & media')" name="action">
         <div class="grid grid-cols-2 gap-4">
           <el-form-item :label="t('Recording control (triggered when this rule matches)')">
             <el-select v-model="form.rec_action" style="width:100%">
@@ -405,6 +450,9 @@
             <code class="bg-slate-100 px-1 rounded ml-1">sleep</code> {{ t('returns PENDING and timer_wheel suspends until the deadline, then continues automatically.') }}
           </div>
         </el-form-item>
+          </el-tab-pane>
+          <!-- ⑤ 完整 JSON -->
+          <el-tab-pane :label="t('5. Raw JSON')" name="json">
         <!-- ★ 完整 Rule JSON 双向同步预览/编辑框 -->
         <el-divider content-position="left">
           <i class="fas fa-code mr-1 text-indigo-500"></i>
@@ -434,6 +482,8 @@
             </div>
           </div>
         </el-form-item>
+          </el-tab-pane>
+        </el-tabs>
       </el-form>
       <template #footer>
         <el-button @click="showModal = false">{{ t('Cancel') }}</el-button>
@@ -469,6 +519,27 @@ const editingId = ref(null);
 const form = ref({});
 const saving = ref(false);
 const rawMode = reactive({ action_json: false, app_chain: false });
+/* 弹窗分页：把 20+ 个字段按「基础 / 匹配 / 路由 / 动作媒体 / JSON」归类 */
+const formTab = ref('base');
+
+/* 列表列显示开关：默认只留高频列，低频列（租户/录制路径/格式/优先级/IP 白名单）
+ * 折叠起来；选择记忆在 localStorage，刷新与换页保持。 */
+const COL_DEFAULTS = { tenant: false, recording: true, rec_path: false, rec_fmt: false, prio: false, src_ip: false };
+const colVis = useStorage('nsbc.dialplan.cols', { ...COL_DEFAULTS });
+function resetCols() { colVis.value = { ...COL_DEFAULTS }; }
+
+/* target = external[:url] 的 URL 独立输入框（避免手敲 external: 前缀） */
+const isExternalTarget = computed(() => String(form.value.target || '').startsWith('external'));
+const extUrl = computed({
+  get() {
+    const m = /^external:(.*)$/.exec(String(form.value.target || ''));
+    return m ? m[1] : '';
+  },
+  set(v) {
+    const u = String(v || '').trim();
+    form.value.target = u ? 'external:' + u : 'external';
+  },
+});
 // ★ 完整 Rule JSON 双向同步
 const ruleJson = ref('');
 const ruleJsonValid = ref(true);
@@ -846,6 +917,7 @@ function openCreate() {
   };
   rawMode.action_json = false;
   rawMode.app_chain = false;
+  formTab.value = 'base';
   ruleJsonUserEdited.value = false;
   editingId.value = null;
   showModal.value = true;
@@ -868,6 +940,7 @@ function openEdit(row) {
   form.value = f;
   rawMode.action_json = false;
   rawMode.app_chain = false;
+  formTab.value = 'base';
   ruleJsonUserEdited.value = false;
   editingId.value = row.id;
   showModal.value = true;

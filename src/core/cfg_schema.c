@@ -291,6 +291,8 @@ static const cfg_desc_t k_core[] = {
     {"dialplan.ext_http.workers", CGT_INT, CGF_RESTART, "1", NULL, 1, 16},
     /* 待处理队列封顶：满了直接丢弃并降级走本地路由（不影响呼叫建立）。 */
     {"dialplan.ext_http.queue_max", CGT_INT, CGF_RESTART, "4096", NULL, 16, 65536},
+    /* target=external:<url> 同步咨询超时：在信令线程执行，必须短。 */
+    {"dialplan.ext_http.resolve_timeout_ms", CGT_INT, CGF_RESTART, "200", NULL, 20, 2000},
 
     /* ---- HA（P0 主备仲裁；Hitless 为 P1） ---- */
     {"ha.enabled", CGT_BOOL, CGF_RESTART, "false", NULL, 0, 0},
