@@ -27,6 +27,9 @@
 #include "cfg.h"
 #include "cmd_registry.h"
 #include "dp_sleep.h"     /* REQ-AI-001: dp_sleep_app_reg → show apps */
+
+/* ext_http 运行时管理命令组（定义在 ext_http_commands.c） */
+void ext_http_commands_register(cmd_reg_t *reg);
 #include "app_registry.h" /* REQ-AI-001: app_help / app_count */
 #include "location_db.h"
 #include "log.h"
@@ -2888,6 +2891,7 @@ int obs_control_start(nsbc_ctx_t *ctx)
         reload_commands_register(g_cmd_reg);
         call_commands_register(g_cmd_reg, ctx);
         obs_core_commands_register(g_cmd_reg, ctx);
+        ext_http_commands_register(g_cmd_reg);   /* ext_http stats|flush|url */
     }
     /* ---- 订阅推送 hub（REQ-OBS-005/006）----
      * send 函数让 obs_sub_publish_events 在调用线程（可能是 worker）
@@ -2967,6 +2971,7 @@ int obs_cmd_registry_init(struct nsbc_ctx *ctx)
     reload_commands_register(g_cmd_reg);
     call_commands_register(g_cmd_reg, ctx);
     obs_core_commands_register(g_cmd_reg, ctx);
+    ext_http_commands_register(g_cmd_reg);   /* ext_http stats|flush|url */
     llog(LOG_INFO, "oam", "cmd_registry init ready (registered %d commands)",
          cmd_count(g_cmd_reg));
     return NSBC_OK;

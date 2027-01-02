@@ -44,6 +44,11 @@ typedef struct app_ctx {
     const char *dp_layer;   /* ext/biz/out（只读） */
     int    dp_prio;         /* 当前命中规则的 prio（排序用） */
     const char *dp_profile; /* 命中规则的 sip_profile 名 internal/external（只读，可空） */
+    /* ── 链上下文：dp_execute_app_chain 填（非链执行路径为 NULL/0）。
+     * 供 APP_RC_PENDING 类 app（如 ext_http）在异步结果回来后
+     * 用 dp_sleep_add(tw, call_key, dp_rule, dp_idx + 1, 1) 续跑剩余链。 */
+    const dp_rule_t *dp_rule;
+    size_t           dp_idx;
 } app_ctx_t;
 
 /* ---- app 入口 ---- */

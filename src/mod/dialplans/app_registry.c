@@ -16,6 +16,7 @@
 #include "callctrl.h"     /* REQ-AI-TRANSFER-001：CCF_XFER_BLIND 枚举 */
 #include "conference.h"   /* app conference <room>@<profile>[:pin] */
 #include "dialplan.h"
+#include "dp_ext_http.h"  /* ext_http：外置路由决策 app（app_builtin_register 内注册） */
 #include "dp_sleep.h"
 
 #include <unistd.h>
@@ -368,6 +369,9 @@ app_rc_t dp_execute_app_chain(app_reg_t *reg, app_ctx_t *ctx,
     app_rc_t rc = APP_RC_OK;
     for (size_t i = 0; i < rule->app_chain_n; ++i) {
         const dp_app_action_t *a = &rule->app_chain[i];
+        /* 链上下文：PENDING 类 app 靠这两个字段续跑剩余 app_chain */
+        ctx->dp_rule = rule;
+        ctx->dp_idx  = i;
         int rc2 = app_execute(reg, a->app, ctx, a->data, &rc);
         if (rc2 != NSBC_OK) {
             rc = APP_RC_FAILED;
@@ -2183,6 +2187,8 @@ void app_builtin_register(app_reg_t *reg)
             llog(LOG_WARN, "app", "builtin app '%s' register rc=%d",
                  builtin_apps[i].name, rc);
     }
+    /* 外置路由决策（可选，dialplan.ext_http.enabled=1 才注册） */
+    (void)dp_ext_http_register(reg);
 }
 
 /*

@@ -135,6 +135,29 @@ esl:
   password: "NsbcEsl_2026_K8xQ9mP7"     # TCP 认证密码；支持 file: 和 enc: 前缀
                                         # 生产部署务必改成随机值：openssl rand -hex 16
 
+# ---- Dialplan 外置路由决策（ext_http app，等价 FreeSWITCH mod_xml_curl）----
+# 用法：dialplan 规则的 app_chain 里写
+#   {"app":"ext_http","data":"http://policy.local:8080/route"}
+# nsbcd POST 呼叫上下文（call_id/caller/destination/target/layer/prio/profile）到该 URL，
+# 外部返回下列任一 JSON，结果落到通道变量后继续执行链上后续 app：
+#   {"action":"allow","vars":{"route_group":"rg_promo"}}
+#   {"action":"deny","cause":"603"}        → 写 ext_http_cause，由链上 hangup app 挂断
+#   {"action":"park"}                      → 写 ext_http_action=park
+# 安全：该接口等于外部路由控制权，务必只监听内网 + 加签（规划中的 secret/HMAC）。
+dialplan:
+  ext_http:
+    enabled: 0                          # 0 = 关闭（不注册 app）
+    url: ""                             # 外部决策服务地址（http/https）
+    timeout_ms: 600                     # 单次请求上限；worker 线程执行，不阻塞 reactor
+    cache_ttl_s: 60                     # 决策缓存 TTL（按号段前缀），0 = 不缓存
+    on_miss: "skip"                     # skip = 未命中走本地路由并异步预热；wait = 挂起等待
+    on_fail: "continue"                 # continue = 失败不干预；hangup = 记录↓由链上 hangup 处理
+    prefix_len: 6                       # 缓存 key 取被叫号前 N 位
+    workers: 1                          # worker 池大小：1 = 单线程（默认，最省资源）
+                                        # 实际线程数 = min(workers, nproc-1)，懒启动
+                                        # 小栈 512KB + nice(+5)，不与 reactor 抢优先级
+    queue_max: 4096                     # 待处理队列封顶；满了丢弃并降级走本地路由
+
 registrar:
   # SIP REGISTER auth secret; empty = use digest_secret default
   # digest_secret: "file:../tls/key.pem"

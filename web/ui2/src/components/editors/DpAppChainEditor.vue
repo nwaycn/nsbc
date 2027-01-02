@@ -127,6 +127,7 @@ function appDescMap() {
   answer:              'Answer inbound (send 200 OK)',
   pre_answer:          'Early media pre-answer (183, no 200 OK)',
   bridge:              '⚠️ DEPRECATED — routing handled by rule Target field (no-op)',
+  ext_http:            'External policy: POST call context to URL, write decision vars back',
   playback:            'Play a single audio file (plays to completion)',
   ringback:            'Ringback tone: loops while routing, auto-stops when B-leg answers',
   post_playback:       'Play after answer (phase marker)',
@@ -151,6 +152,7 @@ function appDesc(name) { return appDescMap()[name] || ''; }
  * ★ 精简：bridge 已废弃，不在可选列表中。路由 = rule.target 字段。 */
 const appGroups = computed(() => [
   { label: t('— Early Media / Answer Phase —'), apps: ['pre_answer', 'ringback', 'playback', 'post_playback', 'sleep', 'answer', 'endless_playback', 'read', 'play_and_get_digits'] },
+  { label: t('— External Policy —'), apps: ['ext_http'] },
   { label: t('— Routing / Transfer Phase —'),   apps: ['ivr', 'transfer', 'att_xfer', 'conference', 'park'] },
   { label: t('— Variables / Control —'),        apps: ['set', 'uuid_break', 'gentones'] },
   { label: t('— Media / Recording —'),          apps: ['record'] },
@@ -163,7 +165,7 @@ const nextApp = ref('');
 const chain = ref([]);
 
 function appHint(name)  { return appDesc(name); }
-function needsData(name){ return ['playback','ringback','post_playback','endless_playback','sleep','transfer','conference','set','gentones','play_and_get_digits','read','ivr'].includes(name); }
+function needsData(name){ return ['playback','ringback','post_playback','endless_playback','sleep','transfer','conference','set','gentones','play_and_get_digits','read','ivr','ext_http'].includes(name); }
 function isSoundApp(name){ return ['playback','ringback','post_playback','endless_playback','play_and_get_digits'].includes(name); }
 function dataPlaceholder(name) {
   const H = {
@@ -180,6 +182,7 @@ function dataPlaceholder(name) {
     play_and_get_digits:  'prompt.wav 3 5000',
     read:                 '5 10000',
     ivr:                  'main_menu ' + t('or main_menu:main (menu name:entry node)'),
+    ext_http:             'http://10.0.0.9:8080/route  (empty = global dialplan.ext_http.url)',
   };
   return H[name] || '(no data)';
 }

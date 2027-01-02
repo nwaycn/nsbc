@@ -274,6 +274,24 @@ static const cfg_desc_t k_core[] = {
     {"esl.max_clients", CGT_INT, CGF_RESTART, "64", NULL, 1, 256},
     {"esl.password", CGT_STR, CGF_SECRET | CGF_RESTART, "", NULL, 0, 0},
 
+    /* ---- Dialplan 外置路由决策（ext_http app，等价 FS mod_xml_curl） ----
+     * app_chain 里写 {"app":"ext_http","data":"<url>"} 即触发：
+     * POST 呼叫上下文到 url → 外部返回 {"action":"allow|deny|park","vars":{...}}。
+     * on_miss=skip（默认）未命中走本地路由并异步预热缓存；wait 则挂起等待。
+     * 全部 CGF_RESTART：改完需重启（worker/缓存/定时器在启动期建立）。 */
+    {"dialplan.ext_http.enabled", CGT_INT, CGF_RESTART, "0", NULL, 0, 1},
+    {"dialplan.ext_http.url", CGT_STR, CGF_RESTART, "", NULL, 0, 0},
+    {"dialplan.ext_http.timeout_ms", CGT_INT, CGF_RESTART, "600", NULL, 50, 3000},
+    {"dialplan.ext_http.cache_ttl_s", CGT_INT, CGF_RESTART, "60", NULL, 0, 3600},
+    {"dialplan.ext_http.on_miss", CGT_STR, CGF_RESTART, "skip", NULL, 0, 0},
+    {"dialplan.ext_http.on_fail", CGT_STR, CGF_RESTART, "continue", NULL, 0, 0},
+    {"dialplan.ext_http.prefix_len", CGT_INT, CGF_RESTART, "6", NULL, 0, 15},
+    /* worker 池：1 = 单线程（默认，行为与初版一致）；上限受 min(配置, nproc-1) 约束。
+     * 线程小栈 512KB + nice(+5)，只在首次真实抓取时懒启动。 */
+    {"dialplan.ext_http.workers", CGT_INT, CGF_RESTART, "1", NULL, 1, 16},
+    /* 待处理队列封顶：满了直接丢弃并降级走本地路由（不影响呼叫建立）。 */
+    {"dialplan.ext_http.queue_max", CGT_INT, CGF_RESTART, "4096", NULL, 16, 65536},
+
     /* ---- HA（P0 主备仲裁；Hitless 为 P1） ---- */
     {"ha.enabled", CGT_BOOL, CGF_RESTART, "false", NULL, 0, 0},
     {"ha.peer", CGT_STR, CGF_RESTART, "", NULL, 0, 0},
