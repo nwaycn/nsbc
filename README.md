@@ -39,6 +39,7 @@
   - [System Architecture](#system-architecture)
   - [B2BUA Call Flow](#b2bua-call-flow)
 - [Key Features](#key-features)
+- [Capability Deep Dive](#capability-deep-dive)
 - [System Requirements](#system-requirements)
 - [Quick Start](#quick-start)
   - [1. Install dependencies (Debian/Ubuntu)](#1-install-dependencies-debianubuntu)
@@ -213,6 +214,71 @@ sequenceDiagram
 - **Recording & billing** — Per-channel WAV / G.729 recording and WAL-based CDR with rating hooks.
 - **AI dialog module** — Optional ASR/TTS pipeline (Whisper + ElevenLabs via cURL) for real-time voice AI (feature-gated).
 - **Hundreds of tests** — Unit tests under `tests/unit/` covering parser, transaction, transport, and module lifecycles. ASan/TSan/UBSan build variants.
+
+---
+
+## Capability Deep Dive
+
+The bullets above say *what* NSBC does. This section says *how deep you can go* — each
+subsystem below exposes a protocol-level surface you can drive from your own code, not just
+a UI toggle.
+
+| Subsystem | Depth you actually get | Entry point |
+|-----------|------------------------|-------------|
+| **Event Socket (ESL)** | FreeSWITCH-compatible wire protocol (`auth` → `event plain\|json` → `api` / `bgapi`). 16 event classes including `CHANNEL_BRIDGE`, `PLAYBACK_START/STOP`, `BACKGROUND_JOB`, `CDR`. Dual transport: TCP `:8021` for remote clients, `esl.sock` for local root-free auth. Source-IP CIDR allowlist (`esl.allow_ips`). | [tools/ESL_USAGE.md](tools/ESL_USAGE.md) |
+| **External routing (`ext_http`)** | `mod_xml_curl`-style decision service. Rule-level `target=external:<url>` **replaces the next hop synchronously** (200 ms budget, fail-closed); chain-level `{"app":"ext_http"}` instead tags the call via channel variables (`skip` / `wait` modes). Shared 128-slot TTL cache keyed by `FNV1a(url):prefix`, so a warm cache costs zero network. | [tools/EXT_HTTP.md](tools/EXT_HTTP.md) |
+| **IVR** | Multi-level node tree with 7 action types (`submenu` / `collect` / `transfer` / `play` / `voicemail` / `http` / `hangup`), per-node `initial_timeout_s`, `interdigit_timeout_s`, `max_retries`, plus `timeout_action` / `invalid_action` fallbacks. The `http` action can resolve the transfer target at dial time. | `ivr_menus.nodes_json` |
+| **ACD queue** | 4 ring strategies (`ringall` / `leastrecent` / `roundrobin` / `fewestcalls`), per-queue `max_wait_sec`, `wrap_time_s`, required skills, overflow target, MoH, and weighted members. | `queues` table, `target=queue:<name>` |
+| **AI voice** | C-side `mod_ai_dialog` (RTP + 800 ms VAD pre-roll, 8 kHz/16-bit canonical, external VAD cut mode) + Go `ai_agent` (ASR→LLM→TTS over SSE and `/ws/ai-media`) + `ai_agent_cpm` for MiniCPM-o 4.5 full-duplex. Dial `9999` from any extension. | [examples/event_client/go/ai_agent/](examples/event_client/go/ai_agent/) |
+| **Conference** | 32-way audio mix; three video modes (`sfu` passthrough / `floor` active-speaker / `mcu` up to 9 cells); **room type hot-switch without hangup or re-INVITE**; PIN + moderator PIN, `wait_for_moderator`, join/leave announcements, per-room recording. | `nsbc_cli conference <room>@<profile> ...` |
+| **Dialplan applications** | 20+ applications composed in one `app_chain` JSON array: `answer`, `pre_answer`, `ringback`, `playback` (wav/mp3/mp4 → PCM → negotiated codec), `endless_playback`, `post_playback`, `play_and_get_digits`, `record`, `transfer`, `att_xfer`, `park`, `conference`, `ivr`, `echo`, `gentones`, `set`, `sleep`, `uuid_break`, `ai`, `ext_http`. | rule `app_chain` |
+| **Billing & recording** | Amounts quoted in ¥ end-to-end (integer storage internally), rate plan bound to the billing account, WAL-backed CDR with per-leg snapshots, SIPREC plus wav/mp3/opus/mp4. | `billing` / `recording` modules |
+
+**ESL — drive a call from any language:**
+
+```text
+$ python tools/esl_client.py --host 10.0.0.80 --port 8021 --password <esl.password>
+esl> event plain CHANNEL_CREATE CHANNEL_ANSWER CHANNEL_BRIDGE CHANNEL_HANGUP CDR
++OK
+esl> api originate {sched_hangup=30}user/1005 &bridge(user/1004)
++OK dispatched call_id=...
+```
+
+**ext_http — your service decides where the call goes:**
+
+```json
+{"action":"allow","target":"extension:1001","dst":"1001"}
+{"action":"deny","cause":"603"}
+{"action":"allow","vars":{"route_group":"rg_promo"}}
+```
+
+Runtime control without restart: `nsbc_cli ext_http stats | flush | url <http://...>`.
+
+**IVR — one node of a tree (stored as `nodes_json`):**
+
+```json
+{"name":"main","prompt":"ivr/welcome.wav","initial_timeout_s":5,"interdigit_timeout_s":3,"max_retries":3,
+ "choices":[{"key":"1","act":"submenu","arg":"sales"},{"key":"2","act":"transfer","arg":"1001"}],
+ "timeout_action":{"act":"play","arg":"ivr/timeout.wav"},
+ "invalid_action":{"act":"play","arg":"ivr/invalid.wav"}}
+```
+
+**ACD queue — weighted members and overflow:**
+
+```json
+{"ring_strategy":"fewestcalls","max_wait_sec":600,"wrap_time_s":30,
+ "require_skill":"sales","overflow":"queue:sales2","moh_sound":"default",
+ "members_json":"[{\"extension\":\"2000\",\"weight\":10,\"enabled\":true}]"}
+```
+
+**Conference — hot-switch video mode mid-call:**
+
+```bash
+nsbc_cli conference board@default list                  # members, moderator, video mode
+nsbc_cli conference board@default set room_type mcu     # voice ↔ sfu ↔ mcu, no re-INVITE
+nsbc_cli conference board@default mute 1003
+nsbc_cli conference board@default dial uri sip:1004@10.0.0.25
+```
 
 ---
 

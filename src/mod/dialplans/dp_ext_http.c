@@ -863,7 +863,12 @@ int dp_ext_http_resolve(const char *url_in, const char *caller, const char *dest
     if (cause_out && ccap)  cause_out[0] = '\0';
 
     const char *url = (url_in && url_in[0]) ? url_in : g_url;
-    if (!g_enabled || !url || !url[0]) {
+    /* 规则通过 target=external:<url> 显式给出 URL → 视为该规则主动启用，
+     * 不受 dialplan.ext_http.enabled 全局开关限制
+     * （否则默认 enabled=0 时拨 4444 会被 fail-closed 拒呼）。
+     * 未带 URL 时才要求全局 enabled=1 且已配置默认 url。 */
+    int explicit_url = (url_in && url_in[0]);
+    if (!url || !url[0] || (!explicit_url && !g_enabled)) {
         llog(LOG_WARN, "ext_http", "resolve: disabled or no url "
              "(dialplan.ext_http.enabled/url 未配) → 拒呼");
         return NSBC_ERR;

@@ -520,7 +520,8 @@ int dp_execute(const dp_ctx_t *ctx, const dp_call_t *call, dp_result_t *res)
             char x_t[sizeof(res->target)]  = {0};
             char x_d[sizeof(res->dst_number)] = {0};
             char x_c[16] = {0};
-            int xrc = dp_ext_http_resolve(xurl, groups[1], res->dst_number,
+            int xrc = dp_ext_http_resolve(xurl, call->caller ? call->caller : "",
+                                          res->dst_number,
                                           r->profile_name,
                                           x_t, sizeof(x_t), x_d, sizeof(x_d),
                                           x_c, sizeof(x_c));

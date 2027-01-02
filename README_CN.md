@@ -39,6 +39,7 @@
   - [系统架构](#系统架构)
   - [B2BUA 呼叫流程](#b2bua-呼叫流程)
 - [核心特性](#核心特性)
+- [能力深度](#能力深度)
 - [系统要求](#系统要求)
 - [快速上手](#快速上手)
   - [1. 安装依赖（Debian/Ubuntu）](#1-安装依赖debianubuntu)
@@ -213,6 +214,70 @@ sequenceDiagram
 - **录音与计费** — 每通道 WAV / G.729 录音 + WAL 式 CDR，可挂接计费 hooks。
 - **AI 对话模块** — 可选 ASR/TTS 管线（Whisper + ElevenLabs，通过 libcurl），实时语音 AI（feature-gated）。
 - **丰富的单元测试** — `tests/unit/` 覆盖解析器、事务、传输、模块生命周期。ASan/TSan/UBSan 构建变体可用。
+
+---
+
+## 能力深度
+
+上面的特性列表回答的是"NSBC 能做什么"，这一节回答的是"你能做到多深" ——
+下列每个子系统都提供**协议级编程接口**，你可以从自己的代码直接驱动，而不只是点 UI 开关。
+
+| 子系统 | 你能做到的深度 | 入口 |
+|--------|----------------|------|
+| **Event Socket（ESL）** | FreeSWITCH 兼容线协议（`auth` → `event plain\|json` → `api` / `bgapi`）。16 类事件含 `CHANNEL_BRIDGE`、`PLAYBACK_START/STOP`、`BACKGROUND_JOB`、`CDR`。双传输：TCP `:8021` 供跨机接入，`esl.sock` 供本机免密认证。源 IP CIDR 准入白名单（`esl.allow_ips`）。 | [tools/ESL_USAGE.md](tools/ESL_USAGE.md) |
+| **外置路由决策（`ext_http`）** | `mod_xml_curl` 风格决策服务。规则级 `target=external:<url>` **同步替换下一跳**（200ms 预算、失败即拒呼）；链上级 `{"app":"ext_http"}` 则通过通道变量给通话打标签（`skip` / `wait` 两种模式）。共用 128 槽 TTL 缓存，key 为 `FNV1a(url):号段前缀`，缓存命中时零网络开销。 | [tools/EXT_HTTP.md](tools/EXT_HTTP.md) |
+| **IVR** | 多级节点树，7 种动作（`submenu` / `collect` / `transfer` / `play` / `voicemail` / `http` / `hangup`），每节点可配 `initial_timeout_s`、`interdigit_timeout_s`、`max_retries`，并有 `timeout_action` / `invalid_action` 兜底。`http` 动作可在通话中实时解析转接目标。 | `ivr_menus.nodes_json` |
+| **ACD 队列** | 4 种振铃策略（`ringall` / `leastrecent` / `roundrobin` / `fewestcalls`），每队列可配 `max_wait_sec`、`wrap_time_s`、必需技能、溢出目标、等待音乐、带权重的成员。 | `queues` 表，`target=queue:<name>` |
+| **AI 语音** | C 侧 `mod_ai_dialog`（RTP + 800ms VAD 预录、8kHz/16bit 主格式、external 切句模式）+ Go `ai_agent`（ASR→LLM→TTS，走 SSE 与 `/ws/ai-media`）+ `ai_agent_cpm`（MiniCPM-o 4.5 全双工）。任意分机拨 `9999` 即进入。 | [examples/event_client/go/ai_agent/](examples/event_client/go/ai_agent/) |
+| **会议** | 32 方音频混音；三种视频模式（`sfu` 转发 / `floor` 发言人 / `mcu` 最多 9 格）；**房间类型运行时可热切换，无需挂断或重新协商**；房间 PIN + 主持人 PIN、`wait_for_moderator`、进出场播报、按房间录音。 | `nsbc_cli conference <room>@<profile> ...` |
+| **拨号计划应用** | 一个 `app_chain` JSON 数组即可编排 20+ 应用：`answer`、`pre_answer`、`ringback`、`playback`（wav/mp3/mp4 → PCM → 按协商 codec 发送）、`endless_playback`、`post_playback`、`play_and_get_digits`、`record`、`transfer`、`att_xfer`、`park`、`conference`、`ivr`、`echo`、`gentones`、`set`、`sleep`、`uuid_break`、`ai`、`ext_http`。 | 规则 `app_chain` |
+| **计费与录音** | 金额从头到尾以**元**为单位（底层整数存储），费率组跟随计费账户，WAL 式 CDR 带分腿快照，SIPREC 及 wav/mp3/opus/mp4。 | `billing` / `recording` 模块 |
+
+**ESL —— 用任意语言驱动一通呼叫：**
+
+```text
+$ python tools/esl_client.py --host 10.0.0.80 --port 8021 --password <esl.password>
+esl> event plain CHANNEL_CREATE CHANNEL_ANSWER CHANNEL_BRIDGE CHANNEL_HANGUP CDR
++OK
+esl> api originate {sched_hangup=30}user/1005 &bridge(user/1004)
++OK dispatched call_id=...
+```
+
+**ext_http —— 由你的服务决定这通电话去哪：**
+
+```json
+{"action":"allow","target":"extension:1001","dst":"1001"}
+{"action":"deny","cause":"603"}
+{"action":"allow","vars":{"route_group":"rg_promo"}}
+```
+
+运行期干预无需重启：`nsbc_cli ext_http stats | flush | url <http://...>`。
+
+**IVR —— 树上的一个节点（存于 `nodes_json`）：**
+
+```json
+{"name":"main","prompt":"ivr/welcome.wav","initial_timeout_s":5,"interdigit_timeout_s":3,"max_retries":3,
+ "choices":[{"key":"1","act":"submenu","arg":"sales"},{"key":"2","act":"transfer","arg":"1001"}],
+ "timeout_action":{"act":"play","arg":"ivr/timeout.wav"},
+ "invalid_action":{"act":"play","arg":"ivr/invalid.wav"}}
+```
+
+**ACD 队列 —— 带权重成员与溢出：**
+
+```json
+{"ring_strategy":"fewestcalls","max_wait_sec":600,"wrap_time_s":30,
+ "require_skill":"sales","overflow":"queue:sales2","moh_sound":"default",
+ "members_json":"[{\"extension\":\"2000\",\"weight\":10,\"enabled\":true}]"}
+```
+
+**会议 —— 通话中热切换视频模式：**
+
+```bash
+nsbc_cli conference board@default list                  # 成员、主持人、视频模式
+nsbc_cli conference board@default set room_type mcu     # voice ↔ sfu ↔ mcu，无需 re-INVITE
+nsbc_cli conference board@default mute 1003
+nsbc_cli conference board@default dial uri sip:1004@10.0.0.25
+```
 
 ---
 

@@ -3667,6 +3667,47 @@ sqlx::query(acct_ddl).execute(pool).await?;
         tracing::info!("☎️ dialplan_rules: seeded default IVR entry (3000 → local:ivr, app_chain=[ivr:main_menu], prio=0)");
     }
 
+    // ================ 默认外部路由决策（拨 4444 → ext_http）种子 ================
+    // 拨 4444 时 C 侧 dp_execute 识别 target 前缀 external: → 同步 POST 呼叫上下文到
+    // 外部路由服务（tools/ext_http_server.py，默认 127.0.0.1:8000/route），
+    // 由外部应用决定下一步（demo：播 /root/welcome.eav 后转 extension:1001）。
+    // app_chain 的 playback 是本地放音（183+SDP Early Media），外部返回 target 后再桥接。
+    // ★ prio=5：必须小于通用 4 位分机规则 ^\d{4}$(prio=10)，否则 4444 会先被当分机抢走。
+    {
+        let seed_ext_http = match backend {
+            "postgres" =>
+                "INSERT INTO dialplan_rules
+                    (tenant_id, name, profile_name, match_expr, caller_match, prio, strip, target,
+                     action_json, app_chain, enabled, description)
+                 VALUES
+                    (1, '外部请求 4444', 'internal', '=4444', '', 5, 0,
+                     'external:http://127.0.0.1:8000/route',
+                     '{}', '[{\"app\":\"playback\",\"data\":\"/root/welcome.eav\"}]', 1,
+                     '首次启动自动创建 — 拨 4444 交由外部路由服务决策（tools/ext_http_server.py:8000）')
+                 ON CONFLICT (tenant_id, name) DO NOTHING",
+            "mysql" =>
+                "INSERT IGNORE INTO dialplan_rules
+                    (tenant_id, name, profile_name, match_expr, caller_match, prio, strip, target,
+                     action_json, app_chain, enabled, description)
+                 VALUES
+                    (1, '外部请求 4444', 'internal', '=4444', '', 5, 0,
+                     'external:http://127.0.0.1:8000/route',
+                     '{}', '[{\"app\":\"playback\",\"data\":\"/root/welcome.eav\"}]', 1,
+                     '首次启动自动创建 — 拨 4444 交由外部路由服务决策（tools/ext_http_server.py:8000）')",
+            _ =>
+                "INSERT OR IGNORE INTO dialplan_rules
+                    (tenant_id, name, profile_name, match_expr, caller_match, prio, strip, target,
+                     action_json, app_chain, enabled, description)
+                 VALUES
+                    (1, '外部请求 4444', 'internal', '=4444', '', 5, 0,
+                     'external:http://127.0.0.1:8000/route',
+                     '{}', '[{\"app\":\"playback\",\"data\":\"/root/welcome.eav\"}]', 1,
+                     '首次启动自动创建 — 拨 4444 交由外部路由服务决策（tools/ext_http_server.py:8000）')",
+        };
+        let _ = sqlx::query(seed_ext_http).execute(pool).await;
+        tracing::info!("🌐 dialplan_rules: seeded default external routing entry (4444 → external:http://127.0.0.1:8000/route)");
+    }
+
     // ====================================================================
     // NSBC 计费（需求 V1.2 P0）增量迁移
     //  - rate_tables.unit_price_uc（每周期单价，计费权威）+ rate_plan_id

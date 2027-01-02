@@ -136,8 +136,10 @@ esl:
                                         # 生产部署务必改成随机值：openssl rand -hex 16
 
 # ---- Dialplan 外置路由决策（ext_http app，等价 FreeSWITCH mod_xml_curl）----
-# 用法：dialplan 规则的 app_chain 里写
-#   {"app":"ext_http","data":"http://policy.local:8080/route"}
+# 用法一（推荐，规则级）：拨号规则 target 写 external:<url>，命中后同步咨询外部服务；
+#   例：match_expr="=4444" target="external:http://127.0.0.1:8000/route"
+#   规则显式带 URL 时不受下面 enabled 开关限制，默认 4444 拨号规则即走此路径。
+# 用法二（链上 app）：app_chain 里写 {"app":"ext_http","data":"http://127.0.0.1:8000/route"}
 # nsbcd POST 呼叫上下文（call_id/caller/destination/target/layer/prio/profile）到该 URL，
 # 外部返回下列任一 JSON，结果落到通道变量后继续执行链上后续 app：
 #   {"action":"allow","vars":{"route_group":"rg_promo"}}
@@ -146,7 +148,7 @@ esl:
 # 安全：该接口等于外部路由控制权，务必只监听内网 + 加签（规划中的 secret/HMAC）。
 dialplan:
   ext_http:
-    enabled: 0                          # 0 = 关闭（不注册 app）
+    enabled: 0                          # 0 = 关闭链上 app 形式（规则级 external:<url> 不受影响）
     url: ""                             # 外部决策服务地址（http/https）
     timeout_ms: 600                     # 单次请求上限；worker 线程执行，不阻塞 reactor
     cache_ttl_s: 60                     # 决策缓存 TTL（按号段前缀），0 = 不缓存
